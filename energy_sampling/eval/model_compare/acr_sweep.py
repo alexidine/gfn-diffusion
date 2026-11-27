@@ -521,6 +521,147 @@ def cmd_umapgrid(a):
     print(out)
 
 
+KNOWN_FORMS = ('C:/Users/mikem/Projects/mxt_gfn/MXtalTools/configs/crystal_searches/acr_zp1_sep30/known_forms.pt')
+KNOWN_MINIMA = 'D:/crystal_datasets/acridine/campaigns/acr_mlip_nov19/{m}_known_minima.pt'
+FORM_MARKER = {'ACRDIN04': '*', 'ACRDIN12': 'D'}
+
+
+def landmark_set(models):
+    """the known P2_1/c Z' = 1 forms: the experimental pair (known_forms.pt: CSD structures, old-MACE optimised) and
+    each model's minimum from each (the nov19 known runs), as (labels, form names, source index (-1 experimental),
+    [n, 12] params, [n] hand). A minimum is named by the experimental form it is nearest to in the glued FD distance."""
+    from mxtaltools.crystal_fd.metric import GluedFDMetric, canonical
+    kf = torch.load(KNOWN_FORMS, weights_only=False)
+    names = list(kf['identifier'])
+    P = [kf['params'].double()]
+    H = [kf['hand'].reshape(-1).double()]
+    src = [-1] * len(names)
+    for i, m in enumerate(models):
+        for r in torch.load(KNOWN_MINIMA.format(m=m), weights_only=False):
+            P.append(r.full_cell_parameters().reshape(1, 12).double().cpu())
+            H.append(r.aunit_handedness.reshape(-1)[:1].double().cpu())
+            src.append(i)
+    P, H = torch.cat(P), torch.cat(H)
+    gm = GluedFDMetric(SG, RG)
+    can = canonical(SG, P, H)
+    A, B = gm.prepare_glued(can)
+    n = len(P)
+    form = []
+    for k in range(n):
+        d = torch.stack([torch.minimum(gm.pairs(A, torch.tensor([k]), B, torch.tensor([e])),
+                                       gm.pairs(A, torch.tensor([e]), B, torch.tensor([k]))) for e in range(len(names))])
+        form.append(names[int(d.flatten().argmin())])
+    return form, np.array(src), P.numpy(), H.numpy()
+
+
+def cmd_landmarks(a):
+    """the known forms on a saved map (figs' layout): each placed at the median map position of its LM_K nearest fit
+    points in the map's FD distance (folded the same way), with a table of those distances"""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    import fd_knn
+    LM_K = 3
+    z = np.load(Path(OUT) / f'pool_{a.which}.npz')
+    models = list(z['models'])
+    labels = [LABELS[m] for m in models]
+    nm = len(models)
+    fig_dir = Path(OUT) / (f'figs_{a.which}' + ('' if a.fold == 'none' else f'_{a.fold}'))
+    lay = np.load(fig_dir / f'layout_{a.n_neighbors}_{a.min_dist}.npz')
+    fit, y, nA = lay['fit'], lay['y'], int(lay['n_anchors'])
+    form, lsrc, LP, LH = landmark_set(models)
+    if a.device == 'cuda':
+        torch.cuda.set_per_process_memory_fraction(0.4)
+    torch.set_num_threads(4)
+    t0 = time.time()
+    ti, td = fd_knn.brute(LP, LH, z['params'][fit], z['hand'][fit], SG, RG, k=LM_K, device=a.device)
+    if a.fold == 'c2':   # the folded distance: the landmark's C2 image against the same points, the smaller kept
+        Pi, Hi = fd_knn.images(LP, LH, fd_knn.C2_ACRIDINE)
+        ti2, td2 = fd_knn.brute(Pi, Hi, z['params'][fit], z['hand'][fit], SG, RG, k=LM_K, device=a.device)
+        both_i, both_d = np.concatenate([ti, ti2], 1), np.concatenate([td, td2], 1)
+        ti, td = [], []
+        for r in range(len(LP)):
+            best = {}
+            for j, d in zip(both_i[r], both_d[r]):
+                best[j] = min(best.get(j, np.inf), d)
+            jj = sorted(best, key=best.get)[:LM_K]
+            ti.append(jj), td.append([best[j] for j in jj])
+        ti, td = np.array(ti), np.array(td)
+    print(f'landmark distances: {time.time() - t0:.0f} s', flush=True)
+    pos = np.median(y[ti], axis=1)
+    who = np.full(len(fit), -1)
+    who[nA:] = np.concatenate([np.full(int(n), i) for i, n in enumerate(lay['n_draws'])])
+    src_fit = np.where(who >= 0, who, z['src'][fit])
+    rows, cells = [], []
+    for r in range(len(LP)):
+        lab = 'experimental (old-MACE optimised)' if lsrc[r] < 0 else f'{labels[lsrc[r]]} minimum'
+        rows.append(f'{form[r]}  {lab}')
+        j = ti[r, 0]
+        near = f"{'draw' if who[j] >= 0 else 'prior state'} of {labels[src_fit[j]]}"
+        cells.append((td[r, 0], td[r].mean(), near))
+    w = max(len(s) for s in rows) + 2
+    print(f'\nKnown forms on the map ({a.which}; fold {a.fold}; n_neighbors {a.n_neighbors}, min_dist {a.min_dist})')
+    print(f'Glued FD distance (A) from each landmark to its nearest of the {len(fit):,} map points, and the mean over its '
+          f'{LM_K} nearest; under 0.05 A is the same crystal, ~1-2 A is a typical neighbour spacing in this set.')
+    print(f'{"":<{w}s}{"nearest (A)":>14s}{f"mean of {LM_K} (A)":>16s}   nearest point')
+    for s, (d0, dm, near) in zip(rows, cells):
+        print(f'{s:<{w}s}{d0:14.3f}{dm:16.3f}   {near}')
+    fig, ax = plt.subplots(figsize=(10, 8))
+    yA, yD = y[:nA], y[nA:]
+    ax.scatter(yA[:, 0], yA[:, 1], s=0.5, c=GRID, rasterized=True)
+    order = np.random.default_rng(0).permutation(len(yD))
+    ax.scatter(yD[order, 0], yD[order, 1], s=2, c=np.array(COL)[who[nA:][order]], alpha=0.5, linewidths=0,
+               rasterized=True)
+    from matplotlib.transforms import offset_copy
+    for r in range(len(LP)):
+        big = form[r] == 'ACRDIN04'
+        if lsrc[r] < 0:   # the experimental structure at its place
+            ax.scatter(*pos[r], s=320 if big else 150, marker=FORM_MARKER.get(form[r], 'o'), c=INK,
+                       edgecolors='white', linewidths=1.2, zorder=6)
+            continue
+        # each model's minimum of the form on a ring around the experimental marker, at the model's own angle, with a
+        # tick to where it actually lands
+        ang = np.pi / 2 + 2 * np.pi * lsrc[r] / nm
+        dx, dy = 22 * np.cos(ang), 22 * np.sin(ang)
+        tr = offset_copy(ax.transData, fig=fig, x=dx, y=dy, units='points')
+        ax.scatter(*pos[r], s=130 if big else 60, marker=FORM_MARKER.get(form[r], 'o'), c=COL[lsrc[r]],
+                   edgecolors='white', linewidths=1.0, zorder=5, transform=tr)
+        ax.annotate('', pos[r], xytext=(dx, dy), textcoords='offset points',
+                    arrowprops=dict(arrowstyle='-', color=COL[lsrc[r]], lw=0.8), zorder=4)
+    if a.fold == 'none':   # unfolded, each crystal is on the map twice: the experimental forms' C2 images, hollow
+        Pi, Hi = fd_knn.images(LP, LH, fd_knn.C2_ACRIDINE)
+        ex = np.flatnonzero(lsrc < 0)
+        ii, dd = fd_knn.brute(Pi[ex], Hi[ex], z['params'][fit], z['hand'][fit], SG, RG, k=LM_K, device=a.device)
+        pim = np.median(y[ii], axis=1)
+        for k, r in enumerate(ex):
+            ax.scatter(*pim[k], s=320 if form[r] == 'ACRDIN04' else 150, marker=FORM_MARKER.get(form[r], 'o'),
+                       facecolors='white', edgecolors=INK, linewidths=1.6, zorder=6)
+            ax.annotate(f'{form[r]} C2 image', pim[k], xytext=(30, -30), textcoords='offset points', fontsize=9,
+                        color=INK, arrowprops=dict(arrowstyle='-', color=MUTED, lw=0.8))
+            print(f'{form[r]} C2 image: nearest map point {dd[k, 0]:.3f} A')
+    for f, mk in FORM_MARKER.items():
+        ex = [r for r in range(len(LP)) if form[r] == f and lsrc[r] < 0]
+        if ex:
+            ax.annotate(f, pos[ex[0]], xytext=(30, 30), textcoords='offset points', fontsize=10, color=INK,
+                        fontweight='bold', arrowprops=dict(arrowstyle='-', color=MUTED, lw=0.8))
+    for i in range(nm):
+        ax.scatter([], [], s=20, c=COL[i], label=f'{labels[i]} draws / minimum')
+    ax.scatter([], [], s=80, c=INK, marker='*', label='ACRDIN04 (star)')
+    ax.scatter([], [], s=50, c=INK, marker='D', label='ACRDIN12 (diamond)')
+    ax.legend(loc='upper left', bbox_to_anchor=(1.0, 1.0))
+    ax.set_xticks([]), ax.set_yticks([])
+    ax.set_title(f'Known forms on the sampler map ({a.which}; fold {a.fold}; n_neighbors {a.n_neighbors}, '
+                 f'min_dist {a.min_dist})', loc='left', color=INK)
+    fig.text(0.01, 0.01, f'Black: the experimental structures (old-MACE optimised); coloured: the same form relaxed '
+             f'under each model (on a ring, ticked to its\nplace). Each placed at the median map position of its '
+             f'{LM_K} nearest map points in the '
+             f'glued FD distance{" folded by C2" if a.fold == "c2" else ""}.', color=MUTED, fontsize=8)
+    fig.tight_layout(rect=(0, 0.03, 1, 1))
+    out = fig_dir / f'landmarks_{a.n_neighbors}_{a.min_dist}.png'
+    fig.savefig(out, dpi=130)
+    print(out)
+
+
 def cmd_figs(a):
     import json
     import matplotlib
@@ -602,6 +743,8 @@ def cmd_figs(a):
              f'draws. UMAP distances are not quantitative; neighbourhoods are.', color=MUTED, fontsize=8)
     fig.tight_layout(rect=(0, 0.02, 1, 0.96))
     fig.savefig(fig_dir / 'umap.png', dpi=130)
+    np.savez(fig_dir / f'layout_{a.n_neighbors}_{a.min_dist}.npz', fit=fit, y=y, n_anchors=len(A),
+             n_draws=np.array([len(d) for d in D]))
 
     # 2b. every model's draws on the one map, one colour each, in a random drawing order (no model painted last)
     fig, ax = plt.subplots(figsize=(9, 8))
@@ -692,6 +835,12 @@ if __name__ == '__main__':
     f.add_argument('--min_dist', type=float, default=0.5)
     f.add_argument('--fold', default='none', choices=['none', 'c2'],
                    help="c2: the map's distance folded by acridine's C2, min(d(A, B), d(A, C2 B))")
+    lm = sub.add_parser('landmarks')
+    lm.add_argument('--which', default='phase1_exit')
+    lm.add_argument('--fold', default='c2', choices=['none', 'c2'])
+    lm.add_argument('--n_neighbors', type=int, default=50)
+    lm.add_argument('--min_dist', type=float, default=0.5)
+    lm.add_argument('--device', default='cuda')
     ug = sub.add_parser('umapgrid')
     ug.add_argument('--which', default='phase1_exit')
     ug.add_argument('--umap_fit', type=int, default=25000)
@@ -701,4 +850,4 @@ if __name__ == '__main__':
     ug.add_argument('--grid_min_dist', type=float, nargs='+', default=[0.1, 0.5, 0.9])
     ug.add_argument('--fold', default='none', choices=['none', 'c2'])
     a = ap.parse_args()
-    {'draw': cmd_draw, 'stats': cmd_stats, 'figs': cmd_figs, 'umapgrid': cmd_umapgrid}[a.cmd](a)
+    {'draw': cmd_draw, 'stats': cmd_stats, 'figs': cmd_figs, 'umapgrid': cmd_umapgrid, 'landmarks': cmd_landmarks}[a.cmd](a)
