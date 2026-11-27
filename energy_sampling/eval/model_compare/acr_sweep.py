@@ -452,7 +452,8 @@ def map_set(z, a, g, k):
     D = [d[g.permutation(len(d))[:a.umap_draws]] for d in D]
     fit = np.concatenate([A] + D)
     emb = embed(z['s_ref'], wrap_mask())
-    cache = Path(OUT) / f'fdgraph_{a.which}_{a.umap_fit}_{a.umap_draws}.npz'
+    fold = getattr(a, 'fold', 'none')
+    cache = Path(OUT) / f'fdgraph_{a.which}_{a.umap_fit}_{a.umap_draws}_{fold}.npz'
     if cache.exists():
         c = np.load(cache)
         if np.array_equal(c['fit'], fit) and c['idx'].shape[1] >= k:
@@ -461,14 +462,18 @@ def map_set(z, a, g, k):
         torch.cuda.set_per_process_memory_fraction(0.4)
     torch.set_num_threads(4)
     t0 = time.time()
-    idx, dist, npairs = fd_knn.knn_graph(z['params'][fit], z['hand'][fit], SG, RG, k=k - 1,
-                                         candidates=max(64, 2 * k), device=a.device)
+    if fold == 'c2':   # the distance folded by the molecule's C2: min(d(A, B), d(A, C2 B))
+        idx, dist, npairs = fd_knn.knn_graph_folded(z['params'][fit], z['hand'][fit], SG, RG, fd_knn.C2_ACRIDINE,
+                                                    k=k - 1, candidates=max(64, 2 * k), device=a.device)
+    else:
+        idx, dist, npairs = fd_knn.knn_graph(z['params'][fit], z['hand'][fit], SG, RG, k=k - 1,
+                                             candidates=max(64, 2 * k), device=a.device)
     missing = idx < 0                                    # a node with fewer edges than k: pad with itself, far away
     idx[missing] = np.nonzero(missing)[0]
     dist[missing] = np.max(dist[np.isfinite(dist)])
     idx = np.concatenate([np.arange(len(fit))[:, None], idx], 1)
     dist = np.concatenate([np.zeros((len(fit), 1)), dist], 1)
-    print(f'FD k-NN graph of {len(fit):,} points, k {k}: {npairs:,} exact pairs, {time.time() - t0:.0f} s; '
+    print(f'FD k-NN graph ({fold} fold) of {len(fit):,} points, k {k}: {npairs:,} exact pairs, {time.time() - t0:.0f} s; '
           f'{int(missing.any(1).sum())} nodes padded', flush=True)
     np.savez(cache, fit=fit, idx=idx, dist=dist)
     return A, D, fit, idx, dist, emb
@@ -530,7 +535,7 @@ def cmd_figs(a):
     models = list(z['models'])
     labels = [LABELS[m] for m in models]
     nm = len(models)
-    fig_dir = Path(OUT) / f'figs_{a.which}'
+    fig_dir = Path(OUT) / (f'figs_{a.which}' + ('' if a.fold == 'none' else f'_{a.fold}'))
     fig_dir.mkdir(exist_ok=True)
     src, kind, L, e, split, ok = z['src'], z['kind'], z['L'], z['energy'], z['split'], z['ok_ref']
     thr = np.array(st['abandon_threshold'])
@@ -591,7 +596,7 @@ def cmd_figs(a):
     ax.set_title('prior states: disagreement in density', loc='left', fontsize=9, color=INK)
     for ax in axes.flat:
         ax.set_xlim(ext[:2]), ax.set_ylim(ext[2:]), ax.set_xticks([]), ax.set_yticks([])
-    fig.suptitle(f'One map for all five samplers: UMAP of the glued FD distance (k-NN graph, n_neighbors {a.n_neighbors}, min_dist {a.min_dist}) over training '
+    fig.suptitle(f'One map for all five samplers: UMAP of the glued FD distance{" folded by C2" if a.fold == "c2" else ""} (k-NN graph, n_neighbors {a.n_neighbors}, min_dist {a.min_dist}) over training '
                  f'anchors of all priors and every model\'s draws ({a.which})', x=0.01, ha='left', color=INK)
     fig.text(0.01, 0.005, f'Abandoned: L_j below the {ABANDON_PCT:g}th percentile of sampler j\'s density on its own '
              f'draws. UMAP distances are not quantitative; neighbourhoods are.', color=MUTED, fontsize=8)
@@ -610,7 +615,7 @@ def cmd_figs(a):
         ax.scatter([], [], s=20, c=COL[i], label=f'{labels[i]} draws ({len(yD[i]):,})')
     ax.legend(loc='upper left', bbox_to_anchor=(1.0, 1.0), markerscale=1.5)
     ax.set_xlim(ext[:2]), ax.set_ylim(ext[2:]), ax.set_xticks([]), ax.set_yticks([])
-    ax.set_title(f'Draws of the five samplers on one UMAP map ({a.which})', loc='left', color=INK)
+    ax.set_title(f'Draws of the five samplers on one UMAP map ({a.which}; fold {a.fold}; n_neighbors {a.n_neighbors}, min_dist {a.min_dist})', loc='left', color=INK)
     fig.text(0.01, 0.01, 'Map: UMAP on the glued FD distance (A) k-NN graph of the prior states (grey) and the draws '
              'together.', color=MUTED, fontsize=8)
     fig.tight_layout(rect=(0, 0.03, 1, 1))
@@ -641,7 +646,7 @@ def cmd_figs(a):
     ax.scatter([], [], s=40, marker='s', c='#b9b8b2', label='shared evenly')
     ax.legend(loc='upper left', bbox_to_anchor=(1.0, 1.0))
     ax.set_xlim(ext[:2]), ax.set_ylim(ext[2:]), ax.set_xticks([]), ax.set_yticks([])
-    ax.set_title(f'Which sampler owns each region of the map ({a.which})', loc='left', color=INK)
+    ax.set_title(f'Which sampler owns each region of the map ({a.which}; fold {a.fold})', loc='left', color=INK)
     fig.text(0.01, 0.01, f'{bins} x {bins} cells; colour: the model with the largest share of the draws in the cell,\n'
              f'saturation: its lead over an even {1 / nm:.0%} share; opacity: draw density in the cell; cells with '
              f'fewer than {a.own_min} draws hidden.', color=MUTED, fontsize=8)
@@ -649,6 +654,7 @@ def cmd_figs(a):
     fig.savefig(fig_dir / 'umap_owner.png', dpi=130)
 
     # 3. per-row W1 against the noise floor
+    wrap = wrap_mask()
     w = np.array(st['w1_rows'])
     pairs = [(i, j) for i in range(nm) for j in range(i + 1, nm)]
     fig, ax = plt.subplots(figsize=(12, 4))
@@ -684,6 +690,8 @@ if __name__ == '__main__':
     f.add_argument('--own_min', type=int, default=5)
     f.add_argument('--n_neighbors', type=int, default=50)
     f.add_argument('--min_dist', type=float, default=0.5)
+    f.add_argument('--fold', default='none', choices=['none', 'c2'],
+                   help="c2: the map's distance folded by acridine's C2, min(d(A, B), d(A, C2 B))")
     ug = sub.add_parser('umapgrid')
     ug.add_argument('--which', default='phase1_exit')
     ug.add_argument('--umap_fit', type=int, default=25000)
@@ -691,5 +699,6 @@ if __name__ == '__main__':
     ug.add_argument('--device', default='cuda')
     ug.add_argument('--grid_n_neighbors', type=int, nargs='+', default=[15, 50, 150])
     ug.add_argument('--grid_min_dist', type=float, nargs='+', default=[0.1, 0.5, 0.9])
+    ug.add_argument('--fold', default='none', choices=['none', 'c2'])
     a = ap.parse_args()
     {'draw': cmd_draw, 'stats': cmd_stats, 'figs': cmd_figs, 'umapgrid': cmd_umapgrid}[a.cmd](a)

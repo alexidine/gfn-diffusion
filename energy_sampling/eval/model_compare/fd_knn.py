@@ -185,3 +185,51 @@ def knn_graph(params, hand, sg, rg, k=15, candidates=64, copies_per=8, device='c
     idx[src[sel], rank[sel]] = dst[sel]
     dist[src[sel], rank[sel]] = dd[sel]
     return idx, dist, len(a)
+
+
+#: acridine's C2, the turn about the middle principal axis of the molecule's standard frame (atoms matched to 1e-3 A)
+C2_ACRIDINE = np.diag([-1.0, 1.0, -1.0])
+
+
+def images(params, hand, R0):
+    """cell parameters of each crystal with its molecule presented as R0 [3, 3] (a proper rotation that maps the molecule
+    onto itself): the orientation R becomes R R0^T, cell and centroid unchanged (FDCoordinates.reframe's operation;
+    R0 is diagonal, so it is unchanged by the handedness mirror)"""
+    from mxtaltools.common.geometry_utils import rotmat2rotvec_stable, rotvec2rotmat
+    p = torch.as_tensor(params, dtype=F64).clone()
+    R = rotvec2rotmat(p[:, 9:12])
+    p[:, 9:12] = rotmat2rotvec_stable(R @ torch.as_tensor(R0, dtype=F64).T)
+    return p.numpy(), np.asarray(hand)
+
+
+def knn_graph_folded(params, hand, sg, rg, R0, k=15, **kw):
+    """knn_graph in the distance folded by the molecular symmetry R0: d_R0(A, B) = min(d(A, B), d(A, R0 B)), each
+    crystal's own image at 0 (not a neighbour). The graph is built on the crystals and their images together
+    (d(R0 A, R0 B) = d(A, B), so the four cross pairs hold the two values twice) and each edge is mapped to its two
+    owners, keeping the smaller distance per pair. Returns ([n, k] indices, [n, k] distances, exact pairs)."""
+    n = len(params)
+    pi, hi = images(params, hand, R0)
+    P2 = np.concatenate([np.asarray(params, dtype=np.float64), pi])
+    H2 = np.concatenate([np.asarray(hand), hi])
+    idx, dist, npairs = knn_graph(P2, H2, sg, rg, k=2 * k + 2, **kw)
+    src = np.repeat(np.arange(2 * n) % n, idx.shape[1])
+    dst = idx.reshape(-1) % n
+    dd = dist.reshape(-1)
+    keep = (idx.reshape(-1) >= 0) & (src != dst) & np.isfinite(dd)
+    src, dst, dd = src[keep], dst[keep], dd[keep]
+    key = src.astype(np.int64) * n + dst
+    order = np.lexsort((dd, key))
+    key, src, dst, dd = key[order], src[order], dst[order], dd[order]
+    first = np.ones(len(key), dtype=bool)
+    first[1:] = key[1:] != key[:-1]
+    src, dst, dd = src[first], dst[first], dd[first]
+    order = np.lexsort((dd, src))
+    src, dst, dd = src[order], dst[order], dd[order]
+    start = np.searchsorted(src, np.arange(n))
+    rank = np.arange(len(src)) - start[src]
+    sel = rank < k
+    out_i = np.full((n, k), -1, dtype=np.int64)
+    out_d = np.full((n, k), np.inf)
+    out_i[src[sel], rank[sel]] = dst[sel]
+    out_d[src[sel], rank[sel]] = dd[sel]
+    return out_i, out_d, npairs
