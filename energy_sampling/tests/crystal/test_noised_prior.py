@@ -329,3 +329,16 @@ def test_held_out_by_descent_group_keeps_groups_whole():
         assert len(set(held[sel].tolist())) == 1  # whole groups
     assert not bool(held[(groups == 0) & (units == 0)].any()) and not bool(held[(groups == 1) & (units == 0)].any())
     assert bool(held.any())
+
+
+def test_an_unconditional_build_holds_out_nothing_by_default():
+    """heldout_frac_default: a build of one condition holds out no state unless asked (owner 2026-11-27); one of
+    several conditions keeps the conditional fraction"""
+    import numpy as np
+    from data_processing.build_noised_prior import HELDOUT_FRAC_CONDITIONAL, heldout_frac_default, heldout_mask
+    one = torch.zeros(50, dtype=torch.long)
+    assert heldout_frac_default(one) == 0.0
+    e = torch.linspace(0, 1, 50)
+    assert not bool(heldout_mask(one, e, heldout_frac_default(one), np.random.default_rng(0),
+                                 units=torch.arange(50)).any())
+    assert heldout_frac_default(torch.tensor([0, 0, 1, 1])) == HELDOUT_FRAC_CONDITIONAL > 0

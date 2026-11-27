@@ -4,7 +4,7 @@ prior layout with a build manifest.
 
     python -m data_processing.build_noised_prior --config configs/mk_dev.yaml --source SRC.pt --out OUT.pt \
         [--set energy_config.temperature=6.9 ...] [--k 10] [--log_lo -2.5] [--log_hi auto|-1.5] [--window_kT 6]
-        [--heldout_frac 0.05] [--molecule_fraction 1] [--anchors all|is_anchor_image0] [--images auto|off]
+        [--heldout_frac F] [--molecule_fraction 1] [--anchors all|is_anchor_image0] [--images auto|off]
         [--device cuda] [--chunk 4096] [--seed 0]
 
 ANCHORS. Every row of SRC's equalized_prior, or (--anchors is_anchor_image0, the pooled MIPCAS priors) the rows its
@@ -13,6 +13,8 @@ is below it (data_processing.molecule_subset), as the trainers' --molecule_fract
 
 HELD OUT. Within each condition (identifier, space group, Z') the lowest-energy anchor stays in training; every
 other anchor is held out with probability --heldout_frac, whole, with every child of it (noised_split SPLIT_HELDOUT).
+Without --heldout_frac a build of one condition (an unconditional prior) holds out nothing, and one of several holds out
+HELDOUT_FRAC_CONDITIONAL (heldout_frac_default).
 A band set (--basins of kind 'band': thinned low-energy states of a search's descents, mxtaltools
 stream_search.write_band) is held out by descent group instead: the states whose descents ended at one minimum
 (group_id) go together, so a held-out state never has a training neighbour from its own valley; the group of a
@@ -112,7 +114,9 @@ def build_parser():
                    "(default -2.5 latent units for iso, -2.0 Angstrom for metric)")
     p.add_argument('--log_hi', default='auto', help="'auto' (pilot calibration) or a number")
     p.add_argument('--window_kT', type=float, default=6.0, help='the calibration target, the load-time window')
-    p.add_argument('--heldout_frac', type=float, default=0.05)
+    p.add_argument('--heldout_frac', type=float, default=None,
+                   help=f'default: {HELDOUT_FRAC_CONDITIONAL} with several conditions, 0 with one (an unconditional '
+                        f'prior holds out no real state: owner 2026-11-27)')
     p.add_argument('--heldout_units', default=None,
                    help="with --basins of band sets: a file of held-out (identifier, space group, Z', basin_group) keys "
                         "(prior_kick_compare.py units) to hold out instead of drawing; --heldout_frac is then unused")
@@ -513,6 +517,17 @@ def basin_tags(columns, factor):
     return tags
 
 
+#: the held-out fraction of a build with several conditions when --heldout_frac is not given
+HELDOUT_FRAC_CONDITIONAL = 0.05
+
+
+def heldout_frac_default(groups):
+    """--heldout_frac when not given: 0 for a build of one condition (an unconditional prior is a thinned set in which
+    every state has a job, so none is held out: owner 2026-11-27; a held-out draw had removed a near-global minimum
+    from each acr_nov25 prior), HELDOUT_FRAC_CONDITIONAL otherwise"""
+    return 0.0 if len(set(torch.as_tensor(groups).tolist())) == 1 else HELDOUT_FRAC_CONDITIONAL
+
+
 def heldout_mask(groups, e_anchor, frac, rng, units=None):
     """[B] bool, the anchors held out: within each condition (``groups``) the lowest-energy anchor (``e_anchor``,
     non-finite last) stays in training. Without ``units`` every other anchor is held out with probability ``frac``
@@ -693,6 +708,8 @@ def main(argv=None):
         print(f"held out from {args.heldout_units}: {lowest_held} conditions' lowest anchor (this build's energy) is "
               f"held out", flush=True)
     else:
+        if args.heldout_frac is None:
+            args.heldout_frac = heldout_frac_default(groups)
         held = heldout_mask(groups, e_anchor, args.heldout_frac, rng,
                             units=None if units is None else torch.as_tensor(units).reshape(-1))
     split = torch.where(held, NP.SPLIT_HELDOUT, NP.SPLIT_TRAIN)
