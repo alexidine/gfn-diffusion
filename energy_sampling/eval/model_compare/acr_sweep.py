@@ -439,6 +439,83 @@ COL = ['#2a78d6', '#eb6834', '#1baf7a', '#eda100', '#e87ba4']   # validated cate
 INK, MUTED, GRID = '#2b2b29', '#6b6a64', '#e4e3de'
 
 
+def map_set(z, a, g, k):
+    """the points a map is fitted on (a.umap_fit training anchors of all priors, a.umap_draws draws per model) and their
+    glued-FD k-NN graph with k neighbours plus each point itself first (UMAP's convention), cached beside the pool:
+    (A, D, fit, idx [n, k], dist [n, k], chart embedding)"""
+    import fd_knn
+    src, kind, split, ok = z['src'], z['kind'], z['split'], z['ok_ref']
+    nm = len(z['models'])
+    A = np.flatnonzero((kind == KIND_ANCHOR) & (split == 0) & ok)
+    A = A[g.permutation(len(A))[:a.umap_fit]]
+    D = [np.flatnonzero((src == i) & (kind == KIND_DRAW) & ok) for i in range(nm)]
+    D = [d[g.permutation(len(d))[:a.umap_draws]] for d in D]
+    fit = np.concatenate([A] + D)
+    emb = embed(z['s_ref'], wrap_mask())
+    cache = Path(OUT) / f'fdgraph_{a.which}_{a.umap_fit}_{a.umap_draws}.npz'
+    if cache.exists():
+        c = np.load(cache)
+        if np.array_equal(c['fit'], fit) and c['idx'].shape[1] >= k:
+            return A, D, fit, c['idx'][:, :k], c['dist'][:, :k], emb
+    if a.device == 'cuda':
+        torch.cuda.set_per_process_memory_fraction(0.4)
+    torch.set_num_threads(4)
+    t0 = time.time()
+    idx, dist, npairs = fd_knn.knn_graph(z['params'][fit], z['hand'][fit], SG, RG, k=k - 1,
+                                         candidates=max(64, 2 * k), device=a.device)
+    missing = idx < 0                                    # a node with fewer edges than k: pad with itself, far away
+    idx[missing] = np.nonzero(missing)[0]
+    dist[missing] = np.max(dist[np.isfinite(dist)])
+    idx = np.concatenate([np.arange(len(fit))[:, None], idx], 1)
+    dist = np.concatenate([np.zeros((len(fit), 1)), dist], 1)
+    print(f'FD k-NN graph of {len(fit):,} points, k {k}: {npairs:,} exact pairs, {time.time() - t0:.0f} s; '
+          f'{int(missing.any(1).sum())} nodes padded', flush=True)
+    np.savez(cache, fit=fit, idx=idx, dist=dist)
+    return A, D, fit, idx, dist, emb
+
+
+def umap_layout(idx, dist, emb, n_neighbors, min_dist):
+    import umap
+    return umap.UMAP(n_neighbors=n_neighbors, min_dist=min_dist, random_state=0,
+                     precomputed_knn=(idx[:, :n_neighbors], dist[:, :n_neighbors], None)).fit_transform(emb)
+
+
+def cmd_umapgrid(a):
+    """UMAP layouts of one FD graph over a grid of n_neighbors x min_dist, every model's draws in its colour"""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    z = np.load(Path(OUT) / f'pool_{a.which}.npz')
+    labels = [LABELS[m] for m in z['models']]
+    g = np.random.default_rng(0)
+    nns, mds = a.grid_n_neighbors, a.grid_min_dist
+    A, D, fit, idx, dist, emb = map_set(z, a, g, max(nns))
+    fig, axes = plt.subplots(len(mds), len(nns), figsize=(4.6 * len(nns), 4.4 * len(mds)), squeeze=False)
+    who = np.concatenate([np.full(len(d), i) for i, d in enumerate(D)])
+    order = g.permutation(len(who))
+    for r, md in enumerate(mds):
+        for c, nn in enumerate(nns):
+            t0 = time.time()
+            y = umap_layout(idx, dist, emb[fit], nn, md)
+            yA, yD = y[:len(A)], y[len(A):]
+            ax = axes[r, c]
+            ax.scatter(yA[:, 0], yA[:, 1], s=0.3, c=GRID, rasterized=True)
+            ax.scatter(yD[order, 0], yD[order, 1], s=1.5, c=np.array(COL)[who[order]], alpha=0.6, linewidths=0,
+                       rasterized=True)
+            ax.set_xticks([]), ax.set_yticks([])
+            ax.set_title(f'n_neighbors {nn}, min_dist {md}', loc='left', fontsize=9, color=INK)
+            print(f'n_neighbors {nn}, min_dist {md}: {time.time() - t0:.0f} s', flush=True)
+    for i, lab in enumerate(labels):
+        axes[0, -1].scatter([], [], s=20, c=COL[i], label=lab)
+    axes[0, -1].legend(loc='upper left', bbox_to_anchor=(1.0, 1.0))
+    fig.suptitle(f'UMAP settings on one glued-FD k-NN graph ({len(A):,} prior states in grey, {len(D[0]):,} draws per '
+                 f'model; {a.which})', x=0.01, ha='left', color=INK)
+    fig.tight_layout(rect=(0, 0, 1, 0.96))
+    out = Path(OUT) / f'figs_{a.which}' / 'umap_grid.png'
+    fig.savefig(out, dpi=110)
+    print(out)
+
+
 def cmd_figs(a):
     import json
     import matplotlib
@@ -479,29 +556,8 @@ def cmd_figs(a):
 
     # 2. a shared map: UMAP on the glued-FD-distance k-NN graph (fd_knn.knn_graph) of the pooled training anchors and
     # every model's draws together (a precomputed graph cannot project new points, so all are fitted at once)
-    import fd_knn
-    wrap = wrap_mask()
-    emb = embed(z['s_ref'], wrap)
-    A = np.flatnonzero((kind == KIND_ANCHOR) & (split == 0) & ok)
-    A = A[g.permutation(len(A))[:a.umap_fit]]
-    D = [np.flatnonzero((src == i) & (kind == KIND_DRAW) & ok) for i in range(nm)]
-    D = [d[g.permutation(len(d))[:a.umap_draws]] for d in D]
-    fit = np.concatenate([A] + D)
-    if a.device == 'cuda':
-        torch.cuda.set_per_process_memory_fraction(0.4)
-    torch.set_num_threads(4)
-    t0 = time.time()
-    idx, dist, npairs = fd_knn.knn_graph(z['params'][fit], z['hand'][fit], SG, RG, k=UMAP_K - 1, candidates=64,
-                                         device=a.device)
-    missing = idx < 0                                    # a node with fewer edges than k: pad with itself, far away
-    idx[missing] = np.nonzero(missing)[0]
-    dist[missing] = np.max(dist[np.isfinite(dist)])
-    idx = np.concatenate([np.arange(len(fit))[:, None], idx], 1)        # UMAP's convention: each point first
-    dist = np.concatenate([np.zeros((len(fit), 1)), dist], 1)
-    print(f'FD k-NN graph of {len(fit):,} points: {npairs:,} exact pairs, {time.time() - t0:.0f} s; '
-          f'{int(missing.any(1).sum())} nodes padded', flush=True)
-    reducer = umap.UMAP(n_neighbors=UMAP_K, min_dist=0.1, random_state=0, precomputed_knn=(idx, dist, None))
-    y = reducer.fit_transform(emb[fit])
+    A, D, fit, idx, dist, emb = map_set(z, a, g, a.n_neighbors)
+    y = umap_layout(idx, dist, emb[fit], a.n_neighbors, a.min_dist)
     yA = y[:len(A)]
     yD, lo = [], len(A)
     for d in D:
@@ -535,7 +591,7 @@ def cmd_figs(a):
     ax.set_title('prior states: disagreement in density', loc='left', fontsize=9, color=INK)
     for ax in axes.flat:
         ax.set_xlim(ext[:2]), ax.set_ylim(ext[2:]), ax.set_xticks([]), ax.set_yticks([])
-    fig.suptitle(f'One map for all five samplers: UMAP of the glued FD distance (k-NN graph, k {UMAP_K}) over training '
+    fig.suptitle(f'One map for all five samplers: UMAP of the glued FD distance (k-NN graph, n_neighbors {a.n_neighbors}, min_dist {a.min_dist}) over training '
                  f'anchors of all priors and every model\'s draws ({a.which})', x=0.01, ha='left', color=INK)
     fig.text(0.01, 0.005, f'Abandoned: L_j below the {ABANDON_PCT:g}th percentile of sampler j\'s density on its own '
              f'draws. UMAP distances are not quantitative; neighbourhoods are.', color=MUTED, fontsize=8)
@@ -626,5 +682,14 @@ if __name__ == '__main__':
     f.add_argument('--device', default='cuda')
     f.add_argument('--own_bins', type=int, default=60)
     f.add_argument('--own_min', type=int, default=5)
+    f.add_argument('--n_neighbors', type=int, default=50)
+    f.add_argument('--min_dist', type=float, default=0.5)
+    ug = sub.add_parser('umapgrid')
+    ug.add_argument('--which', default='phase1_exit')
+    ug.add_argument('--umap_fit', type=int, default=25000)
+    ug.add_argument('--umap_draws', type=int, default=10000)
+    ug.add_argument('--device', default='cuda')
+    ug.add_argument('--grid_n_neighbors', type=int, nargs='+', default=[15, 50, 150])
+    ug.add_argument('--grid_min_dist', type=float, nargs='+', default=[0.1, 0.5, 0.9])
     a = ap.parse_args()
-    {'draw': cmd_draw, 'stats': cmd_stats, 'figs': cmd_figs}[a.cmd](a)
+    {'draw': cmd_draw, 'stats': cmd_stats, 'figs': cmd_figs, 'umapgrid': cmd_umapgrid}[a.cmd](a)
