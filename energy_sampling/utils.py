@@ -905,6 +905,10 @@ _NON_IDENTITY_ENERGY_CONFIG_KEYS = ('density_coeff', 'bounding_coeff', 'reductio
                                     # energy_clip reshapes already exempt above.
                                     'mlip_compile', 'mlip_edge_chunk_size',
                                     'mlip_activation_checkpointing',
+                                    # merging UMA's experts for one composition computes the
+                                    # same mixed weights once instead of per crystal: the same
+                                    # energy to TF32 noise (MXtalTools tests/test_uma_merge_mole.py)
+                                    'mlip_merge_mole',
                                     # a constant per condition subtracted from the physical
                                     # leg: every condition's target at T is unchanged, only
                                     # its log Z moves -- so, as for reward_range, log Z is

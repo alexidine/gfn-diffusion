@@ -274,6 +274,7 @@ class MolecularCrystal(BaseSet):
                  mlip_compile: bool = False,
                  mlip_edge_chunk_size: Optional[int] = None,
                  mlip_activation_checkpointing: bool = True,
+                 mlip_merge_mole: bool = False,  # uma only: merge UMA's mixture of experts once, on the first periodic crystal (MXtalTools init_uma_crystal_predictor(merge_mole=True)); a batch it does not route the same runs unmerged. False = unmerged
                  implausible_energy_below: Optional[float] = None,  # a physical energy under this (run energy units, negative) is replaced by its magnitude: see screen_implausible_energy. None = no screen
                  mlip_dispersion: Optional[dict] = None,  # mace only: D3 settings added to every MACE energy (MXtalTools load_mace_model(dispersion=...), torch-dftd), e.g. {'xc': 'pbe', 'damping': 'bj'} for MACE-CSP-25.2 (trained on PBE without dispersion). None = the model's energy alone
                  mlip_max_packing_coeff: Optional[float] = None,  # mace only: a cell denser than this is not handed to the MLIP and is scored as a clash: see analyze_density_guarded. None = every cell goes to the MLIP
@@ -403,7 +404,11 @@ class MolecularCrystal(BaseSet):
                 compile=bool(mlip_compile),
                 edge_chunk_size=(int(mlip_edge_chunk_size)
                                  if mlip_edge_chunk_size else None),
-                activation_checkpointing=bool(mlip_activation_checkpointing))
+                activation_checkpointing=bool(mlip_activation_checkpointing),
+                merge_mole=bool(mlip_merge_mole))
+            if mlip_merge_mole:
+                print('MLIP execution: UMA mixture of experts merged on the first periodic crystal scored; a batch it '
+                      'does not route the same (MXtalTools uma_utils.merged_routes) runs on an unmerged copy')
             if mlip_compile or not mlip_activation_checkpointing or mlip_edge_chunk_size:
                 # say it once, loudly: all three change how the MLIP executes and two
                 # of them can fail QUIETLY (a compile that recompiles past dynamo's
@@ -421,6 +426,9 @@ class MolecularCrystal(BaseSet):
                                              dispersion=self.mlip_dispersion)
         else:
             self.predictor = None
+        if mlip_merge_mole and self.energy_function != 'uma':
+            raise ValueError(f'energy_config.mlip_merge_mole is read by the uma route only, not '
+                             f'{self.energy_function!r}')
         if mlip_dispersion is not None and self.energy_function != 'mace':
             raise ValueError(f'energy_config.mlip_dispersion is read by the mace route only, not '
                              f'{self.energy_function!r}')

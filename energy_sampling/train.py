@@ -9234,7 +9234,8 @@ class Modeller:
         from utils import _to_plain
         ef = self.energy_function
         ec = dict(_to_plain(self.args.energy_config))
-        for k in ('internal_oom_recovery', 'mlip_compile', 'mlip_edge_chunk_size', 'mlip_activation_checkpointing'):
+        for k in ('internal_oom_recovery', 'mlip_compile', 'mlip_edge_chunk_size', 'mlip_activation_checkpointing',
+                  'mlip_merge_mole'):
             ec.pop(k, None)
         ref = getattr(ef, 'energy_reference', None)
         reg = getattr(self, 'identifier_registry', {}) or {}
