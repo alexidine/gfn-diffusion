@@ -1739,11 +1739,20 @@ def row_store_problems(cfg: dict) -> list[tuple[str, str]]:
         if (_coeff(cfg, st, 'replay', 'mle') or 0) > 0:
             err(f"stage {name!r}: replay mle > 0 (the store's MLE rows are drawn by the bwd branch)")
         if (_coeff(cfg, st, 'fwd', CROSS_BRANCH_VARGRAD_COEFF) or 0) > 0:
-            err(f"stage {name!r}: fwd {CROSS_BRANCH_VARGRAD_COEFF} > 0 (the store has no condition-blocked draw)")
+            # the store aligns the bwd draw to the fresh rollout's conditions (CrystalStore.draw_in)
+            if str(_coeff_raw(cfg, st, 'fwd', 'pooled_source') or 'fwd') != 'fwd':
+                err(f"stage {name!r}: fwd {CROSS_BRANCH_VARGRAD_COEFF} with pooled_source "
+                    f"{_coeff_raw(cfg, st, 'fwd', 'pooled_source')!r}: the store aligns bwd to the fresh rollout only")
+            if (_num(st.get('fwd_rollout_every')) or 0) > 0:
+                out.append((BASELINE, f"stage {name!r}: fwd {CROSS_BRANCH_VARGRAD_COEFF} with fwd_rollout_every "
+                                  f"{st.get('fwd_rollout_every')}: the term is inert on every step without a rollout"))
         for mode in ('bwd', 'replay'):
             for key in BRANCH_VARGRAD_COEFFS:
                 if (_coeff(cfg, st, mode, key) or 0) > 0:
-                    err(f"stage {name!r}: {mode} {key} > 0 (the store has no condition-blocked draw)")
+                    if mode == 'bwd' and (_coeff(cfg, st, 'bwd', 'condition_block_m') or 0) >= 2:
+                        continue   # CrystalStore.draw_blocked
+                    err(f"stage {name!r}: {mode} {key} > 0 (the store's condition-blocked draw is bwd only, at "
+                        f"condition_block_m >= 2)")
         if (st.get('flags') or {}).get('weighted_bwd_sampling'):
             err(f"stage {name!r}: flags.weighted_bwd_sampling reads prior_buffer losses")
         if st.get('coeff_schedule'):

@@ -208,8 +208,8 @@ STAGE_REFUSALS = [
      'condition_draw'),
     ('replay_warmup_rows', lambda s: s.update(replay_warmup_rows=1000), 'replay_warmup_rows'),
     ('replay mle', _coeffs('replay', mle=1.0), 'replay mle'),
-    ('pooled_vg', _coeffs('fwd', pooled_vg=1.0), 'pooled_vg'),
-    ('bwd vg_lb', _coeffs('bwd', vg_lb=1.0), 'bwd vg_lb'),
+    ('pooled_vg from replay', _coeffs('fwd', pooled_vg=1.0, pooled_source='replay'), 'pooled_source'),
+    ('bwd vg_lb unblocked', _coeffs('bwd', vg_lb=1.0, condition_block_m=0), 'bwd vg_lb'),
     ('replay vg_lme', _coeffs('replay', vg_lme=1.0), 'replay vg_lme'),
     ('weighted_bwd_sampling', lambda s: s['flags'].update(weighted_bwd_sampling=True), 'weighted_bwd_sampling'),
     ('coeff_schedule', lambda s: s.update(coeff_schedule={'bounding_coeff': {'target': 1.0, 'steps': 10,
@@ -234,6 +234,30 @@ def test_stage_refusals(mk_dev, name, mutate, needle):
     cfg = _on(mk_dev)
     mutate(_stage(cfg))
     assert any(needle in m for m in _msgs(cfg)), _msgs(cfg)
+
+
+def test_bwd_vargrad_on_the_store_needs_condition_blocks(mk_dev):
+    """CrystalStore.draw_blocked: bwd vg_lb with condition_block_m >= 2 is accepted on the store; replay stays refused."""
+    cfg = _on(mk_dev)
+    _coeffs('bwd', vg_lb=1.0, condition_block_m=8)(_stage(cfg))
+    assert not any('vg_lb' in m for m in _msgs(cfg)), _msgs(cfg)
+    _coeffs('bwd', condition_block_m=1)(_stage(cfg))
+    assert any('bwd vg_lb' in m for m in _msgs(cfg)), _msgs(cfg)
+
+
+def test_pooled_vargrad_on_the_store_aligns_to_the_rollout_and_notes_off_cadence_steps(mk_dev):
+    """fwd pooled_vg on the store: no error with pooled_source 'fwd' (CrystalStore.draw_in aligns bwd); a stage rolling
+    out every N > 0 steps gets a BASELINE note that the term is inert between rollouts."""
+    from config_invariants import ERROR, row_store_problems, canonical_model_section
+    cfg = _on(mk_dev)
+    st = _stage(cfg)
+    _coeffs('fwd', pooled_vg=1.0, pooled_source='fwd')(st)
+    st['fwd_rollout_every'] = 0
+    probs = row_store_problems(canonical_model_section(cfg))
+    assert not [m for sev, m in probs if 'pooled_vg' in m], probs
+    st['fwd_rollout_every'] = 5
+    probs = row_store_problems(canonical_model_section(cfg))
+    assert [sev for sev, m in probs if 'inert' in m] == ['BASELINE'], probs
 
 
 def test_z_calibration_replay_mode_is_refused_only_where_a_stage_runs_it(mk_dev):

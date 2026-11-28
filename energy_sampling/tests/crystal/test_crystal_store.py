@@ -299,6 +299,34 @@ def test_a_condition_drawn_twice_gets_independent_rows():
     assert torch.unique(rows).numel() > 1
 
 
+def test_blocked_draw_gives_one_condition_per_block_uniform_over_conditions():
+    st = make(spec=((1, 2), (1, 30), (1, 7)))
+    B, M = 60000, 8
+    rows = st.draw_blocked(CHILD, B, M)
+    assert rows.numel() == B and (st.kind[rows] == CHILD).all()
+    cid = st.cid[rows].long()
+    blocks = cid[: B - B % M].reshape(-1, M)
+    assert (blocks == blocks[:, :1]).all()                                  # every block is one condition
+    assert chi_p(torch.bincount(blocks[:, 0], minlength=3).numpy(), [1, 1, 1]) > P_MIN
+    in_big = rows[cid == 1]
+    u, c = torch.unique(in_big, return_counts=True)
+    assert u.numel() == 30 and chi_p(c.numpy(), np.ones(30)) > P_MIN      # rows uniform within the condition
+    short = st.draw_blocked(CHILD, 13, 8)                                    # a short last block
+    assert short.numel() == 13 and (st.cid[short[8:]] == st.cid[short[8]]).all()
+
+
+def test_draw_in_cycles_the_target_conditions_in_blocks_and_skips_empty_ones():
+    st = make(spec=((1, 2), (1, 30), (1, 7)))
+    rows, missing = st.draw_in(CHILD, [1, 2, 99], 12, 3)            # condition 99 does not exist
+    cid = st.cid[rows].long()
+    assert rows.numel() == 12 and missing == pytest.approx(1 / 3) and set(cid.tolist()) == {1, 2}
+    blocks = cid.reshape(-1, 3)
+    assert (blocks == blocks[:, :1]).all() and set(blocks[:2, 0].tolist()) == {1, 2}   # each target before any repeat
+    assert (st.kind[rows] == CHILD).all()
+    none, miss = st.draw_in(CHILD, [99], 5)
+    assert none is None and miss == 1.0
+
+
 def test_draw_on_an_empty_pool_raises():
     st = make()
     with pytest.raises(CrystalStoreError, match='no drawable onpolicy'):

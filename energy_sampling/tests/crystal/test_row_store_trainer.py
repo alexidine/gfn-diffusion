@@ -105,6 +105,24 @@ def test_bwd_draw_reads_stored_children():
     assert torch.equal(mol.pos[:3], st.templates.subsample_new_batch(st.tmpl_of[st.cid[idx[:1]]].long()).pos)
 
 
+def test_bwd_draw_aligns_to_target_conditions_and_falls_back_when_none_is_stored():
+    """Pooled VarGrad's aligned draw (target_cids -> CrystalStore.draw_in): every bwd row in a target condition that has
+    stored children; a target set with none takes the unaligned draw; both counted for store/bwd_aligned_frac."""
+    m = S.build()
+    m.protocol.stage.bwd_sampling_mode = 'prior'
+    st = m.row_store
+    drawable = sorted({int(c) for c in st.cid[st.kind == CS.CHILD].tolist()})
+    target = drawable[:1]
+    cond, cid, inds, x, log_r, mol, traj = m.draw_bwd_sample(1, target_cids=target + [10 ** 6])
+    assert set(cid.tolist()) == set(target)
+    m.draw_bwd_sample(1, target_cids=[10 ** 6])                     # nothing stored there: the unaligned draw
+    out = m._store_draw_readouts()
+    assert out['store/bwd_aligned_frac'] == 0.5
+    assert out['store/bwd_target_missing_frac'] == 0.75             # (1/2 + 1) / 2
+    m.draw_bwd_sample(1, target_cids=target)                         # counting resumes after a read
+    assert m._store_draw_readouts()['store/bwd_aligned_frac'] == 1.0
+
+
 def test_replay_draw_reads_on_policy_rows_with_a_one_step_path():
     m = S.build()
     st = m.row_store

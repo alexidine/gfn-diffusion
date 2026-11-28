@@ -9083,7 +9083,8 @@ class Modeller:
 
     def draw_bwd_sample(self, repeats, target_cids=None, condition_draw=None):
         if self.row_store is not None:   # MLE: fresh kicks of anchors; TB: stored children
-            return self._store_draw('mle' if self.bwd_sampling_mode == 'dataset' else 'bwd', repeats)
+            kind = 'mle' if self.bwd_sampling_mode == 'dataset' else 'bwd'
+            return self._store_draw(kind, repeats, target_cids=target_cids if kind == 'bwd' else None)
         traj = None
         if condition_draw is not None:
             # THE ALIGNED PER-CONDITION DRAW: exactly prior_rows distinct rows for
@@ -9761,9 +9762,12 @@ class Modeller:
             return st.draw_accepted(crystal_store.ONPOLICY, B, rule, step), None
         return st.draw_weighted(crystal_store.ONPOLICY, B, rule, step)
 
-    def _store_draw(self, kind, repeats):
+    def _store_draw(self, kind, repeats, target_cids=None):
         """draw_bwd_sample's 7-tuple from the store. 'mle': fresh kicks of uniformly drawn anchors, reward-free, with no
-        store write (inds None). 'bwd': a uniform condition, then a uniform drawable child. 'replay': a uniform
+        store write (inds None). 'bwd': a uniform condition, then a uniform drawable child (in condition blocks of condition_block_m
+        rows when a grouped VarGrad reads bwd: CrystalStore.draw_blocked; in the conditions `target_cids` when the
+        pooled VarGrad aligns bwd to the fresh rollout's: CrystalStore.draw_in, M = max(condition_block_m, 1) per
+        condition, the unaligned draw when none of them has a stored child). 'replay': a uniform
         condition, then an on-policy row by _store_replay_rows. Molecules come from each condition's template.
         inds is (rows tiled `repeats` times, store epoch). In a stage setting `temperatures`, each bwd or replay row
         takes a fresh temperature from the stage's list (_draw_temperatures, tiled with the row), its log R is
@@ -9800,7 +9804,20 @@ class Modeller:
             self._mle_rows_drawn = int(getattr(self, '_mle_rows_drawn', 0)) + int(idx.numel())
         else:
             if kind == 'bwd':
-                rows = st.draw(crystal_store.CHILD, B)
+                blc = self.args.bwd_loss_coeffs   # a grouped VarGrad on bwd reads condition blocks of M rows
+                block_m = (int(getattr(blc, 'condition_block_m', 0) or 0)
+                           if _runs_grouped_vargrad(self.args, blc) else 0)
+                rows = None
+                if target_cids is not None:   # pooled VarGrad: the fresh rollout's conditions
+                    rows, missing = st.draw_in(crystal_store.CHILD, target_cids, B, max(block_m, 1))
+                    t = getattr(self, '_store_align_tally', None) or {}
+                    self._store_align_tally = t
+                    t['draws'] = t.get('draws', 0) + 1
+                    t['aligned'] = t.get('aligned', 0) + int(rows is not None)
+                    t['missing'] = t.get('missing', 0.0) + float(missing)
+                if rows is None:
+                    rows = (st.draw_blocked(crystal_store.CHILD, B, block_m) if block_m >= 2
+                            else st.draw(crystal_store.CHILD, B))
             else:
                 rows, w = self._store_replay_rows(B)
                 self._replay_is_w = None if w is None else w.repeat_interleave(R).float()
@@ -10211,6 +10228,11 @@ class Modeller:
         out = {'store/bwd_draw_kicked_frac': t['bwd_kicked'] / bn if bn else nan,
                'store/replay_draw_age_mean': t['replay_age'] / rn if rn else nan,
                'store/replay_draw_reuse_mean': t['replay_reuse'] / rn if rn else nan}
+        a = getattr(self, '_store_align_tally', None) or {}
+        self._store_align_tally = None
+        if a.get('draws'):   # pooled VarGrad's aligned bwd draws (CrystalStore.draw_in)
+            out['store/bwd_aligned_frac'] = a['aligned'] / a['draws']
+            out['store/bwd_target_missing_frac'] = a['missing'] / a['draws']
         out.update(self._temperature_readouts())
         return out
 

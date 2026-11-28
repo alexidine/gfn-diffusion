@@ -902,6 +902,38 @@ class CrystalStore:
         rows = self.index.uniform(conds * N_KINDS + kind, self.rng)
         return torch.from_numpy(rows.astype(np.int64))
 
+    def draw_blocked(self, kind, B, M):
+        """B rows of `kind` in consecutive blocks of M (the last may be shorter): each block one condition, uniform over
+        those with a drawable row, and each row uniform within it, with replacement at both levels. The draw a grouped
+        VarGrad reads its within-condition groups from."""
+        kind, B, M = self._check_kind(kind), int(B), int(M)
+        if B < 1 or M < 1:
+            raise CrystalStoreError(f'blocked draw needs B >= 1 and M >= 1, got B {B}, M {M}')
+        conds = np.repeat(self._conditions(kind, -(-B // M)), M)[:B]
+        rows = self.index.uniform(conds * N_KINDS + kind, self.rng)
+        return torch.from_numpy(rows.astype(np.int64))
+
+    def draw_in(self, kind, cids, B, M=1):
+        """(rows [B] or None, missing): B rows of `kind` in the conditions `cids` (unique-d), M consecutive rows per
+        condition, the conditions taken in a random order and cycled until B rows are drawn, each row uniform within its
+        condition with replacement. missing = the share of the unique cids with no drawable row of `kind` (out of range
+        or empty), which are skipped. None when no cid has one: the caller draws as it would without targets."""
+        kind, B, M = self._check_kind(kind), int(B), max(1, int(M))
+        if B < 1:
+            raise CrystalStoreError(f'draw size must be >= 1, got {B}')
+        cids = np.unique(np.asarray(cids, dtype=np.int64).reshape(-1))
+        n_asked = int(cids.size)
+        cids = cids[(cids >= 0) & (cids < self.n_cond)]
+        cids = cids[self.active[kind].pos[cids] >= 0]
+        missing = 1.0 - cids.size / n_asked if n_asked else 1.0
+        if not cids.size:
+            return None, missing
+        order = cids[self.rng.permutation(cids.size)]
+        n_blocks = -(-B // M)
+        conds = np.repeat(np.resize(order, n_blocks), M)[:B]
+        rows = self.index.uniform(conds * N_KINDS + kind, self.rng)
+        return torch.from_numpy(rows.astype(np.int64)), missing
+
     def draw_anchors(self, B, by='anchor'):
         """B drawable anchors: 'anchor' uniform over anchors, 'condition' condition-first."""
         B = int(B)
