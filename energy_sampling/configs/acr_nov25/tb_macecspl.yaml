@@ -34,6 +34,7 @@ noised_prior:
   live_fresh_frac: 0.0
   live_shape: hessian
   kick_kappa_per_atom: null
+  live_temperature_range: null
   train_molecules: null
   live_log_range:
   - -2.0
@@ -256,6 +257,7 @@ fwd_loss_coeffs:
   emp_z_persistent: 0
   tb_z_source: learned
   tb_detach_z: 0.0
+  z_level_alpha: 0.0
   traj_grads: 0.0
   reward_grads: 0.0
   path_grad_last_k: 0
@@ -273,12 +275,16 @@ fwd_loss_coeffs:
   pooled_bridge_only: 0.0
   pooled_source: fwd
   pooled_center: mean
+  pathwise: 0.0
+  pathwise_norm_frac: 0.0
+  pathwise_entropy: 1.0
+  pathwise_grad_clip: 0.0
+  pathwise_rows: 0
+  pathwise_row_cap: 0.0
+  pathwise_base_cap: 0.0
   score: 0.0
   score_beta: 10.0
   score_rows: 0
-  pathwise: 0.0
-  pathwise_grad_clip: 100.0
-  pathwise_entropy: 1.0
 bwd_loss_coeffs:
   tb: 0.0
   freeze_policy: 0.0
@@ -302,6 +308,13 @@ bwd_loss_coeffs:
   traj_grads: 1.0
   loss_clip: 1000000000.0
   beta: 10.0
+  pathwise: 0.0
+  pathwise_norm_frac: 0.0
+  pathwise_entropy: 1.0
+  pathwise_grad_clip: 0.0
+  pathwise_rows: 0
+  pathwise_row_cap: 0.0
+  pathwise_base_cap: 0.0
   score: 0.0
   score_beta: 10.0
   score_rows: 0
@@ -329,6 +342,13 @@ replay_loss_coeffs:
   reward_grads: 0.0
   reward_grad_clip: 0.0
   condition_block_m: 0
+  pathwise: 0.0
+  pathwise_norm_frac: 0.0
+  pathwise_entropy: 1.0
+  pathwise_grad_clip: 0.0
+  pathwise_rows: 0
+  pathwise_row_cap: 0.0
+  pathwise_base_cap: 0.0
   traj_grads: 0.0
   loss_clip: 1000000000.0
   beta: 10.0

@@ -108,6 +108,40 @@ def mle_arm(model, files, steps=MLE_ONLY_STEPS, local=False):
     return cfg
 
 
+EXT_STEPS = 100000          # TB steps an extension adds (owner 2026-11-28: the MACE arms had not reached their floors)
+EXT_MODELS = ('macecspl', 'maceoff24m')
+BIG_NF = dict(tf_width=768, tf_layers=12)   # pool4_nov26 cap_policy's flow (tf 512 x 8 here)
+LR_FACTOR = 2.0             # the big arm's LR: every schedule level (MLE and TB) times this
+
+
+def extend(cfg, n, steps=EXT_STEPS):
+    """The n-th extension of a finished TB-only arm: the same run (its run_name, its own running checkpoint, store and
+    replay), the TB stage's cap and the loop's cap raised by `steps`. A run that ended at its cap with on_exit 'stop'
+    resumes: the stop request is not checkpointed."""
+    cfg = resume(cfg)
+    tb = p4._tb(cfg)
+    tb['max_steps'] = int(tb['max_steps']) + n * steps
+    cfg['epochs'] = int(cfg['epochs']) + n * steps
+    return cfg
+
+
+def scaled_schedule(schedule, factor):
+    return [dict(seg, to=float(seg['to']) * factor) for seg in schedule]
+
+
+def big_lr_arm(model='macecspl', files=None):
+    """MLE then TB from scratch (arm()) with a larger flow (BIG_NF) and every LR schedule level x LR_FACTOR (the run's
+    MLE schedule and the TB stage's ramp; same shapes, so the LR still ramps); evaluations as the MLE and TB arms'."""
+    cfg = arm(model, files or prior_files(model))
+    cfg['model']['nf'].update(BIG_NF)
+    cfg['lr_control']['schedule'] = scaled_schedule(cfg['lr_control']['schedule'], LR_FACTOR)
+    tb = p4._tb(cfg)
+    tb['lr_schedule'] = scaled_schedule(tb['lr_schedule'], LR_FACTOR)
+    cfg.update(run_name=f'biglr_{model}', eval_period=MLE_EVAL_PERIOD, eval_num_samples=MLE_EVAL_SAMPLES,
+               test_eval_num_samples=min(MLE_EVAL_SAMPLES, cfg['test_eval_num_samples']))
+    return cfg
+
+
 def problem_slug(yaml_path):
     """The trainer's problem slug for a written arm yaml (the stem of its checkpoint names: checkpointing.path_for)."""
     import sys
@@ -203,5 +237,18 @@ if __name__ == '__main__':
             write(f'tb_{m}_resume', resume(c))
             tb_arms.append(f'tb_{m}')
         for name, arms in ((f'{TAG}_tb', tb_arms), (f'{TAG}_tb_resume', [f'{a}_resume' for a in tb_arms])):
+            (HERE / f'submit_{name}.sbatch').write_text(sbatch(arms), encoding='utf-8', newline='\n')
+            print(HERE / f'submit_{name}.sbatch', ': indices', ', '.join(f'{i} {a}' for i, a in enumerate(arms)))
+        # second round (owner 2026-11-28): +EXT_STEPS TB steps for the MACE arms, and one MACE-CSP arm with a larger
+        # flow and a higher LR from scratch, with its resume leg
+        ext = []
+        for m in EXT_MODELS:
+            c = tb_arm(m, prior_files(m), problem_slug(HERE / f'mle_{m}.yaml'))
+            write(f'tb_{m}_ext1', extend(c, 1))
+            ext.append(f'tb_{m}_ext1')
+        big = big_lr_arm()
+        write('biglr_macecspl', big)
+        write('biglr_macecspl_resume', resume(big))
+        for name, arms in ((f'{TAG}_ext1', ext + ['biglr_macecspl']), (f'{TAG}_biglr_resume', ['biglr_macecspl_resume'])):
             (HERE / f'submit_{name}.sbatch').write_text(sbatch(arms), encoding='utf-8', newline='\n')
             print(HERE / f'submit_{name}.sbatch', ': indices', ', '.join(f'{i} {a}' for i, a in enumerate(arms)))
