@@ -30,6 +30,7 @@ GROUP="${ARM_LIST[${SLURM_ARRAY_TASK_ID:?array task id}]}"
 case ${GROUP} in   # the model's extra PYTHONPATH (make.py PYEXTRA)
     *macecspl*) PYEXTRA=/scratch/mk8347/pylibs_dftd ;;
     *umas1p2*) PYEXTRA=/scratch/mk8347/pylibs_fc216 ;;
+    *umas1p1*) PYEXTRA=/scratch/mk8347/pylibs_fc216 ;;
     *) PYEXTRA= ;;
 esac
 CKDIR=${WORKDIR}/checkpoints

@@ -51,7 +51,10 @@ MODELS = {   # energy_function, cluster mlip_path, dev-box mlip_path, energy_con
 #: the models with a mixture of experts (UMA-s), run with energy_config.mlip_merge_mole: eSEN-S has none
 MERGE_MOLE = ('umas1p1', 'umas1p2')
 RAM_GB, MEM_GB = 64, 128      # buffers.store.ram_gb (one molecule: a 0.45M-row prior and its replay) and #SBATCH --mem
-PYEXTRA = {'macecspl': '/scratch/mk8347/pylibs_dftd', 'umas1p2': '/scratch/mk8347/pylibs_fc216'}   # PYTHONPATH first
+#: PYTHONPATH first: torch-dftd for MACE-CSP's D3; fairchem 2.16 for UMA-s 1.2 (the container's 2.13 cannot build it)
+#: and for UMA-s 1.1 (its merged experts, energy_config.mlip_merge_mole, need 2.16's lazy init: 2026-11-28)
+PYEXTRA = {'macecspl': '/scratch/mk8347/pylibs_dftd', 'umas1p2': '/scratch/mk8347/pylibs_fc216',
+           'umas1p1': '/scratch/mk8347/pylibs_fc216'}
 #: the MLIP density guard (energy_config.mlip_max_packing_coeff, read with implausible_energy_below), every arm: a cell
 #: denser than MACE_MAX_PACKING is not handed to the MLIP and is scored |CLASH_BELOW| kJ/mol per molecule. An early
 #: policy draws cells at packing ~2.4 whose MACE energy (~6e9) moves by ~4e4 with the batch it is scored in, and under
