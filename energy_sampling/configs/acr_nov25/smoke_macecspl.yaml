@@ -605,6 +605,7 @@ energy_config:
   mlip_compile: false
   mlip_edge_chunk_size: null
   mlip_activation_checkpointing: true
+  mlip_merge_mole: false
   prior_flow_path: null
   lambda_mix: 1.0
 zsg_panel:

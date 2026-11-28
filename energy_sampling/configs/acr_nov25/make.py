@@ -48,6 +48,8 @@ MODELS = {   # energy_function, cluster mlip_path, dev-box mlip_path, energy_con
     'umas1p2': ('uma', '/scratch/mk8347/models/uma/uma-s-1p2p1.pt', 'D:/crystal_datasets/uma-s-1p2p1.pt', None),
     'esens': ('uma', '/scratch/mk8347/models/uma/esen_s.pt', 'D:/crystal_datasets/esen_s.pt', None),
 }
+#: the models with a mixture of experts (UMA-s), run with energy_config.mlip_merge_mole: eSEN-S has none
+MERGE_MOLE = ('umas1p1', 'umas1p2')
 RAM_GB, MEM_GB = 64, 128      # buffers.store.ram_gb (one molecule: a 0.45M-row prior and its replay) and #SBATCH --mem
 PYEXTRA = {'macecspl': '/scratch/mk8347/pylibs_dftd', 'umas1p2': '/scratch/mk8347/pylibs_fc216'}   # PYTHONPATH first
 #: the MLIP density guard (energy_config.mlip_max_packing_coeff, read with implausible_energy_below), every arm: a cell
@@ -79,6 +81,8 @@ def arm(model, files, mle_steps=MLE_STEPS, tb_steps=TB_STEPS, local=False):
     cfg['energy_config'].update(mlip_max_packing_coeff=MACE_MAX_PACKING, implausible_energy_below=CLASH_BELOW)
     if ef == 'uma':   # on, the backward through UMA raises CheckpointError: the prior build's forces (2026-11-25), as
         cfg['energy_config']['mlip_activation_checkpointing'] = False   # the searches' relaxations (oct27)
+    if model in MERGE_MOLE:   # one composition (acridine, Z 4): the experts merged once (2026-11-28; ~16x per call)
+        cfg['energy_config']['mlip_merge_mole'] = True
     cfg['zsg_panel'] = {'enabled': False, 'molecules': 64}
     tb = p4._tb(cfg)
     assert tb['lr_schedule'] == [{'to': 0.2, 'steps': 0, 'kind': 'hold'}], tb['lr_schedule']
