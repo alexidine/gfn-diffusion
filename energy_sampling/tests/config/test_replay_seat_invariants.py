@@ -181,3 +181,11 @@ def test_fwd_mean_needs_the_aligned_draw_on_both_sides():
     fwd_src = copy.deepcopy(cfg)
     _stage(fwd_src)['loss_coeffs']['fwd']['pooled_source'] = 'fwd'
     assert any("'fwd_mean'" in m for m in _msgs(fwd_src))
+    # the row-store route draws bwd in the forward rollout's conditions (CrystalStore.draw_in): clean there with no
+    # condition_draw, still refused with one (the condition draw then sets the conditions, not the rollout)
+    stored = copy.deepcopy(fwd_src)
+    stored.setdefault('buffers', {}).setdefault('store', {})['enabled'] = True
+    with_draw = copy.deepcopy(stored)
+    _stage(stored).pop('condition_draw', None)
+    assert not any("'fwd_mean'" in m for m in _msgs(stored))
+    assert any("'fwd_mean'" in m for m in _msgs(with_draw))
