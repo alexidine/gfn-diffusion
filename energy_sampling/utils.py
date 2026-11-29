@@ -860,6 +860,9 @@ _NON_IDENTITY_ENERGY_CONFIG_KEYS = ('density_coeff', 'bounding_coeff', 'reductio
                                     # the same for cells far denser than any crystal, which the density
                                     # wall already scores hundreds of kJ/mol above every crystal
                                     'mlip_max_packing_coeff',
+                                    # and for interpenetrated cells (an intermolecular pair under ~1 A), where
+                                    # an MLIP's energy is out of domain: no real structure is that close
+                                    'mlip_min_contact',
                                     'host_gas_phase_reference',
                                     # lambda_mix is SCHEDULABLE -- balance.anneal_coeffs moves it
                                     # during a run -- so it cannot be part of a static problem hash

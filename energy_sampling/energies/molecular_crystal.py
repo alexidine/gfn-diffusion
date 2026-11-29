@@ -278,6 +278,7 @@ class MolecularCrystal(BaseSet):
                  implausible_energy_below: Optional[float] = None,  # a physical energy under this (run energy units, negative) is replaced by its magnitude: see screen_implausible_energy. None = no screen
                  mlip_dispersion: Optional[dict] = None,  # mace only: D3 settings added to every MACE energy (MXtalTools load_mace_model(dispersion=...), torch-dftd), e.g. {'xc': 'pbe', 'damping': 'bj'} for MACE-CSP-25.2 (trained on PBE without dispersion). None = the model's energy alone
                  mlip_max_packing_coeff: Optional[float] = None,  # mace only: a cell denser than this is not handed to the MLIP and is scored as a clash: see analyze_density_guarded. None = every cell goes to the MLIP
+                 mlip_min_contact: Optional[float] = None,  # mace/uma: a cell whose closest intermolecular atom pair is nearer than this (A) is not handed to the MLIP and is scored as a clash: see analyze_density_guarded. None = no contact screen
                  internal_oom_recovery: bool = True,  # if False, skip the adaptive sub-batching/OOM catch-and-shrink loop in batched_analyze_crystal_batch and analyze the whole batch in one call, letting any OOM propagate to the caller
                  host_gas_phase_reference: bool = True,  # uma/mace only: compute the isolated-molecule leg ONCE per molecule and carry it, instead of recomputing it every energy call. See attach_gas_phase_reference
                  prior_knn_path: Optional[str] = None,  # latent_knn only: reference draw written by build_prior_knn_reference.py
@@ -330,6 +331,17 @@ class MolecularCrystal(BaseSet):
                                  'of energy_config.implausible_energy_below: set that too')
         self.mlip_max_packing_coeff = None if mlip_max_packing_coeff is None else float(mlip_max_packing_coeff)
         self.mlip_guarded_rows = 0         # cells the density guard kept from the MLIP since the last drain_energy_timing
+        if mlip_min_contact is not None:
+            if energy_function not in ('mace', 'uma'):
+                raise ValueError(f'energy_config.mlip_min_contact is for the MLIP routes (mace, uma), not '
+                                 f'{energy_function!r}')
+            if not float(mlip_min_contact) > 0:
+                raise ValueError(f'energy_config.mlip_min_contact must be positive, got {mlip_min_contact!r}')
+            if self.implausible_energy_below is None:
+                raise ValueError('energy_config.mlip_min_contact scores a screened cell as a clash, at the magnitude of '
+                                 'energy_config.implausible_energy_below: set that too')
+        self.mlip_min_contact = None if mlip_min_contact is None else float(mlip_min_contact)
+        self.mlip_contact_rows = 0         # cells the contact screen kept from the MLIP since the last drain_energy_timing
         self.max_temperature = max_temperature
         self.min_temperature = min_temperature
         self.temperature_conditioning = temperature_conditioning
@@ -1019,6 +1031,11 @@ class MolecularCrystal(BaseSet):
         whose packing coefficient is above it is not handed to the MLIP: its energy key carries
         |cfg:energy_config.implausible_energy_below|, so it is read downstream as the screen's rows are (a clash), and
         its other computes (the reduction penalty) are evaluated as usual. The rows are counted in mlip_guarded_rows.
+        With cfg:energy_config.mlip_min_contact set, a cell whose closest intermolecular atom pair is nearer than it
+        (MXtalTools run_search.closest_intermolecular_contact, built with the analysis's std_orientation) is guarded the
+        same way and counted in mlip_contact_rows: MACE's energy holes are interpenetrated cells at ordinary packing
+        (acr_nov25 stores, 2026-11-29: 160 rows from -150 to -999 kJ/mol per molecule, every one with its closest pair
+        at 0.21-0.57 A; real rows within 3 kT of the floor 1.63 A and up, the five priors' states 1.50 A and up).
 
         Why: MACE's neighbour list grows with the density, and one cell far denser than any crystal can run the card
         out of memory on its own. A barely trained exact-density flow draws such cells: over acridine's sg 14 latent box
@@ -1033,9 +1050,23 @@ class MolecularCrystal(BaseSet):
             out[self.energy_function] = torch.as_tensor(stored).reshape(-1).to(crystal_batch.device, torch.float32)
             return out
         cap = self.mlip_max_packing_coeff
+        dense = torch.zeros(crystal_batch.num_graphs, dtype=torch.bool, device=crystal_batch.device)
         if cap is not None:
             dense = crystal_batch.packing_coeff.flatten() > cap
-        if cap is None or not bool(dense.any()):
+        n_dense = int(dense.sum())
+        if self.mlip_min_contact is not None:
+            from mxtaltools.crystal_search.run_search import closest_intermolecular_contact
+            ok = torch.nonzero(~dense).flatten()
+            if len(ok):   # a dense cell is guarded already, and its cluster is the expensive one
+                near = closest_intermolecular_contact(
+                    crystal_batch.subsample_new_batch(ok),
+                    std_orientation=bool(analyze_kwargs.get('std_orientation', False))).to(dense.device)
+                clash = near < self.mlip_min_contact
+                if bool(clash.any()):
+                    dense = dense.clone()
+                    dense[ok[clash]] = True
+                    self.mlip_contact_rows += int(clash.sum())
+        if not bool(dense.any()):
             return crystal_batch.analyze(self.computes, **analyze_kwargs)
         keep, drop = torch.nonzero(~dense).flatten(), torch.nonzero(dense).flatten()
         if not hasattr(crystal_batch, 'computes'):
@@ -1059,7 +1090,7 @@ class MolecularCrystal(BaseSet):
         missing = [k for k in keys if any(k not in o for _, o in parts)]
         if missing:
             raise RuntimeError(f'analyze_density_guarded: outputs {missing} came back from one sub-batch only')
-        self.mlip_guarded_rows += len(drop)
+        self.mlip_guarded_rows += n_dense
         return {k: torch.cat([o[k].to(crystal_batch.device) for _, o in parts])[inverse.to(crystal_batch.device)]
                 for k in keys}
 

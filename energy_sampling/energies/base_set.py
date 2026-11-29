@@ -129,6 +129,10 @@ class BaseSet(abc.ABC, Dataset):
             # cells the density guard kept from the MLIP in this window; absent = no guard configured
             out['energy/mlip_guarded_rows'] = float(getattr(self, 'mlip_guarded_rows', 0))
             self.mlip_guarded_rows = 0
+        if getattr(self, 'mlip_min_contact', None) is not None:
+            # cells the contact screen kept from the MLIP in this window; absent = no screen configured
+            out['energy/mlip_contact_rows'] = float(getattr(self, 'mlip_contact_rows', 0))
+            self.mlip_contact_rows = 0
         out.update({'energy/seconds': secs,
                 'energy/calls': calls,
                 # directly comparable across energies: uma measured ~5.5 ms/sample
