@@ -2493,6 +2493,7 @@ class StageProtocol:
             v = float(arg)
             m = self.m
             m.args.lr_flow = v
+            self._remember_args(lr_flow=v)
             if 'flow' in m.optimizers:
                 for g in m.optimizers['flow'].param_groups:
                     g['lr'] = v
@@ -2539,6 +2540,9 @@ class StageProtocol:
             m.args.traj_checkpoint = v
             if v:
                 m.args.traj_checkpoint_modes = None
+                self._remember_args(traj_checkpoint=v, traj_checkpoint_modes=None)
+            else:
+                self._remember_args(traj_checkpoint=v)
             mdl = getattr(m, 'gfn_model', None)
             if mdl is not None:
                 mdl.traj_checkpoint = v
@@ -2570,6 +2574,7 @@ class StageProtocol:
             v = int(float(arg))
             m = self.m
             m.args.max_batch_size = v
+            self._remember_args(max_batch_size=v)
             if m.batch_size > v:
                 print(f"protocol: max_batch_size -> {v} on entering "
                       f"'{self.stage.name}'; clamping batch {m.batch_size} -> {v}")
@@ -2592,8 +2597,17 @@ class StageProtocol:
             m = self.m
             for key in ('lr_policy', 'lr_back', 'lr_replay', 'lr_fused'):
                 setattr(m.args, key, v)
+            self._remember_args(lr_policy=v, lr_back=v, lr_replay=v, lr_fused=v)
             print(f"protocol: lr_policy/back/replay/fused -> {v:g} on entering "
                   f"'{self.stage.name}' (base only; lr_control still owns the scale)")
+
+    def _remember_args(self, **kv):
+        """Record run settings an action wrote to m.args in the modeller's checkpointed `_stage_args`
+        (checkpointing.MODELLER_STATE_DEFAULTS), which a resume or rewind re-applies: m.args is rebuilt from the config
+        on a resume, and a resumed stage does not re-run its on_enter actions."""
+        kept = dict(getattr(self.m, '_stage_args', None) or {})
+        kept.update(kv)
+        self.m._stage_args = kept
 
     def _snapshot(self, tag: str):
         """Pre-transition snapshot: the untouched end-state of the outgoing

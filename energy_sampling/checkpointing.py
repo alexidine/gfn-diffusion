@@ -18,6 +18,13 @@ from models.nf_policy import FRAME_ONLY_KEYS, LOSS_ONLY_KEYS, PRECISION_ONLY_KEY
 
 MODELLER_STATE_DEFAULTS = {
     'step_ind': 0,
+    # THE RUN SETTINGS STAGE ACTIONS WROTE (protocol: set_lr_flow, set_traj_checkpoint, set_max_batch_size,
+    # set_lr_policy): {args key: value}, every value an action set, the latest per key. The actions write m.args,
+    # which a resume rebuilds from the config, and a resumed stage does not re-run its on_enter: unrecorded, a resume
+    # reverted them all. acr_nov25 (2026-11-27/28): the TB stage's set_lr_flow:1e-4 came back as the config's lr_flow
+    # 0.1, a 1,000x jump in the Z head's rate, and the TB errors of three of four resumed runs climbed ~10x within 150
+    # steps. set_state_dict re-applies them (Checkpointer.apply_stage_args).
+    '_stage_args': None,
     # THE SOURCE'S STEP, for labels only. A weights-only warm start trains from step_ind 0 (stages, schedules and
     # counters start fresh), but its curves and archives should read on from where the weights came from: wandb logs
     # global_step = step_ind + step_offset (the x-axis of every chart) and step archives are named by it.
@@ -274,11 +281,37 @@ class Checkpointer:
         m = self.modeller
         for k, default in MODELLER_STATE_DEFAULTS.items():
             setattr(m, k, state[k] if k in state else deepcopy(default))
+        self.apply_stage_args()
         # Absent key, or a state version this build does not speak: the tracker
         # warms from scratch. load_state_dict DISCARDS rather than reinterprets,
         # for the same reason lr_ctrl's 'ver' does.
         m.grad_guard.load_state_dict(state.get('grad_guard'))
         self.reconcile_batch_size()
+
+    def apply_stage_args(self):
+        """Re-apply the run settings stage actions wrote (the modeller's `_stage_args`, MODELLER_STATE_DEFAULTS) to
+        m.args, and the two of them held elsewhere too: the policy's trajectory-checkpointing flags and the flow (Z head)
+        optimizer groups' rate. Before reconcile_batch_size, so a stage's max_batch_size bounds the restored batch."""
+        m = self.modeller
+        kept = getattr(m, '_stage_args', None) or {}
+        if not kept:
+            return
+        for k, v in kept.items():
+            setattr(m.args, k, v)
+        mdl = getattr(m, 'gfn_model', None)
+        if mdl is not None:
+            for k in ('traj_checkpoint', 'traj_checkpoint_modes'):
+                if k in kept and hasattr(mdl, k):
+                    setattr(mdl, k, kept[k])
+        if 'lr_flow' in kept:
+            opts = getattr(m, 'optimizers', None) or {}
+            if 'flow' in opts:
+                for g in opts['flow'].param_groups:
+                    g['lr'] = float(kept['lr_flow'])
+            if 'fused' in opts:      # the fused optimizer's trailing group is the flow one
+                opts['fused'].param_groups[-1]['lr'] = float(kept['lr_flow'])
+        print('stage settings re-applied from the checkpoint: '
+              + ', '.join(f'{k} {v}' for k, v in sorted(kept.items())), flush=True)
 
     def reconcile_batch_size(self):
         """

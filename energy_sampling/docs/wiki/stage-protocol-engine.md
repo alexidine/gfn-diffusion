@@ -41,6 +41,8 @@ Patience counts fresh measurements of a term's metric rather than ticks. `_advan
 | `set_traj_checkpoint[:on\|off]` | flips rollout gradient checkpointing on both models and clears `traj_checkpoint_modes` when on; bare means ON |
 | `stop` | sets `_stop_requested`, which `advance` reads to end the run instead of advancing |
 
+The four actions that write run settings (`set_lr_flow`, `set_lr_policy`, `set_max_batch_size`, `set_traj_checkpoint`) also record each value they set in the modeller's checkpointed `_stage_args` (`protocol.py::StageProtocol._remember_args`; `checkpointing.py::MODELLER_STATE_DEFAULTS`), the latest per key. A resume rebuilds the run settings from the config and does not re-run the resumed stage's `on_enter`, so `checkpointing.py::Checkpointer.set_state_dict`, which resumes and rewinds both pass through, re-applies them with `checkpointing.py::Checkpointer.apply_stage_args`: to the settings, the policy's trajectory-checkpointing flags and the Z head's optimizer groups. Before it, a resumed TB stage ran its Z head at the config's `cfg:lr_flow` instead of its `set_lr_flow` value.
+
 ## The four entry points
 
 ```mermaid
