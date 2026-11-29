@@ -11,6 +11,9 @@ Every arm but fv_only and pv_r25_long is pool4_nov28's pooled() (configs/pool4_n
                   against it at the knee
   pv_r25_long     pv_r25's settings, weights-only from pool4_nov28 pv_r25's tb_exit (PV_R25_EXIT), LONG_STEPS more
                   TB steps with the LR ramped again; its curves read on from that run's global step (step_offset)
+  pv_r25_lr2      the TB LR ramped to 0.4 x base (pv_r25: 0.2), the same 2,000-step ramp
+  pv_r25_lr4      ramped to 0.8 x base
+  pv_r25_decay    ramped to 0.2 x base, then decayed geometrically to 0.02 x base over DECAY_STEPS
 smoke_*: `smoke: true`, SMOKE_STEPS TB steps with the LR ramp cut to SMOKE_RAMP steps, an eval every SMOKE_EVAL steps
 and an archive at SMOKE_ARCHIVE, so the ramp's end, the evals, an archive and the tb_exit snapshot all run inside it."""
 import copy
@@ -28,7 +31,8 @@ p4 = n28.p4
 TAG = 'pool4_nov29'
 TB_STEPS = 40000
 LONG_STEPS = 60000             # pv_r25_long: global steps 190,000 -> 250,000
-SMOKE_STEPS, SMOKE_RAMP, SMOKE_EVAL, SMOKE_ARCHIVE = 60, 20, 20, 40
+SMOKE_STEPS, SMOKE_RAMP, SMOKE_DECAY, SMOKE_EVAL, SMOKE_ARCHIVE = 60, 20, 30, 20, 40
+DECAY_STEPS = 36000            # pv_r25_decay: ramp to 0.2 over RAMP_STEPS, then 0.2 -> 0.02 by TB step 38,000
 POOLED_BETA = 40.0             # pool4_nov28's pooled knee (fwd_loss_coeffs.pooled_beta default)
 #: pool4_nov28 pv_r25's TB exit (snapshot:tb_exit), named as the trainer names a snapshot:
 #: <tag>_<run_name>_<problem slug>_<snapshot>.pt, the slug that of mle4's problem (pv_r25 shares it). CHECK the file is
@@ -70,6 +74,17 @@ def fv_only(name, steps):
     return cfg
 
 
+def lr(name, steps, to, decay_to=None):
+    """pv_r25 with the TB LR ramped (the same RAMP_STEPS ramp) to `to` x the base LR instead of 0.2; with `decay_to`,
+    a geometric decay from there to decay_to x the base over DECAY_STEPS, then held."""
+    cfg = pooled(name, steps)
+    sched = p4.ramp(to)
+    if decay_to is not None:
+        sched.append({'to': decay_to, 'steps': DECAY_STEPS, 'kind': 'geometric'})
+    _tb(cfg)['lr_schedule'] = sched
+    return cfg
+
+
 def long(name, steps):
     cfg = pooled(name, steps)
     p4._set(cfg, 'checkpoint_name', PV_R25_EXIT)
@@ -85,14 +100,21 @@ ARMS = {
     'pv_r25_nogrow': lambda s: pooled('pv_r25_nogrow', s, growth=False),
     'pv_r25_fwdmean': lambda s: fwdmean('pv_r25_fwdmean', s),
     'pv_r25_long': lambda s: long('pv_r25_long', s),
+    'pv_r25_lr2': lambda s: lr('pv_r25_lr2', s, 0.4),
+    'pv_r25_lr4': lambda s: lr('pv_r25_lr4', s, 0.8),
+    'pv_r25_decay': lambda s: lr('pv_r25_decay', s, 0.2, decay_to=0.02),
 }
 STEPS = {'pv_r25_long': LONG_STEPS}
 
 
 def smoke(cfg):
+    """The arm's LR schedule with its ramp cut to SMOKE_RAMP steps and any later segment to SMOKE_DECAY, so every
+    segment's end runs inside the smoke."""
     tb = _tb(cfg)
-    assert tb['lr_schedule'] == p4.ramp(0.2), tb['lr_schedule']
-    tb['lr_schedule'] = p4.ramp(0.2, steps=SMOKE_RAMP)
+    sched = tb['lr_schedule']
+    assert sched[0]['kind'] == 'hold' and sched[1]['steps'] == p4.RAMP_STEPS, sched
+    tb['lr_schedule'] = ([dict(sched[0]), dict(sched[1], steps=SMOKE_RAMP)]
+                         + [dict(s, steps=SMOKE_DECAY) for s in sched[2:]])
     cfg.update(run_name=f"smoke_{cfg['run_name']}", smoke=True, eval_period=SMOKE_EVAL, archive_period=SMOKE_ARCHIVE)
     return cfg
 

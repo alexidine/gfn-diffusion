@@ -8,11 +8,11 @@
 #SBATCH --mail-type=END,FAIL
 #SBATCH --account=torch_pr_226_chemistry
 #SBATCH --job-name=pool4_nov29
-#SBATCH --array=0-6
+#SBATCH --array=0-9
 #SBATCH --output=/scratch/mk8347/projects/gfn_cond/gfn-diffusion/energy_sampling/configs/pool4_nov29/joblogs/%x_%A_%a.out
 
-# pool4_nov29 (make.py, from submit_template.sbatch): one arm per array index: pv_r25_resume pv_r10_resume fv_only_resume pv_r25_rep4_resume pv_r25_nogrow_resume pv_r25_fwdmean_resume pv_r25_long_resume (settings in each arm yaml).
-# Submit: sbatch --array=0-6. Each arm's prior, conditions and test file are read from
+# pool4_nov29 (make.py, from submit_template.sbatch): one arm per array index: pv_r25_resume pv_r10_resume fv_only_resume pv_r25_rep4_resume pv_r25_nogrow_resume pv_r25_fwdmean_resume pv_r25_long_resume pv_r25_lr2_resume pv_r25_lr4_resume pv_r25_decay_resume (settings in each arm yaml).
+# Submit: sbatch --array=0-9. Each arm's prior, conditions and test file are read from
 # its own yaml and checked here; an arm naming a source checkpoint stops here if the file is missing.
 module purge
 
@@ -25,7 +25,7 @@ GROUP_SH=${WORKDIR}/configs/cap_size_nov01/run_group.sh
 LOGS=${ARMS}/joblogs
 mkdir -p ${LOGS}
 
-ARM_LIST=(pv_r25_resume pv_r10_resume fv_only_resume pv_r25_rep4_resume pv_r25_nogrow_resume pv_r25_fwdmean_resume pv_r25_long_resume)
+ARM_LIST=(pv_r25_resume pv_r10_resume fv_only_resume pv_r25_rep4_resume pv_r25_nogrow_resume pv_r25_fwdmean_resume pv_r25_long_resume pv_r25_lr2_resume pv_r25_lr4_resume pv_r25_decay_resume)
 GROUP="${ARM_LIST[${SLURM_ARRAY_TASK_ID:?array task id}]}"
 CKDIR=${WORKDIR}/checkpoints
 

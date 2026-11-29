@@ -8,11 +8,11 @@
 #SBATCH --mail-type=END,FAIL
 #SBATCH --account=torch_pr_226_chemistry
 #SBATCH --job-name=pool4_nov29
-#SBATCH --array=0-13
+#SBATCH --array=0-19
 #SBATCH --output=/scratch/mk8347/projects/gfn_cond/gfn-diffusion/energy_sampling/configs/pool4_nov29/joblogs/%x_%A_%a.out
 
-# pool4_nov29 (make.py, from submit_template.sbatch): one arm per array index: smoke_pv_r25 smoke_pv_r10 smoke_fv_only smoke_pv_r25_rep4 smoke_pv_r25_nogrow smoke_pv_r25_fwdmean smoke_pv_r25_long pv_r25 pv_r10 fv_only pv_r25_rep4 pv_r25_nogrow pv_r25_fwdmean pv_r25_long (settings in each arm yaml).
-# Submit: sbatch --array=0-13. Each arm's prior, conditions and test file are read from
+# pool4_nov29 (make.py, from submit_template.sbatch): one arm per array index: smoke_pv_r25 smoke_pv_r10 smoke_fv_only smoke_pv_r25_rep4 smoke_pv_r25_nogrow smoke_pv_r25_fwdmean smoke_pv_r25_long smoke_pv_r25_lr2 smoke_pv_r25_lr4 smoke_pv_r25_decay pv_r25 pv_r10 fv_only pv_r25_rep4 pv_r25_nogrow pv_r25_fwdmean pv_r25_long pv_r25_lr2 pv_r25_lr4 pv_r25_decay (settings in each arm yaml).
+# Submit: sbatch --array=0-19. Each arm's prior, conditions and test file are read from
 # its own yaml and checked here; an arm naming a source checkpoint stops here if the file is missing.
 module purge
 
@@ -25,7 +25,7 @@ GROUP_SH=${WORKDIR}/configs/cap_size_nov01/run_group.sh
 LOGS=${ARMS}/joblogs
 mkdir -p ${LOGS}
 
-ARM_LIST=(smoke_pv_r25 smoke_pv_r10 smoke_fv_only smoke_pv_r25_rep4 smoke_pv_r25_nogrow smoke_pv_r25_fwdmean smoke_pv_r25_long pv_r25 pv_r10 fv_only pv_r25_rep4 pv_r25_nogrow pv_r25_fwdmean pv_r25_long)
+ARM_LIST=(smoke_pv_r25 smoke_pv_r10 smoke_fv_only smoke_pv_r25_rep4 smoke_pv_r25_nogrow smoke_pv_r25_fwdmean smoke_pv_r25_long smoke_pv_r25_lr2 smoke_pv_r25_lr4 smoke_pv_r25_decay pv_r25 pv_r10 fv_only pv_r25_rep4 pv_r25_nogrow pv_r25_fwdmean pv_r25_long pv_r25_lr2 pv_r25_lr4 pv_r25_decay)
 GROUP="${ARM_LIST[${SLURM_ARRAY_TASK_ID:?array task id}]}"
 CKDIR=${WORKDIR}/checkpoints
 
