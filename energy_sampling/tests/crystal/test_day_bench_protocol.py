@@ -182,12 +182,18 @@ def test_group_shares():
     from eval.day_bench.protocol_model import group_shares
     groups = [2, 14, 19, 61]
     assert group_shares('uniform', groups) == {g: 0.25 for g in groups}
-    level = group_shares('level', groups, logits=torch.tensor([0.0, 1.0, 2.0, 3.0]))
-    p = torch.softmax(torch.tensor([0.0, 1.0, 2.0, 3.0], dtype=torch.float64), -1)
+    raw = torch.tensor([0.0, 1.0, 2.0, 3.0])
+    # the level logits gain kappa_angle per free cell angle: P-1 three, P2_1/c one, orthorhombic none
+    level = group_shares('level', groups, logits=raw, kappa_angle=2.5)
+    p = torch.softmax(raw.double() + torch.tensor([7.5, 2.5, 0.0, 0.0], dtype=torch.float64), -1)
     assert all(abs(level[g] - float(v)) < 1e-12 for g, v in zip(groups, p))
+    flat = group_shares('level', groups, logits=raw, kappa_angle=0.0, kappa_length=3.0)   # lengths cancel at sg 1-74
+    assert all(abs(flat[g] - float(v)) < 1e-12 for g, v in zip(groups, torch.softmax(raw.double(), -1)))
     assert abs(sum(group_shares('csd', groups).values()) - 1) < 1e-12
     with pytest.raises(ValueError):
-        group_shares('level', groups)
+        group_shares('level', groups, kappa_angle=2.5)
+    with pytest.raises(ValueError):
+        group_shares('level', groups, logits=raw)   # no calibration
 
 
 def test_reduced_cell_is_the_same_crystal_with_labels():
@@ -212,7 +218,7 @@ def test_run_bench_plan_orders_steps_and_needs_an_identity():
     a = argparse.Namespace(out_dir='o', refcode='IMAZOL', random=[40], model=['m=ck.pt,cfg.yaml,40,uniform'],
                            samples=['mcf=some/dir'], groups='2,14', landscapes='L', corrected=None, window=10.0,
                            report_window=8.0, depths='0,10,500', energy='exp6', f_tol=0.01, tolerance=0.09,
-                           calibrate=False, level='15/20', seed=0, device='cpu')
+                           calibrate=False, level='15/20', seed=0, device='cpu', kappa_angle=None)
     steps = [(s, w) for s, w, _, _ in plan(a)]
     assert steps[:2] == [('reference', None), ('reference_refine', None)]
     assert steps[-2:] == [('score', None), ('report', None)]

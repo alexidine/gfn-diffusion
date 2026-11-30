@@ -66,9 +66,12 @@ What exists in `eval/day_bench/`, written to the decisions above. Development co
   model can express; all groups come later):
   - `protocol_model.py`: draws from one of our checkpoints, conditioned on Day's conformer and built with no energy
     call, written as `protocol_random` writes starts. Draws per group by `--weights`: `uniform`, `csd` (CSD frequencies
-    renormalised over the model's groups) or `level` (softmax of the policy's level head, L(m, g)). `level` refuses a
-    head that gives every group the same logit: `pool8sg4_nov20` mle4 at step 125,000 has its output layer still at
-    zero.
+    renormalised over the model's groups) or `level` (softmax of the policy's level head, L(m, g), after
+    `models/group_draw.py::corrected_group_logits` removes each group's free cell coordinates; `--kappa_angle` is a
+    calibration per energy and temperature, 2.5 nats for eLJ at T 2.5, from docs/wiki/space-group-levels.md). `level`
+    refuses a head that gives every group the same logit: `pool8sg4_nov20` mle4 at step 125,000 has its output layer
+    still at zero. On `pool4_nov29_pv_r25_decay` step 170,000, imidazole's shares (P-1, P2₁/c, P2₁2₁2₁, Pbca) are
+    0.001 / 0.14 / 0.52 / 0.34 raw and 0.28 / 0.48 / 0.15 / 0.10 corrected. The pilot uses `csd` (owner, 2026-11-30).
   - `day_landscape.py --groups`: the reference keeps only Day's minima in those groups. The window stays relative to
     the whole landscape's lowest.
   - Smoke, imidazole, 2026-11-30: 64 draws of mle4 step 125,000 (16 per group) passed `protocol_refine` (64 of 64
