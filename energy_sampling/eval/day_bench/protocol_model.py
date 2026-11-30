@@ -125,7 +125,10 @@ def level_logits(gfn, ef, row, groups, temperature, device):
 
 @torch.no_grad()
 def draw_crystals(gfn, ef, row, g, n, temperature, eval_T, device, seed, chunk):
-    """n crystals of the molecule in group g, one forward draw each, built with no energy call (CPU batches)."""
+    """n crystals of the molecule in group g, one forward draw each, built with no energy call: a list of single CPU
+    crystals. Each chunk is split into crystals as soon as it is built: a chunk batch kept while the next one is built
+    had its slice bookkeeping overwritten by the next (2026-11-30, imidazole, chunks of 256 and 240: batch_to_list
+    raised on the first), so no chunk batch outlives its own iteration."""
     from utils import get_gfn_init_state, uniform_discretizer
     out = []
     for k, lo in enumerate(range(0, n, chunk)):
@@ -134,7 +137,7 @@ def draw_crystals(gfn, ef, row, g, n, temperature, eval_T, device, seed, chunk):
         mb, cond = conditioned(ef, row, m, g, temperature, device)
         states, *_ = gfn.get_traj_fwd(get_gfn_init_state(m, ef.data_ndim, device),
                                       lambda b: uniform_discretizer(b, eval_T), None, cond, mb)
-        out.append(ef.instantiate_crystals(states[:, -1].float(), mb).cpu().detach())
+        out.extend(ef.instantiate_crystals(states[:, -1].float(), mb).cpu().detach().batch_to_list())
     return out
 
 
@@ -181,10 +184,9 @@ def main():
     os.makedirs(raw, exist_ok=True)
     for g, n_g in sorted(counts.items()):
         k = 0
-        for batch in draw_crystals(gfn, ef, row, g, n_g, temperature, eval_T, a.device, a.seed, a.chunk):
-            for c in batch.batch_to_list():
-                write(os.path.join(raw, f'sample_sg{g}_{k:05d}.extxyz'), labelled(to_atoms(c), ref), format='extxyz')
-                k += 1
+        for c in draw_crystals(gfn, ef, row, g, n_g, temperature, eval_T, a.device, a.seed, a.chunk):
+            write(os.path.join(raw, f'sample_sg{g}_{k:05d}.extxyz'), labelled(to_atoms(c), ref), format='extxyz')
+            k += 1
         print(f'space group {g}: {k} draws written to {raw}', flush=True)
     with open(os.path.join(a.out_dir, 'allocation.json'), 'w', encoding='utf-8') as fh:
         json.dump(dict(checkpoint=a.checkpoint, config=a.config, step=step, refcode=a.refcode, conformer=a.conformer,
