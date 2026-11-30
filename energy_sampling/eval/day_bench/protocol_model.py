@@ -6,11 +6,11 @@ molecule label per atom.
 Draws per space group (--weights), over the groups the checkpoint was trained on:
   uniform  equal shares;
   csd      the groups' bare CSD frequencies (csd_statistics.json, --population), renormalised over the model's groups;
-  level    the policy's own p(g | m) = softmax_g of its level head's L(m, g), each corrected for the group's free cell
-           coordinates (models/group_draw.py::corrected_group_logits, docs/wiki/space-group-levels.md). Needs
-           --kappa_angle, a calibration per energy and temperature: 2.5 nats for eLJ at T 2.5 (median angle curvature at
-           the lowest known structure of 200 pool4_test molecules, IQR 2.3-2.7; Architecture tab, 2026-11-30).
-           A sampling allocation, not a thermodynamic group preference.
+  level    p(g | m) = softmax_g [log b_g + L(m, g) - mu_g]: the csd shares b_g moved by how far the molecule's level
+           L(m, g) sits from mu_g, the checkpoint's mean level over a reference panel of its training molecules
+           (models/group_draw.py::centered_group_logits, docs/wiki/space-group-levels.md). Needs --panel, a file
+           eval/day_bench/level_panel.py builds from the same checkpoint. A sampling allocation, not a thermodynamic
+           group preference.
 Each share is turned into whole draws by largest remainder (protocol_random.allocate). allocation.json records the
 weights, the counts and the checkpoint.
 
@@ -20,7 +20,7 @@ refused.
 
 usage (licensed CSD Python API, for the reference conformer's SMILES):
     python -m eval.day_bench.protocol_model OUT_DIR REFCODE CONFORMER CHECKPOINT CONFIG N [SEED]
-        [--weights uniform|csd|level] [--kappa_angle K] [--population CHNOF_zp1] [--device cuda] [--chunk 256]
+        [--weights uniform|csd|level] [--panel PANEL_JSON] [--population CHNOF_zp1] [--device cuda] [--chunk 256]
 """
 import argparse
 import json
@@ -39,21 +39,24 @@ from eval.day_bench.protocol_refine import labelled
 WEIGHTS = ('uniform', 'csd', 'level')
 
 
-def group_shares(method, groups, population='CHNOF_zp1', logits=None, kappa_angle=None, kappa_length=0.0):
+def group_shares(method, groups, population='CHNOF_zp1', logits=None, panel_mean=None):
     """{group: share} over ``groups``: equal, CSD frequency renormalised over them, or softmax of the level logits
-    ([G], one molecule, in the order of ``groups``) after the free-cell-coordinate correction."""
+    ([G], one molecule, in the order of ``groups``) centred on the panel's mean levels (panel_mean [G]) and shifted
+    to the CSD frequencies."""
     groups = [int(g) for g in groups]
     if method == 'uniform':
         return {g: 1.0 / len(groups) for g in groups}
     if method == 'csd':
         return csd_frequencies(population, groups=groups)
     if method == 'level':
-        from models.group_draw import corrected_group_logits
+        from models.group_draw import centered_group_logits
         if logits is None or len(logits) != len(groups):
             raise ValueError(f'level weights need one logit per group ({len(groups)})')
-        if kappa_angle is None:
-            raise ValueError('level weights need --kappa_angle (a calibration per energy and temperature)')
-        p = torch.softmax(corrected_group_logits(logits, groups, kappa_angle, kappa_length), -1)
+        if panel_mean is None:
+            raise ValueError('level weights need --panel (eval/day_bench/level_panel.py, same checkpoint)')
+        b = csd_frequencies(population, groups=groups)
+        log_b = torch.tensor([math.log(b[g]) for g in groups], dtype=torch.float64)
+        p = torch.softmax(centered_group_logits(logits, panel_mean, log_b), -1)
         return {g: float(v) for g, v in zip(groups, p)}
     raise ValueError(f'weights {method!r}: one of {WEIGHTS}')
 
@@ -145,9 +148,8 @@ def main():
     ap.add_argument('n', type=int)
     ap.add_argument('seed', nargs='?', type=int, default=0)
     ap.add_argument('--weights', default='csd', choices=WEIGHTS)
-    ap.add_argument('--kappa_angle', type=float, default=None,
-                    help='level weights: nats per free cell angle (cell_coord_kappa); 2.5 for eLJ at T 2.5')
-    ap.add_argument('--kappa_length', type=float, default=0.0, help='level weights: nats per free log length')
+    ap.add_argument('--panel', default=None,
+                    help='level weights: panel file of this checkpoint (eval/day_bench/level_panel.py)')
     ap.add_argument('--population', default='CHNOF_zp1')
     ap.add_argument('--device', default='cuda')
     ap.add_argument('--chunk', type=int, default=256)
@@ -162,12 +164,16 @@ def main():
     groups = [int(g) for g in cfg['space_groups']]
     row = condition_row(np.asarray(ref.mol.z), np.asarray(ref.mol.pos), f'day_{a.refcode.lower()}')
     logits = level_logits(gfn, ef, row, groups, temperature, a.device) if a.weights == 'level' else None
+    if a.weights == 'level' and a.panel is None:
+        raise ValueError('level weights need --panel (eval/day_bench/level_panel.py, same checkpoint)')
+    from eval.day_bench.level_panel import read_panel
+    panel_mean = read_panel(a.panel, a.checkpoint, groups) if a.weights == 'level' else None
     if logits is not None and float(logits.max() - logits.min()) == 0.0:
         # an MLE-only checkpoint: the level head's output layer is still at its zero init, so its "weights" would be
         # uniform by accident (pool8sg4_nov20 mle4 at step 125,000 is one)
         raise ValueError(f'the level head gives every group the same logit {float(logits[0]):g}: it is untrained here; '
                          f'pass --weights uniform or csd')
-    shares = group_shares(a.weights, groups, a.population, logits, a.kappa_angle, a.kappa_length)
+    shares = group_shares(a.weights, groups, a.population, logits, panel_mean)
     counts = allocate(shares, a.n)
     print(f'{os.path.basename(a.checkpoint)} (step {step}), {a.refcode}: {a.weights} weights '
           + ', '.join(f'{g}: {shares[g]:.3f} -> {counts.get(g, 0)}' for g in groups), flush=True)
@@ -184,7 +190,7 @@ def main():
         json.dump(dict(checkpoint=a.checkpoint, config=a.config, step=step, refcode=a.refcode, conformer=a.conformer,
                        n=a.n, seed=a.seed, weights=a.weights, population=a.population, groups=groups,
                        level_logits=None if logits is None else [float(v) for v in logits],
-                       kappa_angle=a.kappa_angle, kappa_length=a.kappa_length,
+                       panel=a.panel, panel_mean=None if panel_mean is None else [float(v) for v in panel_mean],
                        shares={str(g): v for g, v in shares.items()}, counts={str(g): v for g, v in counts.items()},
                        temperature=temperature), fh, indent=1)
 

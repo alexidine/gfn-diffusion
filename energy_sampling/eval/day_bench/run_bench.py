@@ -6,7 +6,7 @@ OUT_DIR/logs; a step whose output exists is skipped (``--redo STEP`` reruns it a
 Samplers (repeatable, any mix):
   --random N                          random search, ``protocol_random csd:N`` over --groups (or Day's 26)
   --model NAME=CHECKPOINT,CONFIG,N[,WEIGHTS]   one of our checkpoints (``protocol_model``; WEIGHTS uniform|csd|level,
-                                      default csd; level also takes --kappa_angle)
+                                      default csd; level also takes --panel)
   --samples NAME=DIR                  raw samples made elsewhere (DIR/cifs/*.cif or *.extxyz, e.g. MolCrystalFlow)
 
 The energy, force tolerance, step cap (largest of --depths) and window are arguments, so the owner's settings go in
@@ -68,10 +68,10 @@ def plan(a, conformer='<conformer>'):
             parts = spec.split(',')
             ck, cfg, n = parts[:3]
             weights = parts[3] if len(parts) > 3 else 'csd'
-            kappa = ['--kappa_angle', str(a.kappa_angle)] if weights == 'level' and a.kappa_angle is not None else []
+            panel = ['--panel', a.panel] if weights == 'level' and a.panel is not None else []
             steps.append(('samples', name, os.path.join(raw, 'allocation.json'),
                           m + ['eval.day_bench.protocol_model', raw, a.refcode, conformer, ck, cfg, n, str(a.seed),
-                               '--weights', weights, '--device', a.device] + kappa))
+                               '--weights', weights, '--device', a.device] + panel))
         refined = os.path.join(o, f'{name}_refined')
         steps.append(('refine', name, os.path.join(refined, f'refine_{a.energy}.csv'),
                       m + ['eval.day_bench.protocol_refine', raw, refined, a.refcode, conformer] + refine))
@@ -111,8 +111,8 @@ def main():
     ap.add_argument('--calibrate', action='store_true')
     ap.add_argument('--level', default='15/20')
     ap.add_argument('--seed', type=int, default=0)
-    ap.add_argument('--kappa_angle', type=float, default=None,
-                    help='level-weighted models: nats per free cell angle (2.5 for eLJ at T 2.5)')
+    ap.add_argument('--panel', default=None,
+                    help='level-weighted models: the panel file of their checkpoint (eval/day_bench/level_panel.py)')
     ap.add_argument('--device', default='cuda')
     ap.add_argument('--redo', default=None, choices=STEPS)
     ap.add_argument('--dry_run', action='store_true')

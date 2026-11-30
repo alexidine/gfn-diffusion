@@ -49,7 +49,7 @@ groups and run hot, so raw energies are high and relaxations long. That is accep
 | decision | owner's answer (2026-11-30) | what changes |
 |---|---|---|
 | Test scope | Constrain the test to what the model can express; training on all groups comes later. | Reference and random search restricted with `--groups`. |
-| Group weights | CSD weights for the pilot. | `protocol_model --weights csd`; `level` (corrected) available, not used. |
+| Group weights | CSD weights for the pilot. | `protocol_model --weights csd`; `level` (panel-centred) available, not used. |
 | Energies (D3) | Exp-6 is more acceptable now: the newly fitted exp-6 for testing, to cut cost; the full MLIP is probably needed for the production benchmark. | Pilot energy = the fitted exp-6 once its parameter file is wired in; the MLIP tier is the production tier. |
 | Energy quality (D5) | Excellent raw energies from a generator are interesting even though they are not penalised for. | Report sample energies beside coverage. |
 | Classical arm (D7) | Parked: MXtalTools' own search does much the same, with many settings; think more. | No classical arm built for now. |
@@ -81,12 +81,13 @@ What exists in `eval/day_bench/`, written to the decisions above. Development co
   model can express; all groups come later):
   - `protocol_model.py`: draws from one of our checkpoints, conditioned on Day's conformer and built with no energy
     call, written as `protocol_random` writes starts. Draws per group by `--weights`: `uniform`, `csd` (CSD frequencies
-    renormalised over the model's groups) or `level` (softmax of the policy's level head, L(m, g), after
-    `models/group_draw.py::corrected_group_logits` removes each group's free cell coordinates; `--kappa_angle` is a
-    calibration per energy and temperature, 2.5 nats for eLJ at T 2.5, from docs/wiki/space-group-levels.md). `level`
+    renormalised over the model's groups) or `level` (softmax of log b_g + L(m, g) - mu_g: the `csd` shares moved by how
+    far the policy's level sits from its mean over a panel of training molecules, `--panel` from
+    `eval/day_bench/level_panel.py`; `models/group_draw.py::centered_group_logits`, docs/wiki/space-group-levels.md).
+    The free-cell-angle correction (`--kappa_angle`) it replaced is deleted (owner, 2026-11-30). `level`
     refuses a head that gives every group the same logit: `pool8sg4_nov20` mle4 at step 125,000 has its output layer
     still at zero. On `pool4_nov29_pv_r25_decay` step 170,000, imidazole's shares (P-1, P2₁/c, P2₁2₁2₁, Pbca) are
-    0.001 / 0.14 / 0.52 / 0.34 raw and 0.28 / 0.48 / 0.15 / 0.10 corrected. The pilot uses `csd` (owner, 2026-11-30).
+    0.001 / 0.14 / 0.52 / 0.34 raw and 0.28 / 0.48 / 0.15 / 0.10 under the deleted angle correction. The pilot uses `csd` (owner, 2026-11-30).
   - `day_landscape.py --groups`: the reference keeps only Day's minima in those groups. The window stays relative to
     the whole landscape's lowest.
   - Smoke, imidazole, 2026-11-30: 64 draws of mle4 step 125,000 (16 per group) passed `protocol_refine` (64 of 64

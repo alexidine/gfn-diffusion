@@ -7,8 +7,9 @@ Contracts:
   through what the level reads (e_g here);
 - group_weights_is recovers each group's log Z from importance weights, with its ESS;
 - condition_log_z.rollout_group_draw and its uniform share are validated, a dead share refused;
-- corrected_group_logits adds n_angles(g) kappa_angle + n_lengths(g) kappa_length, and the corrected levels do not
-  depend on the unit the free angles are measured in."""
+- centered_group_logits is log b + L - mu: p(g | m) does not move under L -> L + a_m + c_g (a per-group constant
+  such as the free-angle unit of the group's lattice family), a molecule at the panel's mean levels gets b, and the odds
+  are b_g / b_h times the molecule's level gap over the panel's mean gap."""
 import math
 import sys
 from pathlib import Path
@@ -20,8 +21,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from models.group_draw import (cell_coord_kappa, cell_width_offsets, corrected_group_logits, draw_groups,  # noqa: E402
-                               free_cell_coords, group_weights_is, level_group_logits)
+from models.group_draw import (centered_group_logits, draw_groups, group_weights_is,  # noqa: E402
+                               level_group_logits)
 
 pytestmark = pytest.mark.fast
 
@@ -112,43 +113,34 @@ def test_rollout_group_draw_keys_are_validated():
     assert out and '[0, 1]' in out[0]
 
 
-def test_free_cell_coords_follow_the_reference_measure():
-    # crystal_fd/measure.py 'latent_v1_lebesgue': free log lengths and free angles per family
-    assert free_cell_coords(2) == (3, 3)
-    assert free_cell_coords(14) == (3, 1)
-    assert free_cell_coords(19) == (3, 0) and free_cell_coords(61) == (3, 0)
-    assert free_cell_coords(92) == (2, 0)      # tetragonal
-    assert free_cell_coords(148) == (2, 0)     # R on hexagonal axes
-    assert free_cell_coords(205) == (1, 0)     # cubic
+def test_centered_logits_are_invariant_to_molecule_and_group_constants():
+    g = torch.Generator().manual_seed(2)
+    panel = 5 * torch.randn(50, 4, generator=g, dtype=torch.float64)
+    levels = 5 * torch.randn(7, 4, generator=g, dtype=torch.float64)
+    log_b = torch.log(torch.tensor([0.2, 0.5, 0.24, 0.06], dtype=torch.float64))
+    p = torch.softmax(centered_group_logits(levels, panel.mean(0), log_b), -1)
+    # per-group constants (radians -> degrees adds 3, 1, 0, 0 log(180 / pi) for sg 2, 14, 19, 61) and per-molecule ones
+    c = torch.tensor([3.0, 1.0, 0.0, 0.0], dtype=torch.float64) * math.log(180 / math.pi) + torch.tensor([4., -2, 7, 0])
+    a = 10 * torch.randn(7, 1, generator=g, dtype=torch.float64)
+    q = torch.softmax(centered_group_logits(levels + a + c, (panel + c).mean(0), log_b), -1)
+    assert torch.allclose(p, q)
+    # a molecule whose levels are the panel's mean gets the baseline
+    assert torch.allclose(torch.softmax(centered_group_logits(panel.mean(0), panel.mean(0), log_b), -1), log_b.exp())
 
 
-def test_corrected_logits_add_one_kappa_per_free_cell_coordinate():
-    groups = [2, 14, 19, 61]
-    off = cell_width_offsets(groups, kappa_angle=2.5, kappa_length=1.0)
-    assert torch.allclose(off, torch.tensor([3 + 7.5, 3 + 2.5, 3.0, 3.0], dtype=torch.float64))
-    logits = torch.tensor([[16.1, 21.6, 22.9, 22.5], [0.0, 0.0, 0.0, 0.0]])
-    out = corrected_group_logits(logits, groups, kappa_angle=2.5)
-    assert torch.allclose(out - logits.double(), torch.tensor([7.5, 2.5, 0.0, 0.0], dtype=torch.float64))
-    # equal free-length counts (sg 1-74): kappa_length shifts a row uniformly, so p(g | m) does not move
-    a = torch.softmax(corrected_group_logits(logits, groups, 2.5, 0.0), -1)
-    b = torch.softmax(corrected_group_logits(logits, groups, 2.5, 4.0), -1)
-    assert torch.allclose(a, b)
+def test_centered_logits_odds_are_the_baseline_times_the_level_gap_over_the_panel_gap():
+    mu = torch.tensor([25.8, 30.5, 34.5, 33.6], dtype=torch.float64)
+    log_b = torch.log(torch.tensor([0.2, 0.5, 0.24, 0.06], dtype=torch.float64))
+    lv = torch.tensor([26.0, 30.0, 35.0, 33.0], dtype=torch.float64)
+    out = centered_group_logits(lv, mu, log_b)
+    for i, j in ((0, 2), (1, 3)):
+        want = (log_b[i] - log_b[j]) + (lv[i] - lv[j]) - (mu[i] - mu[j])
+        assert abs(float(out[i] - out[j] - want)) < 1e-12
+    # a group the baseline excludes gets no share
+    excl = log_b.clone()
+    excl[3] = -math.inf
+    assert float(torch.softmax(centered_group_logits(lv, mu, excl), -1)[3]) == 0.0
     with pytest.raises(ValueError):
-        corrected_group_logits(logits[:, :3], groups, 2.5)
-
-
-def test_corrected_logits_are_independent_of_the_angle_unit():
-    """Measuring the free angles in degrees multiplies each group's cell measure by (180 / pi) per free angle, so its
-    level gains n_angles log(180 / pi); the same curvature in degree units is k (pi / 180)^2. The corrected levels
-    must not move."""
-    groups = [2, 14, 19, 61]
-    T, k_rad = 2.5, 3000.0
-    logits_rad = torch.tensor([16.1, 21.6, 22.9, 22.5], dtype=torch.float64)
-    n_ang = torch.tensor([free_cell_coords(g)[1] for g in groups], dtype=torch.float64)
-    logits_deg = logits_rad + n_ang * math.log(180 / math.pi)
-    k_deg = k_rad * (math.pi / 180) ** 2
-    rad = corrected_group_logits(logits_rad, groups, cell_coord_kappa(k_rad, T))
-    deg = corrected_group_logits(logits_deg, groups, cell_coord_kappa(k_deg, T))
-    assert torch.allclose(rad, deg)
-    # the raw levels do move: P-1 against an orthorhombic group by 3 log(180 / pi) = 12.1 nats
-    assert abs(float((logits_deg - logits_rad)[0] - (logits_deg - logits_rad)[2]) - 3 * math.log(180 / math.pi)) < 1e-9
+        centered_group_logits(lv[:3], mu, log_b)
+    with pytest.raises(ValueError):
+        centered_group_logits(lv, torch.tensor([1.0, float('nan'), 0.0, 0.0]), log_b)

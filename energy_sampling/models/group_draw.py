@@ -14,8 +14,8 @@ group (group_weights_is), not from the head.
 - ``draw_groups(logits, groups, uniform_frac, allowed)``: g per row from (1 - eps) p + eps Uniform(G_m), with log p(g | m).
 - ``group_weights_is(log_w, group_index, n_groups)``: per-group importance-sampling log Z_g and their normalised
   weights, with each group's effective sample size.
-- ``corrected_group_logits(logits, groups, kappa_angle, kappa_length)``: the levels with each free cell coordinate's
-  thermal width removed, so groups of different lattice families sit on one scale (docs/wiki/space-group-levels.md).
+- ``centered_group_logits(logits, panel_mean, log_baseline)``: log b_g + L(m, g) - mu_g, the levels centred on a
+  reference panel's mean level per group and shifted to a baseline distribution b (docs/wiki/space-group-levels.md).
 
 The allowed set G_m is every candidate unless ``allowed`` [n, G] says otherwise; no per-molecule rule (Sohncke groups
 for an enantiopure chiral molecule, enantiomorph closure) is applied here (owner, 2026-11-04: left for now).
@@ -84,45 +84,22 @@ def group_weights_is(log_w, group_index, n_groups):
     return log_z, weights, ess
 
 
-#: (free log lengths, free angles) of each lattice family under the cell reference measure the FD chart integrates
-#: over (mxtaltools crystal_fd/measure.py, 'latent_v1_lebesgue'), keyed by mxtaltools LATTICE_TYPE (trigonal and R
-#: groups are 'hexagonal', on hexagonal axes).
-FREE_CELL_COORDS = {'triclinic': (3, 3), 'monoclinic': (3, 1), 'orthorhombic': (3, 0), 'tetragonal': (2, 0),
-                    'hexagonal': (2, 0), 'cubic': (1, 0)}
+def centered_group_logits(logits, panel_mean, log_baseline):
+    """[..., G] float64: log b_g + L(m, g) - mu_g, whose softmax over the last axis is p(g | m).
 
-
-def free_cell_coords(sg) -> tuple:
-    """(free log lengths, free angles) of space group sg's cell."""
-    from mxtaltools.constants.space_group_info import LATTICE_TYPE
-    return FREE_CELL_COORDS[LATTICE_TYPE[int(sg)]]
-
-
-def cell_coord_kappa(stiffness, temperature):
-    """kappa = 0.5 log(k / (2 pi T)) [nats]: minus the log of the thermal width sqrt(2 pi T / k) of one cell coordinate
-    whose energy curvature is k (energy per coordinate unit squared, the unit the reference measure uses: log length,
-    or radian). Elementwise over a tensor or array of k."""
-    k = torch.as_tensor(stiffness, dtype=torch.float64)
-    return 0.5 * torch.log(k / (2 * math.pi * float(temperature)))
-
-
-def cell_width_offsets(groups, kappa_angle, kappa_length=0.0):
-    """[G] float64: n_angles(g) kappa_angle + n_lengths(g) kappa_length, the log of the thermal cell volume each
-    group's level carries and corrected_group_logits removes."""
-    counts = [free_cell_coords(g) for g in groups]
-    return torch.tensor([n_len * float(kappa_length) + n_ang * float(kappa_angle) for n_len, n_ang in counts],
-                        dtype=torch.float64)
-
-
-def corrected_group_logits(logits, groups, kappa_angle, kappa_length=0.0):
-    """[..., G] float64: the levels L(m, g) + cell_width_offsets(groups, kappa_angle, kappa_length).
-
-    L(m, g) integrates over the cell's free coordinates (3 + 3 triclinic, 3 + 1 monoclinic, 3 + 0 orthorhombic, ...),
-    so it carries their units and a level difference between families moves with them (radians to degrees adds
-    log(180 / pi) per free angle). Removing each free coordinate's thermal width sqrt(2 pi T / k) leaves the pose
-    integral at the optimal cell, which has none: kappa = cell_coord_kappa(k, T), one value per coordinate kind
-    (docs/wiki/space-group-levels.md). Groups with the same number of free lengths (sg 1-74) differ only through
-    n_angles, so kappa_length then moves every logit of a row equally and leaves softmax unchanged."""
+    mu_g (panel_mean [G]) is the mean level of group g over a fixed reference panel of molecules, read from the same
+    checkpoint as ``logits``; log_baseline [G] is log b_g, the distribution a molecule with the panel's mean levels
+    gets. The odds of g against h are b_g / b_h times m's Z(m, g) / Z(m, h) over the panel's geometric mean of that
+    ratio, so the result does not move under L(m, g) -> L(m, g) + a_m + c_g: the softmax removes a_m, the centring c_g.
+    c_g includes every per-group constant the level carries, among them the cell-coordinate convention of the group's
+    lattice family (n_angles log(180 / pi) between degrees and radians)."""
     lg = torch.as_tensor(logits, dtype=torch.float64)
-    if lg.shape[-1] != len(groups):
-        raise ValueError(f"{len(groups)} groups for {lg.shape[-1]} logit columns")
-    return lg + cell_width_offsets(groups, kappa_angle, kappa_length).to(lg.device)
+    mu = torch.as_tensor(panel_mean, dtype=torch.float64, device=lg.device).reshape(-1)
+    lb = torch.as_tensor(log_baseline, dtype=torch.float64, device=lg.device).reshape(-1)
+    if not (lg.shape[-1] == mu.numel() == lb.numel()):
+        raise ValueError(f"{lg.shape[-1]} logit columns, {mu.numel()} panel means, {lb.numel()} baseline entries")
+    if not bool(torch.isfinite(mu).all()):
+        raise ValueError("a non-finite panel mean")
+    if bool(torch.isnan(lb).any()) or bool((lb == math.inf).any()):
+        raise ValueError("log_baseline must be finite or -inf (a group the baseline excludes)")
+    return lb + lg - mu

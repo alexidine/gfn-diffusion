@@ -17,6 +17,8 @@ What each test would catch:
   * group shares that do not sum to one, CSD frequencies not renormalised over the subset, or level weights that are
     not the softmax of the head's logits.
 """
+import math
+
 import numpy as np
 import pytest
 from ase import Atoms
@@ -183,17 +185,18 @@ def test_group_shares():
     groups = [2, 14, 19, 61]
     assert group_shares('uniform', groups) == {g: 0.25 for g in groups}
     raw = torch.tensor([0.0, 1.0, 2.0, 3.0])
-    # the level logits gain kappa_angle per free cell angle: P-1 three, P2_1/c one, orthorhombic none
-    level = group_shares('level', groups, logits=raw, kappa_angle=2.5)
-    p = torch.softmax(raw.double() + torch.tensor([7.5, 2.5, 0.0, 0.0], dtype=torch.float64), -1)
-    assert all(abs(level[g] - float(v)) < 1e-12 for g, v in zip(groups, p))
-    flat = group_shares('level', groups, logits=raw, kappa_angle=0.0, kappa_length=3.0)   # lengths cancel at sg 1-74
-    assert all(abs(flat[g] - float(v)) < 1e-12 for g, v in zip(groups, torch.softmax(raw.double(), -1)))
-    assert abs(sum(group_shares('csd', groups).values()) - 1) < 1e-12
+    csd = group_shares('csd', groups)
+    assert abs(sum(csd.values()) - 1) < 1e-12
+    # a molecule at the panel's mean levels gets the csd shares; one 2 nats above the mean in P-1 gets e^2 its odds
+    mu = torch.tensor([25.8, 30.5, 34.5, 33.6])
+    at_mean = group_shares('level', groups, logits=mu, panel_mean=mu)
+    assert all(abs(at_mean[g] - csd[g]) < 1e-12 for g in groups)
+    up = group_shares('level', groups, logits=mu + torch.tensor([2.0, 0, 0, 0]), panel_mean=mu)
+    assert abs(up[2] / up[14] - math.exp(2) * csd[2] / csd[14]) < 1e-9
     with pytest.raises(ValueError):
-        group_shares('level', groups, kappa_angle=2.5)
+        group_shares('level', groups, panel_mean=mu)
     with pytest.raises(ValueError):
-        group_shares('level', groups, logits=raw)   # no calibration
+        group_shares('level', groups, logits=raw)   # no panel
 
 
 def test_reduced_cell_is_the_same_crystal_with_labels():
@@ -218,7 +221,7 @@ def test_run_bench_plan_orders_steps_and_needs_an_identity():
     a = argparse.Namespace(out_dir='o', refcode='IMAZOL', random=[40], model=['m=ck.pt,cfg.yaml,40,uniform'],
                            samples=['mcf=some/dir'], groups='2,14', landscapes='L', corrected=None, window=10.0,
                            report_window=8.0, depths='0,10,500', energy='exp6', f_tol=0.01, tolerance=0.09,
-                           calibrate=False, level='15/20', seed=0, device='cpu', kappa_angle=None)
+                           calibrate=False, level='15/20', seed=0, device='cpu', panel=None)
     steps = [(s, w) for s, w, _, _ in plan(a)]
     assert steps[:2] == [('reference', None), ('reference_refine', None)]
     assert steps[-2:] == [('score', None), ('report', None)]
