@@ -6,7 +6,9 @@ Contracts:
 - level_group_logits is the policy's level with each row's space group set to each candidate, so it moves with g only
   through what the level reads (e_g here);
 - group_weights_is recovers each group's log Z from importance weights, with its ESS;
-- condition_log_z.rollout_group_draw and its uniform share are validated, a dead share refused."""
+- condition_log_z.rollout_group_draw and its uniform share are validated, a dead share refused;
+- corrected_group_logits adds n_angles(g) kappa_angle + n_lengths(g) kappa_length, and the corrected levels do not
+  depend on the unit the free angles are measured in."""
 import math
 import sys
 from pathlib import Path
@@ -18,7 +20,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from models.group_draw import draw_groups, group_weights_is, level_group_logits  # noqa: E402
+from models.group_draw import (cell_coord_kappa, cell_width_offsets, corrected_group_logits, draw_groups,  # noqa: E402
+                               free_cell_coords, group_weights_is, level_group_logits)
 
 pytestmark = pytest.mark.fast
 
@@ -107,3 +110,45 @@ def test_rollout_group_draw_keys_are_validated():
     out = rollout_condition_draw_problems(glob_of({'rollout_group_draw': 'level',
                                                    'rollout_group_draw_uniform_frac': 1.5}))
     assert out and '[0, 1]' in out[0]
+
+
+def test_free_cell_coords_follow_the_reference_measure():
+    # crystal_fd/measure.py 'latent_v1_lebesgue': free log lengths and free angles per family
+    assert free_cell_coords(2) == (3, 3)
+    assert free_cell_coords(14) == (3, 1)
+    assert free_cell_coords(19) == (3, 0) and free_cell_coords(61) == (3, 0)
+    assert free_cell_coords(92) == (2, 0)      # tetragonal
+    assert free_cell_coords(148) == (2, 0)     # R on hexagonal axes
+    assert free_cell_coords(205) == (1, 0)     # cubic
+
+
+def test_corrected_logits_add_one_kappa_per_free_cell_coordinate():
+    groups = [2, 14, 19, 61]
+    off = cell_width_offsets(groups, kappa_angle=2.5, kappa_length=1.0)
+    assert torch.allclose(off, torch.tensor([3 + 7.5, 3 + 2.5, 3.0, 3.0], dtype=torch.float64))
+    logits = torch.tensor([[16.1, 21.6, 22.9, 22.5], [0.0, 0.0, 0.0, 0.0]])
+    out = corrected_group_logits(logits, groups, kappa_angle=2.5)
+    assert torch.allclose(out - logits.double(), torch.tensor([7.5, 2.5, 0.0, 0.0], dtype=torch.float64))
+    # equal free-length counts (sg 1-74): kappa_length shifts a row uniformly, so p(g | m) does not move
+    a = torch.softmax(corrected_group_logits(logits, groups, 2.5, 0.0), -1)
+    b = torch.softmax(corrected_group_logits(logits, groups, 2.5, 4.0), -1)
+    assert torch.allclose(a, b)
+    with pytest.raises(ValueError):
+        corrected_group_logits(logits[:, :3], groups, 2.5)
+
+
+def test_corrected_logits_are_independent_of_the_angle_unit():
+    """Measuring the free angles in degrees multiplies each group's cell measure by (180 / pi) per free angle, so its
+    level gains n_angles log(180 / pi); the same curvature in degree units is k (pi / 180)^2. The corrected levels
+    must not move."""
+    groups = [2, 14, 19, 61]
+    T, k_rad = 2.5, 3000.0
+    logits_rad = torch.tensor([16.1, 21.6, 22.9, 22.5], dtype=torch.float64)
+    n_ang = torch.tensor([free_cell_coords(g)[1] for g in groups], dtype=torch.float64)
+    logits_deg = logits_rad + n_ang * math.log(180 / math.pi)
+    k_deg = k_rad * (math.pi / 180) ** 2
+    rad = corrected_group_logits(logits_rad, groups, cell_coord_kappa(k_rad, T))
+    deg = corrected_group_logits(logits_deg, groups, cell_coord_kappa(k_deg, T))
+    assert torch.allclose(rad, deg)
+    # the raw levels do move: P-1 against an orthorhombic group by 3 log(180 / pi) = 12.1 nats
+    assert abs(float((logits_deg - logits_rad)[0] - (logits_deg - logits_rad)[2]) - 3 * math.log(180 / math.pi)) < 1e-9
