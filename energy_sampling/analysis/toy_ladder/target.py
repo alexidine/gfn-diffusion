@@ -1,0 +1,126 @@
+"""The toy ladder's target: a per-condition mixture of Gaussians on [-1, 1]^N with an exact log Z(c).
+
+    log R(x | c) = b(c) + log sum_m w_m(c) prod_d n_d(x_d; mu_md(c), sigma)
+
+n_d is the normal density restricted to [-1, 1] on a bounded row ('b') and the wrapped normal of period 2 on a
+circular row ('c'); the flow's rows live on the same chart (models/spline_flow.py: bounded rows on the closed [-1, 1],
+wrapped rows folded onto [-1, 1) with period 2). So
+
+    log Z(c) = b(c) + log sum_m w_m(c) prod_{d bounded} [Phi((1 - mu_md)/sigma) - Phi((-1 - mu_md)/sigma)]
+
+exactly (a wrapped normal integrates to 1 over a period), each mode's mass under p is its term's share, and exact
+samples come from picking a mode and then a truncated (inverse-CDF) or wrapped normal per row.
+
+mu_md(c), log w_m(c) and the level b(c) are smooth random functions of c in R^{d_c}: random Fourier features
+phi(c) = sqrt(2/K) cos(c W + u), W ~ N(0, smooth^2), times fixed Gaussian weights. `smooth` is the condition-smoothness
+dial (the features' frequency), `mode_amp` how far a mode centre moves over the condition range, `weight_spread` how
+unequal the mode weights are, `level_amp` the spread of log Z(c) across conditions (nats). Conditions are drawn
+uniform on [-1, 1]^{d_c}. All arithmetic is float64."""
+import math
+
+import torch
+
+_LOG2PI = math.log(2.0 * math.pi)
+
+
+def _wrap(u):
+    return u - 2.0 * torch.round(u / 2.0)
+
+
+class MixtureTarget:
+    def __init__(self, N=1, kinds='b', d_c=1, M=1, sigma=0.15, smooth=1.0, mode_amp=0.6, weight_spread=0.0,
+                 level_amp=2.0, n_feat=16, seed=0, device='cpu'):
+        kinds = kinds * N if len(kinds) == 1 else kinds
+        if len(kinds) != N or set(kinds) - {'b', 'c'}:
+            raise ValueError(f"kinds {kinds!r}: one of 'b' (bounded) or 'c' (circular) per row, N = {N}")
+        self.N, self.kinds, self.d_c, self.M, self.sigma = N, kinds, d_c, M, float(sigma)
+        self.dev = torch.device(device)
+        dd = dict(dtype=torch.float64, device=self.dev)
+        g = torch.Generator().manual_seed(int(seed))
+        rn = lambda *s: torch.randn(*s, generator=g, dtype=torch.float64).to(self.dev)
+        ru = lambda *s: torch.rand(*s, generator=g, dtype=torch.float64).to(self.dev)
+        self.K = n_feat
+        self.W = rn(d_c, n_feat) * float(smooth)
+        self.u = ru(n_feat) * 2 * math.pi
+        self.circ = torch.tensor([k == 'c' for k in kinds], device=self.dev)
+        # mode centres: a base point plus mode_amp x a random-feature function of c
+        self.base = ru(M, N) * 2 - 1
+        self.A = rn(n_feat, M, N) * float(mode_amp)
+        self.B = rn(n_feat, M) * float(weight_spread)
+        self.L = rn(n_feat) * float(level_amp)
+        # images of a wrapped normal: enough that the truncation is far below float64 resolution
+        n_img = int(math.ceil(8.0 * self.sigma / 2.0)) + 1
+        self.img = torch.arange(-n_img, n_img + 1, **dd) * 2.0
+
+    # ---------------------------------------------------------------- condition functions
+    def phi(self, c):
+        return math.sqrt(2.0 / self.K) * torch.cos(c.to(torch.float64) @ self.W + self.u)
+
+    def mu(self, c):
+        """[n, M, N] mode centres: wrapped on circular rows, 0.75 tanh(.) inside the box on bounded rows."""
+        g = self.base + torch.einsum('nk,kmd->nmd', self.phi(c), self.A)
+        return torch.where(self.circ, _wrap(g), 0.75 * torch.tanh(g))
+
+    def log_w(self, c):
+        return torch.log_softmax(self.phi(c) @ self.B, -1)
+
+    def level(self, c):
+        return self.phi(c) @ self.L
+
+    def sample_conditions(self, n, seed):
+        g = torch.Generator().manual_seed(int(seed))
+        return (torch.rand(n, self.d_c, generator=g, dtype=torch.float64) * 2 - 1).to(self.dev)
+
+    # ---------------------------------------------------------------- densities
+    def _log_box_mass(self, mu):
+        """[n, M] log of each mode's mass inside the box (sum over bounded rows; circular rows give 0)."""
+        s = self.sigma
+        m = torch.special.ndtr((1 - mu) / s) - torch.special.ndtr((-1 - mu) / s)
+        return torch.where(self.circ, torch.zeros_like(m), torch.log(m)).sum(-1)
+
+    def _log_comp(self, x, mu):
+        """[n, M] log prod_d n_d(x_d; mu_md, sigma) (the per-mode density on the chart, not renormalised)."""
+        s = self.sigma
+        d = x.to(torch.float64)[:, None, :] - mu                           # [n, M, N]
+        lin = -0.5 * (d / s) ** 2 - math.log(s) - 0.5 * _LOG2PI
+        dw = _wrap(d)[..., None] + self.img                                 # [n, M, N, images]
+        circ = torch.logsumexp(-0.5 * (dw / s) ** 2, -1) - math.log(s) - 0.5 * _LOG2PI
+        return torch.where(self.circ, circ, lin).sum(-1)
+
+    def log_r(self, x, c):
+        """[n] log R(x | c)."""
+        return self.level(c) + torch.logsumexp(self.log_w(c) + self._log_comp(x, self.mu(c)), -1)
+
+    def log_z(self, c):
+        """[n] exact log Z(c)."""
+        return self.level(c) + torch.logsumexp(self.log_w(c) + self._log_box_mass(self.mu(c)), -1)
+
+    def mode_mass(self, c):
+        """[n, M] each mode's mass under p(. | c)."""
+        return torch.softmax(self.log_w(c) + self._log_box_mass(self.mu(c)), -1)
+
+    def resp(self, x, c):
+        """[n, M] each mode's responsibility for x (p(m | x, c)): the soft assignment mode masses are read with."""
+        return torch.softmax(self.log_w(c) + self._log_comp(x, self.mu(c)), -1)
+
+    @torch.no_grad()
+    def sample(self, c, gen=None):
+        """One exact draw per row of c: (x [n, N], mode index [n])."""
+        n = c.shape[0]
+        mu = self.mu(c)
+        m = torch.multinomial(self.mode_mass(c), 1, generator=gen).squeeze(-1)
+        mu = mu[torch.arange(n, device=self.dev), m]                       # [n, N]
+        s = self.sigma
+        z = torch.randn(n, self.N, dtype=torch.float64, generator=gen, device=self.dev)
+        lo, hi = torch.special.ndtr((-1 - mu) / s), torch.special.ndtr((1 - mu) / s)
+        uu = lo + (hi - lo) * torch.rand(n, self.N, dtype=torch.float64, generator=gen, device=self.dev)
+        box = (mu + s * torch.special.ndtri(uu.clamp(1e-300, 1 - 1e-16))).clamp(-1.0, 1.0)
+        x = torch.where(self.circ, _wrap(mu + s * z), box)
+        return x, m
+
+    def kick(self, x, scale, gen=None):
+        """x plus N(0, scale^2) per row: wrapped on circular rows, reflected at the walls on bounded rows."""
+        y = x + scale * torch.randn(x.shape, dtype=x.dtype, generator=gen, device=x.device)
+        t = torch.remainder(y + 1.0, 4.0)                                    # reflection = a fold of period 4
+        refl = torch.where(t > 2.0, 4.0 - t, t) - 1.0
+        return torch.where(self.circ, _wrap(y), refl.clamp(-1.0, 1.0))
