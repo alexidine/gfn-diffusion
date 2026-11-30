@@ -1,8 +1,8 @@
 # Space-group levels across lattice families
 
-*Drift: **T** (theory). Verified against commit `ffa0c69d` (mxtaltools `9e19516e`), 2026-11-30. Sources at the end.*
+*Drift: **T** (theory). Verified against commit `2360c1ad` (mxtaltools `9e19516e`), 2026-11-30. Sources at the end.*
 
-A conditional run over several space groups learns one level per condition, $L(m, g) \approx \log Z(m, g)$, and `models/group_draw.py::level_group_logits` reads it for a molecule $m$ under each candidate group $g$. The policy's space-group distribution is $p(g \mid m) = \mathrm{softmax}_g L(m, g)$. This page is about one question: on what scale the levels of different groups sit, why groups of different lattice families are not on a common scale, and the correction `models/group_draw.py::corrected_group_logits` applies. How the level is trained, and its bias while the flow is unconverged, are on [z-calibration](z-calibration.md) and [conditional-route](conditional-route.md); the cell domains each group's chart covers are on [cell-fundamental-domains](cell-fundamental-domains.md).
+A conditional run over several space groups learns one level per condition, $L(m, g) \approx \log Z(m, g)$, and `models/group_draw.py::level_group_logits` reads it for a molecule $m$ under each candidate group $g$. The policy's space-group distribution is $p(g \mid m) = \mathrm{softmax}_g L(m, g)$. This page is about one question: on what scale the levels of different groups sit, why groups of different lattice families are not on a common scale, and how `models/group_draw.py::centered_group_logits` turns the levels into group shares without needing one. How the level is trained, and its bias while the flow is unconverged, are on [z-calibration](z-calibration.md) and [conditional-route](conditional-route.md); the cell domains each group's chart covers are on [cell-fundamental-domains](cell-fundamental-domains.md).
 
 ## The measure each level integrates
 
@@ -15,7 +15,7 @@ over the group's fundamental domain, which holds each crystal once (`mxtaltools/
 $$d\mu_g = \mathrm{Haar}(dR) \times V\, d^{k}t \times \mu_{\mathrm{cell}}(dc).$$
 
 - **Pose.** Normalised Haar measure on the orientation, and Lebesgue measure on the $k$ fractional centroid coordinates that are not continuous origin shifts, times the cell volume $V$ (a centroid coordinate along a polar axis integrates to 1 over its period). In every group the block is dimensionless apart from one factor of $V$, which depends on the cell; $k = 3$ in the four groups sg 2, 14, 19 and 61, none of which has a polar axis.
-- **Cell.** The `latent_v1_lebesgue` measure, flat in each free log length and each free angle (radians) of the group's lattice family, with no factor for a length or angle the family fixes (`mxtaltools/crystal_fd/measure.py::log_cell_density` returns 0 for it). The free counts per family are `models/group_draw.py::FREE_CELL_COORDS`: triclinic 3 lengths and 3 angles, monoclinic 3 and 1, orthorhombic 3 and 0, tetragonal and hexagonal (trigonal and R groups on hexagonal axes) 2 and 0, cubic 1 and 0.
+- **Cell.** The `latent_v1_lebesgue` measure, flat in each free log length and each free angle (radians) of the group's lattice family, with no factor for a length or angle the family fixes (`mxtaltools/crystal_fd/measure.py::log_cell_density` returns 0 for it). The free counts per family (mxtaltools `LATTICE_TYPE`) are: triclinic 3 lengths and 3 angles, monoclinic 3 and 1, orthorhombic 3 and 0, tetragonal and hexagonal (trigonal and R groups on hexagonal axes) 2 and 0, cubic 1 and 0.
 
 ## Why levels of different families are not comparable
 
@@ -55,18 +55,24 @@ Every group's measure is a slice: a crystal of the group, displaced away from it
 
 ## What the code does
 
-- `models/group_draw.py::free_cell_coords` returns (free log lengths, free angles) for a space group, from mxtaltools `LATTICE_TYPE` through `models/group_draw.py::FREE_CELL_COORDS`.
-- `models/group_draw.py::cell_coord_kappa` returns $\kappa = \tfrac{1}{2} \log(k / 2\pi T)$ for a curvature $k$.
-- `models/group_draw.py::cell_width_offsets` returns $n_{\mathrm{ang}}(g)\, \kappa_{\mathrm{ang}} + n_{\mathrm{len}}(g)\, \kappa_{\mathrm{len}}$ per group.
-- `models/group_draw.py::corrected_group_logits` adds those offsets to a levels tensor whose last axis runs over the groups, and raises if the axis length differs from the number of groups. Both $\kappa$ values are arguments; the module holds no default for them.
+The code does not estimate $\kappa$. It removes every per-group constant at once by centring each group's level on a reference panel and supplying the group-average preference from a baseline distribution $b$:
 
-The trainer does not call the correction: `train.py::Modeller._level_group_draw` and `train.py::Modeller.log_zsg_panels` read the uncorrected levels, and `eval/sg_readouts.py::ZSG_CAVEAT` captions those panels.
+$$p(g \mid m) = \mathrm{softmax}_g \big[\log b_g + L(m, g) - \mu_g\big], \qquad \mu_g = \frac{1}{|\mathcal R|} \sum_{r \in \mathcal R} L(r, g),$$
 
-## Where the derivation and the code differ
+over a fixed panel $\mathcal R$ of molecules read from the same checkpoint. The odds of $g$ against $h$ are $b_g / b_h$ times the molecule's $Z(m, g) / Z(m, h)$ over the panel's geometric mean of that ratio, so $p(g \mid m)$ does not move under $L(m, g) \to L(m, g) + a_m + c_g$. A molecule whose levels equal the panel means gets $b$.
 
-- The derivation's $k_i$ is per basin and per coordinate, with the pose relaxed and the cell Hessian diagonal; the code takes one $\kappa$ per coordinate kind, supplied by the caller, for every molecule and basin.
-- The derivation sums basins with their own widths; the code applies one offset per group.
-- The derivation is for a converged level, $L = \log Z_g$. While the flow is unconverged the level sits near $\log Z_g - \mathrm{KL}_g$ (`models/group_draw.py`), and the correction does not touch that term.
+- `models/group_draw.py::centered_group_logits` returns $\log b_g + L(m, g) - \mu_g$ from the levels, the panel means and $\log b$; it raises on mismatched lengths or a non-finite panel mean, and a $-\infty$ entry of $\log b$ excludes a group.
+- `eval/day_bench/level_panel.py::main` builds the panel file of one checkpoint: the levels of a seeded sample of the prior's molecules with a training-split anchor row, under every group the checkpoint was trained on, with their means and standard deviations.
+- `eval/day_bench/protocol_model.py::group_shares` with weights `level` uses the panel file (`eval/day_bench/level_panel.py::read_panel` refuses one built from another checkpoint or another group list) and takes $b$ as the CSD frequencies of the population renormalised over the checkpoint's groups.
+
+The trainer does not call it: `train.py::Modeller._level_group_draw` and `train.py::Modeller.log_zsg_panels` read the uncentred levels, and `eval/sg_readouts.py::ZSG_CAVEAT` captions those panels.
+
+## What the centring removes and what it keeps
+
+- Removed: anything constant per group over molecules. That includes the cell-coordinate convention ($n_{\mathrm{ang}} \log u$ for an angle unit $u$, $n_{\mathrm{len}} \log$ base for the lengths), a cell-width correction with one $\kappa$ per coordinate kind, and the panel-average unconverged gap $\mathrm{KL}_g$.
+- Removed with it: the model's own group-average preference, which $b$ replaces. The result cannot test whether the model's group thermodynamics are right on average.
+- Kept: the molecule-to-molecule variation of everything in the level. Besides $\log Z_g(c^\star)$, that is the variation of the cell widths $\kappa_i$ (one value per molecule and basin in the derivation above) and of the unconverged gap $\mathrm{KL}_g(m)$; a molecule the flow fits worse than the panel's average in one group looks less favourable in it.
+- Not invariant to a scale: $L \to \beta L$ changes $p(g \mid m)$. The level differences scale as $1/T$ at fixed energies, so the sharpness of $p(g \mid m)$ is the Boltzmann one only when $E/T$ is in physical units at the physical temperature.
 
 ## Owner choices
 
@@ -78,8 +84,8 @@ None. `cfg:energy_config.crystal_coordinates` selects the FD route the measure a
 
 ## Could be tooling
 
-A per-molecule $\kappa$ from the relaxed-pose curvatures at each group's lowest known structure, in place of one value per coordinate kind.
+A per-molecule $\kappa$ from the relaxed-pose curvatures at each group's lowest known structure, which would remove the cell-width variation the centring keeps.
 
 ## Sources
 
-`energy_sampling/models/group_draw.py`, `energy_sampling/energies/molecular_crystal.py`, `energy_sampling/eval/sg_readouts.py`, `energy_sampling/train.py`, `mxtaltools/crystal_fd/measure.py`, `mxtaltools/constants/space_group_info.py`; `energy_sampling/tests/models/test_group_draw.py` for the unit-invariance identity.
+`energy_sampling/models/group_draw.py`, `energy_sampling/eval/day_bench/level_panel.py`, `energy_sampling/eval/day_bench/protocol_model.py`, `energy_sampling/energies/molecular_crystal.py`, `energy_sampling/eval/sg_readouts.py`, `energy_sampling/train.py`, `mxtaltools/crystal_fd/measure.py`, `mxtaltools/constants/space_group_info.py`; `energy_sampling/tests/models/test_group_draw.py` for the invariance under per-molecule and per-group constants and the odds identity.
