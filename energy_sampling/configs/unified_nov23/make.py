@@ -44,7 +44,9 @@ LOCAL_DIR = 'D:/crystal_datasets/cluster_pull_nov22/pool4_test'
 LOCAL_FILES = {'prior': f'{LOCAL_DIR}/pool4_test_train_k4_metric.pt',
                'conditions': f'{LOCAL_DIR}/pool4_test_train_conditions.pt',
                'test': f'{LOCAL_DIR}/pool4_test_test_w5.pt'}
-LOCAL_RAM_GB = 4.0          # CrystalStore allocates its columns and index at the row limit when it is built
+#: local run outputs (configs, checkpoints) may sit on D: only under this folder
+LOCAL_RUNS = 'D:/crystal_datasets/local_runs'
+LOCAL_RAM_GB = 4.0         # CrystalStore allocates its columns and index at the row limit when it is built
 
 
 def committed_mk_dev() -> str:
@@ -166,8 +168,11 @@ if __name__ == '__main__':
     a = p.parse_args()
     if a.local:
         assert a.ckdir and a.batch and a.mle_steps and a.tb_steps, '--local needs --ckdir, --batch, --mle-steps, --tb-steps'
-        for path in (a.local, a.ckdir):
-            assert not path.upper().startswith(('D:', '/D/')), f'local outputs stay off D: ({path})'
+        for path in (a.local, a.ckdir):    # on D: only under LOCAL_RUNS, never beside data (owner, 2026-11-30)
+            p_ = path.replace('\\', '/').upper()
+            if p_.startswith(('D:', '/D/')):
+                assert p_.replace('/D/', 'D:/', 1).startswith(LOCAL_RUNS.upper() + '/'), \
+                    f'local outputs on D: go under {LOCAL_RUNS}/ ({path})'
         out = Path(a.local)
         out.mkdir(parents=True, exist_ok=True)
         c = unified(LOCAL_FILES, batch=a.batch, mle_steps=a.mle_steps, tb_steps=a.tb_steps, every=a.rollout_every,
