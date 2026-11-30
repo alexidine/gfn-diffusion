@@ -11,7 +11,7 @@
 #SBATCH --array=0-9
 #SBATCH --output=/scratch/mk8347/projects/gfn_cond/gfn-diffusion/energy_sampling/configs/pool4_lr_nov30/joblogs/%x_%A_%a.out
 
-# pool4_lr_nov30 (make.py, from submit_template.sbatch): one arm per array index: smoke_lr001 smoke_lr002 smoke_lr004 smoke_lr008 smoke_slowramp lr001 lr002 lr004 lr008 slowramp (settings in each arm yaml).
+# pool4_lr_nov30 (make.py, from submit_template.sbatch): one arm per array index: smoke_lr002 smoke_lr004 smoke_slowramp smoke_lateraise smoke_stepdown lr002 lr004 slowramp lateraise stepdown (settings in each arm yaml).
 # Submit: sbatch --array=0-9. Each arm's prior, conditions and test file are read from
 # its own yaml and checked here; an arm naming a source checkpoint stops here if the file is missing.
 module purge
@@ -25,7 +25,7 @@ GROUP_SH=${WORKDIR}/configs/cap_size_nov01/run_group.sh
 LOGS=${ARMS}/joblogs
 mkdir -p ${LOGS}
 
-ARM_LIST=(smoke_lr001 smoke_lr002 smoke_lr004 smoke_lr008 smoke_slowramp lr001 lr002 lr004 lr008 slowramp)
+ARM_LIST=(smoke_lr002 smoke_lr004 smoke_slowramp smoke_lateraise smoke_stepdown lr002 lr004 slowramp lateraise stepdown)
 GROUP="${ARM_LIST[${SLURM_ARRAY_TASK_ID:?array task id}]}"
 CKDIR=${WORKDIR}/checkpoints
 

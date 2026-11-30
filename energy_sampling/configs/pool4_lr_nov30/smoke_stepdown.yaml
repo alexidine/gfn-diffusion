@@ -1,16 +1,16 @@
 project_state_version: 10
-run_name: lr008
+run_name: smoke_stepdown
 tag: pool4_lr_nov30
-smoke: false
+smoke: true
 seed: 12345
 device: cuda
 cuda_memory_fraction: 0.97
 anomaly_detection: false
-continue_from_checkpoint: true
+continue_from_checkpoint: false
 mlip_path: null
 checkpoints_dir: /scratch/mk8347/projects/gfn_cond/gfn-diffusion/energy_sampling/checkpoints
-checkpoint_name: null
-load_weights_only: false
+checkpoint_name: pool8sg4_nov20_mle4_elj-pool8_4sg_train_k4_metric-T2.5-1d2dd7_final.pt
+load_weights_only: true
 prior_path: /scratch/mk8347/data/crystal_datasets/conditional/pool8sg4_nov20/priors/pool8_4sg_train_k4_metric.pt
 molecules_path: /scratch/mk8347/data/crystal_datasets/conditional/pool8_nov09/priors/pool8_p1_train_conditions.pt
 test_molecules_path: /scratch/mk8347/data/crystal_datasets/conditional/pool8sg4_nov20/priors/pool8_4sg_test_w5.pt
@@ -45,7 +45,7 @@ harvest:
   min_abs_resid: 1.0
   shard_rows: 20000
   dir: null
-archive_period: 5000
+archive_period: 40
 archive_buffers: false
 override_learning_rates: false
 checkpoint_read_only: false
@@ -219,8 +219,8 @@ max_batch_size: 20000
 eval_num_samples: 10000
 test_eval_num_samples: 1000
 fused_grad_accum_min_samples: 1000
-epochs: 158100
-eval_period: 500
+epochs: 150160
+eval_period: 20
 figs_every_n_evals: 4
 xcond_eval:
   enabled: true
@@ -438,11 +438,17 @@ protocols:
       - set_lr_flow:1.0e-4
       - bootstrap_z:offset
       lr_schedule:
-      - to: 0.0008
+      - to: 0.002
         steps: 0
         kind: hold
-      - to: 0.08
-        steps: 2000
+      - to: 0.2
+        steps: 20
+        kind: geometric
+      - to: 0.2
+        steps: 30
+        kind: hold
+      - to: 0.02
+        steps: 30
         kind: geometric
       fracs:
         fwd: 0.5
@@ -459,7 +465,7 @@ protocols:
         drift_std_max: 0.0
         ess_min: 0.0
       fwd_z_sidecar: false
-      max_steps: 8000
+      max_steps: 60
       on_exit:
       - snapshot:tb_exit
       - stop

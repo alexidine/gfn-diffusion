@@ -1,5 +1,5 @@
 project_state_version: 10
-run_name: lr008
+run_name: lateraise
 tag: pool4_lr_nov30
 smoke: false
 seed: 12345
@@ -438,10 +438,16 @@ protocols:
       - set_lr_flow:1.0e-4
       - bootstrap_z:offset
       lr_schedule:
-      - to: 0.0008
+      - to: 0.0002
         steps: 0
         kind: hold
-      - to: 0.08
+      - to: 0.02
+        steps: 2000
+        kind: geometric
+      - to: 0.02
+        steps: 2000
+        kind: hold
+      - to: 0.2
         steps: 2000
         kind: geometric
       fracs:
