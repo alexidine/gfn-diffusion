@@ -186,6 +186,13 @@ def in_window(r, window):
     return r['fitdma_rel'] <= window or (r['corrected_rel'] is not None and r['corrected_rel'] <= window)
 
 
+def select(rows, window, groups=None):
+    """The reference structures, lowest FIT+DMA first: in the window (energies relative to the whole landscape's
+    lowest), and in one of ``groups`` (Day's space-group label) when given."""
+    keep = [r for r in rows.values() if in_window(r, window) and (groups is None or r['sg'] in groups)]
+    return sorted(keep, key=lambda r: r['fitdma'])
+
+
 def main():
     import argparse
     ap = argparse.ArgumentParser()
@@ -194,6 +201,8 @@ def main():
     ap.add_argument('landscape_dir')
     ap.add_argument('--corrected', default=None)
     ap.add_argument('--window', type=float, default=10.0)
+    ap.add_argument('--groups', default=None,
+                    help="only Day's minima in these space groups (comma-separated), for a sampler that covers no more")
     a = ap.parse_args()
     from ccdc import io as ccdc_io
     reader = ccdc_io.EntryReader('CSD')
@@ -201,10 +210,12 @@ def main():
     spec = day_conformer_spec(rows)
     ref = load_reference(a.refcode.upper(), spec, reader)
     n_at = len(ref.mol.z)
-    chosen = sorted((r for r in rows.values() if in_window(r, a.window)), key=lambda r: r['fitdma'])
+    groups = None if a.groups is None else {int(g) for g in a.groups.split(',')}
+    chosen = select(rows, a.window, groups)
     n_corr = sum(r['corrected'] is not None for r in rows.values())
     print(f'{a.refcode}: {len(rows)} structures in the landscape ({n_corr} with a corrected energy); {len(chosen)} '
-          f'within {a.window:g} kJ/mol of the lowest under either ranking', flush=True)
+          f'within {a.window:g} kJ/mol of the lowest under either ranking'
+          + ('' if groups is None else f' and in groups {sorted(groups)}'), flush=True)
     raw = os.path.join(a.out_dir, 'cifs')
     os.makedirs(raw, exist_ok=True)
     texts, out = {}, []

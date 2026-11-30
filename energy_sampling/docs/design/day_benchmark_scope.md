@@ -60,7 +60,20 @@ What exists in `eval/day_bench/`, written to the decisions above. Development co
   - reachable-mode reach, dropped modes, the effective number of modes hit, and a ledger.
   - This closes task B5. COMPACK failures were already recorded without a verdict (`compack_endpoints.compare`).
 - `protocol_random.py`: `csd:N` allocates starts over the 26 groups by CSD frequency (`allocate`, `csd_statistics.json`).
-  Starts build in all 26 groups (checked 2026-11-03).
+  Starts build in all 26 groups (checked 2026-11-03). `--groups` restricts `csd:N` to a subset, renormalised
+  (2026-11-30).
+- Added 2026-11-30, for testing our own models, which so far cover four groups (owner: constrain the test to what the
+  model can express; all groups come later):
+  - `protocol_model.py`: draws from one of our checkpoints, conditioned on Day's conformer and built with no energy
+    call, written as `protocol_random` writes starts. Draws per group by `--weights`: `uniform`, `csd` (CSD frequencies
+    renormalised over the model's groups) or `level` (softmax of the policy's level head, L(m, g)). `level` refuses a
+    head that gives every group the same logit: `pool8sg4_nov20` mle4 at step 125,000 has its output layer still at
+    zero.
+  - `day_landscape.py --groups`: the reference keeps only Day's minima in those groups. The window stays relative to
+    the whole landscape's lowest.
+  - Smoke, imidazole, 2026-11-30: 64 draws of mle4 step 125,000 (16 per group) passed `protocol_refine` (64 of 64
+    legit; median exp-6 energy +20 kJ/mol raw and -69 after 100 steps; median overlap ratio 0.91 raw). This is a test
+    of the pipeline, not a result.
 - `csd_statistics.py` and `.json` (task B4): bare frequencies of space groups and of molecules per primitive cell over
   the local CSD (data version 600).
   - Two Z' = 1 homomolecular organic populations: C/H/N/O/F only, 137,448 structures; and any organic chemistry,
@@ -70,7 +83,7 @@ What exists in `eval/day_bench/`, written to the decisions above. Development co
   - At 1,000 draws, `csd:1000` gives P6₅ (group 154, frequency 0.0004) no starts.
 - MXtalTools `8f4c29ad`: `canonicalize_aunit` applies a half-cell origin shift where a group's operators and box use
   different origin choices. P4₂/n, one of the 26, refused 18 of 46 Day rows before the fix and none after (task B2).
-- Tests: `tests/crystal/test_day_bench_protocol.py`, 11 CPU tests.
+- Tests: `tests/crystal/test_day_bench_protocol.py`, 15 CPU tests (2026-11-30).
 - Smoke, imidazole, 2026-11-03: Day reference of 250 minima, then 100 MolCrystalFlow draws refined to 1,000 steps,
   scored and reported (`artifacts/generator_scouting_oct19/pilot_nov03/`). This is a test of the pipeline, not a
   result.

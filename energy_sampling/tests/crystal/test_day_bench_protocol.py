@@ -12,7 +12,10 @@ What each test would catch:
   * a van der Waals overlap that counts bonded atoms of one molecule, or misses a molecule touching its own image;
   * single linkage chaining three minima into one mode whose ends lie beyond the tolerance;
   * a mode the correction does not cover dropped from the window, or kept when FIT+DMA puts it outside;
-  * a converged draw charged the full depth, or cumulative calls read off the wrong prefix of an order.
+  * a converged draw charged the full depth, or cumulative calls read off the wrong prefix of an order;
+  * a reference restricted to a model's space groups that keeps another group or re-bases the window on the subset;
+  * group shares that do not sum to one, CSD frequencies not renormalised over the subset, or level weights that are
+    not the softmax of the head's logits.
 """
 import numpy as np
 import pytest
@@ -153,3 +156,35 @@ def test_csd_plan_reads_the_committed_statistics():
     plan = dict(parse_plan('csd:1000', 'CHNOF_zp1'))
     assert sum(plan.values()) == 1000 and set(plan) <= set(DAY_GROUPS)
     assert max(plan, key=plan.get) == 14  # P2_1/c dominates Z' = 1 CSD structures
+
+
+def test_select_restricts_groups_without_rebasing_the_window():
+    from eval.day_bench.day_landscape import select
+    row = lambda i, sg, rel: dict(id=i, sg=sg, fitdma=-80.0 + rel, fitdma_rel=rel, corrected_rel=None)
+    rows = {r['id']: r for r in (row('a', 33, 0.0), row('b', 14, 3.0), row('c', 2, 9.0), row('d', 14, 12.0))}
+    assert [r['id'] for r in select(rows, 10.0)] == ['a', 'b', 'c']
+    # the window stays relative to the whole landscape's lowest (a, in group 33), not to the subset's
+    assert [r['id'] for r in select(rows, 10.0, {2, 14})] == ['b', 'c']
+
+
+def test_csd_frequencies_renormalise_over_a_subset():
+    from eval.day_bench.protocol_random import csd_frequencies, parse_plan
+    full, sub = csd_frequencies('CHNOF_zp1'), csd_frequencies('CHNOF_zp1', groups=[2, 14, 19, 61])
+    assert set(sub) == {2, 14, 19, 61} and abs(sum(sub.values()) - 1) < 1e-12
+    assert abs(sub[14] / sub[2] - full[14] / full[2]) < 1e-12
+    assert dict(parse_plan('csd:100', 'CHNOF_zp1', [2, 14, 19, 61])).keys() <= {2, 14, 19, 61}
+    with pytest.raises(ValueError):
+        csd_frequencies('CHNOF_zp1', groups=[2, 3])
+
+
+def test_group_shares():
+    import torch
+    from eval.day_bench.protocol_model import group_shares
+    groups = [2, 14, 19, 61]
+    assert group_shares('uniform', groups) == {g: 0.25 for g in groups}
+    level = group_shares('level', groups, logits=torch.tensor([0.0, 1.0, 2.0, 3.0]))
+    p = torch.softmax(torch.tensor([0.0, 1.0, 2.0, 3.0], dtype=torch.float64), -1)
+    assert all(abs(level[g] - float(v)) < 1e-12 for g, v in zip(groups, p))
+    assert abs(sum(group_shares('csd', groups).values()) - 1) < 1e-12
+    with pytest.raises(ValueError):
+        group_shares('level', groups)
