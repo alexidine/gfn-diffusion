@@ -116,6 +116,11 @@ NF_PENDING_DEFAULTS = dict(
                                     # its component along the other when they conflict (cos < 0)
                                     # (gflownet_losses.py::combine_block_grads; train.py::Modeller.step_loss)
     orient_grad_rho=1.0,            # rho above
+    fourier_k=0,                    # > 0 (transformer conditioner): the conditioner also reads sin and cos of
+                                    # 2^j pi x, j = 1..fourier_k, of every row (energies/prior_flow.py::_Block.add_fourier),
+                                    # their value-projection rows starting at zero; a weights-only warm start from a
+                                    # checkpoint with fewer takes this run's value and those rows at zero
+                                    # (checkpointing.py::Checkpointer._grown_feature_state)
 )
 ROW_TOKENS = ('plain', 'typed', 'prefix')
 CHIRAL_CHANNELS = 8
@@ -170,6 +175,10 @@ FRAME_ONLY_KEYS = ('rotate_frames', 'mirror_frames')
 # settings that shape the MLE term's gradient and no parameter: a resume and a weights-only warm start both take them
 # from the run's config (checkpointing.py::Checkpointer._gfn_config_from)
 LOSS_ONLY_KEYS = ('orient_loss_weight', 'orient_grad_balance', 'orient_grad_rho')
+# settings that ADD conditioner inputs whose weights start at zero: a weights-only warm start takes them from the run's
+# config and pads the checkpoint's weights for them (checkpointing.py::Checkpointer._grown_feature_state); a full resume
+# still compares them
+GROWN_FEATURE_KEYS = ('fourier_k',)
 # the parser lives with the loader's rule (no torch): config_invariants.py::nf_orient_split_is_well_formed
 from config_invariants import orient_split_active, orient_split_problems  # noqa: E402
 
@@ -502,6 +511,12 @@ class NFPolicy(nn.Module):
                 blk.tied = float(s['tied_factor'])
         if s['tf_fp32'] and transformer is not None:
             self.sampler.set_bf16(False)
+        if int(s['fourier_k']):
+            if transformer is None:
+                raise ValueError("flow fourier_k needs the transformer conditioner (conditioner: transformer)")
+            for blk in blocks:
+                blk.add_fourier(int(s['fourier_k']))
+                blk.made.grow_features(blk.feat_dim.tolist())
 
         # the trainer's switches and stashes, as GFN has them
         self.full_flow = False

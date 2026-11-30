@@ -472,3 +472,28 @@ def test_log_density_is_the_backward_steps_log_pf(conditional):
     _, lpf, _, _ = pol.get_traj_bwd(x, None, c, None)
     lq = pol.log_density(x, c, None)
     assert torch.allclose(lq, lpf[:, 0].detach(), atol=1e-5) and not lq.requires_grad
+
+
+@pytest.mark.parametrize('conditional', [False, True])
+def test_fourier_features_enter_the_draw_and_the_density_alike(conditional):
+    """nf fourier_k: the conditioner reads sin/cos(2^j pi x), j = 1..k, of every row; the autoregressive draw
+    (CausalTransformerConditioner.decode) and the density read the same columns. The added rows start at zero, so they
+    are randomised here first: a draw that skipped them would then disagree with log q."""
+    tf = dict(conditioner='transformer', tf_width=32, tf_layers=1, tf_heads=2)
+    pol = flow_policy(conditional, dead=(9,), fourier_k=3, **tf)
+    base = flow_policy(conditional, dead=(9,), **tf)
+    for blk, b0 in zip(pol.forward_policy, base.forward_policy):
+        assert blk.feat_dim.numel() == b0.feat_dim.numel() + blk.is_wrap.numel() * 2 * 3
+        assert torch.equal(blk.made.feat_dim, blk.feat_dim)
+        added = blk.made.feat_w[b0.feat_dim.numel():]
+        assert bool((added == 0).all())
+        with torch.no_grad():
+            added.normal_()
+    n = 7
+    c = torch.randn(n, 4) if conditional else None
+    states, log_pfs, _, _ = pol.get_traj_fwd(torch.zeros(n, 12), None, 0, c, None)
+    x = states[:, 1]
+    ref = pol.sampler.log_prob(x, c) if conditional else pol.sampler.log_prob(x)
+    assert torch.allclose(log_pfs[:, 0], ref.detach(), atol=1e-5)
+    with pytest.raises(ValueError, match='transformer conditioner'):
+        flow_policy(conditional, fourier_k=2)

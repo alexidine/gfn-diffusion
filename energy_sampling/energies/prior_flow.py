@@ -288,9 +288,25 @@ class _Block(nn.Module):
         return self.is_wrap | self.is_bounded
 
     def _feats(self, x):
-        ang = math.pi * x
-        trip = torch.stack((x, torch.sin(ang), torch.cos(ang)), dim=-1)   # [B, d, 3]
-        return trip[:, self.feat_dim, self.feat_kind]
+        # channels: 0 raw, then sin and cos of 2^j pi x for j = 0..fourier_k (kinds 1 + 2j, 2 + 2j)
+        ch = [x]
+        for j in range(getattr(self, 'fourier_k', 0) + 1):
+            ang = (2 ** j) * math.pi * x
+            ch += [torch.sin(ang), torch.cos(ang)]
+        return torch.stack(ch, dim=-1)[:, self.feat_dim, self.feat_kind]   # [B, n_feat]
+
+    def add_fourier(self, k):
+        """Append conditioner features sin and cos of 2^j pi x, j = 1..k, of every row after the existing columns
+        (models/nf_policy.py nf fourier_k). The caller grows the conditioner to read them
+        (energies/ar_transformer.py::CausalTransformerConditioner.grow_features)."""
+        fd, fk = self.feat_dim.tolist(), self.feat_kind.tolist()
+        for i in range(int(self.is_wrap.numel())):
+            for j in range(1, int(k) + 1):
+                fd += [i, i]
+                fk += [1 + 2 * j, 2 + 2 * j]
+        self.feat_dim = torch.tensor(fd, dtype=torch.long, device=self.feat_dim.device)
+        self.feat_kind = torch.tensor(fk, dtype=torch.long, device=self.feat_kind.device)
+        self.fourier_k = int(k)
 
     def forward(self, x, extra=None):
         """extra: per-row features [b, d, k] for a conditioner built to take them (typed rows), else None."""

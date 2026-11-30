@@ -70,10 +70,10 @@ def _modeller(ckdir, conditional, nf=None):
     return m
 
 
-def _fresh_run(ckdir, conditional):
+def _fresh_run(ckdir, conditional, nf=None):
     """A fresh build: gfn_config, the policy (ema_model IS gfn_model off the conformer route), standardisers
     fitted, two optimizer steps taken."""
-    m = _modeller(ckdir, conditional)
+    m = _modeller(ckdir, conditional, nf=nf)
     m.gfn_config = m._build_gfn_config()
     torch.manual_seed(0)
     m.gfn_model = build_policy(m.gfn_config)
@@ -233,3 +233,34 @@ def test_an_fd_typed_row_checkpoint_matches_its_own_run(tmp_path, row_tokens):
     other._build_latent_gfn_config = m._build_latent_gfn_config
     with pytest.raises(ValueError, match="policy in this run's config"):
         other.checkpointer._gfn_config_from({'gfn_config': stored})
+
+
+TF_SMALL = {**SMALL, 'conditioner': 'transformer', 'tf_width': 32, 'tf_layers': 1, 'tf_heads': 2}
+
+
+@pytest.mark.parametrize('conditional', [False, True])
+def test_a_fourier_warm_start_computes_the_checkpoints_function(tmp_path, conditional, capsys):
+    """nf fourier_k (models/nf_policy.py::GROWN_FEATURE_KEYS): a weights-only warm start from a checkpoint without it
+    takes the run's value, pads the value projections with zero rows (Checkpointer._grown_feature_state) and so gives
+    the checkpoint's log q and level exactly; the added rows then train. A full resume still refuses the change."""
+    saved = _fresh_run(tmp_path, conditional, nf=TF_SMALL)
+    ref = _readout(saved, conditional)
+    saved.checkpointer.save('running')
+    path = saved.checkpointer.path_for('running')
+
+    m = _modeller(tmp_path, conditional, nf={**TF_SMALL, 'fourier_k': 3})
+    m.checkpointer.load_weights_only(path)
+    assert m.gfn_config['policy']['nf']['fourier_k'] == 3
+    assert "['fourier_k']: checkpoint" in capsys.readouterr().out
+    blk = m.gfn_model.forward_policy[0]
+    n_old = saved.gfn_model.forward_policy[0].feat_dim.numel()
+    assert blk.made.feat_w.shape[0] == blk.feat_dim.numel() == n_old + blk.is_wrap.numel() * 2 * 3
+    for a, b in zip(_readout(m, conditional), ref):
+        assert torch.equal(a, b)
+    x, c = _rows(conditional, seed=2)
+    m.gfn_model.get_traj_bwd(x, None, c, None)[1].mean().backward()
+    assert float(blk.made.feat_w.grad[n_old:].abs().sum()) > 0
+
+    m = _modeller(tmp_path, conditional, nf={**TF_SMALL, 'fourier_k': 3})
+    with pytest.raises(ValueError, match="policy in this run's config"):
+        m.checkpointer.load_full(path)

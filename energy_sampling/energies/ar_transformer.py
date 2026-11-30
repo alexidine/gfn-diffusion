@@ -136,6 +136,17 @@ class CausalTransformerConditioner(nn.Module):
             self.head.bias.zero_()
             self.head.bias[2 * n_bins:3 * n_bins] = _SOFTPLUS_ONE
 
+    def grow_features(self, feat_dim):
+        """Read the feature columns `feat_dim`, this conditioner's columns followed by added ones (nf fourier_k,
+        energies/prior_flow.py::_Block.add_fourier). The added columns' value-projection rows start at zero, so the
+        conditioner's output is unchanged until they train."""
+        old, new = self.feat_dim.tolist(), [int(f) for f in feat_dim]
+        if new[:len(old)] != old or not all(0 <= f < self.d for f in new):
+            raise ValueError(f"grow_features: columns {new} do not extend this conditioner's {old}")
+        self.feat_dim = torch.as_tensor(new, dtype=torch.long, device=self.feat_dim.device)
+        self.feat_w = nn.Parameter(torch.cat([self.feat_w.data,
+                                              self.feat_w.new_zeros(len(new) - len(old), self.feat_w.shape[1])]))
+
     def _value_emb(self):
         """[d, width] by dim: the embedding of the dim a value belongs to."""
         return self.dim_emb if self.row_types is None else self.type_val_emb[self.row_types]

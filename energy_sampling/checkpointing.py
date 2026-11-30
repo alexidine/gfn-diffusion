@@ -14,7 +14,8 @@ from energy_sampling.config_invariants import row_store_settings
 from energy_sampling.protocol import fresh_stage_ctrl
 from energy_sampling.utils import atomic_save, keeps_ema_copy, normalize_problem_def, trajectory_T
 from models import GFN
-from models.nf_policy import FRAME_ONLY_KEYS, LOSS_ONLY_KEYS, PRECISION_ONLY_KEYS, resolve_policy_entry
+from models.nf_policy import (FRAME_ONLY_KEYS, GROWN_FEATURE_KEYS, LOSS_ONLY_KEYS, PRECISION_ONLY_KEYS,
+                              resolve_policy_entry)
 
 MODELLER_STATE_DEFAULTS = {
     'step_ind': 0,
@@ -983,7 +984,7 @@ class Checkpointer:
         asked = resolve_policy_entry(mine, config)
         held = resolve_policy_entry(config.get('policy'), config)
 
-        follow = PRECISION_ONLY_KEYS + LOSS_ONLY_KEYS + (FRAME_ONLY_KEYS if frames_follow_run else ())
+        follow = PRECISION_ONLY_KEYS + LOSS_ONLY_KEYS + (FRAME_ONLY_KEYS + GROWN_FEATURE_KEYS if frames_follow_run else ())
 
         def strip(e):
             if e is None:
@@ -1131,6 +1132,29 @@ class Checkpointer:
             print(f"{what}: {pre or 'flow '}temperature column added (zero weight; scaler mean {0.5 * (lo + hi):.3g}, "
                   f"sd {(hi - lo) / 12 ** 0.5:.3g} in log10 kT)")
         return state if out is None else out
+
+    @staticmethod
+    def _grown_feature_state(model, state, path):
+        """`state` for a weights-only warm start into a policy whose conditioners read MORE feature columns than the
+        checkpoint's (nf fourier_k above the checkpoint's; models/nf_policy.py::GROWN_FEATURE_KEYS): each feature-index
+        buffer (feat_dim, feat_kind) that the model's extends is the model's, and each value projection (feat_w) gets
+        zero rows for the added columns, so the warm-started policy computes the checkpoint's function. Any other shape
+        difference is left to the strict load."""
+        own, out, grown = model.state_dict(), dict(state), []
+        for k, v in state.items():
+            mine = own.get(k)
+            if mine is None or mine.shape == v.shape or not torch.is_tensor(v):
+                continue
+            if k.endswith(('.feat_dim', '.feat_kind')) and mine.ndim == 1 and v.ndim == 1 and mine.numel() > v.numel()                     and torch.equal(mine[:v.numel()].to(v.device), v):
+                out[k] = mine.detach().clone().to(v.device)
+                grown.append(k)
+            elif k.endswith('.feat_w') and mine.ndim == 2 and mine.shape[0] > v.shape[0] and mine.shape[1] == v.shape[1]:
+                out[k] = torch.cat([v, v.new_zeros(mine.shape[0] - v.shape[0], v.shape[1])])
+                grown.append(k)
+        if grown:
+            print(f"{path}: this policy reads more conditioner feature columns than the checkpoint's (nf fourier_k); "
+                  f"their weights start at zero ({len(grown)} tensors grown)")
+        return out
 
     def _load_state(self, model, state, what, in_place: bool = False):
         """load_state_dict, strict but for the force gates (FORCE_GATE_KEY) a checkpoint predates.
@@ -1366,8 +1390,8 @@ class Checkpointer:
         self.assert_problem_match(checkpoint, path, 'checkpoint_name', ignore_keys=ignore)
         m.gfn_config = self._gfn_config_from(checkpoint, frames_follow_run=True)
         m.gfn_model = self._build_gfn(m.gfn_config).to(m.device)
-        self._load_state(m.gfn_model, self._reframed_state(
-            m.gfn_model, self._retempered_state(m.gfn_model, checkpoint['model_train'], path), path),
+        self._load_state(m.gfn_model, self._grown_feature_state(m.gfn_model, self._reframed_state(
+            m.gfn_model, self._retempered_state(m.gfn_model, checkpoint['model_train'], path), path), path),
                          f'{path} (model_train)')
         self._install_ema(checkpoint, path)
         self._restore_pb_snapshot(checkpoint)
