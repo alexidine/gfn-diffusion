@@ -82,7 +82,9 @@ def main():
     ap.add_argument('--late_relax', default=None, help="protocol_late's late_relax.csv: the MLIP steps per sample")
     ap.add_argument('--energy', default='exp6')
     ap.add_argument('--device', default='cuda')
+    ap.add_argument('--names', default='early,late', help="the two sources' labels in SCORE_NPZ, in the order of the dirs")
     a = ap.parse_args()
+    na, nb = a.names.split(',')
     from ccdc import io as ccdc_io
     from eval.day_bench.day_landscape import load_reference
     if str(a.device).startswith('cuda'):
@@ -92,7 +94,7 @@ def main():
     z = np.load(a.score_npz)
     lab_of = modes(z['D_ref'], a.tolerance)
     side = {}
-    for name, folder in (('early', a.early_dir), ('late', a.late_dir)):
+    for name, folder in ((na, a.early_dir), (nb, a.late_dir)):
         k = deepest(folder)
         sel = (z['label'] == name) & (z['depth'] == k)
         i, d, m = nearest_modes(z['D'][sel], lab_of, a.tolerance)
@@ -103,33 +105,33 @@ def main():
     mlip = {}
     if a.late_relax:
         mlip = {r['file']: int(r['steps']) for r in csv.DictReader(open(a.late_relax)) if r.get('steps')}
-    files = sorted(set(side['early']) & set(side['late']))
-    pair = pair_distances([side['early'][f]['path'] for f in files], [side['late'][f]['path'] for f in files], ref,
+    files = sorted(set(side[na]) & set(side[nb]))
+    pair = pair_distances([side[na][f]['path'] for f in files], [side[nb][f]['path'] for f in files], ref,
                           a.device)
     rows = []
     for f, pd_ in zip(files, pair):
-        e, l = side['early'][f], side['late'][f]
-        rows.append(dict(file=f, mode_early=e['mode'], dist_early=e['dist'], mode_late=l['mode'], dist_late=l['dist'],
-                         pair_distance=float(pd_), e_early=e['e'], e_late=l['e'], calls_early=e['steps'],
-                         calls_late_mlip=mlip.get(f, ''), calls_late_polish=l['steps']))
+        e, l = side[na][f], side[nb][f]
+        rows.append({'file': f, f'mode_{na}': e['mode'], f'dist_{na}': e['dist'], f'mode_{nb}': l['mode'],
+                     f'dist_{nb}': l['dist'], 'pair_distance': float(pd_), f'e_{na}': e['e'], f'e_{nb}': l['e'],
+                     f'calls_{na}': e['steps'], f'calls_{nb}_mlip': mlip.get(f, ''), f'calls_{nb}_polish': l['steps']})
     with open(a.out_csv, 'w', newline='') as fh:
         w = csv.DictWriter(fh, fieldnames=list(rows[0]))
         w.writeheader()
         w.writerows(rows)
-    s = agreement([r['mode_early'] for r in rows], [r['mode_late'] for r in rows], pair, a.tolerance)
-    de = np.array([r['e_late'] - r['e_early'] for r in rows])
+    s = agreement([r[f'mode_{na}'] for r in rows], [r[f'mode_{nb}'] for r in rows], pair, a.tolerance)
+    de = np.array([r[f'e_{nb}'] - r[f'e_{na}'] for r in rows])
     print(f'{a.refcode}: {s["n"]} samples through both placements, tolerance {a.tolerance:g} (RDF distance); '
           f'{len(set(lab_of))} reference modes.')
     print(f'  endpoints within the tolerance of each other: {s["endpoints_within_tol"]:.2f} (median pair distance '
           f'{np.median(pair):.3f})')
     print(f'  same reference mode {s["same_mode"]:.2f}; neither in a mode {s["both_none"]:.2f}; only one in a mode '
           f'{s["one_only"]:.2f}; different modes {s["different"]:.2f}')
-    print(f'  benchmark energy, late minus early: median {np.median(de):+.2f} kJ/mol (10-90% {np.percentile(de, 10):+.2f}'
+    print(f'  benchmark energy, {nb} minus {na}: median {np.median(de):+.2f} kJ/mol (10-90% {np.percentile(de, 10):+.2f}'
           f' to {np.percentile(de, 90):+.2f})')
     if mlip:
-        print(f'  calls: early median {np.median([r["calls_early"] for r in rows]):.0f} rigid; late median '
-              f'{np.median([r["calls_late_mlip"] for r in rows if r["calls_late_mlip"] != ""]):.0f} MLIP + '
-              f'{np.median([r["calls_late_polish"] for r in rows]):.0f} rigid')
+        print(f'  calls: {na} median {np.median([r[f"calls_{na}"] for r in rows]):.0f} rigid; {nb} median '
+              f'{np.median([r[f"calls_{nb}_mlip"] for r in rows if r[f"calls_{nb}_mlip"] != ""]):.0f} MLIP + '
+              f'{np.median([r[f"calls_{nb}_polish"] for r in rows]):.0f} rigid')
     print(f'wrote {a.out_csv}', flush=True)
 
 

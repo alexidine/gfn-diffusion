@@ -55,7 +55,24 @@ groups and run hot, so raw energies are high and relaxations long. That is accep
 | Energy quality (D5) | Excellent raw energies from a generator are interesting even though they are not penalised for. | Report sample energies beside coverage. |
 | Classical arm (D7) | Parked: MXtalTools' own search does much the same, with many settings; think more. | No classical arm built for now. |
 | Identity (D4) | Add our FD metric where possible: only where the space group is enforced, so perhaps in few places. | FD distance as an extra column for same-group comparisons. |
-| Conformer (D2) | Open: perhaps build several placements and see what happens; arguments run both ways. | Proposed: compare placements on the same samples before choosing (D2's ~100-sample check); our models and MolCrystalFlow take Day's conformer as input and need none. No build yet. |
+| Conformer (D2) | Open: perhaps build several placements and see what happens; arguments run both ways. | Built: `protocol_late` and `protocol_placement` (early, late, and a control that substitutes first and then relaxes like late). Our models and MolCrystalFlow take Day's conformer as input and need none. First check below. |
+
+**Placement check, imidazole, 2026-11-30 (RUN; observation, one molecule).** 50 Clari-M samples, all through three
+paths: early (substitute Day's conformer, then 500 rigid exp-6 steps); late (relax as generated under MACE-CSP-25.2
+large + D3(BJ) with ASE BFGS, cell free, fmax 0.02 eV/Å, median 193 steps; then substitute and 500 rigid exp-6 steps);
+control (substitute, then the same MACE-CSP relaxation, then 500 rigid exp-6 steps). Identity tolerance RDF 0.086;
+reference = all 247 rebuilt imidazole minima in `pilot_nov03/imazol_ref`.
+
+| pair (49-50 samples each) | endpoints within tolerance of each other | same reference mode | neither in a mode | one only | different modes | exp-6 energy, second minus first, median (10-90%) kJ/mol |
+|---|---|---|---|---|---|---|
+| control vs late (placement only) | 0.90 | 0.39 | 0.57 | 0.04 | 0.00 | +0.00 (-0.01 to +0.04) |
+| early vs late (placement and MLIP pre-relaxation) | 0.41 | 0.18 | 0.49 | 0.29 | 0.04 | +0.00 (-1.28 to +2.58) |
+| early vs control (MLIP pre-relaxation only) | 0.38 | 0.20 | 0.44 | 0.32 | 0.04 | +0.00 (-1.99 to +2.11) |
+
+Reading: for imidazole, where the conformer goes in is immaterial (control and late agree on 90% of endpoints). What
+moves the endpoints is whether an MLIP relaxation precedes the rigid exp-6 one: about 60% of samples end elsewhere,
+with no shift in the median energy. Imidazole is small, rigid and planar, so this does not carry to flexible
+molecules. Outputs: `artifacts/generator_scouting_oct19/pilot_nov30/placement_imazol/`.
 
 ## Tooling state, 2026-11-03
 
