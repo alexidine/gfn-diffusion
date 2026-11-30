@@ -41,6 +41,21 @@ it counts for nothing if the generator does not converge.
 Proposed for the pilot: one rigid-body optimiser with a force tolerance of fmax 0.02 eV/Å and a 500-step cap, taken
 from the field. Depth snapshots (0, 10, 30, 100, 300, 500) supply the E axis. This is a proposal, not decided.
 
+## Owner decisions, 2026-11-30
+
+The benchmark is now tested with our own partly converged models ("live ammo"), which are trained on eLJ in four space
+groups and run hot, so raw energies are high and relaxations long. That is accepted as a functional first step.
+
+| decision | owner's answer (2026-11-30) | what changes |
+|---|---|---|
+| Test scope | Constrain the test to what the model can express; training on all groups comes later. | Reference and random search restricted with `--groups`. |
+| Group weights | CSD weights for the pilot. | `protocol_model --weights csd`; `level` (corrected) available, not used. |
+| Energies (D3) | Exp-6 is more acceptable now: the newly fitted exp-6 for testing, to cut cost; the full MLIP is probably needed for the production benchmark. | Pilot energy = the fitted exp-6 once its parameter file is wired in; the MLIP tier is the production tier. |
+| Energy quality (D5) | Excellent raw energies from a generator are interesting even though they are not penalised for. | Report sample energies beside coverage. |
+| Classical arm (D7) | Parked: MXtalTools' own search does much the same, with many settings; think more. | No classical arm built for now. |
+| Identity (D4) | Add our FD metric where possible: only where the space group is enforced, so perhaps in few places. | FD distance as an extra column for same-group comparisons. |
+| Conformer (D2) | Open: perhaps build several placements and see what happens; arguments run both ways. | Proposed: compare placements on the same samples before choosing (D2's ~100-sample check); our models and MolCrystalFlow take Day's conformer as input and need none. No build yet. |
+
 ## Tooling state, 2026-11-03
 
 What exists in `eval/day_bench/`, written to the decisions above. Development code, not a contract.
