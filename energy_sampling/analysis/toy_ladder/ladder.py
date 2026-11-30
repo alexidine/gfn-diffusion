@@ -2,6 +2,7 @@
 
     python analysis/toy_ladder/ladder.py run rung2 [--jobs 3]     (from energy_sampling/; logs beside the outputs)
     python analysis/toy_ladder/ladder.py table rung2
+    ... run rung2 --as rung2_v2     (the same arms into another output folder, e.g. after a protocol change)
 
 Each rung's arms are run.py overrides on top of CONTROL (the rung-0 settings that converged); a rung varies one knob
 against its own control. Outputs: D:/crystal_datasets/local_runs/toy_ladder/<rung>/<arm>/ (metrics.jsonl,
@@ -30,16 +31,17 @@ RUNGS['rung2b'] = {'r2b_noise17': dict(_R2, noise=0.0167), 'r2b_lr1e-4': dict(_R
                    'r2b_lr3e-5': dict(_R2, tb_lr=3e-5), 'r2b_big': dict(_R2, hidden=256, blocks=4)}
 
 
-def launch(rung, jobs):
-    os.makedirs(f'{ROOT}/{rung}', exist_ok=True)
+def launch(rung, jobs, out=None):
+    out = out or rung
+    os.makedirs(f'{ROOT}/{out}', exist_ok=True)
     arms = list(RUNGS[rung].items())
     running = []
     while arms or running:
         while arms and len(running) < jobs:
             name, ov = arms.pop(0)
             kv = [f'{k}={v}' for k, v in {**CONTROL, **ov}.items()]
-            log = open(f'{ROOT}/{rung}/{name}.log', 'w')
-            p = subprocess.Popen([PY, '-u', os.path.join(HERE, 'run.py'), '--name', name, '--battery', rung, *kv],
+            log = open(f'{ROOT}/{out}/{name}.log', 'w')
+            p = subprocess.Popen([PY, '-u', os.path.join(HERE, 'run.py'), '--name', name, '--battery', out, *kv],
                                  stdout=log, stderr=subprocess.STDOUT, cwd=os.path.dirname(os.path.dirname(HERE)))
             running.append((name, p, log))
             print(f'started {name} (pid {p.pid})', flush=True)
@@ -77,10 +79,11 @@ def _fmt(v, w):
     return f'{"-" if v is None else v!s:>{w}}'
 
 
-def table(rung):
+def table(rung, out=None):
+    out = out or rung
     print(' '.join(f'{h:>{w}}' for h, w, _ in COLS))
     for name in RUNGS[rung]:
-        f = f'{ROOT}/{rung}/{name}/summary.json'
+        f = f'{ROOT}/{out}/{name}/summary.json'
         if not os.path.exists(f):
             print(f'{name:>14} (no summary)')
             continue
@@ -90,8 +93,8 @@ def table(rung):
 
 if __name__ == '__main__':
     cmd, rung = sys.argv[1], sys.argv[2]
+    opt = lambda k, d: sys.argv[sys.argv.index(k) + 1] if k in sys.argv else d
     if cmd == 'run':
-        jobs = int(sys.argv[sys.argv.index('--jobs') + 1]) if '--jobs' in sys.argv else 3
-        launch(rung, jobs)
+        launch(rung, int(opt('--jobs', 3)), opt('--as', None))
     else:
-        table(rung)
+        table(rung, opt('--as', None))

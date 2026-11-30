@@ -10,8 +10,10 @@ schedule shapes (controller.py::lr_schedule_value over {to, steps, kind} segment
 Protocol. Anchors (owner's recipe): n_cond training conditions and n_held held-out ones; m_s exact draws per condition,
 each kicked `kicks` times by N(0, noise^2) (wrapped / reflected); the kicked rows are the stored rows. MLE on the
 training conditions' stored rows until the held-out conditions' stored-row NLL has not improved by mle_tol nats for
-mle_patience evaluations (bounded by mle_max steps), then TB for tb_steps. Each phase's LR ramps geometrically from
-lr_from x its LR (never a jump); TB may then decay (tb_decay_steps, cosine to tb_lr_end). The run also stops at
+mle_patience evaluations (bounded by mle_max steps), then TB for tb_steps. The LR never jumps: MLE ramps
+geometrically from lr_from x mle_lr to mle_lr over mle_ramp steps and holds; TB starts at MLE's last LR, moves
+geometrically to tb_lr over tb_ramp steps, holds, and with tb_decay_steps ends on a cosine decay to tb_lr_end x tb_lr.
+Each phase has its own Adam (TB's starts with no moments). The run also stops at
 max_minutes of wall time (a bound, recorded as `stopped`).
 
 TB losses (`loss`), each step on conds_per_step training conditions with fwd_per_cond draws of q and bwd_per_cond
@@ -267,6 +269,7 @@ class Arm:
             loss.backward()
             opt.step()
             self.step += 1
+            self.trace_line(loss, c['mle_lr'] * mult)
             if self.step % c['mle_eval_every'] == 0:
                 nll = self.held_nll()
                 if nll < best - c['mle_tol']:
@@ -278,6 +281,7 @@ class Arm:
             if (self.step >= c['mle_min'] and since >= c['mle_patience']) or self.out_of_time():
                 break
         self.mle_steps = self.step
+        self.mle_lr_end = c['mle_lr'] * mult
         self.mle_trigger = 'patience' if since >= c['mle_patience'] else ('time' if self.out_of_time() else 'mle_max')
         self.record({'loss': loss.item(), 'held_nll': self.held_nll(), 'event': 'mle_end:' + self.mle_trigger})
 
@@ -288,7 +292,8 @@ class Arm:
         opt = torch.optim.Adam(self.flow_params, lr=c['tb_lr'])
         hopt = torch.optim.Adam(self.head_params, lr=c['head_lr'])
         hold = max(c['tb_steps'] - c['tb_ramp'] - c['tb_decay_steps'], 0)
-        seg = schedule(c['tb_lr'], c['tb_ramp'], c['lr_from'], hold, c['tb_decay_steps'], c['tb_lr_end'])
+        # TB's LR starts where MLE's ended and moves geometrically to tb_lr over tb_ramp steps (no jump at the switch)
+        seg = schedule(c['tb_lr'], c['tb_ramp'], self.mle_lr_end / c['tb_lr'], hold, c['tb_decay_steps'], c['tb_lr_end'])
         # stored rows grouped by condition, for the aligned draw
         order = torch.argsort(self.cid)
         counts = torch.bincount(self.cid, minlength=self.C.shape[0])
@@ -339,6 +344,7 @@ class Arm:
             opt.step()
             hopt.step()
             self.step += 1
+            self.trace_line(loss, c['tb_lr'] * mult)
             if self.step % c['eval_every'] == 0 or s == c['tb_steps'] - 1:
                 extra = {'loss': loss.item(), 'lr': c['tb_lr'] * mult}
                 for k in ('pooled_lambda_b', 'pooled_knee_frac'):
@@ -348,10 +354,18 @@ class Arm:
             if self.out_of_time():
                 break
 
+    def trace_line(self, loss, lr, every=10):
+        """trace.jsonl: phase, step, LR and training loss every `every` steps (the evals are every eval_every)."""
+        if self.step % every == 0:
+            self.trace.write(json.dumps({'phase': self.phase, 'step': self.step, 'lr': lr, 'loss': loss.item()}) + '
+')
+
     def run(self, out):
         self.out = out
         os.makedirs(out, exist_ok=True)
         open(os.path.join(out, 'metrics.jsonl'), 'w').close()
+        self.trace = open(os.path.join(out, 'trace.jsonl'), 'w', buffering=1)
+        json.dump(self.cfg, open(os.path.join(out, 'config.json'), 'w'), indent=1)
         self.record({'event': 'init'})
         self.run_mle()
         mle_end = self.records[-1]
