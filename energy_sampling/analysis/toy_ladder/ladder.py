@@ -29,6 +29,14 @@ RUNGS = {
 _R2 = dict(N=4, kinds='bcbc', M=4, sigma=0.05)
 RUNGS['rung2b'] = {'r2b_noise17': dict(_R2, noise=0.0167), 'r2b_lr1e-4': dict(_R2, tb_lr=1e-4),
                    'r2b_lr3e-5': dict(_R2, tb_lr=3e-5), 'r2b_big': dict(_R2, hidden=256, blocks=4)}
+# MLE -> TB switch: fresh (new Adam, TB LR from 0.01 x tb_lr; what rung 2 ran) vs tween (loss blended over 500 steps,
+# LR continuous from MLE's), on rung 2's three unstable arms; the fresh arms are reruns that also write trace.jsonl
+_SH = {'N2_s02': dict(N=2, kinds='bc', M=4, sigma=0.02), 'N4_s05': dict(_R2), 'N4_s02': dict(_R2, sigma=0.02)}
+RUNGS['rung2t'] = {f'r2t_{k}_{m}': dict(v, switch=m) for k, v in _SH.items() for m in ('fresh', 'tween')}
+# the sharpest arm (N 4, sigma 0.02; reference r2t_N4_s02_fresh) with one knob each: 4x the draws per condition per
+# step, a 4x wider huber knee, TB LR 10x lower
+RUNGS['rung2c'] = {'r2c_draws64': dict(_SH['N4_s02'], fwd_per_cond=64), 'r2c_beta40': dict(_SH['N4_s02'], beta=40.0),
+                   'r2c_lr3e-5': dict(_SH['N4_s02'], tb_lr=3e-5)}
 
 
 def launch(rung, jobs, out=None):

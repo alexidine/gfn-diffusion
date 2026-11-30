@@ -10,10 +10,14 @@ schedule shapes (controller.py::lr_schedule_value over {to, steps, kind} segment
 Protocol. Anchors (owner's recipe): n_cond training conditions and n_held held-out ones; m_s exact draws per condition,
 each kicked `kicks` times by N(0, noise^2) (wrapped / reflected); the kicked rows are the stored rows. MLE on the
 training conditions' stored rows until the held-out conditions' stored-row NLL has not improved by mle_tol nats for
-mle_patience evaluations (bounded by mle_max steps), then TB for tb_steps. The LR never jumps: MLE ramps
-geometrically from lr_from x mle_lr to mle_lr over mle_ramp steps and holds; TB starts at MLE's last LR, moves
-geometrically to tb_lr over tb_ramp steps, holds, and with tb_decay_steps ends on a cosine decay to tb_lr_end x tb_lr.
-Each phase has its own Adam (TB's starts with no moments). The run also stops at
+mle_patience evaluations (bounded by mle_max steps), then TB for tb_steps. MLE's LR ramps geometrically
+from lr_from x mle_lr to mle_lr over mle_ramp steps and holds. The MLE -> TB switch (`switch`):
+  fresh  (default) the loss changes abruptly, so TB starts afresh: a new Adam, its LR ramping geometrically from
+         lr_from x tb_lr to tb_lr over tb_ramp steps (owner, 2026-11-30: with no tween, a fresh low LR)
+  tween  no abrupt change: MLE's Adam carries on, its LR moving geometrically from MLE's last LR to tb_lr over
+         tb_ramp steps, and the loss is (1 - a) x MLE NLL (mle_batch stored rows) + a x TB loss with a rising linearly
+         from 0 to 1 over tween_steps
+Either way TB then holds tb_lr and with tb_decay_steps ends on a cosine decay to tb_lr_end x tb_lr. The run also stops at
 max_minutes of wall time (a bound, recorded as `stopped`).
 
 TB losses (`loss`), each step on conds_per_step training conditions with fwd_per_cond draws of q and bwd_per_cond
@@ -108,7 +112,7 @@ DEFAULTS = dict(
     mle_ramp=200, lr_from=0.01,
     # TB
     loss='pooled', center='mean', beta=10.0, tb_steps=3000, tb_lr=3e-4, tb_ramp=500, tb_decay_steps=0,
-    tb_lr_end=0.1, conds_per_step=16, fwd_per_cond=16, bwd_per_cond=4, head_lr=3e-3,
+    tb_lr_end=0.1, conds_per_step=16, fwd_per_cond=16, bwd_per_cond=4, head_lr=3e-3, switch='fresh', tween_steps=500,
     # eval / bounds
     eval_every=250, eval_conds=64, eval_samples=1024, kl_bar=0.001, kl_bar_loose=0.01, max_minutes=10.0, mem_frac=0.06, device='cuda',
 )
@@ -281,6 +285,7 @@ class Arm:
             if (self.step >= c['mle_min'] and since >= c['mle_patience']) or self.out_of_time():
                 break
         self.mle_steps = self.step
+        self.mle_opt = opt
         self.mle_lr_end = c['mle_lr'] * mult
         self.mle_trigger = 'patience' if since >= c['mle_patience'] else ('time' if self.out_of_time() else 'mle_max')
         self.record({'loss': loss.item(), 'held_nll': self.held_nll(), 'event': 'mle_end:' + self.mle_trigger})
@@ -289,11 +294,16 @@ class Arm:
     def run_tb(self):
         c = self.cfg
         self.phase = 'tb'
-        opt = torch.optim.Adam(self.flow_params, lr=c['tb_lr'])
+        if c['switch'] == 'fresh':
+            opt, lr0 = torch.optim.Adam(self.flow_params, lr=c['tb_lr']), c['lr_from']
+        elif c['switch'] == 'tween':
+            opt, lr0 = self.mle_opt, self.mle_lr_end / c['tb_lr']
+        else:
+            raise ValueError(f"switch {c['switch']!r}: fresh or tween")
+        Cf = self.C.float()
         hopt = torch.optim.Adam(self.head_params, lr=c['head_lr'])
         hold = max(c['tb_steps'] - c['tb_ramp'] - c['tb_decay_steps'], 0)
-        # TB's LR starts where MLE's ended and moves geometrically to tb_lr over tb_ramp steps (no jump at the switch)
-        seg = schedule(c['tb_lr'], c['tb_ramp'], self.mle_lr_end / c['tb_lr'], hold, c['tb_decay_steps'], c['tb_lr_end'])
+        seg = schedule(c['tb_lr'], c['tb_ramp'], lr0, hold, c['tb_decay_steps'], c['tb_lr_end'])
         # stored rows grouped by condition, for the aligned draw
         order = torch.argsort(self.cid)
         counts = torch.bincount(self.cid, minlength=self.C.shape[0])
@@ -333,6 +343,10 @@ class Arm:
                         d, torch.zeros_like(d), reduction='none', beta=c['beta'])).mean()
                 else:
                     raise ValueError(f"loss {c['loss']!r}: vargrad, pooled or tb")
+            if c['switch'] == 'tween' and s < c['tween_steps']:   # (1 - a) MLE + a TB, a rising 0 -> 1
+                a = (s + 1) / c['tween_steps']
+                i = torch.randint(0, self.X.shape[0], (c['mle_batch'],), device=self.dev, generator=self.gen)
+                loss = a * loss - (1 - a) * self.flow.log_prob(self.X[i], Cf[self.cid[i]]).mean()
             if c['loss'] != 'tb':   # the head regressed onto each condition's log-mean-exp of the draws' log w
                 lw = (lr_f - lq_f).detach().view(B, nf)
                 tgt = lme(lw, 1)
@@ -357,8 +371,7 @@ class Arm:
     def trace_line(self, loss, lr, every=10):
         """trace.jsonl: phase, step, LR and training loss every `every` steps (the evals are every eval_every)."""
         if self.step % every == 0:
-            self.trace.write(json.dumps({'phase': self.phase, 'step': self.step, 'lr': lr, 'loss': loss.item()}) + '
-')
+            self.trace.write(json.dumps({'phase': self.phase, 'step': self.step, 'lr': lr, 'loss': loss.item()}) + '\n')
 
     def run(self, out):
         self.out = out

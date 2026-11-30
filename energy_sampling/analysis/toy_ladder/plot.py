@@ -23,7 +23,8 @@ PANELS = [('KL(p||q) median, train conditions (nats)', lambda r: r['train']['kl_
           ('modes lost, train (of p-mass > 5% modes)', lambda r: r['train']['lost_modes'], False),
           ('|log Z error|, importance estimate, held-out (nats)', lambda r: r['held']['logz_is_err'], True),
           ('ESS share of q draws, held-out (median)', lambda r: r['held']['ess_med'], False),
-          ('learning rate', None, True)]
+          ('learning rate', None, True),
+          ('TB loss per batch (rolling median of 9 traced points, 10 steps apart)', 'tb_loss', True)]
 SHORT = {'N': 'N', 'kinds': 'rows', 'M': 'M', 'sigma': 'sigma', 'noise': 'anchor noise', 'tb_lr': 'TB LR',
          'mle_lr': 'MLE LR', 'hidden': 'width', 'blocks': 'blocks', 'bins': 'bins', 'loss': 'loss'}
 SKIP = {'name', 'battery'}
@@ -72,13 +73,17 @@ def main(dest, specs):
         if r['name'] not in seen:
             seen.add(r['name'])
             runs.append(r)
-    fig, axes = plt.subplots(2, 4, figsize=(20, 9))
+    fig, axes = plt.subplots(3, 3, figsize=(18, 13))
     axes = axes.ravel()
     for (title, fn, logy), ax in zip(PANELS, axes):
         lo = 0
         for i, run in enumerate(runs):
             x0 = run['switch'] if run['switch'] is not None else 0   # still in MLE: x = step
-            if fn is None:   # LR: the trace, else the evals' LR
+            if fn == 'tb_loss':   # the TB phase of the trace, rolling median against single-batch noise
+                tr = [(t['step'], t['loss']) for t in run['trace'] if t['phase'] == 'tb']
+                pts = [(tr[k][0], sorted(v for _, v in tr[max(0, k - 4):k + 5])[len(tr[max(0, k - 4):k + 5]) // 2])
+                       for k in range(len(tr))]
+            elif fn is None:   # LR: the trace, else the evals' LR
                 pts = [(t['step'], t['lr']) for t in run['trace']] or \
                       [(r['step'], r['lr']) for r in run['recs'] if r.get('lr') is not None]
             else:
