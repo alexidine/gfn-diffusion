@@ -74,6 +74,19 @@ What exists in `eval/day_bench/`, written to the decisions above. Development co
   - Smoke, imidazole, 2026-11-30: 64 draws of mle4 step 125,000 (16 per group) passed `protocol_refine` (64 of 64
     legit; median exp-6 energy +20 kJ/mol raw and -69 after 100 steps; median overlap ratio 0.91 raw). This is a test
     of the pipeline, not a result.
+  - `run_bench.py`: the whole protocol for one molecule, resumable: reference, reference refine, each sampler's raw
+    samples (`--random N`, `--model NAME=CK,CFG,N[,WEIGHTS]`, `--samples NAME=DIR`), refine, score, optional COMPACK
+    calibration (`--calibrate`) or a fixed `--tolerance`, report. Energy, force tolerance, depths and windows are
+    arguments, so the pending settings (D3) need no code change. Smoke, imidazole on the four groups: 60 reference
+    minima, 40 random starts and 40 draws of `pool4_nov29_pv_r25_decay` step 170,000 (CSD weights) at depths 0, 10 and
+    100, about 5 minutes on the local GPU. A test of the pipeline, not a result.
+  - `day_panel.py`: one row per Day molecule (size, minima within 8 kJ/mol, their share in a set of groups, the lowest
+    structure's group) with leak flags. None of the 1,017 is in our pool v1 (stereo-free InChIKey); 964 families are
+    in Clari's CSD training split and 949 in OXtal's training ids, so the data-trained generators have seen almost
+    every molecule's experimental crystal.
+  - `protocol_refine.py`: a cell whose rebuild misses by more than 0.1 Å is retried in its Niggli-reduced basis. The
+    three imidazole reference cells that missed by about 2 Å (below) rebuild to 1e-5 Å that way; 250 of 250 now
+    rebuild. The cause inside the P1 build is not found.
 - `csd_statistics.py` and `.json` (task B4): bare frequencies of space groups and of molecules per primitive cell over
   the local CSD (data version 600).
   - Two Z' = 1 homomolecular organic populations: C/H/N/O/F only, 137,448 structures; and any organic chemistry,
@@ -83,12 +96,12 @@ What exists in `eval/day_bench/`, written to the decisions above. Development co
   - At 1,000 draws, `csd:1000` gives P6₅ (group 154, frequency 0.0004) no starts.
 - MXtalTools `8f4c29ad`: `canonicalize_aunit` applies a half-cell origin shift where a group's operators and box use
   different origin choices. P4₂/n, one of the 26, refused 18 of 46 Day rows before the fix and none after (task B2).
-- Tests: `tests/crystal/test_day_bench_protocol.py`, 15 CPU tests (2026-11-30).
+- Tests: `tests/crystal/test_day_bench_protocol.py`, 17 CPU tests (2026-11-30).
 - Smoke, imidazole, 2026-11-03: Day reference of 250 minima, then 100 MolCrystalFlow draws refined to 1,000 steps,
   scored and reported (`artifacts/generator_scouting_oct19/pilot_nov03/`). This is a test of the pipeline, not a
   result.
-  - 247 of the 250 reference minima rebuilt. 3 rebuilds missed by about 2 Å, probably the frame flip on symmetric
-    molecules; this is open.
+  - 247 of the 250 reference minima rebuilt. 3 rebuilds missed by about 2 Å: a cell-basis effect, not a frame flip,
+    fixed 2026-11-30 (above).
   - The 247 minima form 206 modes, 62 of them in the window.
   - No Day minimum falls under the clash cut: the smallest raw overlap is 0.87.
 - Not built:

@@ -110,6 +110,14 @@ def molecules_of(atoms, ref):
     return out, max(rmsd)
 
 
+def reduced(atoms):
+    """A copy of ``atoms`` in its Niggli-reduced cell: the same crystal in another basis, molecule labels kept."""
+    from ase.build import niggli_reduce
+    out = atoms.copy()
+    niggli_reduce(out)
+    return out
+
+
 def labelled(atoms, ref):
     """``atoms`` (``p1_relax.to_atoms`` of a P1 cell: molecules in consecutive blocks of the conformer's atoms) with a
     molecule label per atom."""
@@ -166,6 +174,12 @@ def main():
             continue
         row['legit'] = True
         c, residual = p1_crystal(atoms, ref, identifier=row['file'])
+        if c is not None and residual > REBUILD_TOL:
+            # the same crystal in its Niggli-reduced basis: three of imidazole's Day cells (2026-11-30) rebuilt about
+            # 2 A off in the basis spglib gave them and to 1e-5 A once reduced (cause inside the P1 build not found)
+            c2, r2 = p1_crystal(reduced(atoms), ref, identifier=row['file'])
+            if c2 is not None and r2 <= REBUILD_TOL:
+                c, residual, row['note'] = c2, r2, 'rebuilt from the Niggli-reduced cell'
         if c is None:
             row['note'] = f'rebuild: {residual}'[:100]
             continue

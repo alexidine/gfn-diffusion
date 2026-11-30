@@ -188,3 +188,37 @@ def test_group_shares():
     assert abs(sum(group_shares('csd', groups).values()) - 1) < 1e-12
     with pytest.raises(ValueError):
         group_shares('level', groups)
+
+
+def test_reduced_cell_is_the_same_crystal_with_labels():
+    from eval.day_bench.protocol_refine import reduced
+    cell = np.array([[6.0, 0.0, 0.0], [4.0, 5.0, 0.0], [0.0, 0.0, 7.0]])  # gamma ~51 deg: not Niggli-reduced
+    a = Atoms('C2', scaled_positions=[[0.1, 0.2, 0.3], [0.6, 0.4, 0.8]], cell=cell, pbc=True)
+    a.arrays['bb_indices'] = np.array([0, 1])
+    b = reduced(a)
+    assert abs(b.cell.volume - a.cell.volume) < 1e-9 and list(b.arrays['bb_indices']) == [0, 1]
+    # the reduction re-orients the cell, so compare what a rigid motion keeps: the shortest lattice vector and the
+    # minimum-image distance between the two atoms
+    def shortest(cell):
+        return min(np.linalg.norm((np.array(n) - 1) @ np.asarray(cell)) for n in np.ndindex(3, 3, 3) if n != (1, 1, 1))
+    assert abs(shortest(a.cell) - shortest(b.cell)) < 1e-9
+    assert abs(a.get_distance(0, 1, mic=True) - b.get_distance(0, 1, mic=True)) < 1e-9
+    assert not np.allclose(b.cell.cellpar(), a.cell.cellpar())
+
+
+def test_run_bench_plan_orders_steps_and_needs_an_identity():
+    import argparse
+    from eval.day_bench.run_bench import plan
+    a = argparse.Namespace(out_dir='o', refcode='IMAZOL', random=[40], model=['m=ck.pt,cfg.yaml,40,uniform'],
+                           samples=['mcf=some/dir'], groups='2,14', landscapes='L', corrected=None, window=10.0,
+                           report_window=8.0, depths='0,10,500', energy='exp6', f_tol=0.01, tolerance=0.09,
+                           calibrate=False, level='15/20', seed=0, device='cpu')
+    steps = [(s, w) for s, w, _, _ in plan(a)]
+    assert steps[:2] == [('reference', None), ('reference_refine', None)]
+    assert steps[-2:] == [('score', None), ('report', None)]
+    assert ('refine', 'mcf') in steps and ('samples', 'mcf') not in steps
+    ref_refine = plan(a)[1][3]
+    assert ref_refine[ref_refine.index('--depths') + 1] == '0,500'   # the reference goes to the samplers' cap
+    a.tolerance = None
+    with pytest.raises(ValueError):
+        plan(a)
