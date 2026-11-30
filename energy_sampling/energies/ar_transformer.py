@@ -136,16 +136,20 @@ class CausalTransformerConditioner(nn.Module):
             self.head.bias.zero_()
             self.head.bias[2 * n_bins:3 * n_bins] = _SOFTPLUS_ONE
 
-    def grow_features(self, feat_dim):
+    def grow_features(self, feat_dim, init='zero'):
         """Read the feature columns `feat_dim`, this conditioner's columns followed by added ones (nf fourier_k,
-        energies/prior_flow.py::_Block.add_fourier). The added columns' value-projection rows start at zero, so the
-        conditioner's output is unchanged until they train."""
+        energies/prior_flow.py::_Block.add_fourier). The added columns' value-projection rows start at zero (`init`
+        'zero': the conditioner's output is unchanged until they train) or N(0, 1/2) like the raw rows ('normal')."""
         old, new = self.feat_dim.tolist(), [int(f) for f in feat_dim]
         if new[:len(old)] != old or not all(0 <= f < self.d for f in new):
             raise ValueError(f"grow_features: columns {new} do not extend this conditioner's {old}")
+        add = self.feat_w.new_zeros(len(new) - len(old), self.feat_w.shape[1])
+        if init == 'normal':
+            add.normal_().div_(math.sqrt(2.0))
+        elif init != 'zero':
+            raise ValueError(f"grow_features: init {init!r}: 'zero' or 'normal'")
         self.feat_dim = torch.as_tensor(new, dtype=torch.long, device=self.feat_dim.device)
-        self.feat_w = nn.Parameter(torch.cat([self.feat_w.data,
-                                              self.feat_w.new_zeros(len(new) - len(old), self.feat_w.shape[1])]))
+        self.feat_w = nn.Parameter(torch.cat([self.feat_w.data, add]))
 
     def _value_emb(self):
         """[d, width] by dim: the embedding of the dim a value belongs to."""

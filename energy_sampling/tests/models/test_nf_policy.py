@@ -497,3 +497,14 @@ def test_fourier_features_enter_the_draw_and_the_density_alike(conditional):
     assert torch.allclose(log_pfs[:, 0], ref.detach(), atol=1e-5)
     with pytest.raises(ValueError, match='transformer conditioner'):
         flow_policy(conditional, fourier_k=2)
+
+
+def test_fourier_init_normal_starts_the_added_rows_like_the_raw_ones():
+    """nf fourier_init 'normal': the added value-projection rows start N(0, 1/2), the raw rows' scale, not zero."""
+    tf = dict(conditioner='transformer', tf_width=32, tf_layers=1, tf_heads=2, fourier_k=3)
+    blk = flow_policy(True, fourier_init='normal', **tf).forward_policy[0]
+    n0 = blk.feat_dim.numel() - blk.is_wrap.numel() * 2 * 3
+    added, raw = blk.made.feat_w[n0:], blk.made.feat_w[:n0]
+    assert 0.5 < float(added.std()) / float(raw.std()) < 2.0
+    with pytest.raises(ValueError, match='fourier_init'):
+        flow_policy(True, fourier_init='uniform', **tf)

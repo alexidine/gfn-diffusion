@@ -121,6 +121,8 @@ NF_PENDING_DEFAULTS = dict(
                                     # their value-projection rows starting at zero; a weights-only warm start from a
                                     # checkpoint with fewer takes this run's value and those rows at zero
                                     # (checkpointing.py::Checkpointer._grown_feature_state)
+    fourier_init='zero',            # the added value-projection rows of a fresh build: 'zero' (the conditioner starts as
+                                    # the one without them) or 'normal' (N(0, 1/2), the raw rows' initialisation)
 )
 ROW_TOKENS = ('plain', 'typed', 'prefix')
 CHIRAL_CHANNELS = 8
@@ -178,7 +180,7 @@ LOSS_ONLY_KEYS = ('orient_loss_weight', 'orient_grad_balance', 'orient_grad_rho'
 # settings that ADD conditioner inputs whose weights start at zero: a weights-only warm start takes them from the run's
 # config and pads the checkpoint's weights for them (checkpointing.py::Checkpointer._grown_feature_state); a full resume
 # still compares them
-GROWN_FEATURE_KEYS = ('fourier_k',)
+GROWN_FEATURE_KEYS = ('fourier_k', 'fourier_init')
 # the parser lives with the loader's rule (no torch): config_invariants.py::nf_orient_split_is_well_formed
 from config_invariants import orient_split_active, orient_split_problems  # noqa: E402
 
@@ -514,9 +516,11 @@ class NFPolicy(nn.Module):
         if int(s['fourier_k']):
             if transformer is None:
                 raise ValueError("flow fourier_k needs the transformer conditioner (conditioner: transformer)")
+            if s['fourier_init'] not in ('zero', 'normal'):
+                raise ValueError(f"flow fourier_init {s['fourier_init']!r}: 'zero' or 'normal'")
             for blk in blocks:
                 blk.add_fourier(int(s['fourier_k']))
-                blk.made.grow_features(blk.feat_dim.tolist())
+                blk.made.grow_features(blk.feat_dim.tolist(), init=s['fourier_init'])
 
         # the trainer's switches and stashes, as GFN has them
         self.full_flow = False

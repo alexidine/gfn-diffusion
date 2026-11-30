@@ -146,10 +146,34 @@ def diag(self):
         rep['by_' + name + '_lo_hi_rows_loss_flat'] = [
             (float(q[k]), float(q[k + 1]), int(m.sum()), L(res[m]), L(flat[m]))
             for k in range(10) for m in [(v >= q[k]) & (v <= q[k + 1])]]
+    # within vs between parent families: res = (family part) + (row part); slope of centred log q on centred log R
+    _, fi = torch.unique(par, return_inverse=True)
+    nf_ = int(fi.max()) + 1
+    fmean = lambda v: (torch.zeros(nf_, dtype=v.dtype).index_add_(0, fi, v)  # noqa: E731
+                       / torch.bincount(fi, minlength=nf_).to(v.dtype))[fi]
+    qc, rc = centred(a, c), flat
+    qw, rw = qc - fmean(qc), rc - fmean(rc)
+    rep['loss_within_family'] = L(res - fmean(res))
+    rep['loss_between_family'] = L(fmean(res))
+    rep['slope_within_family'] = float((qw * rw).sum() / (rw * rw).sum())
+    qb, rb = fmean(qc), fmean(rc)
+    rep['slope_between_family'] = float((qb * rb).sum() / (rb * rb).sum())
+    # value-projection row norms by feature kind: raw (0), sin/cos(pi x) (1, 2), Fourier sin/cos(2^j pi x) (> 2)
+    norms = {}
+    for b_i, blk in enumerate(getattr(pol, 'forward_policy', [])):
+        made = getattr(blk, 'made', None)
+        if made is None or not hasattr(made, 'feat_w') or not hasattr(blk, 'feat_kind'):
+            continue
+        w, kind = made.feat_w.detach().float().norm(dim=1).cpu(), blk.feat_kind.cpu()
+        norms[f'block{b_i}'] = {'raw_and_pi': float(w[kind <= 2].mean()),
+                                'fourier': float(w[kind > 2].mean()) if bool((kind > 2).any()) else None}
+    rep['feat_w_row_norms'] = norms
     json.dump(rep, open(os.path.join(D, 'diag.json'), 'w'), indent=1)
     torch.save({'x': st.x[idx].cpu(), 'cid': c, 'log_r': lr, 'x_parent': st.x[par].cpu(), 'parent': par,
                 'log_r_parent': st.log_r[par].double().cpu(), 'log_q': a}, os.path.join(D, 'rows.pt'))
-    print('DIAG', json.dumps({k: rep[k] for k in ('rows', 'conditions', 'loss', 'loss_flat')}), flush=True)
+    print('DIAG', json.dumps({k: rep[k] for k in ('rows', 'conditions', 'loss', 'loss_flat', 'loss_within_family',
+                                                   'slope_within_family', 'slope_between_family',
+                                                   'feat_w_row_norms')}), flush=True)
 
 
 if NCOND:
