@@ -1,7 +1,7 @@
 """The ladder's rungs as named arms of run.py, a launcher, and the result table.
 
-    python analysis/toy_ladder/ladder.py run rung1 [--jobs 3]     (from energy_sampling/; logs beside the outputs)
-    python analysis/toy_ladder/ladder.py table rung1
+    python analysis/toy_ladder/ladder.py run rung2 [--jobs 3]     (from energy_sampling/; logs beside the outputs)
+    python analysis/toy_ladder/ladder.py table rung2
 
 Each rung's arms are run.py overrides on top of CONTROL (the rung-0 settings that converged); a rung varies one knob
 against its own control. Outputs: D:/crystal_datasets/local_runs/toy_ladder/<rung>/<arm>/ (metrics.jsonl,
@@ -19,7 +19,15 @@ CONTROL = dict(tb_steps=4000, tb_decay_steps=1500)
 RUNGS = {
     'rung0': {'r0_b': dict(kinds='b'), 'r0_c': dict(kinds='c')},
     'rung1': {f'r1_M{m}': dict(kinds='b', M=m) for m in (2, 4, 8)},
+    # sharper modes (sigma 0.15 = control), at N = 2 and 4 mixed rows, M = 4; anchor noise stays 0.05
+    'rung2': {f'r2_N{n}_s{round(s * 100):02d}': dict(N=n, kinds='bc' * (n // 2), M=4, sigma=s)
+              for n in (2, 4) for s in (0.15, 0.05, 0.02)},
 }
+# rung 2's middle arm (N 4, sigma 0.05) with one knob each: anchor noise scaled to sigma (noise / sigma = 1/3, the
+# control's ratio at sigma 0.15), TB LR down 3x and 10x, a 4x wider and 2x deeper flow
+_R2 = dict(N=4, kinds='bcbc', M=4, sigma=0.05)
+RUNGS['rung2b'] = {'r2b_noise17': dict(_R2, noise=0.0167), 'r2b_lr1e-4': dict(_R2, tb_lr=1e-4),
+                   'r2b_lr3e-5': dict(_R2, tb_lr=3e-5), 'r2b_big': dict(_R2, hidden=256, blocks=4)}
 
 
 def launch(rung, jobs):
@@ -42,29 +50,42 @@ def launch(rung, jobs):
         print(f'finished {name}: exit {p.returncode}', flush=True)
 
 
+COLS = [('arm', 14, lambda s: s['config']['name']),
+        ('N', 2, lambda s: s['config']['N']),
+        ('M', 2, lambda s: s['config']['M']),
+        ('sigma', 5, lambda s: s['config']['sigma']),
+        ('MLE steps', 9, lambda s: s['mle_steps']),
+        ('KL MLE-end tr', 13, lambda s: s['mle_end']['train']['kl_med']),
+        ('KL end tr', 9, lambda s: s['end']['train']['kl_med']),
+        ('KL end held', 11, lambda s: s['end']['held']['kl_med']),
+        ('p90 held', 8, lambda s: s['end']['held']['kl_p90']),
+        ('SE held', 7, lambda s: s['end']['held'].get('kl_mean_se')),
+        ('dlnZ IS', 7, lambda s: s['end']['held']['logz_is_err']),
+        ('dlnZ head', 9, lambda s: s['end']['held']['logz_head_err']),
+        ('ESS held', 8, lambda s: s['end']['held']['ess_med']),
+        ('lost tr', 7, lambda s: f"{s['end']['train']['lost_modes']}/{s['end']['train']['big_modes']}"),
+        ('lost held', 9, lambda s: f"{s['end']['held']['lost_modes']}/{s['end']['held']['big_modes']}"),
+        ('t<.01 s', 7, lambda s: s['first_below_kl_bar'].get('held_loose', {}).get('wall_s', '-')),
+        ('t<bar s', 7, lambda s: s['first_below_kl_bar'].get('held', {}).get('wall_s', '-')),
+        ('wall s', 6, lambda s: s['wall_s']),
+        ('stop', 5, lambda s: s['stopped'])]
+
+
+def _fmt(v, w):
+    if isinstance(v, float):
+        return f'{v:{w}.4f}' if abs(v) < 10 else f'{v:{w}.0f}'
+    return f'{"-" if v is None else v!s:>{w}}'
+
+
 def table(rung):
-    rows = []
+    print(' '.join(f'{h:>{w}}' for h, w, _ in COLS))
     for name in RUNGS[rung]:
         f = f'{ROOT}/{rung}/{name}/summary.json'
         if not os.path.exists(f):
-            rows.append(f'{name:10s} (no summary)')
+            print(f'{name:>14} (no summary)')
             continue
         s = json.load(open(f))
-        c, me, e = s['config'], s['mle_end'], s['end']
-        bar = s['first_below_kl_bar']
-        tb = {k: (f"{bar[k]['wall_s']:.0f}" if k in bar else '-') for k in ('train', 'held')}
-        rows.append(f"{name:10s} {c['M']:2d} {c['kinds']:5s} {s['mle_steps']:6d} {me['train']['kl_med']:8.4f} "
-                    f"{e['train']['kl_med']:8.4f} {e['held']['kl_med']:8.4f} {e['held']['kl_p90']:8.4f} "
-                    f"{e['held']['kl_mean_se'] if 'kl_mean_se' in e['held'] else float('nan'):7.4f} "
-                    f"{e['held']['logz_is_err']:7.3f} {e['held']['logz_head_err']:7.3f} "
-                    f"{e['train']['lost_modes']:3d}/{e['train']['big_modes']:<3d} "
-                    f"{e['held']['lost_modes']:3d}/{e['held']['big_modes']:<3d} "
-                    f"{e['train']['p_mass_unc']:6.3f} {e['train']['q_mass_unc']:6.3f} "
-                    f"{tb['train']:>6s} {tb['held']:>6s} {s['wall_s']:6.0f}")
-    print(f"{'arm':10s} {'M':>2s} {'rows':5s} {'MLE st':>6s} {'KLmle tr':>8s} {'KL tr':>8s} {'KL held':>8s} "
-          f"{'p90 held':>8s} {'SE held':>7s} {'dlnZ IS':>7s} {'dlnZ hd':>7s} {'lost tr':>7s} {'lost he':>7s} "
-          f"{'pUnc':>6s} {'qUnc':>6s} {'t<bar':>6s} {'t<barH':>6s} {'wall':>6s}")
-    print('\n'.join(rows))
+        print(' '.join(_fmt(fn(s), w) for _, w, fn in COLS))
 
 
 if __name__ == '__main__':

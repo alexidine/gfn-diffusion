@@ -3,7 +3,7 @@ flow fitted to a target with an exact log Z(c), by MLE on noised anchors and the
 
     python -u analysis/toy_ladder/run.py --name r0_box --battery rung0 [key=value ...]     (from energy_sampling/)
 
-Real pieces, imported: the flow (models/spline_flow.py::ConditionalLatentFlow with its _ContextMADE conditioner and
+Real pieces (see START-UP below for how they are loaded): the flow (models/spline_flow.py::ConditionalLatentFlow with its _ContextMADE conditioner and
 the level head), the losses (gflownet_losses.py::condition_grouped_empirical_z, ::pooled_condition_vargrad) and the LR
 schedule shapes (controller.py::lr_schedule_value over {to, steps, kind} segments). The target is target.py.
 
@@ -36,16 +36,61 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ES = os.path.dirname(os.path.dirname(HERE))
-for p in (os.path.join(os.path.dirname(os.path.dirname(ES)), 'mxtaltools'), os.path.dirname(ES), ES, HERE):
+for p in (os.path.dirname(ES), ES, HERE):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+import ast  # noqa: E402
+import builtins  # noqa: E402
+import types  # noqa: E402
+
+import numpy as np  # noqa: E402
 import torch  # noqa: E402
+import torch.nn.functional as F  # noqa: E402
 
 from controller import lr_schedule_value  # noqa: E402
-from gflownet_losses import condition_grouped_empirical_z, pooled_condition_vargrad  # noqa: E402
-from models.spline_flow import ConditionalLatentFlow  # noqa: E402
+from protocol import HEAD_CENTERS, POOLED_CENTERS  # noqa: E402
 from target import MixtureTarget  # noqa: E402
+
+# START-UP. Importing the real modules the usual way costs ~25 s, none of it used here: models/__init__.py runs
+# `from .gfn import *`, and gflownet_losses.py's top-level imports (buffer -> utils -> mxtaltools data classes) pull in
+# fairchem, MACE, wandb and torch_geometric. So: (1) `models` is registered as a bare package over its directory, so
+# `models.spline_flow` runs that file alone (its own imports, energies.*, are light); (2) the two losses are compiled
+# verbatim from gflownet_losses.py's source (same file name and line numbers in tracebacks) into a namespace holding
+# exactly the module-level names they read; a name they read that is not supplied raises here, not mid-run.
+if 'models' not in sys.modules:
+    _pkg = types.ModuleType('models')
+    _pkg.__path__ = [os.path.join(ES, 'models')]
+    sys.modules['models'] = _pkg
+from models.spline_flow import ConditionalLatentFlow  # noqa: E402
+
+
+def _lift(path, names, env):
+    tree = ast.parse(open(path, encoding='utf-8').read(), path)
+    nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+    if {n.name for n in nodes} != set(names):
+        raise ImportError(f'{path}: missing {set(names) - {n.name for n in nodes}}')
+    local = set(names)
+    for n in nodes:
+        for s in ast.walk(n):
+            if isinstance(s, ast.arg):
+                local.add(s.arg)
+            elif isinstance(s, ast.Name) and not isinstance(s.ctx, ast.Load):
+                local.add(s.id)
+            elif isinstance(s, ast.FunctionDef):
+                local.add(s.name)
+    free = {s.id for n in nodes for s in ast.walk(n) if isinstance(s, ast.Name) and isinstance(s.ctx, ast.Load)}
+    missing = free - local - set(env) - set(dir(builtins))
+    if missing:
+        raise ImportError(f'{path}: {sorted(names)} read module names not supplied: {sorted(missing)}')
+    ns = dict(env)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), path, 'exec'), ns)
+    return [ns[k] for k in names]
+
+
+condition_grouped_empirical_z, pooled_condition_vargrad = _lift(
+    os.path.join(ES, 'gflownet_losses.py'), ['condition_grouped_empirical_z', 'pooled_condition_vargrad'],
+    dict(math=math, np=np, torch=torch, F=F, POOLED_CENTERS=POOLED_CENTERS, HEAD_CENTERS=HEAD_CENTERS))
 
 DEFAULTS = dict(
     seed=0,
@@ -63,7 +108,7 @@ DEFAULTS = dict(
     loss='pooled', center='mean', beta=10.0, tb_steps=3000, tb_lr=3e-4, tb_ramp=500, tb_decay_steps=0,
     tb_lr_end=0.1, conds_per_step=16, fwd_per_cond=16, bwd_per_cond=4, head_lr=3e-3,
     # eval / bounds
-    eval_every=250, eval_conds=64, eval_samples=1024, kl_bar=0.01, max_minutes=10.0, mem_frac=0.06, device='cuda',
+    eval_every=250, eval_conds=64, eval_samples=1024, kl_bar=0.001, kl_bar_loose=0.01, max_minutes=10.0, mem_frac=0.06, device='cuda',
 )
 
 
@@ -186,9 +231,10 @@ class Arm:
         rec['train'] = self.evaluate(self.C, self.cov)
         rec['held'] = self.evaluate(self.Ch, self.covh)
         self.flow.train()
-        for k in ('train', 'held'):
-            if k not in self.first_bar and rec[k]['kl_med'] < c['kl_bar']:
-                self.first_bar[k] = {'step': self.step, 'phase': self.phase, 'wall_s': round(wall, 2)}
+        for k in ('train', 'held'):          # first eval with median KL(p||q) below each bar: '<set>' kl_bar, '<set>_loose'
+            for key, bar in ((k, c['kl_bar']), (k + '_loose', c['kl_bar_loose'])):
+                if key not in self.first_bar and rec[k]['kl_med'] < bar:
+                    self.first_bar[key] = {'step': self.step, 'phase': self.phase, 'wall_s': round(wall, 2)}
         self.records.append(rec)
         with open(os.path.join(self.out, 'metrics.jsonl'), 'a') as f:
             f.write(json.dumps(rec) + '\n')
