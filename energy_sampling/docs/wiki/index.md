@@ -1,6 +1,6 @@
 # GFN knowledge base
 
-Fifty-three pages, each drafted from the code and the derivation notes, verified against the code at the stamped commit, and reviewed against the writing protocol. Owner-choice sections are placeholders until the owner writes them. Not yet written: acridine-reference-system, experiment-design; dropped as retired: lr-selection-protocol, lr-sensors, controller-bench.
+Fifty-four pages, each drafted from the code and the derivation notes, verified against the code at the stamped commit, and reviewed against the writing protocol. Owner-choice sections are placeholders until the owner writes them. Not yet written: acridine-reference-system, experiment-design; dropped as retired: lr-selection-protocol, lr-sensors, controller-bench.
 
 ## Theory of the objective
 
@@ -56,6 +56,7 @@ Fifty-three pages, each drafted from the code and the derivation notes, verified
 ## Crystal physics
 
 - [cell-fundamental-domains](cell-fundamental-domains.md) — theory page: the unit-cell fundamental domain per setting class, the walls the code evaluates, which mechanism holds the cell in its domain on the `latent` and `fd` coordinate routes, and where derivation and code differ.
+- [space-group-levels](space-group-levels.md) — theory page: the reference measure each space group's level integrates, why levels of different lattice families sit on unit-dependent scales, the per-molecule quantity at the optimal cell, and the free-cell-coordinate correction `models/group_draw.py::corrected_group_logits` applies.
 - [asymmetric-unit-reduction](asymmetric-unit-reduction.md) — theory page: the pose redundancy of the asymmetric unit under the Euclidean normaliser, its discrete cosets and free translation axes, the fold the code implements, the standard-frame convention, and where derivation and code differ.
 - [latent-dimension-structure](latent-dimension-structure.md) — code-bound page: the crystal latent row by row, the clamps and physical maps, the rows the build discards and how they are held out of the SDE, and the wrapped rows and their scoring.
 - [landscape-structure](landscape-structure.md) — theory page: basins as relaxation endpoints under an identity cut, the coverage, richness and rarefaction estimators over captures, occupancy versus depth, what a two-dimensional embedding measures, the dimensional cost of hitting a named basin, and the packing-motif descriptors.
