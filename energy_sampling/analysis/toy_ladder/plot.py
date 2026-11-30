@@ -80,7 +80,8 @@ def main(dest, specs):
         for i, run in enumerate(runs):
             x0 = run['switch'] if run['switch'] is not None else 0   # still in MLE: x = step
             if fn == 'tb_loss':   # the TB phase of the trace, rolling median against single-batch noise
-                tr = [(t['step'], t['loss']) for t in run['trace'] if t['phase'] == 'tb']
+                tr = [(t['step'], t['loss']) for t in run['trace'] if t['phase'] == 'tb' and t['loss'] > 0]   # (a tween
+                #                                         arm's early loss blends in MLE's NLL, which can be negative)
                 pts = [(tr[k][0], sorted(v for _, v in tr[max(0, k - 4):k + 5])[len(tr[max(0, k - 4):k + 5]) // 2])
                        for k in range(len(tr))]
             elif fn is None:   # LR: the trace, else the evals' LR
@@ -94,7 +95,7 @@ def main(dest, specs):
             x = [v - x0 for v in x]
             lo = min(lo, min(x))
             if logy:
-                y = [max(v, 1e-5) for v in y]
+                y = [max(v, 1e-7 if fn is None else 1e-5) for v in y]
             ax.plot(x, y, color=COLORS[i % 8], lw=1.6, label=label(run, runs[0]))
         ax.axvspan(lo, 0, color='#9a9a94', alpha=0.13, lw=0)
         ax.axvline(0, color='#6b6b66', lw=1.0, ls='--')
