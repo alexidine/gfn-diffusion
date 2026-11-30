@@ -231,3 +231,14 @@ def test_run_bench_plan_orders_steps_and_needs_an_identity():
     a.tolerance = None
     with pytest.raises(ValueError):
         plan(a)
+
+
+def test_placement_modes_and_agreement():
+    from eval.day_bench.protocol_placement import agreement, nearest_modes
+    lab_of = np.array([0, 0, 1])                       # minima 0 and 1 form one mode, minimum 2 another
+    D = np.array([[0.05, 0.20, 0.30], [0.30, 0.04, 0.50], [0.40, 0.30, 0.20]])
+    i, d, m = nearest_modes(D, lab_of, 0.1)
+    assert list(i) == [0, 1, 2] and list(m) == [0, 0, -1]  # the third is 0.2 from its nearest: no mode
+    s = agreement([0, 0, -1, 1], [0, 1, -1, -1], [0.05, 0.3, 0.2, 0.08], 0.1)
+    assert (s['same_mode'], s['different'], s['both_none'], s['one_only']) == (0.25, 0.25, 0.25, 0.25)
+    assert s['endpoints_within_tol'] == 0.5

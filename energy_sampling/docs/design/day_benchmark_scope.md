@@ -51,6 +51,7 @@ groups and run hot, so raw energies are high and relaxations long. That is accep
 | Test scope | Constrain the test to what the model can express; training on all groups comes later. | Reference and random search restricted with `--groups`. |
 | Group weights | CSD weights for the pilot. | `protocol_model --weights csd`; `level` (panel-centred) available, not used. |
 | Energies (D3) | Exp-6 is more acceptable now: the newly fitted exp-6 for testing, to cut cost; the full MLIP is probably needed for the production benchmark. | Pilot energy = the fitted exp-6 once its parameter file is wired in; the MLIP tier is the production tier. |
+| Flagship MLIP (D1) | Probably MACE-CSP. | Working assumption: MACE-CSP-25.2 large + D3(BJ, PBE) (`D:/crystal_datasets/day_models/mace_csp_25.2_large.model`) is the MLIP tier and any MLIP step in the protocol, such as the late placement's flexible relaxation. |
 | Energy quality (D5) | Excellent raw energies from a generator are interesting even though they are not penalised for. | Report sample energies beside coverage. |
 | Classical arm (D7) | Parked: MXtalTools' own search does much the same, with many settings; think more. | No classical arm built for now. |
 | Identity (D4) | Add our FD metric where possible: only where the space group is enforced, so perhaps in few places. | FD distance as an extra column for same-group comparisons. |
