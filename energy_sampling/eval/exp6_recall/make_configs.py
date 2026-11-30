@@ -31,7 +31,8 @@ TARGET = {'mace_csp': 'mace'}
 SITES = {
     'local': dict(uma='D:/crystal_datasets/uma-s-1p1.pt', mace='D:/crystal_datasets/MACE-OFF24_medium.model',
                   mace_csp='D:/crystal_datasets/day_models/mace_csp_25.2_large.model'),
-    'cluster': dict(uma='/scratch/mk8347/models/uma/uma-s-1p1.pt'),
+    'cluster': dict(uma='/scratch/mk8347/models/uma/uma-s-1p1.pt',
+                    mace_csp='/scratch/mk8347/models/day_models/mace_csp_25.2_large.model'),
 }
 SLOTS = {'elj': 250, 'exp6': 250, 'uma': 96, 'mace': 96, 'mace_csp': 96}  # starts in flight; an MLIP holds far fewer rows per call
 # the polish's tolerance (kT); None: MXtalTools' default (1e-4, MLIP_TOL on an MLIP). exp-6's float32 energy repeats to

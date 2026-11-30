@@ -30,7 +30,7 @@ from eval.exp6_recall.make_configs import KT, config
 
 PANEL = 'D:/crystal_datasets/exp6_recall_nov10/panel'
 UMA = 'D:/crystal_datasets/uma-s-1p1.pt'
-FRACTION = 0.4
+FRACTION = float(os.environ.get('GPU_FRACTION', 0.4))  # the card's share per process (local rule: 0.4)
 
 
 def cap_gpu():

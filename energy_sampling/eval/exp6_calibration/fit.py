@@ -10,11 +10,9 @@ Loss, per minibatch of molecules (fit-split molecules only), each term within a 
     energy    weighted mean of (d - weighted mean of d)^2, d = E_exp6 - E_mlip, weight
               max(exp(-(E_mlip - lowest E_mlip of the molecule) / T_W), W_FLOOR): the low-energy region counts most
               and a molecule's constant offset (its gas leg) cancels
-    gradient  same weights, mean over cell coordinates of ((g_exp6 - g_mlip) / sigma_k)^2, sigma_k the robust spread
-              of the MLIP gradient in coordinate k over the fit frames (coordinates the cell clean holds are left out)
-    order     over pairs of the molecule's MLIP-minimum frames more than 0.5 kJ/mol apart: softplus of the exp-6
-              difference against the MLIP order, in units of TAU_RANK
-    prior     ((theta - theta_FIT) / scale)^2, so a type the data barely constrain stays near FIT
+    gradient  same weights, mean over a frame's active cell coordinates (those the MLIP gradient moves anywhere in
+              its space group's frames; the group holds the rest) of ((g_exp6 - g_mlip) / sigma_k)^2, sigma_k the robust spread of the MLIP gradient
+              in coordinate k over the frames where k is active
 Each move from FIT is bounded smoothly (BOUND). After every step, the types in any pair that lost its repulsive wall
 or its well (pair_ok, the checks a parameter set must pass) are put back to their values before the step (wall_safe);
 the other types keep their step and the learning rate never changes.
@@ -25,8 +23,10 @@ Molecules are split once (seeded) into fit and validation (--val_frac); the vali
 current values, is written at every --eval_every steps; the step (FIT included) with the lowest validation SELECT
 (the RMS energy residual below 10 kJ/mol, the region the search surrogate must get right) is kept.
 
-usage: python -m eval.exp6_calibration.fit FRAMES_PT OUT_JSON [--steps 1500] [--lr 0.02] [--molecules 6]
-           [--frames 16] [--w_grad 0.1] [--w_rank 1.0] [--w_prior 0.01] [--val_frac 0.15] [--device cuda]
+The learning rate ramps linearly from 0 over the first --warmup steps.
+
+usage: python -m eval.exp6_calibration.fit FRAMES_PT OUT_JSON [--steps 1500] [--lr 0.01] [--warmup 300]
+           [--molecules 6] [--frames_per 16] [--w_grad 0.1] [--val_frac 0.15] [--device cuda]
 """
 import argparse
 import json
@@ -41,9 +41,10 @@ from eval.exp6_calibration import common as C
 
 NAME = 'exp6_calibration_fitting'
 FITTED = ('C', 'HC', 'HN', 'HO', 'N', 'O', 'F')
-T_W, W_FLOOR, E_MAX = 10.0, 0.02, 80.0
-TAU_RANK, RANK_MIN_GAP = 1.0, 0.5
-PRIOR_SCALE = dict(logA=0.5, B=0.3, logC=0.5, logs=0.3)
+# floor 0.1 (was 0.02): frames from the 80 kJ/mol pool must still pin the repulsive walls (owner 2026-11-30)
+T_W, W_FLOOR, E_MAX = 10.0, 0.1, 80.0
+ACTIVE_GRAD = 0.05  # largest |MLIP gradient| in a space group's frames above which a coordinate is active there
+RANK_MIN_GAP = 0.5  # readout only: MLIP-minimum pairs closer than this are not scored for order
 # largest move from FIT: A and C within a factor e, B within 0.5 / A, the charge scale within a factor e^0.5. Without a
 # bound the prototype (2026-11-25) drove one pair to A 1832, B 4.75, C 21.4 by step ~110: no repulsive wall
 BOUND = dict(logA=1.0, B=0.5, logC=1.0, logs=0.5)
@@ -80,10 +81,6 @@ class Params(torch.nn.Module):
         dA, dB, dC, ds = self.deltas()
         return self.logA0 + dA, self.B0 + dB, self.logC0 + dC, ds
 
-    def prior(self):
-        dA, dB, dC, ds = self.deltas()
-        return ((dA / PRIOR_SCALE['logA']) ** 2).sum() + ((dB / PRIOR_SCALE['B']) ** 2).sum() \
-            + ((dC / PRIOR_SCALE['logC']) ** 2).sum() + (ds / PRIOR_SCALE['logs']) ** 2
 
     def tables(self, device, dtype):
         """exp6_ff tables for the 'exp6' form, differentiable in the parameters at fixed splice radii."""
@@ -189,16 +186,27 @@ class Frames:
         rng = np.random.default_rng(C.SEED)
         val = set(rng.choice(mols, max(1, int(round(val_frac * len(mols)))), replace=False).tolist())
         self.fit_mols, self.val_mols = [m for m in mols if m not in val], sorted(val)
-        g = self.g_mlip[self.idx].numpy()
-        q75, q25 = np.percentile(g, [75, 25], axis=0)
-        self.sigma = torch.tensor(np.maximum((q75 - q25) / 1.349, 1e-12))
-        self.gmask = torch.tensor((q75 - q25) / 1.349 > 1e-6)
+        # a cell coordinate is active in a space group when the MLIP gradient moves it anywhere in that group's frames;
+        # the group (or P1's free origin) holds the others at numerical zero (~1e-3). Each coordinate is normalised by
+        # its robust spread over the frames where it is active, and each frame is scored on its active coordinates
+        sgs = np.array(fr['sg'])
+        gabs = torch.nan_to_num(self.g_mlip.abs(), nan=0.0)
+        self.active = torch.zeros_like(self.g_mlip, dtype=torch.bool)
+        for sg in set(sgs.tolist()):
+            k = torch.as_tensor(sgs == sg)
+            self.active[k] = (gabs[k].amax(0) > ACTIVE_GRAD).expand(int(k.sum()), -1)
+        g, act = self.g_mlip[self.idx].numpy(), self.active[self.idx].numpy()
+        sig = []
+        for k in range(g.shape[1]):
+            v = g[act[:, k], k]
+            sig.append(max((np.percentile(v, 75) - np.percentile(v, 25)) / 1.349, 1e-6) if len(v) >= 8 else 1.0)
+        self.sigma = torch.tensor(sig, dtype=torch.float64)
         self.device = device
         self.q = {}
         for n in mols:  # MMFF charges of each molecule, in its atom order
             self.q[n] = ff.batch_charges(collate_data_list([self.templates[n].clone()]), 'mmff').cpu()
         print(f'{len(self.idx)} usable frames of {len(e)}; {len(self.fit_mols)} fit, {len(self.val_mols)} validation '
-              f'molecules; gradient coordinates used {int(self.gmask.sum())}/12', flush=True)
+              f'molecules; active gradient coordinates {float(self.active[self.idx].double().mean()):.0%}', flush=True)
 
     def of(self, mol, kind=None):
         k = self.idx[self.name[self.idx] == mol]
@@ -226,26 +234,18 @@ def evaluate(frames, idx, params, refresh, create_graph):
     return e.double().cpu() if not create_graph else e.double(), g.double().cpu() if not create_graph else g.double()
 
 
-def molecule_terms(frames, idx, e, g, rank_idx=None, e_rank=None):
-    """(energy term, gradient term, order term) of one molecule's frames."""
+def molecule_terms(frames, idx, e, g):
+    """(energy term, gradient term) of one molecule's frames."""
     dev = e.device
     em = frames.e_mlip[idx].to(dev)
     w = torch.clamp(torch.exp(-(em - frames.emin[frames.name[idx[0]]]) / T_W), min=W_FLOOR)
     d = e - em
     dbar = (w * d).sum() / w.sum()
     le = (w * (d - dbar) ** 2).sum() / w.sum()
-    m = frames.gmask.to(dev)
-    gg = ((g - frames.g_mlip[idx].to(dev)) / frames.sigma.to(dev))[:, m]
-    lg = (w[:, None] * gg ** 2).sum() / (w.sum() * gg.shape[1])
-    lr = torch.zeros((), dtype=e.dtype, device=dev)
-    if rank_idx is not None and len(rank_idx) > 1:
-        a = frames.e_mlip[rank_idx].to(dev)
-        da = a[:, None] - a[None, :]
-        df = e_rank[:, None] - e_rank[None, :]
-        pair = da > RANK_MIN_GAP
-        if pair.any():
-            lr = torch.nn.functional.softplus(-df[pair] / TAU_RANK).mean()
-    return le, lg, lr
+    m = frames.active[idx].to(dev).to(e.dtype)
+    gg = (g - frames.g_mlip[idx].to(dev)) / frames.sigma.to(dev)
+    lg = (w[:, None] * m * gg ** 2).sum() / (w[:, None] * m).sum().clamp_min(1e-12)
+    return le, lg
 
 
 @torch.no_grad()
@@ -267,8 +267,8 @@ def readout(frames, mols, params, refresh):
         low = (em - frames.emin[mol]) < 10.0
         if low.any():
             res['low_rms'].append(float(torch.sqrt(((d[low] - d[low].mean()) ** 2).mean())))
-        m = frames.gmask
-        res['grad_rms'].append(float(torch.sqrt((((g - frames.g_mlip[idx]) / frames.sigma)[:, m] ** 2).mean())))
+        m = frames.active[idx]
+        res['grad_rms'].append(float(torch.sqrt((((g - frames.g_mlip[idx]) / frames.sigma)[m] ** 2).mean())))
         mins = [j for j, i in enumerate(idx) if str(frames.source[i]).endswith('_min')]
         for a in range(len(mins)):
             for b in range(a + 1, len(mins)):
@@ -298,12 +298,11 @@ def main():
     ap.add_argument('frames')
     ap.add_argument('out_json')
     ap.add_argument('--steps', type=int, default=1500)
-    ap.add_argument('--lr', type=float, default=0.02)
+    ap.add_argument('--lr', type=float, default=0.01)
+    ap.add_argument('--warmup', type=int, default=300, help='steps of linear learning-rate ramp from 0')
     ap.add_argument('--molecules', type=int, default=6, help='molecules per step')
     ap.add_argument('--frames_per', type=int, default=16, help='random frames per molecule per step')
     ap.add_argument('--w_grad', type=float, default=0.1)
-    ap.add_argument('--w_rank', type=float, default=1.0)
-    ap.add_argument('--w_prior', type=float, default=0.01)
     ap.add_argument('--val_frac', type=float, default=0.15)
     ap.add_argument('--eval_every', type=int, default=100)
     ap.add_argument('--device', default='cuda')
@@ -319,6 +318,7 @@ def main():
     frames = Frames(a.frames, a.device, a.val_frac)
     check_path(frames, params, refresh)
     opt = torch.optim.Adam(params.parameters(), lr=a.lr)
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda k: min(1.0, (k + 1) / max(a.warmup, 1)))
     rng = np.random.default_rng(C.SEED)
     fit0 = readout(frames, frames.val_mols, params, refresh)
     print(f'validation at FIT: {fit0}', flush=True)
@@ -327,18 +327,15 @@ def main():
     history, t0, cut = [], time.time(), [0, {}]
     for step in range(1, a.steps + 1):
         opt.zero_grad()
-        le = lg = lr = 0.0
+        le = lg = 0.0
         for mol in rng.choice(frames.fit_mols, min(a.molecules, len(frames.fit_mols)), replace=False):
             pool = frames.of(mol)
             pick = rng.choice(pool, min(a.frames_per, len(pool)), replace=False)
-            mins = frames.of(mol, '_min')
-            both = np.concatenate([pick, mins])
-            e, g = evaluate(frames, both, params, refresh, create_graph=True)
-            a_, b_, c_ = molecule_terms(frames, both[:len(pick)], e[:len(pick)], g[:len(pick)],
-                                        mins if len(mins) > 1 else None, e[len(pick):])
-            le, lg, lr = le + a_, lg + b_, lr + c_
+            e, g = evaluate(frames, pick, params, refresh, create_graph=True)
+            a_, b_ = molecule_terms(frames, pick, e, g)
+            le, lg = le + a_, lg + b_
         k = min(a.molecules, len(frames.fit_mols))
-        loss = (le + a.w_grad * lg + a.w_rank * lr) / k + a.w_prior * params.prior()
+        loss = (le + a.w_grad * lg) / k
         loss.backward()
         if step == 1:  # the parameters must reach the energy: a silent detach would fit nothing
             dead = [k for k, v in (('A', params.dlogA), ('B', params.dB), ('C', params.dlogC), ('charge scale', params.dlogs))
@@ -347,6 +344,7 @@ def main():
                 raise SystemExit(f'no gradient reaches {dead}')
         before = [v.detach().clone() for v in (params.dlogA, params.dB, params.dlogC)]
         opt.step()
+        sched.step()
         held = wall_safe(params, before)
         if held:
             cut[0] += 1
@@ -366,7 +364,7 @@ def main():
     spec['provenance'] = dict(frames=os.path.abspath(a.frames), best_step=best[2], args=vars(a),
                               validation_at_fit=fit0, history=history, fit_molecules=frames.fit_mols,
                               validation_molecules=frames.val_mols, steps_with_held_types=cut[0], held_type_counts=cut[1], loss=dict(T_W=T_W, W_FLOOR=W_FLOOR, E_MAX=E_MAX,
-                              TAU_RANK=TAU_RANK, RANK_MIN_GAP=RANK_MIN_GAP, PRIOR_SCALE=PRIOR_SCALE))
+                              BOUND=BOUND))
     from mxtaltools.analysis import exp6_ff as ff
     ff.register_parameter_set('exp6_calibration_check', spec)  # validates; tables build (each pair keeps a wall)
     ff._pair_tables('exp6_calibration_check', 'cpu', torch.float32)

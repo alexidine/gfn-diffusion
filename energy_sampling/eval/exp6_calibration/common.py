@@ -3,8 +3,8 @@ configs, the MLIP, row templates and the intermolecular contact check.
 
 Molecules come from training pool v1 (H, C, N, O, F; no Day benchmark molecule is in it): the fit set from the
 'train' split, the comparison panel from 'heldout_scaffold', so no panel molecule shares a scaffold with the fit set.
-Each molecule gets one RDKit ETKDG (seed 0) + MMFF94 conformer, held rigid, and one space group (alternating P2_1/c
-and P-1 down the seeded draw).
+Each molecule gets one RDKit ETKDG (seed 0) + MMFF94 conformer, held rigid, and one space group (SGS in turn down the
+seeded draw).
 """
 import itertools
 import json
@@ -17,8 +17,12 @@ import torch
 
 POOL = 'D:/crystal_datasets/paper_review_nov02/pool/pool_v1.csv.gz'
 SEED = 20261124
-SGS = (14, 2)
+# the 26 space groups searched in the Day group's 1,000-landscape study (Faraday Discuss. 2025; read from its
+# deposited landscapes, D:/crystal_datasets/day1000_fitdma)
+SGS = (1, 2, 4, 5, 7, 9, 13, 14, 15, 18, 19, 20, 29, 33, 43, 56, 60, 61, 76, 86, 88, 96, 145, 148, 154, 169)
 MAX_HEAVY = 16
+# where the run is: model paths come from make_configs.SITES[SITE] ('local' or 'cluster')
+SITE = os.environ.get('EXP6CAL_SITE', 'local')
 MLIP = 'mace_csp'  # make_configs energy: MACE-CSP-25.2 large + D3(BJ, PBE)
 EXP6_FIT = {'params': 'fit', 'charges': 'mmff'}  # the published FIT set with MMFF charges: the untuned surrogate
 EV_TO_KJMOL = 96.485
@@ -27,21 +31,26 @@ MIN_CONTACT_A = 1.2  # shortest intermolecular contact below which a frame is a 
 
 def selection(out, n_fit, n_panel):
     """panel.json in ``out``: n_fit 'train' molecules (role 'fit') and n_panel 'heldout_scaffold' molecules (role
-    'panel'), each with a conformer file. Seeded; an embedding failure takes the next molecule of the draw."""
+    'panel'), each with a conformer file. Seeded; an embedding failure takes the next molecule of the draw. An existing
+    panel.json with fewer molecules of a role is EXTENDED: the larger draw must reproduce its molecules as its first
+    ones (same SMILES, names and space groups, checked), and only the new ones are embedded and added."""
     import pandas as pd
     from rdkit import Chem
     from eval.exp6_recall.panel import rdkit_mol
     from eval.exp6_recall.transfer_check import selection_class
     path = os.path.join(out, 'panel.json')
-    if os.path.exists(path):
-        return json.load(open(path))
+    have = json.load(open(path)) if os.path.exists(path) else {}
+    count = {r: sum(v['role'] == r for v in have.values()) for r in ('fit', 'panel')}
+    if count['fit'] >= n_fit and count['panel'] >= n_panel:
+        return have
     os.makedirs(out, exist_ok=True)
     pool = pd.read_csv(POOL, usecols=['smiles', 'n_heavy', 'mw', 'split'])
     pool = pool[(pool.n_heavy >= 5) & (pool.n_heavy <= MAX_HEAVY)]
-    panel = {}
-    for role, split, n in (('fit', 'train', n_fit), ('panel', 'heldout_scaffold', n_panel)):
+    panel = dict(have)
+    for role, split, n in (('fit', 'train', max(n_fit, count['fit'])), ('panel', 'heldout_scaffold',
+                                                                        max(n_panel, count['panel']))):
         draw = pool[pool.split == split].sample(min(20 * n, int((pool.split == split).sum())), random_state=SEED)
-        k = 0
+        k, matched = 0, set()
         for _, row in draw.iterrows():
             if k == n:
                 break
@@ -49,6 +58,11 @@ def selection(out, n_fit, n_panel):
             if m is None or Chem.GetFormalCharge(m) != 0 or '.' in row.smiles:
                 continue
             name = f'{role}{k:03d}'
+            if name in have:  # an existing molecule: the larger draw must reach it, in order
+                if have[name]['smiles'] == row.smiles and have[name]['sg'] == SGS[k % len(SGS)]:
+                    matched.add(name)
+                    k += 1
+                continue  # a row the first selection skipped (its embedding failed)
             try:
                 mol = rdkit_mol(name, row.smiles)
             except Exception as e:  # noqa: BLE001  (an embedding failure: next molecule)
@@ -62,6 +76,10 @@ def selection(out, n_fit, n_panel):
             k += 1
         if k < n:
             raise SystemExit(f'{role}: draw exhausted at {k} of {n}')
+        missed = [m for m, v in have.items() if v['role'] == role and m not in matched]
+        if missed:
+            raise SystemExit(f'{role}: the extended draw does not reproduce {missed[:5]}; not a prefix-consistent '
+                             f'extension')
     json.dump(panel, open(path, 'w'), indent=1)
     return panel
 
@@ -71,7 +89,7 @@ def search_config(name, sg, energy, out, n, seed_offset=0, trajectories=False, e
     """make_configs.config for one search, every start run (stop_p off); ``exp6`` the exp6 stage options (a
     parameter set by name or JSON path, and charges); ``trajectories`` records every evaluated state."""
     from eval.exp6_recall.make_configs import config
-    run, c = config(name, sg, energy, mode, out, out, 'local', n=n, seeds=seeds, tag=tag)
+    run, c = config(name, sg, energy, mode, out, out, SITE, n=n, seeds=seeds, tag=tag)
     c['opt_seed'] += seed_offset
     c['stream']['stop_p'] = None
     if slots:
