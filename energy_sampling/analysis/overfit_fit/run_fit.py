@@ -1,7 +1,10 @@
 """The overfit (expressivity) test: train.py on a config whose one stage fits the policy flow to the stored rows' log R
 by condition-grouped backward VarGrad (configs/overfit_nov29/make.py), on NCOND conditions only, with a fit readout.
 
-    python -u analysis/overfit_fit/run_fit.py <arm>.yaml            (from energy_sampling/; env NCOND, FIT_EVERY)
+    python -u analysis/overfit_fit/run_fit.py <arm>.yaml            (from energy_sampling/)
+
+Settings: NCOND, ROWS_PER_COND, FIT_EVERY, read from <arm>.overfit.json beside the yaml when it exists (keys ncond,
+rows_per_cond, fit_every), each overridden by the environment variable of the same name when that is set.
 
 Beside the yaml it writes metrics.jsonl (every logged scalar per step), fit.jsonl (every FIT_EVERY steps: the
 within-condition fit of log q to log R on up to K x CAP training rows, the held-out children and the test rows) and,
@@ -10,7 +13,9 @@ residual (log q - log R)^2 in nats^2 (and the flat q's, 1/2 x within-condition v
 worst rows, and the loss by decile of distance to the parent anchor and of log R relative to the parent.
 
 NCOND (> 0): every load-time row mask is cut to NCOND conditions picked at random (seed 0) among those with >= 40
-training rows (noised_prior.select_rows wrapped; masks cut by noised_prior.cut_masks)."""
+training rows (noised_prior.select_rows wrapped; masks cut by noised_prior.cut_masks). ROWS_PER_COND (> 0, with NCOND):
+the training buffer then keeps at most ROWS_PER_COND children per kept condition, picked at random (seed 1); every
+anchor stays (a child's parent must be in the store)."""
 import json
 import math
 import os
@@ -20,8 +25,19 @@ import traceback
 
 cfg = sys.argv[1]
 D = os.path.dirname(os.path.abspath(cfg))
-FIT_EVERY = int(os.environ.get('FIT_EVERY', '1000'))
-NCOND = int(os.environ.get('NCOND', '0'))
+_side = os.path.splitext(os.path.abspath(cfg))[0] + '.overfit.json'
+_SIDE = json.load(open(_side, encoding='utf-8')) if os.path.exists(_side) else {}
+
+
+def _setting(name, default):
+    return int(os.environ.get(name.upper(), _SIDE.get(name, default)))
+
+
+FIT_EVERY = _setting('fit_every', 1000)
+NCOND = _setting('ncond', 0)
+ROWS_PER_COND = _setting('rows_per_cond', 0)
+print(f'overfit settings: ncond {NCOND}, rows_per_cond {ROWS_PER_COND}, fit_every {FIT_EVERY} '
+      f'({_side if _SIDE else "no sidecar"})', flush=True)
 K, CAP = 200, 64
 sys.argv = ['train.py', '--config', cfg]
 import numpy as np  # noqa: E402
@@ -190,8 +206,18 @@ if NCOND:
         if not len(pick):
             raise ValueError('overfit test: no condition has >= 40 training rows')
         masks = _NP.cut_masks(masks, torch.isin(g, pick))
+        if ROWS_PER_COND:
+            kd = torch.as_tensor(kinds).long().cpu()
+            child = masks['buffer'].cpu() & (kd == _NP.KIND_CHILD)
+            keep = masks['buffer'].cpu() & ~child
+            rng = np.random.default_rng(1)
+            for cnd in pick.tolist():
+                rows = torch.nonzero(child & (g == cnd)).flatten().numpy()
+                keep[torch.as_tensor(rng.permutation(rows)[:ROWS_PER_COND], dtype=torch.long)] = True
+            masks['buffer'] = keep.to(masks['buffer'].device)
         print(f'OVERFIT TEST: {len(pick)} of {len(elig)} eligible conditions kept; training rows '
-              f'{int(masks["buffer"].sum())}, held-out children {int(masks["heldout_children"].sum())}', flush=True)
+              f'{int(masks["buffer"].sum())} (children per condition capped at {ROWS_PER_COND or "none"}), '
+              f'held-out children {int(masks["heldout_children"].sum())}', flush=True)
         return masks, floor
     _NP.select_rows = _select_rows
 
