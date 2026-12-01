@@ -102,6 +102,13 @@ RUNGS['dx7'] = {
                     'fwdknee1': dict(_FK, beta_fwd=1.0), 'fwdknee5': dict(_FK, beta_fwd=5.0)}, seeds=(0,)),
     **_from('S_eq', {'exact_tail20': dict(tb_noise=0.0, tail_drop=20.0), 'fwdknee2': dict(_FK)}, seeds=(0,)),
     **_from('S_sub', {'exact_tail20': dict(tb_noise=0.0, tail_drop=20.0), 'fwdknee2': dict(_FK)}, seeds=(0,))}
+# 8. The recipe (exact TB stored rows + a policy-side bound) replicated: second target, wide flow, the wider sigma 0.05
+#    targets (does it hurt where TB already worked?), and the unequal-weight start where the reference lost 116 modes
+_RX = {'fwdknee2_exact': dict(_FK, tb_noise=0.0), 'tail20_exact': dict(tail_drop=20.0, tb_noise=0.0)}
+RUNGS['dx8'] = {**_from('S_B_t1', _RX, seeds=(0,)), **_from('S_big', _RX, seeds=(0,)),
+                **_from('S_s05', {'fwdknee2_exact': _RX['fwdknee2_exact']}, seeds=(0,)),
+                **_from('S_s05_n17', {'fwdknee2_exact': _RX['fwdknee2_exact']}, seeds=(0,)),
+                **_from('S_w', _RX, seeds=(0,))}
 # 5. A second target (target_seed 1)
 RUNGS['dx5'] = _from('S_B_t1', {'ref': {}, 'exact': dict(tb_noise=0.0), 'tail20': dict(tail_drop=20.0)}, seeds=(0,))
 
