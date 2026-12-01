@@ -34,7 +34,7 @@ predicts the record's width and weight biases from the row construction alone:
 | exact draws of p | to p (unbiased) | 1.06-1.12 |
 | draws kicked by eps (2.5 sigma) | to p convolved with the kick (too wide) | 1.2-1.25; ~1.65-1.7 with knee 40 + share 0.5 |
 | one row at each found mode's centre | to point masses (too narrow: d log q(mu)/d s = -N/s) | 0.84-0.86, flat from TB step ~850 (biased, not slow) |
-| one row per found mode, unequal p weights | to equal mode weights | small modes (p < 5%) hold 1.2-1.7 x p's mass vs 0.2-0.8 x with exact rows (re-read) |
+| one row per found mode, unequal p weights | to equal mode weights | small modes (p < 5%) end at 1.2-1.7 x p's mass on centre-row arms; exact-row arms with a bound end at 0.55-2.0 x, kicked rows at 0.05-0.41 x (step A; rests on 11 condition-modes, one seed: weak) |
 
 Centre rows do carry width information (residual N log(sigma/s) at the centre), and q's own draws see width too
 (reverse-KL gradient N(s^2/sigma^2 - 1) per unit log s). Both are weak near s = sigma; the lift on centre rows is not,
@@ -71,14 +71,19 @@ tails**. No battery start has that shape.
 
 ### 1.4 What the crystal stores today (read-only trace)
 
-TB's stored side draws CHILD rows only: kicks of search minima, isotropic in the cell-parameter metric, radii
-10^U(-2, -0.375) A (`train.py` ~9806-9820; `pv_r25.yaml`). Anchors (minima) are never stored rows; nothing thermal is.
-The current stage (pool4_nov29 pv_r25) draws 2 fresh + 2 stored per condition, stored share 0.25, knee 40, centre
-`mean`: about 44% of groups hold no stored row and are 2-draw VarGrad. `pv_r25_fwdmean` ran `fwd_mean` with one knee of
-40 (the toy's S_B_fwdmean, 0-4 lost); mk_dev has no `pooled_beta_fwd`. Crystal log R is log-compressed beyond 250 nats
-below the prior maximum. pool4_lr_nov30: a reversible dip whenever TB LR rises to ~0.2 x base. Crystal basins are
-anisotropic (stiff cell/contact, soft rotation/torsion); a Hessian-shaped kick kernel exists (`noised_prior`
-live_shape hessian vs iso).
+TB's stored side draws CHILD rows only: kicks of search minima (descent states), a uniform direction in the FD
+identity metric (every coordinate in A) at radius 10^U(-2, -0.375) A (`train.py` ~9806-9820; `noised_prior.metric_kick`;
+growth kicks via `physical_kick.kick`). Anchors (minima) are never stored rows; nothing thermal is. Measured scale
+(step A, P-1 eLJ pilot, rough): an isotropic 0.39-0.42 A step matches a 12-D thermal draw in energy, so child radii are
+0.026-1.08 (median 0.17) of a thermal radius; child rise P10/P50/P90 = 0 / 0.20 / 3.61 kT, 72% within 1 kT. Current
+stage (pool4_nov29 pv_r25): ~1000 conditions x 2 fresh rows per step; 1000 stored children on ~500 of them, subsampled
+to 667 (share 0.25); knee 40, centre `mean`; **~56% of groups hold no stored row** (2-draw VarGrad); ~4000 energy calls
+per step (2000 fresh + 2000 growth kicks). `pv_r25_fwdmean` ran `fwd_mean` with knee 40 on both sides (the toy's
+S_B_fwdmean); its knee share 0.012 vs 0.004 (sides mixed). mk_dev has no `pooled_beta_fwd`. Log R compression (250
+nats below the prior max) is armed but inactive on these runs (active share ~1.5e-5). pool4_lr_nov30 (base = MLE LR
+1.25e-4): gains at <= 0.04 x; reversible dips from ~0.06-0.2 x, scaling with LR; stepdown and decay end best. The toy's
+TB LR 3e-4 is 0.3 x its MLE LR, i.e. in the crystal's dip range. Crystal basins are anisotropic; the Hessian-shaped kick
+(`live_kernel 'basin'`) exists in code but is not on pv_r25's route (`live_kernel: physical`).
 
 By section 1.1, those rows pull q towards sub-thermal blobs at minima (too narrow) and towards equal basin weights,
 with a weight set by the level.
