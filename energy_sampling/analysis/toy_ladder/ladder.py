@@ -33,10 +33,53 @@ RUNGS['rung2b'] = {'r2b_noise17': dict(_R2, noise=0.0167), 'r2b_lr1e-4': dict(_R
 # LR continuous from MLE's), on rung 2's three unstable arms; the fresh arms are reruns that also write trace.jsonl
 _SH = {'N2_s02': dict(N=2, kinds='bc', M=4, sigma=0.02), 'N4_s05': dict(_R2), 'N4_s02': dict(_R2, sigma=0.02)}
 RUNGS['rung2t'] = {f'r2t_{k}_{m}': dict(v, switch=m) for k, v in _SH.items() for m in ('fresh', 'tween')}
+# parity readouts (parity.jsonl) on the three telling arms: wide modes (converges), sharpest at TB LR 3e-4 (fails),
+# sharpest at 3e-5 (works)
+RUNGS['parity'] = {'pa_N2_s15': dict(N=2, kinds='bc', M=4, sigma=0.15), 'pa_N4_s02': dict(_R2, sigma=0.02),
+                   'pa_N4_s02_lr3e-5': dict(_R2, sigma=0.02, tb_lr=3e-5)}
 # the sharpest arm (N 4, sigma 0.02; reference r2t_N4_s02_fresh) with one knob each: 4x the draws per condition per
 # step, a 4x wider huber knee, TB LR 10x lower
 RUNGS['rung2c'] = {'r2c_draws64': dict(_SH['N4_s02'], fwd_per_cond=64), 'r2c_beta40': dict(_SH['N4_s02'], beta=40.0),
                    'r2c_lr3e-5': dict(_SH['N4_s02'], tb_lr=3e-5)}
+
+# ---------------------------------------------------------------- diagnosis battery (2026-11-30 overnight)
+# Why TB loses modes / forward KL on sharp targets. Every TB arm starts from a saved MLE start (init_from) and runs
+# 2 TB seeds; the battery's questions are in docs/results once it closes. Starts: tb_steps=0 save_mle.
+STARTS = 'D:/crystal_datasets/local_runs/toy_ladder/starts'
+_B = dict(N=4, kinds='bcbc', M=4, sigma=0.02)                       # the sharp reference target
+_START = {'S_B': _B, 'S_B_t1': dict(_B, target_seed=1), 'S_s05': dict(_B, sigma=0.05),
+          'S_s05_n17': dict(_B, sigma=0.05, noise=0.0167), 'S_big': dict(_B, hidden=256, blocks=4)}
+RUNGS['dx_starts'] = {k: dict(v, tb_steps=0, save_mle=f'{STARTS}/{k}.pt') for k, v in _START.items()}
+
+
+def _from(start, arms, seeds=(0, 1)):
+    """TB arms from a saved start, one per (arm, TB seed)."""
+    return {f'{start}_{a}_s{t}': dict(_START[start], init_from=f'{STARTS}/{start}.pt', tb_seed=t, **ov)
+            for a, ov in arms.items() for t in seeds}
+
+
+# 1. At TB LR 3e-4: what restores mode mass, what drains it (stored rows' kick, count vs share, the excess tail, the
+#    loss form, the crystal's own setting, Adam's normalisation)
+RUNGS['dx1'] = _from('S_B', {
+    'ref': {}, 'vargrad': dict(loss='vargrad'), 'exact': dict(tb_noise=0.0), 'nb16': dict(bwd_per_cond=16),
+    'exact_nb16': dict(tb_noise=0.0, bwd_per_cond=16), 'tail20': dict(tail_drop=20.0),
+    'tail20_exact': dict(tail_drop=20.0, tb_noise=0.0), 'tb': dict(loss='tb', head_prefit=300),
+    'nf64_nb16': dict(fwd_per_cond=64, bwd_per_cond=16), 'crystal': dict(beta=40.0, bwd_per_cond=16),
+    'fwdknee2': dict(center='fwd_mean', beta_fwd=2.0), 'eps1e-4': dict(adam_eps=1e-4)})
+# 2. Does a fix let the TB LR rise? (3e-5 and 1e-4)
+RUNGS['dx2'] = _from('S_B', {f'{a}_lr{lr}': dict(ov, tb_lr=float(lr)) for lr in ('3e-5', '1e-4') for a, ov in {
+    'ref': {}, 'exact': dict(tb_noise=0.0), 'exact_tail20': dict(tb_noise=0.0, tail_drop=20.0),
+    'exact_mix05': dict(tb_noise=0.0, mle_mix=0.05)}.items()})
+# 3. Conditioner capacity (256 wide, 4 blocks) on the sharp target
+RUNGS['dx3'] = {**_from('S_big', {'ref': {}}), **_from('S_big', {'lr3e-5': dict(tb_lr=3e-5),
+                                                                 'exact': dict(tb_noise=0.0)}, seeds=(0,))}
+# 4. The low-anchor-noise failure (sigma 0.05): the start or TB's stored rows?
+RUNGS['dx4'] = {**_from('S_s05_n17', {'ref': {}}),
+                **_from('S_s05_n17', {'vargrad': dict(loss='vargrad'), 'tbn05': dict(tb_noise=0.05),
+                                      'lr3e-5': dict(tb_lr=3e-5)}, seeds=(0,)),
+                **_from('S_s05', {'ref': {}, 'tbn017': dict(tb_noise=0.0167)}, seeds=(0,))}
+# 5. A second target (target_seed 1)
+RUNGS['dx5'] = _from('S_B_t1', {'ref': {}, 'exact': dict(tb_noise=0.0), 'tail20': dict(tail_drop=20.0)}, seeds=(0,))
 
 
 def launch(rung, jobs, out=None):
