@@ -121,7 +121,22 @@ class MixtureTarget:
 
     def kick(self, x, scale, gen=None):
         """x plus N(0, scale^2) per row: wrapped on circular rows, reflected at the walls on bounded rows."""
-        y = x + scale * torch.randn(x.shape, dtype=x.dtype, generator=gen, device=x.device)
+        return self.fold(x + scale * torch.randn(x.shape, dtype=x.dtype, generator=gen, device=x.device))
+
+    def kick_radius(self, x, radius, gen=None):
+        """x moved by radius [n] along a uniform random direction in R^N, then folded onto the chart like kick()."""
+        d = torch.randn(x.shape, dtype=x.dtype, generator=gen, device=x.device)
+        d = d / d.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        return self.fold(x + radius.to(x.dtype)[:, None] * d)
+
+    def fold(self, y):
+        """Points off the chart folded back onto it: wrapped on circular rows, reflected at the walls on bounded rows."""
         t = torch.remainder(y + 1.0, 4.0)                                    # reflection = a fold of period 4
         refl = torch.where(t > 2.0, 4.0 - t, t) - 1.0
         return torch.where(self.circ, _wrap(y), refl.clamp(-1.0, 1.0))
+
+    def offsets(self, x, c, modes):
+        """[n, N] x minus the centre of mode modes[i] of condition c[i], per row (wrapped on circular rows)."""
+        mu = self.mu(c)[torch.arange(x.shape[0], device=self.dev), modes]
+        d = x.to(torch.float64) - mu
+        return torch.where(self.circ, _wrap(d), d)

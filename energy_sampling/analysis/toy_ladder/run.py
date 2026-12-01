@@ -109,6 +109,12 @@ DEFAULTS = dict(
     # each mode (support everywhere, weights flat: what a search gives); 'subset' = each condition's draws come
     # equally from anchor_modes of its M modes picked at random (full support only across conditions)
     anchor_mode='p', anchor_modes=2,
+    # MLE rows: 'draws' = the m_s exact draws each kicked `kicks` times (above); 'centres' = for each mode the anchors
+    # found, mle_copies kicked copies of that mode's centre (one search minimum per found basin, equal rows per basin,
+    # like the crystal's noised minima). The kick law (kick_law) for either: 'gauss' = N(0, noise^2) per row;
+    # 'loguni' = a uniform direction in R^N at radius sigma x 10^U(log10 kick_lo, log10 kick_hi) (kick_lo/hi in units
+    # of the target's sigma; the crystal kicks minima at radii 10^U(-2, -0.375) A, 1.625 decades)
+    mle_rows='draws', mle_copies=32, kick_law='gauss', kick_lo=0.1, kick_hi=4.2,
     # flow
     blocks=2, bins=8, hidden=64, depth=2, context_dim=32, context_hidden=64, level_hidden=64,
     # MLE
@@ -122,7 +128,12 @@ DEFAULTS = dict(
     tb_noise=-1.0,     # >= 0: TB's stored rows rebuilt from the pre-kick anchors at this noise (0 = exact anchors);
     #                    MLE's rows are unchanged. < 0: TB uses MLE's stored rows
     tb_rows='anchors',  # 'centres': TB's stored rows are instead the centre of each mode a condition's anchors drew
-    #                    from (one row per found mode, like one search minimum per basin); overrides tb_noise
+    #                    from (one row per found mode, like one search minimum per basin); overrides tb_noise.
+    #                    'centres_kicked': tb_copies kicked copies of each found mode's centre (no centre itself), by
+    #                    tb_kick_law: 'gauss' at width tb_noise, or 'loguni' at radii sigma x 10^U(tb_kick_lo, tb_kick_hi)
+    tb_copies=32, tb_kick_law='gauss', tb_kick_lo=0.1, tb_kick_hi=4.2,
+    level_kappa=0.0,   # center 'exact': L(c) = exact log Z(c) + level_kappa (nats)
+    head_nf=0,         # > 0: the level head's regression target uses only the first head_nf draws per condition
     tail_drop=0.0,     # > 0: q's draws whose log R - log q is more than this many nats below their condition's median
     #                    over the step's draws leave the TB loss (not the head's target)
     mle_mix=0.0,       # > 0: TB loss + mle_mix x NLL of mle_batch of TB's stored rows
@@ -139,7 +150,16 @@ DEFAULTS = dict(
 # settings a saved MLE start fixes (init_from refuses a mismatch)
 START_KEYS = ('seed', 'N', 'kinds', 'd_c', 'M', 'sigma', 'smooth', 'mode_amp', 'weight_spread', 'level_amp', 'n_feat',
               'target_seed', 'n_cond', 'n_held', 'm_s', 'kicks', 'noise', 'anchor_mode', 'anchor_modes', 'blocks', 'bins', 'hidden', 'depth',
-              'context_dim', 'context_hidden', 'level_hidden')
+              'context_dim', 'context_hidden', 'level_hidden', 'mle_rows', 'mle_copies', 'kick_law', 'kick_lo', 'kick_hi')
+# the loss centres this harness computes itself (detached level per condition; per-row TB against it, the pooled
+# loss's detached-centre formula with knee beta on stored rows and beta_fwd on q's draws):
+#   exact         L = exact log Z(c) + level_kappa
+#   exact_nolift  L = exact log Z(c) + the condition's mean (log p - log q) over TB's stored rows at the last eval,
+#                 so the stored rows' mean offset is ~0 (no systematic lift; residual fitting only)
+#   fwd_median    L = median of log R - log q over the condition's draws this step
+#   fwd_lme       L = log-mean-exp of the same (the per-step importance estimate of log Z)
+#   fwd_mean_h    L = mean of the same: pooled center fwd_mean, recomputed here (a check on this path)
+OWN_CENTERS = ('exact', 'exact_nolift', 'fwd_median', 'fwd_lme', 'fwd_mean_h')
 
 
 def lme(v, dim=-1):
@@ -210,11 +230,28 @@ class Arm:
         cnt = torch.zeros(C.shape[0], c['M'], dtype=torch.long, device=self.dev)
         cnt.index_put_((idx, m), torch.ones_like(idx), accumulate=True)
         x0, idx0 = x.float(), idx
-        x = x.repeat_interleave(c['kicks'], 0)
-        idx = idx.repeat_interleave(c['kicks'], 0)
-        if c['noise'] > 0:
-            x = self.t.kick(x, c['noise'], gen=self.gen)
+        if c['mle_rows'] == 'draws':
+            x = x.repeat_interleave(c['kicks'], 0)
+            idx = idx.repeat_interleave(c['kicks'], 0)
+        elif c['mle_rows'] == 'centres':   # mle_copies copies of each found mode's centre
+            cond, mode = cov.nonzero(as_tuple=True)
+            x = self.t.mu(C)[cond, mode].repeat_interleave(c['mle_copies'], 0)
+            idx = cond.repeat_interleave(c['mle_copies'], 0)
+        else:
+            raise ValueError(f"mle_rows {c['mle_rows']!r}: draws or centres")
+        x = self.kick_rows(x, c['kick_law'], c['noise'], c['kick_lo'], c['kick_hi'], self.gen)
         return x.float(), idx, cov, x0, idx0, cnt
+
+    def kick_rows(self, x, law, noise, lo, hi, gen):
+        """Rows x [n, N] (float64) kicked by `law`: 'gauss' N(0, noise^2) per row (none at noise 0); 'loguni' a uniform
+        direction at radius sigma x 10^U(log10 lo, log10 hi)."""
+        if law == 'gauss':
+            return self.t.kick(x, noise, gen=gen) if noise > 0 else x
+        if law == 'loguni':
+            a, b = math.log10(lo), math.log10(hi)
+            u = torch.rand(x.shape[0], dtype=torch.float64, generator=gen, device=self.dev)
+            return self.t.kick_radius(x, self.t.sigma * 10.0 ** (a + (b - a) * u), gen=gen)
+        raise ValueError(f'kick law {law!r}: gauss or loguni')
 
     # ---------------------------------------------------------------- MLE starts
     def _save_start(self, path):
@@ -257,7 +294,7 @@ class Arm:
         rep = C.repeat_interleave(S, 0)
         repf = rep.float()
         log_z = t.log_z(C)                                                     # [n] exact
-        xp, _ = t.sample(rep, gen=self.gen)
+        xp, mp = t.sample(rep, gen=self.gen)
         log_p = (t.log_r(xp, rep) - log_z.repeat_interleave(S)).view(n, S)
         lq_p = self._log_q(xp.float(), repf).double().view(n, S)
         kl_pq = (log_p - lq_p).mean(1)
@@ -278,6 +315,10 @@ class Arm:
         unc = ~cov
         big = mass_p > 0.05
         lost = big & (mass_q < 0.1 * mass_p)
+        width = self._width(xp, rep, mp, (lq_p - log_p).flatten(), n, mass_q < 0.1 * mass_p)
+        # within-mode KL: KL(p||q) minus its between-mode part sum_m p_m log(p_m / q_m) (mean over conditions)
+        width['within_kl'] = float(kl_pq.mean() - (mass_p * (mass_p.clamp_min(1e-12).log()
+                                                             - mass_q.clamp_min(1e-12).log())).sum(1).mean())
         q = lambda v, a: float(torch.quantile(v.float(), a))
         # kl_mean_se: the standard error of kl_mean from the draws (the estimator's resolution)
         out = {'kl_med': q(kl_pq, 0.5), 'kl_mean': float(kl_pq.mean()),
@@ -289,7 +330,23 @@ class Arm:
                'mass_err_unc': float(err[unc].mean()) if bool(unc.any()) else None,
                'p_mass_unc': float(mass_p[unc].sum() / n), 'q_mass_unc': float(mass_q[unc].sum() / n),
                'lost_modes': int(lost.sum()), 'big_modes': int(big.sum()),
-               'nonfinite_q': float(1 - fin.float().mean())}
+               'nonfinite_q': float(1 - fin.float().mean()), **width}
+        # small-basin allocation: q's mass over p's on the modes holding < 1% and < 5% of p's mass (pooled over the
+        # conditions), and q's shortfall on each condition's top mode
+        for tag, th in (('small1', 0.01), ('small5', 0.05)):
+            sm = mass_p < th
+            out[f'{tag}_ratio'] = float(mass_q[sm].sum() / mass_p[sm].sum()) if bool(sm.any()) else None
+        # top-mode shortfall, on conditions whose top mode holds >= 1.5 x the second's mass (else the top is arbitrary)
+        top2 = mass_p.topk(min(2, mass_p.shape[1]), 1).values
+        clear = top2[:, 0] >= 1.5 * top2[:, -1] if mass_p.shape[1] > 1 else torch.ones_like(top2[:, 0], dtype=torch.bool)
+        top = mass_p.argmax(1, keepdim=True)
+        out['top_deficit'] = (float((mass_p.gather(1, top) - mass_q.gather(1, top))[clear].mean())
+                              if bool(clear.any()) else None)
+        # rKL without q's far-excess draws (log q - log p > 20 nats): the part of KL(q||p) that is not the ghost tail
+        lpq = lq - lr + log_z[:, None]
+        ok = fin & (lpq <= 20)
+        out['rkl_trim_med'] = q(torch.where(ok, lpq, torch.zeros_like(lpq)).sum(1) / ok.sum(1).clamp_min(1), 0.5)
+        out['ghost_frac'] = float(((lpq > 20) & fin).float().mean())
         if X is not None:
             keep = cid < n
             xs, cs = X[keep], cid[keep]
@@ -320,6 +377,91 @@ class Arm:
                             'st_cond': cs[cs < k].tolist()}
         return out
 
+    @torch.no_grad()
+    def _width(self, x, c, m, r, n, lost):
+        """q's within-mode width per row, read from exact draws of p: with q a Gaussian of width s_d on row d about the
+        right centre, r = log q - log p = const - sum_d (k_d^2 / 2)(sigma^2 / s_d^2 - 1), k_d = (x - mu_m)_d / sigma.
+        Regress r on k_d^2 within each (condition, generating mode) group (the group mean absorbs mass and level
+        error), so s_d / sigma = (1 - 2 slope_d)^(-1/2). Groups whose mode q has lost (lost [n, M]: q mass < 0.1 x p's)
+        or with < 8 draws are left out; r is clipped to +-30 nats after demeaning. A Gaussian is only a summary: a
+        narrow core with heavy tails reads near 1, so width_r2 (the fit's R^2) and the residual by radius say whether
+        it fits. width_kl is the width-implied KL(p||q), sum_d [ln t + 1/(2 t^2) - 1/2] (compare within_kl). Radius
+        bins: k^2 = |k|^2 at the 0, 25, 50, 75, 95, 99% quantiles of chi2_N (exact draws fill them 25/25/25/20/4/1%)."""
+        t, M, N = self.t, self.cfg['M'], self.cfg['N']
+        none = {'width_t_med': None, 'width_t': None, 'width_kl': None, 'width_r2': None, 'width_res_bins': None,
+                'width_kept': 0.0}
+        k2 = (t.offsets(x, c, m) / t.sigma) ** 2                                # [nS, N]
+        S = x.shape[0] // n
+        cond = torch.arange(n, device=self.dev).repeat_interleave(S)
+        g = cond * M + m
+        G = n * M
+        rr = r.to(torch.float64)
+        keep = ~lost[cond, m] & torch.isfinite(rr)
+        if int(keep.sum()) < 64:
+            return none
+        g, rr, k2 = g[keep], rr[keep], k2[keep]
+        cnt = torch.zeros(G, dtype=torch.float64, device=self.dev).index_add_(0, g, torch.ones_like(rr))
+        ok = cnt[g] >= 8
+        g, rr, k2 = g[ok], rr[ok], k2[ok]
+        if g.numel() < 64:
+            return none
+        cnt = cnt.clamp_min(1)
+        y = rr - (torch.zeros(G, dtype=torch.float64, device=self.dev).index_add_(0, g, rr) / cnt)[g]
+        y = y.clamp(-30.0, 30.0)
+        X = k2 - (torch.zeros(G, N, dtype=torch.float64, device=self.dev).index_add_(0, g, k2) / cnt[:, None])[g]
+        slope = torch.linalg.lstsq(X, y[:, None]).solution.squeeze(-1)          # [N]
+        r2 = float(1.0 - ((y - X @ slope) ** 2).sum() / (y ** 2).sum().clamp_min(1e-12))
+        a = 1.0 - 2.0 * slope
+        tt = torch.where(a > 0, a.clamp_min(1e-12) ** -0.5, torch.full_like(a, float('inf')))
+        wkl = float((torch.log(tt) + 0.5 / tt ** 2 - 0.5).sum()) if bool(torch.isfinite(tt).all()) else None
+        kk = k2.sum(1)
+        edges = [0.0] + [float(v) for v in self._chi2_quantiles(N, (0.25, 0.5, 0.75, 0.95, 0.99))] + [float('inf')]
+        bins = []
+        for lo, hi in zip(edges[:-1], edges[1:]):
+            s = (kk >= lo) & (kk < hi)
+            bins.append(round(float(y[s].mean()), 3) if int(s.sum()) >= 16 else None)
+        return {'width_t_med': float(tt.median()), 'width_t': [round(float(v), 3) for v in tt], 'width_kl': wkl,
+                'width_r2': r2, 'width_res_bins': bins, 'width_kept': float(g.numel() / max(r.numel(), 1))}
+
+    @staticmethod
+    def _chi2_quantiles(N, ps):
+        """Quantiles of chi-square with N degrees of freedom (scipy-free: bisection on the regularised gamma CDF)."""
+        out = []
+        k = torch.tensor(N / 2.0, dtype=torch.float64)
+        for p in ps:
+            lo, hi = 0.0, 10.0 * N + 100.0
+            for _ in range(200):
+                mid = 0.5 * (lo + hi)
+                if float(torch.special.gammainc(k, torch.tensor(mid / 2.0, dtype=torch.float64))) < p:
+                    lo = mid
+                else:
+                    hi = mid
+            out.append(0.5 * (lo + hi))
+        return out
+
+    @torch.no_grad()
+    def stored_stats(self):
+        """TB's own stored rows (self.Xtb) scored on the training conditions: residual log q - log p quantiles, where
+        they sit in p, the core deficit (as st_core_deficit), and each condition's mean (log p - log q) over its rows
+        (self._st_off, the offset center 'exact_nolift' adds to log Z)."""
+        t, C = self.t, self.C
+        xs, cs = self.Xtb, self.cidtb
+        log_z = t.log_z(C)
+        lp = t.log_r(xs.double(), C[cs]) - log_z[cs]
+        res = self._log_q(xs, C[cs].float()).double() - lp
+        ok = torch.isfinite(res)
+        nC = C.shape[0]
+        cnt = torch.zeros(nC, dtype=torch.float64, device=self.dev).index_add_(0, cs[ok], torch.ones_like(res[ok]))
+        off = torch.zeros(nC, dtype=torch.float64, device=self.dev).index_add_(0, cs[ok], -res[ok].clamp(-50, 50))
+        self._st_off = (off / cnt.clamp_min(1)).float()
+        q = lambda v, a: float(torch.quantile(v.float(), a))
+        top = torch.full((nC,), -math.inf, dtype=lp.dtype, device=self.dev).scatter_reduce(0, cs, lp, reduce='amax')
+        core = (lp > top[cs] - 5) & ok
+        return {'tst_res_p10': q(res[ok], 0.1), 'tst_res_p50': q(res[ok], 0.5), 'tst_res_p90': q(res[ok], 0.9),
+                'tst_logp_p10': q(lp[ok], 0.1), 'tst_logp_p50': q(lp[ok], 0.5), 'tst_logp_p90': q(lp[ok], 0.9),
+                'tst_core_deficit': float((res[core] < -2.3).float().mean()) if bool(core.any()) else None,
+                'tst_off_mean': float(self._st_off.mean())}
+
     def record(self, extra):
         c = self.cfg
         wall = time.time() - self.t0
@@ -327,6 +469,8 @@ class Arm:
         self.flow.eval()
         self._parity = None
         rec['train'] = self.evaluate(self.C, self.cov, self.X, self.cid)
+        if getattr(self, 'Xtb', None) is not None:
+            rec['train'].update(self.stored_stats())
         if self._parity is not None:     # parity.jsonl: one line per eval (training conditions)
             self.parity.write(json.dumps({'phase': self.phase, 'step': self.step, **{
                 k: [round(v, 3) for v in vs] if 'cond' not in k else vs for k, vs in self._parity.items()}}) + '\n')
@@ -421,24 +565,47 @@ class Arm:
         if c['tb_rows'] == 'centres':   # one row at the centre of each mode the condition's anchors found
             cond, mode = self.cov.nonzero(as_tuple=True)
             Xtb, cidtb = self.t.mu(self.C)[cond, mode].float(), cond
+        elif c['tb_rows'] == 'centres_kicked':   # tb_copies kicked copies of each found mode's centre
+            g = torch.Generator(device=self.dev).manual_seed(30_000 + max(c['tb_seed'], 0))
+            cond, mode = self.cov.nonzero(as_tuple=True)
+            Xc = self.t.mu(self.C)[cond, mode].repeat_interleave(c['tb_copies'], 0)
+            Xtb = self.kick_rows(Xc, c['tb_kick_law'], c['tb_noise'], c['tb_kick_lo'], c['tb_kick_hi'], g).float()
+            cidtb = cond.repeat_interleave(c['tb_copies'], 0)
         elif c['tb_rows'] != 'anchors':
-            raise ValueError(f"tb_rows {c['tb_rows']!r}: anchors or centres")
+            raise ValueError(f"tb_rows {c['tb_rows']!r}: anchors, centres or centres_kicked")
+        self.Xtb, self.cidtb = Xtb, cidtb
+        own = c['center'] in OWN_CENTERS
+        if own and (c['loss'] != 'pooled' or c['tail_drop'] > 0):
+            raise SystemExit(f"center {c['center']!r} (computed here) needs loss pooled and no tail_drop")
+        if 0 < c['ratio'] < 1 and c['tail_drop'] > 0:
+            raise SystemExit('ratio with tail_drop: not supported')
+        if c['center'] == 'exact_nolift':
+            self.flow.eval()
+            self.stored_stats()
+            self.flow.train()
+        acc, calls = {}, 0   # per-step loss statistics averaged over each eval interval; energy calls on q's draws
+        n_stored = int(torch.unique(Xtb, dim=0).shape[0])   # distinct stored rows (each one scored once)
         # stored rows grouped by condition, for the aligned draw
         order = torch.argsort(cidtb)
         counts = torch.bincount(cidtb, minlength=self.C.shape[0])
         starts = torch.cumsum(counts, 0) - counts
-        B, nf, nb = c['conds_per_step'], c['fwd_per_cond'], c['bwd_per_cond']
+        B, nf, nb = min(c['conds_per_step'], self.C.shape[0]), c['fwd_per_cond'], c['bwd_per_cond']
         for s in range(c['head_prefit']):   # the level head alone, onto each condition's log-mean-exp of q's log w
             ci = torch.randperm(self.C.shape[0], device=self.dev, generator=self.gen)[:B]
             cf = ci.repeat_interleave(nf)
             with torch.no_grad():
                 xf = self.flow.sample(cf.shape[0], self.C[cf].float())
                 lw = (self.t.log_r(xf.double(), self.C[cf]).float() - self.flow.log_prob(xf, self.C[cf].float()))
-            hl = torch.nn.functional.smooth_l1_loss(self.flow.level(self.C[ci].float()), lme(lw.view(B, nf), 1))
+            lw = lw.view(B, nf)[:, :c['head_nf']] if c['head_nf'] > 0 else lw.view(B, nf)
+            hl = torch.nn.functional.smooth_l1_loss(self.flow.level(self.C[ci].float()), lme(lw, 1))
             hopt.zero_grad(set_to_none=True)
             hl.backward()
             hopt.step()
         for s in range(c['tb_steps']):
+            if c['center'] == 'exact_nolift' and s % 25 == 0 and s > 0:   # keep its offset current between evals
+                self.flow.eval()
+                self.stored_stats()
+                self.flow.train()
             mult = lr_schedule_value(seg, s)[0]
             for g in opt.param_groups:
                 g['lr'] = c['tb_lr'] * mult
@@ -461,9 +628,41 @@ class Arm:
                 _, _, vg = condition_grouped_empirical_z(torch.zeros_like(lq_fl), lq_fl, lr_fl, cf_l, beta=c['beta'])
                 loss = vg.mean()
             else:
+                if 0 < c['ratio'] < 1:   # the stored side subsampled to the target share HERE, by the same draw the
+                    # pooled loss makes (torch.randperm on the global RNG, the next draw after q's samples), so the
+                    # loss and the statistics below see the same rows; the pooled loss then gets no ratio
+                    want_b = int(round(B * nf * c['ratio'] / (1.0 - c['ratio'])))
+                    if want_b > B * nb:
+                        raise SystemExit(f'ratio {c["ratio"]}: wants {want_b} stored rows of {B * nb}')
+                    kb = torch.randperm(B * nb, device=self.dev)[:max(want_b, 1)]
+                    xb, cb = xb[kb], cb[kb]
+                pos = torch.full((self.C.shape[0],), -1, dtype=torch.long, device=self.dev)
+                pos[ci] = torch.arange(B, device=self.dev)
+                gb = pos[cb]                                   # each stored row's group (its condition's slot in ci)
                 lq_b = self.flow.log_prob(xb, self.C[cb].float())
                 lr_b = self.t.log_r(xb.double(), self.C[cb]).float()
-                if c['loss'] == 'pooled':
+                if c['loss'] == 'pooled' and own:   # the detached-centre formula against a level computed here
+                    u_f, u_b = lr_fl - lq_fl, lr_b - lq_b
+                    with torch.no_grad():
+                        uf = u_f.detach().view(B, nf).double()
+                        if c['center'] == 'exact':
+                            L = self.t.log_z(self.C[ci]) + c['level_kappa']
+                        elif c['center'] == 'exact_nolift':
+                            L = self.t.log_z(self.C[ci]) + self._st_off[ci].double()
+                        elif c['center'] == 'fwd_median':
+                            L = uf.median(1).values
+                        elif c['center'] == 'fwd_lme':
+                            L = lme(uf, 1)
+                        else:
+                            L = uf.mean(1)
+                        L = L.float()
+                    kf = c['beta_fwd'] if c['beta_fwd'] > 0 else c['beta']
+                    d = torch.cat([L.repeat_interleave(nf) - u_f, L[gb] - u_b])
+                    knee = torch.cat([torch.full_like(u_f, kf), torch.full_like(u_b, c['beta'])])
+                    ad = d.abs()
+                    loss = torch.where(ad < knee, 0.5 * d ** 2, knee * (ad - 0.5 * knee)).mean()
+                    stats['pooled_knee_frac'] = (ad.detach() > knee).float().mean()
+                elif c['loss'] == 'pooled':
                     f = {'log_r': lr_fl, 'log_pb': torch.zeros_like(lr_fl), 'log_pf': lq_fl, 'condition_id': cf_l}
                     b = {'log_r': lr_b, 'log_pb': torch.zeros_like(lr_b), 'log_pf': lq_b, 'condition_id': cb}
                     if c['center'] in ('head', 'head_stored'):
@@ -472,8 +671,6 @@ class Arm:
                     kw = {}
                     if c['beta_fwd'] > 0:
                         kw['beta_fwd'] = c['beta_fwd']
-                    if 0 < c['ratio'] < 1:
-                        kw['ratio'] = c['ratio']
                     vg, st = pooled_condition_vargrad(f, b, beta=c['beta'], center=c['center'], **kw)
                     stats.update(st)
                     loss = vg.mean()
@@ -484,6 +681,32 @@ class Arm:
                         d, torch.zeros_like(d), reduction='none', beta=c['beta'])).mean()
                 else:
                     raise ValueError(f"loss {c['loss']!r}: vargrad, pooled or tb")
+                if c['tail_drop'] <= 0:   # each row's offset d = L - u from the step's level, over the rows the
+                    with torch.no_grad():  # loss sees (after the stored-side subsample)
+                        uf, ub = (lr_fl - lq_fl).detach(), (lr_b - lq_b).detach()
+                        nbg = torch.bincount(gb, minlength=B)
+                        if own:
+                            Lc = L
+                        elif c['loss'] == 'tb' or c['center'] == 'head':
+                            Lc = self.flow.level(self.C[ci].float()).detach()
+                        elif c['center'] == 'head_stored':
+                            h = self.flow.level(self.C[ci].float()).detach()
+                            bm = torch.zeros(B, device=self.dev).index_add_(0, gb, ub) / nbg.clamp_min(1)
+                            Lc = torch.where(nbg > 0, 0.5 * h + 0.5 * bm, h)
+                        elif c['center'] == 'fwd_mean':
+                            Lc = uf.view(B, nf).mean(1)
+                        else:   # 'mean' / 'mean_detached': each group's mean over its present rows
+                            Lc = (uf.view(B, nf).sum(1) + torch.zeros(B, device=self.dev).index_add_(0, gb, ub)) / (
+                                nf + nbg)
+                        kf = c['beta_fwd'] if c['beta_fwd'] > 0 else c['beta']
+                        db, df = Lc[gb] - ub, Lc.repeat_interleave(nf) - uf
+                        acc.setdefault('no_stored_frac', []).append(float((nbg == 0).float().mean()))
+                        for k, v in (('off_b_p10', torch.quantile(db, 0.1)), ('off_b_p50', db.median()),
+                                     ('off_b_mean', db.mean()), ('sat_b', (db.abs() > c['beta']).float().mean()),
+                                     ('pull_b', db.clamp(-c['beta'], c['beta']).mean()),
+                                     ('sat_f', (df.abs() > kf).float().mean()), ('coef_f', df.clamp(-kf, kf).mean()),
+                                     ('lvl_err', (Lc.double() - self.t.log_z(self.C[ci])).mean())):
+                            acc.setdefault(k, []).append(float(v))
             if c['switch'] == 'tween' and s < c['tween_steps']:   # (1 - a) MLE + a TB, a rising 0 -> 1
                 a = (s + 1) / c['tween_steps']
                 i = torch.randint(0, self.X.shape[0], (c['mle_batch'],), device=self.dev, generator=self.gen)
@@ -493,7 +716,7 @@ class Arm:
                 loss = loss - c['mle_mix'] * self.flow.log_prob(Xtb[i], Cf[cidtb[i]]).mean()
             if c['loss'] != 'tb':   # the head regressed onto each condition's log-mean-exp of the draws' log w
                 lw = (lr_f - lq_f).detach().view(B, nf)
-                tgt = lme(lw, 1)
+                tgt = lme(lw[:, :c['head_nf']] if c['head_nf'] > 0 else lw, 1)
                 hl = torch.nn.functional.smooth_l1_loss(self.flow.level(self.C[ci].float()), tgt)
                 loss = loss + hl
             opt.zero_grad(set_to_none=True)
@@ -502,12 +725,15 @@ class Arm:
             opt.step()
             hopt.step()
             self.step += 1
+            calls += B * nf
             self.trace_line(loss, c['tb_lr'] * mult)
             if self.step % c['eval_every'] == 0 or s == c['tb_steps'] - 1:
-                extra = {'loss': loss.item(), 'lr': c['tb_lr'] * mult}
-                for k in ('pooled_lambda_b', 'pooled_knee_frac', 'tail_dropped'):
+                extra = {'loss': loss.item(), 'lr': c['tb_lr'] * mult, 'calls': calls, 'stored_rows': n_stored}
+                for k in ('pooled_lambda_b', 'pooled_knee_frac', 'tail_dropped', 'pooled_mixed_frac'):
                     if k in stats:
                         extra[k] = float(stats[k])
+                extra.update({k: round(sum(v) / len(v), 4) for k, v in acc.items()})   # interval means
+                acc = {}
                 self.record(extra)
             if self.out_of_time():
                 break
@@ -544,16 +770,29 @@ class Arm:
             self.run_tb()
         end = self.records[-1]
         tb = [r for r in self.records if r['phase'] == 'tb']
-        win = {}   # the last 4 TB evals' means: steadier than one eval
-        for k in ('train', 'held'):
-            for m in ('kl_med', 'rkl_med', 'lost_modes', 'mass_err_cov', 'st_core_deficit'):
-                v = [r[k][m] for r in tb[-4:] if r[k].get(m) is not None]
+        win, hold = {}, {}   # the last 4 TB evals' means (steadier than one eval); and the LR-hold evals' means
+        c = self.cfg         # (TB LR at tb_lr, at least 500 steps past the ramp): the level before any decay
+        hold_recs = [r for r in tb if abs(r.get('lr', 0) - c['tb_lr']) < 1e-12 * c['tb_lr'] + 1e-15
+                     and r['step'] - self.mle_steps >= c['tb_ramp'] + 500]
+        keys = ('kl_med', 'kl_mean', 'rkl_med', 'rkl_trim_med', 'lost_modes', 'mass_err_cov', 'mass_err_unc',
+                'st_core_deficit', 'tst_core_deficit', 'width_t_med', 'width_kl', 'width_r2', 'within_kl',
+                'small1_ratio', 'small5_ratio',
+                'top_deficit', 'ghost_frac', 'logz_is_err', 'logz_head_err')
+        for dst, recs in ((win, tb[-4:]), (hold, hold_recs)):
+            for k in ('train', 'held'):
+                for m in keys:
+                    v = [r[k][m] for r in recs if r[k].get(m) is not None]
+                    if v:
+                        dst[f'{k}_{m}'] = sum(v) / len(v)
+        for m in ('off_b_p50', 'off_b_mean', 'pull_b', 'sat_b', 'sat_f', 'coef_f', 'lvl_err', 'no_stored_frac'):
+            for dst, recs in ((win, tb[-4:]), (hold, hold_recs)):
+                v = [r[m] for r in recs if r.get(m) is not None]
                 if v:
-                    win[f'{k}_{m}'] = sum(v) / len(v)
+                    dst[m] = sum(v) / len(v)
         summ = {'config': self.cfg, 'mle_steps': self.mle_steps, 'mle_trigger': self.mle_trigger,
                 'stopped': 'time' if self.out_of_time() else 'done', 'wall_s': round(time.time() - self.t0, 1),
                 'steps': self.step, 'tb_steps_done': self.step - self.mle_steps, 'last_lr': end.get('lr'),
-                'window4': win, 'first_below_kl_bar': self.first_bar, 'mle_end': mle_end, 'end': end,
+                'window4': win, 'hold': hold, 'hold_evals': len(hold_recs), 'first_below_kl_bar': self.first_bar, 'mle_end': mle_end, 'end': end,
                 'params': sum(p.numel() for p in self.flow.parameters())}
         with open(os.path.join(out, 'summary.json'), 'w') as f:
             json.dump(summ, f, indent=1)

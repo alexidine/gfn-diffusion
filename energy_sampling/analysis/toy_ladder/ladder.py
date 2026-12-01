@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = 'D:/crystal_datasets/local_runs/toy_ladder'
@@ -125,10 +126,86 @@ RUNGS['dx9'] = {
 RUNGS['dx5'] = _from('S_B_t1', {'ref': {}, 'exact': dict(tb_noise=0.0), 'tail20': dict(tail_drop=20.0)}, seeds=(0,))
 
 
+# ---------------------------------------------------------------- push 2, block 1 (docs/design/toy_ladder_push2.md)
+# E1 starts (too wide vs too narrow), E2 stored-row width x stored knee x stored share, E4 the level. Starts:
+#   S_c      crystal-like: MLE rows = 32 copies of each found mode's centre, kicked at log-uniform radii
+#            sigma x 10^U(log10 0.05, log10 2.15), 1.625 decades like the crystal's 10^U(-2, -0.375) A, and at the
+#            crystal's scale: its kicks are 0.026-1.08 (median 0.17) of a thermal radius (step A: an isotropic 0.39 A
+#            step matches a 12-D thermal draw in energy, P-1 eLJ pilot), and the toy's thermal radius is 2 sigma at
+#            N 4. Too narrow at the minima, with tails.
+#   S_c42    the same law 2x wider (0.1-4.2 sigma; the first S_c, built before the crystal's scale was read)
+#   S_k033 / S_k1   S_B with the MLE kick at 1/3 sigma and at sigma (S_B: 2.5 sigma)
+#   S_B_m1 / S_c_m1  a second MLE seed of S_B and S_c
+_SC = dict(_B, mle_rows='centres', kick_law='loguni', kick_lo=0.05, kick_hi=2.15)
+_START.update({'S_c': _SC, 'S_c42': dict(_SC, kick_lo=0.1, kick_hi=4.2), 'S_k033': dict(_B, noise=0.0066),
+               'S_k1': dict(_B, noise=0.02), 'S_B_m1': dict(_B, seed=1), 'S_c_m1': dict(_SC, seed=1)})
+RUNGS['b1_starts'] = {k: dict(_START[k], tb_steps=0, save_mle=f'{STARTS}/{k}.pt')
+                      for k in ('S_c', 'S_c42', 'S_k033', 'S_k1', 'S_B_m1', 'S_c_m1')}
+# stored-row types: exact anchors (the oracle's rows), exact re-kicked at sigma, MLE's own rows, found-mode centres
+# kicked at stored width w (gauss, w / sigma 0.5-1.5), and the crystal's law (centres at log-uniform radii as S_c)
+_ROWS = {'ex': dict(tb_noise=0.0), 'exk1': dict(tb_noise=0.02), 'mle': {},
+         **{f'cw{w}': dict(tb_rows='centres_kicked', tb_kick_law='gauss', tb_noise=0.02 * w)
+            for w in (0.5, 0.75, 1.0, 1.25, 1.5)},
+         'cf': dict(tb_rows='centres_kicked', tb_kick_law='loguni', tb_kick_lo=0.05, tb_kick_hi=2.15)}
+# pv_r25's group shape: 2 fresh + 2 stored per condition, knee 40; the stored side subsampled so that ~56% of groups
+# hold no stored row, as measured on pv_r25 (step A: 555 of 1000 groups); ratio 0.2 keeps 32 of 128 stored rows,
+# (1 - 0.25)^2 = 0.56 of groups empty
+_CS = dict(fwd_per_cond=2, bwd_per_cond=2, ratio=0.2, beta=40.0, conds_per_step=64)
+
+
+def _b1():
+    """Ordered by priority (the launcher runs them in order): E1, then E4, then E2."""
+    e1, e2, e4 = {}, {}, {}
+    # E1: every start x {oracle, MLE rows, centres at w = sigma, crystal-law rows} (recipe shape) + the crystal-shape
+    # pair (centre mean, knee 40; and its twin with fwd_mean + knee 2) on crystal-law rows; on S_c also TB LR 1e-4 and
+    # 4e-5 (0.1x and 0.04x the MLE LR; the crystal runs best at <= 0.04x, step A)
+    for st in ('S_c', 'S_B', 'S_c_m1', 'S_B_m1', 'S_c42', 'S_k033', 'S_k1'):
+        for r in ('ex', 'cf', 'mle', 'cw1.0'):
+            e1.update(_from(st, {f'{r}_k10_b4_fk': dict(_FK, **_ROWS[r])}))
+        e1.update(_from(st, {'cf_cs_mean': dict(_CS, center='mean', **_ROWS['cf']),
+                             'cf_cs_fk': dict(_CS, center='fwd_mean', beta_fwd=2.0, **_ROWS['cf'])}))
+    for lr in ('1e-4', '4e-5'):
+        e1.update(_from('S_c', {f'ex_k10_b4_fk_lr{lr}': dict(_FK, tb_lr=float(lr), **_ROWS['ex']),
+                                f'cf_k10_b4_fk_lr{lr}': dict(_FK, tb_lr=float(lr), **_ROWS['cf']),
+                                f'cf_cs_fk_lr{lr}': dict(_CS, center='fwd_mean', beta_fwd=2.0, tb_lr=float(lr),
+                                                         **_ROWS['cf'])}))
+    # E4: the level, on exact and crystal-law rows, knee 10 / first-side knee 2, 4 stored rows per condition
+    lv = {'nolift': dict(center='exact_nolift'), 'z0': dict(center='exact', level_kappa=0.0),
+          'zm1': dict(center='exact', level_kappa=-1.0), 'zm5': dict(center='exact', level_kappa=-5.0),
+          'med': dict(center='fwd_median'), 'lme': dict(center='fwd_lme'),
+          'head2': dict(center='head', head_nf=2, head_prefit=300)}
+    for st in ('S_c', 'S_B'):
+        for r in ('cf', 'ex'):
+            e4.update(_from(st, {f'{r}_k10_b4_{k}': dict(beta_fwd=2.0, **v, **_ROWS[r]) for k, v in lv.items()}))
+    # the harness's own loss path against the pooled loss on GPU at block-1 shapes: must match ex_k10_b4_fk
+    e4.update(_from('S_B', {'ex_k10_b4_fmh': dict(_FK, center='fwd_mean_h', **_ROWS['ex'])}))
+    # E2: rows x (stored knee, stored rows per condition: 4 = share 0.2, 16 = share 0.5), first-side knee 2, fwd_mean
+    for st in ('S_c', 'S_B'):
+        for r, rv in _ROWS.items():
+            for kb in (10.0, 40.0):
+                for nb in (4, 16):
+                    e2.update(_from(st, {f'{r}_k{int(kb)}_b{nb}_fk': dict(_FK, beta=kb, bwd_per_cond=nb, **rv)}))
+    arms = {**e1, **e4, **{k: v for k, v in e2.items() if k not in e1}}
+    return {k: dict(v, max_minutes=120.0) for k, v in arms.items()}   # 8 arms share the GPU: a generous wall bound
+
+
+RUNGS['b1'] = _b1()
+
+
 def launch(rung, jobs, out=None):
+    """Runs a rung's arms, `jobs` at a time (a new one starts as soon as any finishes); an arm whose summary.json
+    says it finished ('stopped': 'done') is skipped, so a stopped launch can be resumed by re-running it; an arm that
+    stopped on its wall-time bound is run again."""
     out = out or rung
     os.makedirs(f'{ROOT}/{out}', exist_ok=True)
-    arms = list(RUNGS[rung].items())
+
+    def done(n):
+        f = f'{ROOT}/{out}/{n}/summary.json'
+        return os.path.exists(f) and json.load(open(f)).get('stopped') == 'done'
+
+    arms = [(n, ov) for n, ov in RUNGS[rung].items() if not done(n)]
+    print(f'{len(arms)} arms to run ({len(RUNGS[rung]) - len(arms)} already done)', flush=True)
+    env = dict(os.environ, OMP_NUM_THREADS='2', MKL_NUM_THREADS='2')
     running = []
     while arms or running:
         while arms and len(running) < jobs:
@@ -136,14 +213,17 @@ def launch(rung, jobs, out=None):
             kv = [f'{k}={v}' for k, v in {**CONTROL, **ov}.items()]
             log = open(f'{ROOT}/{out}/{name}.log', 'w')
             p = subprocess.Popen([PY, '-u', os.path.join(HERE, 'run.py'), '--name', name, '--battery', out, *kv],
-                                 stdout=log, stderr=subprocess.STDOUT, cwd=os.path.dirname(os.path.dirname(HERE)))
+                                 stdout=log, stderr=subprocess.STDOUT, cwd=os.path.dirname(os.path.dirname(HERE)),
+                                 env=env)
             running.append((name, p, log))
             print(f'started {name} (pid {p.pid})', flush=True)
-        name, p, log = running[0]
-        p.wait()   # bounded: each arm stops itself at its max_minutes
-        log.close()
-        running.pop(0)
-        print(f'finished {name}: exit {p.returncode}', flush=True)
+        done = [r for r in running if r[1].poll() is not None]   # bounded: each arm stops itself at max_minutes
+        for name, p, log in done:
+            log.close()
+            running.remove((name, p, log))
+            print(f'finished {name}: exit {p.returncode}', flush=True)
+        if not done:
+            time.sleep(2.0)
 
 
 COLS = [('arm', 14, lambda s: s['config']['name']),

@@ -1,0 +1,107 @@
+"""Checks of run.py's push-2 options (docs/design/toy_ladder_push2.md section 4.B), on CPU in seconds:
+
+    CUDA_VISIBLE_DEVICES=-1 python -m pytest -q analysis/toy_ladder/test_run_options.py      (from energy_sampling/)
+"""
+import json
+import math
+import os
+import sys
+
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import run  # noqa: E402
+
+SMALL = dict(N=2, kinds='bc', M=2, sigma=0.05, n_cond=8, n_held=4, m_s=8, kicks=2, noise=0.05, hidden=16,
+             context_dim=8, context_hidden=16, level_hidden=16, mle_max=60, mle_min=20, eval_every=1000,
+             eval_conds=8, eval_samples=256, conds_per_step=4, fwd_per_cond=8, bwd_per_cond=2, tb_steps=12,
+             tb_ramp=4, device='cpu', mem_frac=1.0)
+
+
+def arm(tmp, name, **kw):
+    cfg = dict(run.DEFAULTS)
+    cfg.update(SMALL)
+    cfg.update(kw)
+    cfg['name'], cfg['battery'] = name, 'test'
+    a = run.Arm(cfg)
+    s = a.run(os.path.join(tmp, name))
+    return a, s
+
+
+def trace(tmp, name):
+    return [json.loads(l)['loss'] for l in open(os.path.join(tmp, name, 'trace.jsonl')) if '"tb"' in l]
+
+
+def test_own_fwd_mean_matches_pooled(tmp_path):
+    """center fwd_mean_h (the harness's own detached-centre loss) reproduces the pooled loss's fwd_mean, with a
+    first-side knee: same seeds -> the same TB loss trace."""
+    tmp = str(tmp_path)
+    kw = dict(beta_fwd=2.0, tb_noise=0.0, tb_seed=0)
+    arm(tmp, 'pooled', center='fwd_mean', **kw)
+    arm(tmp, 'own', center='fwd_mean_h', **kw)
+    a, b = trace(tmp, 'pooled'), trace(tmp, 'own')
+    assert len(a) == len(b) > 0
+    assert max(abs(x - y) for x, y in zip(a, b)) < 1e-4 * max(1.0, max(abs(x) for x in a))
+
+
+def test_kick_radius_and_centres(tmp_path):
+    """loguni kicks move a point by the drawn radius (away from walls); mle_rows centres gives mle_copies rows per found
+    mode; tb_rows centres_kicked gives tb_copies per found mode."""
+    a, _ = arm(str(tmp_path), 'cent', mle_rows='centres', mle_copies=5, kick_law='loguni', kick_lo=0.1, kick_hi=1.0,
+               tb_rows='centres_kicked', tb_copies=3, tb_kick_law='loguni', tb_steps=2)
+    found = int(a.cov.sum())
+    assert a.X.shape[0] == 5 * found and a.Xtb.shape[0] == 3 * found
+    x = torch.zeros(1000, 2, dtype=torch.float64)
+    r = torch.full((1000,), 0.3, dtype=torch.float64)
+    y = a.t.kick_radius(x, r, gen=torch.Generator().manual_seed(0))
+    assert torch.allclose(y.norm(dim=1), r, atol=1e-9)
+
+
+def test_width_readout_recovers_known_width(tmp_path):
+    """_width on exact draws scored by a Gaussian q of width s about each mode centre returns s / sigma per row."""
+    a, _ = arm(str(tmp_path), 'w', tb_steps=0)
+    t, n, S = a.t, 8, 2048
+    C = a.C[:n]
+    rep = C.repeat_interleave(S, 0)
+    x, m = t.sample(rep, gen=torch.Generator().manual_seed(1))
+    k = t.offsets(x, rep, m) / t.sigma
+    lost = torch.zeros(n, a.cfg['M'], dtype=torch.bool)
+    for ratio in (0.7, 1.0, 1.5):
+        r = (-0.5 * k ** 2 / ratio ** 2 - math.log(ratio) + 0.5 * k ** 2).sum(1)   # log q - log p up to a constant
+        w = a._width(x, rep, m, r, n, lost)
+        assert all(abs(v - ratio) < 0.03 * ratio for v in w['width_t']), (ratio, w)
+        assert w['width_r2'] > 0.99 or ratio == 1.0, w
+
+
+def test_ratio_subsample_matches_pooled(tmp_path):
+    """With a stored-row share (ratio), the harness subsamples the stored side itself by the pooled loss's own draw:
+    same seeds -> the same loss trace as letting the pooled loss subsample (checked against a direct call)."""
+    tmp = str(tmp_path)
+    a, s = arm(tmp, 'cs', fwd_per_cond=2, bwd_per_cond=2, ratio=0.2, beta=40.0, conds_per_step=8, center='mean',
+               tb_seed=0, eval_every=6)
+    assert 0.3 < s['end']['no_stored_frac'] < 0.8      # (1 - 0.25)^2 = 0.56 in expectation (8 groups, noisy)
+    nb = run.pooled_condition_vargrad   # a direct check: subsample then no ratio == the pooled loss's own ratio path
+    torch.manual_seed(5)
+    f = {k: torch.randn(16) for k in ('log_r', 'log_pf')}
+    b = {k: torch.randn(16) for k in ('log_r', 'log_pf')}
+    for d in (f, b):
+        d['log_pb'] = torch.zeros(16)
+    f['condition_id'] = torch.arange(8).repeat_interleave(2)
+    b['condition_id'] = torch.arange(8).repeat_interleave(2)
+    torch.manual_seed(7)
+    v1, _ = nb(f, b, beta=40.0, center='mean', ratio=0.2)
+    torch.manual_seed(7)
+    kb = torch.randperm(16)[:int(round(16 * 0.2 / 0.8))]
+    v2, _ = nb(f, {k: v[kb] for k, v in b.items()}, beta=40.0, center='mean')
+    assert torch.allclose(v1.sum(), v2.sum(), atol=1e-5)
+
+
+def test_exact_nolift_and_stats(tmp_path):
+    """center exact_nolift runs, sets a per-condition stored offset, and the summary carries the new readouts."""
+    a, s = arm(str(tmp_path), 'nl', center='exact_nolift', beta_fwd=2.0, tb_noise=0.0, eval_every=6)
+    assert a._st_off.shape[0] == a.C.shape[0]
+    e = s['end']
+    for k in ('calls', 'off_b_p50', 'pull_b', 'sat_f', 'lvl_err'):
+        assert k in e, k
+    for k in ('width_t_med', 'small5_ratio', 'top_deficit', 'tst_core_deficit', 'rkl_trim_med'):
+        assert k in e['train'], k
