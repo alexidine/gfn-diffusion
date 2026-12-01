@@ -7,7 +7,8 @@ Reads D:/crystal_datasets/local_runs/toy_ladder/<battery>/<arm>/ metrics.jsonl (
 at launch). An arm without metrics.jsonl or without a TB eval is skipped.
 
 OUTCOMES (KL = KL(p||q), median over the eval conditions, nats; 'held' = the held-out conditions):
-  kl_end_held     KL at the last eval. Success criteria: < 1e-2 (loose bar), < 1e-3 (the ladder's bar).
+  kl_end_held     KL over the last WINDOW (4) TB evals, geometric mean (a held LR makes single evals scatter by up
+                  to ~0.3 decades; kl_end_snap is the last eval alone). Success criteria: < 1e-2 (loose), < 1e-3 (bar).
   kl_end_train    the same on training conditions.
   kl_mle_held     KL at the MLE -> TB switch: the floor TB starts from.
   tb_gain         log10(kl_mle_held / kl_end_held): decades TB removed (> 0: TB helped; < 0: TB made it worse).
@@ -15,15 +16,16 @@ OUTCOMES (KL = KL(p||q), median over the eval conditions, nats; 'held' = the hel
   tb_steps_1e2 / tb_steps_1e3   TB steps from the switch to the first eval with held KL below the bar; None if never
                   (censored at tb_steps_done). Also wall_1e2 / wall_1e3 (s since the switch; contaminated by GPU sharing).
   drawup          instability: the largest climb of held KL above its best-so-far within TB after the LR ramp,
-                  max_t log10(KL_t / min_{s<=t} KL_s) (decades), KL floored at HORIZON = 1500    # TB steps: the common horizon of the *_h outcomes
-KL_FLOOR = 1e-3. 0 = never got worse.
+                  max_t log10(KL_t / min_{s<=t} KL_s) (decades), KL floored at
+                  KL_FLOOR = 1e-3. 0 = never got worse.
   rise_frac       share of post-ramp eval-to-eval intervals in which held KL (floored) rose by more than 10%.
   lost_peak / lost_end   modes lost on training conditions (q's mass < 10% of p's on a mode with p-mass > 5%), as a
                   share of such modes: the TB-phase maximum and the end value.
   unstable        drawup > log10(1.5) or lost_peak > 0.
   converged       kl_end_held < 1e-2.
-  kl_h_held, gain_h, drawup_h, lost_peak_h, unstable_h   the same read at the first eval >= HORIZON (1500) TB steps
-                  after the switch: the comparable outcome across arms with different TB lengths and LR decays.
+  kl_h_held, gain_h, drawup_h, lost_peak_h, unstable_h   the same read up to the first eval >= HORIZON (1500) TB
+                  steps after the switch (KL: geometric mean of the WINDOW evals ending there; kl_h_snap = that eval
+                  alone): the comparable outcome across arms with different TB lengths and LR decays.
 MECHANISM READOUTS (measured in the run, so not features for prediction): knee_frac_tb = mean over TB evals of the
 share of rows past the huber knee (pooled_knee_frac); loss_swing = log10(p90 / p10) of the traced TB loss after the
 ramp (trace.jsonl only); ess_end_held.
@@ -39,6 +41,7 @@ import sys
 ROOT = 'D:/crystal_datasets/local_runs/toy_ladder'
 UNSTABLE_DRAWUP = math.log10(1.5)
 HORIZON = 1500    # TB steps: the common horizon of the *_h outcomes
+WINDOW = 4        # evals averaged (geometric mean) for the KL outcomes
 KL_FLOOR = 1e-3   # instability is read on max(KL, this): climbs below the ladder's bar are not instability
 
 
@@ -112,6 +115,12 @@ def derived(c):
     return d
 
 
+def _wmean(tb, upto):
+    """Geometric mean of held KL over the WINDOW TB evals ending at index upto (fewer if TB has fewer)."""
+    v = [math.log10(max(r['held']['kl_med'], 1e-6)) for r in tb[max(0, upto - WINDOW + 1):upto + 1]]
+    return 10 ** (sum(v) / len(v))
+
+
 def _instability(tb, s0, ramp):
     post = [r for r in tb if r['step'] - s0 >= ramp]
     best, drawup, rises = math.inf, 0.0, []
@@ -138,7 +147,7 @@ def outcomes(recs, trace, cfg):
     s0, w0 = sw['step'], sw['wall_s']
     kh = [r['held']['kl_med'] for r in tb]
     o = {'kl_mle_held': sw['held']['kl_med'], 'kl_mle_train': sw['train']['kl_med'],
-         'kl_end_held': kh[-1], 'kl_end_train': tb[-1]['train']['kl_med'], 'kl_best_held': min(kh),
+         'kl_end_held': _wmean(tb, len(tb) - 1), 'kl_end_snap': kh[-1], 'kl_end_train': tb[-1]['train']['kl_med'], 'kl_best_held': min(kh),
          'mle_steps': s0, 'tb_steps_done': tb[-1]['step'] - s0, 'wall_mle_s': w0, 'wall_tb_s': tb[-1]['wall_s'] - w0,
          'ess_end_held': tb[-1]['held']['ess_med'], 'logz_is_err_end_held': tb[-1]['held']['logz_is_err']}
     o['tb_gain'] = math.log10(max(o['kl_mle_held'], 1e-6) / max(o['kl_end_held'], 1e-6))
@@ -151,9 +160,10 @@ def outcomes(recs, trace, cfg):
     # TB steps after the switch; None if the arm never got there)
     at = next((i for i, r in enumerate(tb) if r['step'] - s0 >= HORIZON), None)
     if at is None:
-        o.update(kl_h_held=None, gain_h=None, drawup_h=None, lost_peak_h=None, unstable_h=None)
+        o.update(kl_h_held=None, kl_h_snap=None, gain_h=None, drawup_h=None, lost_peak_h=None, unstable_h=None)
     else:
-        o['kl_h_held'] = tb[at]['held']['kl_med']
+        o['kl_h_held'] = _wmean(tb, at)
+        o['kl_h_snap'] = tb[at]['held']['kl_med']
         o['gain_h'] = math.log10(max(o['kl_mle_held'], 1e-6) / max(o['kl_h_held'], 1e-6))
         h = _instability(tb[:at + 1], s0, cfg.get('tb_ramp', 0))
         o.update(drawup_h=h['drawup'], lost_peak_h=h['lost_peak'], unstable_h=h['unstable'])
