@@ -89,6 +89,19 @@ _ARMS6 = {'ref': {}, 'exact': dict(tb_noise=0.0), 'exact_mix05': dict(tb_noise=0
           'exact_lr1e-4': dict(tb_noise=0.0, tb_lr=1e-4)}
 RUNGS['dx6'] = {**_from('S_w', {k: _ARMS6[k] for k in ('ref', 'exact')}, seeds=(0,)),
                 **_from('S_eq', _ARMS6, seeds=(0,)), **_from('S_sub', _ARMS6, seeds=(0,))}
+# 7. Follow-up on dx1/dx2 (exact stored rows + tail drop, and the pooled loss's own first-side knee, center fwd_mean
+#    beta_fwd 2, each removed mode loss at TB LR 3e-4): do they combine, how high can the TB LR go, does the knee
+#    rescue the crystal's setting (knee 40, 16 stored rows), knee sensitivity, and on the dx6 weight / patching starts
+_FK = dict(center='fwd_mean', beta_fwd=2.0)
+RUNGS['dx7'] = {
+    **_from('S_B', {'fwdknee2_exact': dict(_FK, tb_noise=0.0), 'fwdknee2_lr1e-4': dict(_FK, tb_lr=1e-4),
+                    'fwdknee2_exact_lr1e-4': dict(_FK, tb_noise=0.0, tb_lr=1e-4),
+                    'crystal_fwdknee2': dict(_FK, beta=40.0, bwd_per_cond=16)}),
+    **_from('S_B', {'fwdknee2_lr1e-3': dict(_FK, tb_lr=1e-3),
+                    'tail20_exact_lr1e-3': dict(tail_drop=20.0, tb_noise=0.0, tb_lr=1e-3),
+                    'fwdknee1': dict(_FK, beta_fwd=1.0), 'fwdknee5': dict(_FK, beta_fwd=5.0)}, seeds=(0,)),
+    **_from('S_eq', {'exact_tail20': dict(tb_noise=0.0, tail_drop=20.0), 'fwdknee2': dict(_FK)}, seeds=(0,)),
+    **_from('S_sub', {'exact_tail20': dict(tb_noise=0.0, tail_drop=20.0), 'fwdknee2': dict(_FK)}, seeds=(0,))}
 # 5. A second target (target_seed 1)
 RUNGS['dx5'] = _from('S_B_t1', {'ref': {}, 'exact': dict(tb_noise=0.0), 'tail20': dict(tail_drop=20.0)}, seeds=(0,))
 
