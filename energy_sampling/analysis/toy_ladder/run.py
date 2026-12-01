@@ -113,9 +113,27 @@ DEFAULTS = dict(
     # TB
     loss='pooled', center='mean', beta=10.0, tb_steps=3000, tb_lr=3e-4, tb_ramp=500, tb_decay_steps=0,
     tb_lr_end=0.1, conds_per_step=16, fwd_per_cond=16, bwd_per_cond=4, head_lr=3e-3, switch='fresh', tween_steps=500,
+    # TB variants (each off at its default)
+    tb_seed=-1,        # >= 0: reseed the global torch RNG and the run's generator at TB entry (TB-phase seed)
+    tb_noise=-1.0,     # >= 0: TB's stored rows rebuilt from the pre-kick anchors at this noise (0 = exact anchors);
+    #                    MLE's rows are unchanged. < 0: TB uses MLE's stored rows
+    tail_drop=0.0,     # > 0: q's draws whose log R - log q is more than this many nats below their condition's median
+    #                    over the step's draws leave the TB loss (not the head's target)
+    mle_mix=0.0,       # > 0: TB loss + mle_mix x NLL of mle_batch of TB's stored rows
+    beta_fwd=0.0,      # > 0: pooled loss first-side knee (needs a detached centre, e.g. center=fwd_mean)
+    ratio=0.0,         # in (0, 1): pooled loss stored-row share target (subsamples a side)
+    adam_eps=1e-8,     # TB optimiser's Adam eps
+    head_prefit=0,     # > 0: steps fitting the level head alone (on q's draws) before TB
+    # MLE start reuse: save_mle=<path.pt> writes the MLE-end state; init_from=<path.pt> loads it and skips MLE (target,
+    # anchor and flow settings must match the saved ones)
+    save_mle='', init_from='',
     # eval / bounds
-    eval_every=250, eval_conds=64, eval_samples=1024, kl_bar=0.001, kl_bar_loose=0.01, max_minutes=10.0, mem_frac=0.06, device='cuda',
+    eval_every=250, eval_conds=64, eval_samples=1024, kl_bar=0.001, kl_bar_loose=0.01, max_minutes=40.0, mem_frac=0.06, device='cuda',
 )
+# settings a saved MLE start fixes (init_from refuses a mismatch)
+START_KEYS = ('seed', 'N', 'kinds', 'd_c', 'M', 'sigma', 'smooth', 'mode_amp', 'weight_spread', 'level_amp', 'n_feat',
+              'target_seed', 'n_cond', 'n_held', 'm_s', 'kicks', 'noise', 'blocks', 'bins', 'hidden', 'depth',
+              'context_dim', 'context_hidden', 'level_hidden')
 
 
 def lme(v, dim=-1):
@@ -147,8 +165,8 @@ class Arm:
                                level_amp=c['level_amp'], n_feat=c['n_feat'], seed=c['target_seed'], device=self.dev)
         self.C = self.t.sample_conditions(c['n_cond'], seed=1000 + c['target_seed'])
         self.Ch = self.t.sample_conditions(c['n_held'], seed=2000 + c['target_seed'])
-        self.X, self.cid, self.cov = self._anchors(self.C)
-        self.Xh, self.cidh, self.covh = self._anchors(self.Ch)
+        self.X, self.cid, self.cov, self.X0, self.cid0, self.ancnt = self._anchors(self.C)
+        self.Xh, self.cidh, self.covh, _, _, self.ancnth = self._anchors(self.Ch)
         kinds = self.t.kinds
         self.flow = ConditionalLatentFlow(
             dim=c['N'], wrap_mask=[k == 'c' for k in kinds], dead_rows=(), cond_dim=c['d_c'],
@@ -161,21 +179,47 @@ class Arm:
         self.flow_params = [p for p in self.flow.parameters() if id(p) not in hp]
         self.step, self.phase, self.t0 = 0, 'mle', time.time()
         self.records, self.first_bar = [], {}
+        self.start = None
+        if c['init_from']:
+            self._load_start(c['init_from'])
 
     def _anchors(self, C):
         """Stored rows of the conditions C: m_s exact draws each, each kicked `kicks` times. (x [n, N] float32,
-        condition index [n], covered [n_cond, M]: the modes the draws came from)."""
+        condition index [n], covered [n_cond, M]: the modes the draws came from, the pre-kick draws [n_cond m_s, N]
+        float32 and their condition index, anchor count per (condition, mode) [n_cond, M])."""
         c = self.cfg
         rep = C.repeat_interleave(c['m_s'], 0)
         x, m = self.t.sample(rep, gen=self.gen)
         idx = torch.arange(C.shape[0], device=self.dev).repeat_interleave(c['m_s'])
         cov = torch.zeros(C.shape[0], c['M'], dtype=torch.bool, device=self.dev)
         cov[idx, m] = True
+        cnt = torch.zeros(C.shape[0], c['M'], dtype=torch.long, device=self.dev)
+        cnt.index_put_((idx, m), torch.ones_like(idx), accumulate=True)
+        x0, idx0 = x.float(), idx
         x = x.repeat_interleave(c['kicks'], 0)
         idx = idx.repeat_interleave(c['kicks'], 0)
         if c['noise'] > 0:
             x = self.t.kick(x, c['noise'], gen=self.gen)
-        return x.float(), idx, cov
+        return x.float(), idx, cov, x0, idx0, cnt
+
+    # ---------------------------------------------------------------- MLE starts
+    def _save_start(self, path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        torch.save({'cfg': {k: self.cfg[k] for k in START_KEYS}, 'flow': self.flow.state_dict(),
+                    'X': self.X, 'cid': self.cid, 'X0': self.X0, 'cid0': self.cid0, 'Xh': self.Xh, 'cidh': self.cidh,
+                    'cov': self.cov, 'covh': self.covh, 'ancnt': self.ancnt, 'ancnth': self.ancnth,
+                    'mle_steps': self.mle_steps, 'mle_lr_end': self.mle_lr_end, 'mle_trigger': self.mle_trigger,
+                    'mle_records': self.records}, path)
+
+    def _load_start(self, path):
+        s = torch.load(path, map_location=self.dev, weights_only=False)
+        bad = {k: (s['cfg'][k], self.cfg[k]) for k in START_KEYS if s['cfg'][k] != self.cfg[k]}
+        if bad:
+            raise SystemExit(f'init_from {path}: settings differ from the saved start (saved, this run): {bad}')
+        self.flow.load_state_dict(s['flow'])
+        for k in ('X', 'cid', 'X0', 'cid0', 'Xh', 'cidh', 'cov', 'covh', 'ancnt', 'ancnth'):
+            setattr(self, k, s[k])
+        self.start = s
 
     # ---------------------------------------------------------------- readouts
     @torch.no_grad()
@@ -245,6 +289,13 @@ class Arm:
                     out[f'{tag}_res_p{int(a * 100)}'] = q(rs[ok], a)
                 out[f'{tag}_res_absmed'] = q(rs[ok].abs(), 0.5)
             out['st_logp_below_m10'] = float((lp_s < -10).float().mean())     # stored rows deep in the flanks
+            # deficit sensor: core stored rows (log p within 5 nats of their condition's highest stored log p) where q
+            # is short by more than a factor 10; it moves with lost modes, which q's own draws cannot show
+            top = torch.full((n,), -math.inf, dtype=lp_s.dtype, device=self.dev).scatter_reduce(
+                0, cs, lp_s, reduce='amax')
+            core = (lp_s > top[cs] - 5) & torch.isfinite(res_s)
+            out['st_core_deficit'] = float((res_s[core] < -2.3).float().mean()) if bool(core.any()) else None
+            self._modes = {'q': mass_q, 'p': mass_p}
             k, m = 8, 128                                                      # parity sample: 8 conditions
             sel = torch.arange(min(k, n), device=self.dev)
             self._parity = {'q_logp': (lr - log_z[:, None])[sel, :m].flatten().tolist(),
@@ -264,6 +315,11 @@ class Arm:
         if self._parity is not None:     # parity.jsonl: one line per eval (training conditions)
             self.parity.write(json.dumps({'phase': self.phase, 'step': self.step, **{
                 k: [round(v, 3) for v in vs] if 'cond' not in k else vs for k, vs in self._parity.items()}}) + '\n')
+            # per_mode.jsonl: each training condition's mode masses under q and p [n_cond, M], and its anchor counts
+            self.per_mode.write(json.dumps({'phase': self.phase, 'step': self.step,
+                                            'q': [[round(v, 4) for v in r] for r in self._modes['q'].tolist()],
+                                            'p': [[round(v, 4) for v in r] for r in self._modes['p'].tolist()],
+                                            'anchors': self.ancnt[:self._modes['q'].shape[0]].tolist()}) + '\n')
         rec['held'] = self.evaluate(self.Ch, self.covh, self.Xh, self.cidh)
         self.flow.train()
         for k in ('train', 'held'):          # first eval with median KL(p||q) below each bar: '<set>' kl_bar, '<set>_loose'
@@ -323,9 +379,14 @@ class Arm:
     def run_tb(self):
         c = self.cfg
         self.phase = 'tb'
+        if c['tb_seed'] >= 0:   # TB-phase seed: q's draws use the global RNG, the rest self.gen
+            torch.manual_seed(c['tb_seed'])
+            self.gen.manual_seed(10_000 + c['tb_seed'])
         if c['switch'] == 'fresh':
-            opt, lr0 = torch.optim.Adam(self.flow_params, lr=c['tb_lr']), c['lr_from']
+            opt, lr0 = torch.optim.Adam(self.flow_params, lr=c['tb_lr'], eps=c['adam_eps']), c['lr_from']
         elif c['switch'] == 'tween':
+            if c['init_from']:
+                raise SystemExit('switch=tween needs the MLE optimiser: not available with init_from')
             opt, lr0 = self.mle_opt, self.mle_lr_end / c['tb_lr']
         else:
             raise ValueError(f"switch {c['switch']!r}: fresh or tween")
@@ -333,11 +394,30 @@ class Arm:
         hopt = torch.optim.Adam(self.head_params, lr=c['head_lr'])
         hold = max(c['tb_steps'] - c['tb_ramp'] - c['tb_decay_steps'], 0)
         seg = schedule(c['tb_lr'], c['tb_ramp'], lr0, hold, c['tb_decay_steps'], c['tb_lr_end'])
+        # TB's stored rows: MLE's, or rebuilt from the pre-kick anchors at tb_noise
+        if c['tb_noise'] >= 0:
+            g = torch.Generator(device=self.dev).manual_seed(20_000 + max(c['tb_seed'], 0))
+            Xtb = self.X0.double().repeat_interleave(c['kicks'], 0)
+            if c['tb_noise'] > 0:
+                Xtb = self.t.kick(Xtb, c['tb_noise'], gen=g)
+            Xtb, cidtb = Xtb.float(), self.cid0.repeat_interleave(c['kicks'], 0)
+        else:
+            Xtb, cidtb = self.X, self.cid
         # stored rows grouped by condition, for the aligned draw
-        order = torch.argsort(self.cid)
-        counts = torch.bincount(self.cid, minlength=self.C.shape[0])
+        order = torch.argsort(cidtb)
+        counts = torch.bincount(cidtb, minlength=self.C.shape[0])
         starts = torch.cumsum(counts, 0) - counts
         B, nf, nb = c['conds_per_step'], c['fwd_per_cond'], c['bwd_per_cond']
+        for s in range(c['head_prefit']):   # the level head alone, onto each condition's log-mean-exp of q's log w
+            ci = torch.randperm(self.C.shape[0], device=self.dev, generator=self.gen)[:B]
+            cf = ci.repeat_interleave(nf)
+            with torch.no_grad():
+                xf = self.flow.sample(cf.shape[0], self.C[cf].float())
+                lw = (self.t.log_r(xf.double(), self.C[cf]).float() - self.flow.log_prob(xf, self.C[cf].float()))
+            hl = torch.nn.functional.smooth_l1_loss(self.flow.level(self.C[ci].float()), lme(lw.view(B, nf), 1))
+            hopt.zero_grad(set_to_none=True)
+            hl.backward()
+            hopt.step()
         for s in range(c['tb_steps']):
             mult = lr_schedule_value(seg, s)[0]
             for g in opt.param_groups:
@@ -347,27 +427,39 @@ class Arm:
             xf = self.flow.sample(cf.shape[0], self.C[cf].float())
             cb = ci.repeat_interleave(nb)
             j = starts[cb] + (torch.rand(cb.shape[0], device=self.dev, generator=self.gen) * counts[cb]).long()
-            xb = self.X[order[j]]
+            xb = Xtb[order[j]]
             lq_f = self.flow.log_prob(xf, self.C[cf].float())
             lr_f = self.t.log_r(xf.double(), self.C[cf]).float()
             stats = {}
+            lq_fl, lr_fl, cf_l = lq_f, lr_f, cf   # the draws the loss sees (tail_drop removes the far-excess tail)
+            if c['tail_drop'] > 0:
+                u = (lr_f - lq_f).detach().view(B, nf)
+                keep = (u >= u.median(1, keepdim=True).values - c['tail_drop']).flatten()
+                lq_fl, lr_fl, cf_l = lq_f[keep], lr_f[keep], cf[keep]
+                stats['tail_dropped'] = 1.0 - keep.float().mean()
             if c['loss'] == 'vargrad':
-                _, _, vg = condition_grouped_empirical_z(torch.zeros_like(lq_f), lq_f, lr_f, cf, beta=c['beta'])
+                _, _, vg = condition_grouped_empirical_z(torch.zeros_like(lq_fl), lq_fl, lr_fl, cf_l, beta=c['beta'])
                 loss = vg.mean()
             else:
                 lq_b = self.flow.log_prob(xb, self.C[cb].float())
                 lr_b = self.t.log_r(xb.double(), self.C[cb]).float()
                 if c['loss'] == 'pooled':
-                    f = {'log_r': lr_f, 'log_pb': torch.zeros_like(lr_f), 'log_pf': lq_f, 'condition_id': cf}
+                    f = {'log_r': lr_fl, 'log_pb': torch.zeros_like(lr_fl), 'log_pf': lq_fl, 'condition_id': cf_l}
                     b = {'log_r': lr_b, 'log_pb': torch.zeros_like(lr_b), 'log_pf': lq_b, 'condition_id': cb}
                     if c['center'] in ('head', 'head_stored'):
-                        f['log_z'] = self.flow.level(self.C[cf].float())
+                        f['log_z'] = self.flow.level(self.C[cf_l].float())
                         b['log_z'] = self.flow.level(self.C[cb].float())
-                    vg, stats = pooled_condition_vargrad(f, b, beta=c['beta'], center=c['center'])
+                    kw = {}
+                    if c['beta_fwd'] > 0:
+                        kw['beta_fwd'] = c['beta_fwd']
+                    if 0 < c['ratio'] < 1:
+                        kw['ratio'] = c['ratio']
+                    vg, st = pooled_condition_vargrad(f, b, beta=c['beta'], center=c['center'], **kw)
+                    stats.update(st)
                     loss = vg.mean()
                 elif c['loss'] == 'tb':
-                    cc = torch.cat([cf, cb])
-                    d = (self.flow.level(self.C[cc].float()) + torch.cat([lq_f, lq_b]) - torch.cat([lr_f, lr_b]))
+                    cc = torch.cat([cf_l, cb])
+                    d = (self.flow.level(self.C[cc].float()) + torch.cat([lq_fl, lq_b]) - torch.cat([lr_fl, lr_b]))
                     loss = (c['beta'] * torch.nn.functional.smooth_l1_loss(
                         d, torch.zeros_like(d), reduction='none', beta=c['beta'])).mean()
                 else:
@@ -376,6 +468,9 @@ class Arm:
                 a = (s + 1) / c['tween_steps']
                 i = torch.randint(0, self.X.shape[0], (c['mle_batch'],), device=self.dev, generator=self.gen)
                 loss = a * loss - (1 - a) * self.flow.log_prob(self.X[i], Cf[self.cid[i]]).mean()
+            if c['mle_mix'] > 0:   # an MLE share on TB's stored rows
+                i = torch.randint(0, Xtb.shape[0], (c['mle_batch'],), device=self.dev, generator=self.gen)
+                loss = loss - c['mle_mix'] * self.flow.log_prob(Xtb[i], Cf[cidtb[i]]).mean()
             if c['loss'] != 'tb':   # the head regressed onto each condition's log-mean-exp of the draws' log w
                 lw = (lr_f - lq_f).detach().view(B, nf)
                 tgt = lme(lw, 1)
@@ -390,7 +485,7 @@ class Arm:
             self.trace_line(loss, c['tb_lr'] * mult)
             if self.step % c['eval_every'] == 0 or s == c['tb_steps'] - 1:
                 extra = {'loss': loss.item(), 'lr': c['tb_lr'] * mult}
-                for k in ('pooled_lambda_b', 'pooled_knee_frac'):
+                for k in ('pooled_lambda_b', 'pooled_knee_frac', 'tail_dropped'):
                     if k in stats:
                         extra[k] = float(stats[k])
                 self.record(extra)
@@ -409,15 +504,36 @@ class Arm:
         self.trace = open(os.path.join(out, 'trace.jsonl'), 'w', buffering=1)
         self.parity = open(os.path.join(out, 'parity.jsonl'), 'w', buffering=1)
         json.dump(self.cfg, open(os.path.join(out, 'config.json'), 'w'), indent=1)
-        self.record({'event': 'init'})
-        self.run_mle()
+        self.per_mode = open(os.path.join(out, 'per_mode.jsonl'), 'w', buffering=1)
+        if self.start is not None:   # a saved MLE start: its MLE records, then one fresh eval of the loaded state
+            s = self.start
+            with open(os.path.join(out, 'metrics.jsonl'), 'a') as f:
+                for r in s['mle_records'][:-1]:
+                    f.write(json.dumps(r) + '\n')
+            self.records = list(s['mle_records'][:-1])
+            self.mle_steps, self.mle_lr_end, self.mle_trigger = s['mle_steps'], s['mle_lr_end'], s['mle_trigger']
+            self.step = self.mle_steps
+            self.record({'event': 'mle_end:loaded', 'from': self.cfg['init_from']})
+        else:
+            self.record({'event': 'init'})
+            self.run_mle()
+            if self.cfg['save_mle']:
+                self._save_start(self.cfg['save_mle'])
         mle_end = self.records[-1]
         if self.cfg['tb_steps'] > 0 and not self.out_of_time():
             self.run_tb()
         end = self.records[-1]
+        tb = [r for r in self.records if r['phase'] == 'tb']
+        win = {}   # the last 4 TB evals' means: steadier than one eval
+        for k in ('train', 'held'):
+            for m in ('kl_med', 'rkl_med', 'lost_modes', 'mass_err_cov', 'st_core_deficit'):
+                v = [r[k][m] for r in tb[-4:] if r[k].get(m) is not None]
+                if v:
+                    win[f'{k}_{m}'] = sum(v) / len(v)
         summ = {'config': self.cfg, 'mle_steps': self.mle_steps, 'mle_trigger': self.mle_trigger,
                 'stopped': 'time' if self.out_of_time() else 'done', 'wall_s': round(time.time() - self.t0, 1),
-                'steps': self.step, 'first_below_kl_bar': self.first_bar, 'mle_end': mle_end, 'end': end,
+                'steps': self.step, 'tb_steps_done': self.step - self.mle_steps, 'last_lr': end.get('lr'),
+                'window4': win, 'first_below_kl_bar': self.first_bar, 'mle_end': mle_end, 'end': end,
                 'params': sum(p.numel() for p in self.flow.parameters())}
         with open(os.path.join(out, 'summary.json'), 'w') as f:
             json.dump(summ, f, indent=1)
