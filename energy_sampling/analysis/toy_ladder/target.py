@@ -104,11 +104,12 @@ class MixtureTarget:
         return torch.softmax(self.log_w(c) + self._log_comp(x, self.mu(c)), -1)
 
     @torch.no_grad()
-    def sample(self, c, gen=None):
-        """One exact draw per row of c: (x [n, N], mode index [n])."""
+    def sample(self, c, gen=None, modes=None):
+        """One exact draw per row of c: (x [n, N], mode index [n]). modes [n] (long): draw row i from mode modes[i]
+        (exact within the mode, i.e. the target restricted to that mode) instead of picking the mode by its mass."""
         n = c.shape[0]
         mu = self.mu(c)
-        m = torch.multinomial(self.mode_mass(c), 1, generator=gen).squeeze(-1)
+        m = torch.multinomial(self.mode_mass(c), 1, generator=gen).squeeze(-1) if modes is None else modes
         mu = mu[torch.arange(n, device=self.dev), m]                       # [n, N]
         s = self.sigma
         z = torch.randn(n, self.N, dtype=torch.float64, generator=gen, device=self.dev)

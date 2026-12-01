@@ -105,6 +105,10 @@ DEFAULTS = dict(
     target_seed=0,
     # anchors
     n_cond=64, n_held=32, m_s=32, kicks=4, noise=0.05,
+    # anchor policy: 'p' = exact draws of p (counts per mode follow p's weights); 'equal' = m_s/M exact draws from
+    # each mode (support everywhere, weights flat: what a search gives); 'subset' = each condition's draws come
+    # equally from anchor_modes of its M modes picked at random (full support only across conditions)
+    anchor_mode='p', anchor_modes=2,
     # flow
     blocks=2, bins=8, hidden=64, depth=2, context_dim=32, context_hidden=64, level_hidden=64,
     # MLE
@@ -132,7 +136,7 @@ DEFAULTS = dict(
 )
 # settings a saved MLE start fixes (init_from refuses a mismatch)
 START_KEYS = ('seed', 'N', 'kinds', 'd_c', 'M', 'sigma', 'smooth', 'mode_amp', 'weight_spread', 'level_amp', 'n_feat',
-              'target_seed', 'n_cond', 'n_held', 'm_s', 'kicks', 'noise', 'blocks', 'bins', 'hidden', 'depth',
+              'target_seed', 'n_cond', 'n_held', 'm_s', 'kicks', 'noise', 'anchor_mode', 'anchor_modes', 'blocks', 'bins', 'hidden', 'depth',
               'context_dim', 'context_hidden', 'level_hidden')
 
 
@@ -189,7 +193,15 @@ class Arm:
         float32 and their condition index, anchor count per (condition, mode) [n_cond, M])."""
         c = self.cfg
         rep = C.repeat_interleave(c['m_s'], 0)
-        x, m = self.t.sample(rep, gen=self.gen)
+        if c['anchor_mode'] == 'p':
+            x, m = self.t.sample(rep, gen=self.gen)
+        elif c['anchor_mode'] in ('equal', 'subset'):
+            k = c['M'] if c['anchor_mode'] == 'equal' else int(c['anchor_modes'])
+            allowed = torch.rand(C.shape[0], c['M'], generator=self.gen, device=self.dev).argsort(1)[:, :k]
+            slot = torch.arange(c['m_s'], device=self.dev) % k                  # each allowed mode in turn
+            x, m = self.t.sample(rep, gen=self.gen, modes=allowed[:, slot].flatten())
+        else:
+            raise ValueError(f"anchor_mode {c['anchor_mode']!r}: p, equal or subset")
         idx = torch.arange(C.shape[0], device=self.dev).repeat_interleave(c['m_s'])
         cov = torch.zeros(C.shape[0], c['M'], dtype=torch.bool, device=self.dev)
         cov[idx, m] = True
@@ -213,7 +225,8 @@ class Arm:
 
     def _load_start(self, path):
         s = torch.load(path, map_location=self.dev, weights_only=False)
-        bad = {k: (s['cfg'][k], self.cfg[k]) for k in START_KEYS if s['cfg'][k] != self.cfg[k]}
+        saved = {k: s['cfg'].get(k, DEFAULTS[k]) for k in START_KEYS}   # (a start saved before a key existed: its default)
+        bad = {k: (saved[k], self.cfg[k]) for k in START_KEYS if saved[k] != self.cfg[k]}
         if bad:
             raise SystemExit(f'init_from {path}: settings differ from the saved start (saved, this run): {bad}')
         self.flow.load_state_dict(s['flow'])

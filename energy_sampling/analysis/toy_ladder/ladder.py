@@ -78,6 +78,17 @@ RUNGS['dx4'] = {**_from('S_s05_n17', {'ref': {}}),
                 **_from('S_s05_n17', {'vargrad': dict(loss='vargrad'), 'tbn05': dict(tb_noise=0.05),
                                       'lr3e-5': dict(tb_lr=3e-5)}, seeds=(0,)),
                 **_from('S_s05', {'ref': {}, 'tbn017': dict(tb_noise=0.0167)}, seeds=(0,))}
+# 6. Anchors that carry support but not p's weights (owner, 2026-11-30: crystal anchors come from searches, so MLE gives
+#    support only and TB must set the weights; and per condition the anchors may not cover the full support, which must
+#    be patched together across conditions). Unequal target weights (weight_spread 2). S_w: anchors drawn from p
+#    (the control); S_eq: equal counts per mode; S_sub: each condition's anchors cover 2 of its 4 modes.
+_W = dict(_B, weight_spread=2.0)
+_START.update({'S_w': _W, 'S_eq': dict(_W, anchor_mode='equal'), 'S_sub': dict(_W, anchor_mode='subset', anchor_modes=2)})
+RUNGS['dx6_starts'] = {k: dict(_START[k], tb_steps=0, save_mle=f'{STARTS}/{k}.pt') for k in ('S_w', 'S_eq', 'S_sub')}
+_ARMS6 = {'ref': {}, 'exact': dict(tb_noise=0.0), 'exact_mix05': dict(tb_noise=0.0, mle_mix=0.05),
+          'exact_lr1e-4': dict(tb_noise=0.0, tb_lr=1e-4)}
+RUNGS['dx6'] = {**_from('S_w', {k: _ARMS6[k] for k in ('ref', 'exact')}, seeds=(0,)),
+                **_from('S_eq', _ARMS6, seeds=(0,)), **_from('S_sub', _ARMS6, seeds=(0,))}
 # 5. A second target (target_seed 1)
 RUNGS['dx5'] = _from('S_B_t1', {'ref': {}, 'exact': dict(tb_noise=0.0), 'tail20': dict(tail_drop=20.0)}, seeds=(0,))
 
