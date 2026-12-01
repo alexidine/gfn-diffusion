@@ -187,7 +187,11 @@ class Arm:
         return torch.cat([self.flow.sample(c[i:i + chunk].shape[0], c[i:i + chunk]) for i in range(0, c.shape[0], chunk)])
 
     @torch.no_grad()
-    def evaluate(self, C, cov):
+    def evaluate(self, C, cov, X=None, cid=None):
+        """Readouts on the first eval_conds conditions of C. With the set's stored rows (X, cid): parity statistics,
+        each row scored by its residual log q(x) - log p(x) (log p = log R - log Z, exact; 0 everywhere iff q = p), for
+        q's own draws ('q_') and for the stored rows ('st_'): quantiles of log p (where the rows sit in the target) and
+        of the residual; and self._parity, a sample for the parity plot (log q against log p, by source)."""
         c, t = self.cfg, self.t
         n, S = min(C.shape[0], c['eval_conds']), c['eval_samples']
         C, cov = C[:n], cov[:n]
@@ -227,6 +231,27 @@ class Arm:
                'p_mass_unc': float(mass_p[unc].sum() / n), 'q_mass_unc': float(mass_q[unc].sum() / n),
                'lost_modes': int(lost.sum()), 'big_modes': int(big.sum()),
                'nonfinite_q': float(1 - fin.float().mean())}
+        if X is not None:
+            keep = cid < n
+            xs, cs = X[keep], cid[keep]
+            lp_s = t.log_r(xs.double(), C[cs]) - log_z[cs]
+            res_s = self._log_q(xs, C[cs].float()).double() - lp_s
+            lp_q = (lr - log_z[:, None])[fin]
+            res_q = (lq - lr + log_z[:, None])[fin]
+            for tag, lp, rs in (('q', lp_q, res_q), ('st', lp_s, res_s)):
+                ok = torch.isfinite(rs)
+                for a in (0.1, 0.5, 0.9):
+                    out[f'{tag}_logp_p{int(a * 100)}'] = q(lp[ok], a)
+                    out[f'{tag}_res_p{int(a * 100)}'] = q(rs[ok], a)
+                out[f'{tag}_res_absmed'] = q(rs[ok].abs(), 0.5)
+            out['st_logp_below_m10'] = float((lp_s < -10).float().mean())     # stored rows deep in the flanks
+            k, m = 8, 128                                                      # parity sample: 8 conditions
+            sel = torch.arange(min(k, n), device=self.dev)
+            self._parity = {'q_logp': (lr - log_z[:, None])[sel, :m].flatten().tolist(),
+                            'q_logq': lq[sel, :m].flatten().tolist(),
+                            'q_cond': sel.repeat_interleave(min(m, S)).tolist(),
+                            'st_logp': lp_s[cs < k].tolist(), 'st_logq': (res_s + lp_s)[cs < k].tolist(),
+                            'st_cond': cs[cs < k].tolist()}
         return out
 
     def record(self, extra):
@@ -234,8 +259,12 @@ class Arm:
         wall = time.time() - self.t0
         rec = {'phase': self.phase, 'step': self.step, 'wall_s': round(wall, 2), **extra}
         self.flow.eval()
-        rec['train'] = self.evaluate(self.C, self.cov)
-        rec['held'] = self.evaluate(self.Ch, self.covh)
+        self._parity = None
+        rec['train'] = self.evaluate(self.C, self.cov, self.X, self.cid)
+        if self._parity is not None:     # parity.jsonl: one line per eval (training conditions)
+            self.parity.write(json.dumps({'phase': self.phase, 'step': self.step, **{
+                k: [round(v, 3) for v in vs] if 'cond' not in k else vs for k, vs in self._parity.items()}}) + '\n')
+        rec['held'] = self.evaluate(self.Ch, self.covh, self.Xh, self.cidh)
         self.flow.train()
         for k in ('train', 'held'):          # first eval with median KL(p||q) below each bar: '<set>' kl_bar, '<set>_loose'
             for key, bar in ((k, c['kl_bar']), (k + '_loose', c['kl_bar_loose'])):
@@ -378,6 +407,7 @@ class Arm:
         os.makedirs(out, exist_ok=True)
         open(os.path.join(out, 'metrics.jsonl'), 'w').close()
         self.trace = open(os.path.join(out, 'trace.jsonl'), 'w', buffering=1)
+        self.parity = open(os.path.join(out, 'parity.jsonl'), 'w', buffering=1)
         json.dump(self.cfg, open(os.path.join(out, 'config.json'), 'w'), indent=1)
         self.record({'event': 'init'})
         self.run_mle()
