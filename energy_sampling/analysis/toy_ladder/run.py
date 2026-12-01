@@ -121,6 +121,8 @@ DEFAULTS = dict(
     tb_seed=-1,        # >= 0: reseed the global torch RNG and the run's generator at TB entry (TB-phase seed)
     tb_noise=-1.0,     # >= 0: TB's stored rows rebuilt from the pre-kick anchors at this noise (0 = exact anchors);
     #                    MLE's rows are unchanged. < 0: TB uses MLE's stored rows
+    tb_rows='anchors',  # 'centres': TB's stored rows are instead the centre of each mode a condition's anchors drew
+    #                    from (one row per found mode, like one search minimum per basin); overrides tb_noise
     tail_drop=0.0,     # > 0: q's draws whose log R - log q is more than this many nats below their condition's median
     #                    over the step's draws leave the TB loss (not the head's target)
     mle_mix=0.0,       # > 0: TB loss + mle_mix x NLL of mle_batch of TB's stored rows
@@ -416,6 +418,11 @@ class Arm:
             Xtb, cidtb = Xtb.float(), self.cid0.repeat_interleave(c['kicks'], 0)
         else:
             Xtb, cidtb = self.X, self.cid
+        if c['tb_rows'] == 'centres':   # one row at the centre of each mode the condition's anchors found
+            cond, mode = self.cov.nonzero(as_tuple=True)
+            Xtb, cidtb = self.t.mu(self.C)[cond, mode].float(), cond
+        elif c['tb_rows'] != 'anchors':
+            raise ValueError(f"tb_rows {c['tb_rows']!r}: anchors or centres")
         # stored rows grouped by condition, for the aligned draw
         order = torch.argsort(cidtb)
         counts = torch.bincount(cidtb, minlength=self.C.shape[0])

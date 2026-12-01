@@ -109,6 +109,18 @@ RUNGS['dx8'] = {**_from('S_B_t1', _RX, seeds=(0,)), **_from('S_big', _RX, seeds=
                 **_from('S_s05', {'fwdknee2_exact': _RX['fwdknee2_exact']}, seeds=(0,)),
                 **_from('S_s05_n17', {'fwdknee2_exact': _RX['fwdknee2_exact']}, seeds=(0,)),
                 **_from('S_w', _RX, seeds=(0,))}
+# 9. The three gaps the verification critic named before any crystal arm: (a) the fwd_mean centre alone at the shared
+#    knee 10 (dx1 changed centre and knee together); (b) the crystal's group shape (2 policy draws + 1 stored row per
+#    condition, all 64 conditions per step); (c) TB stored rows at mode centres, one per mode the anchors found (crystal
+#    anchors are search minima, one per basin, not draws spread through the mode)
+_G2 = dict(fwd_per_cond=2, bwd_per_cond=1, conds_per_step=64)
+_CE = dict(tb_rows='centres')
+RUNGS['dx9'] = {
+    **_from('S_B', {'fwdmean': dict(center='fwd_mean'), 'fwdknee2_exact_g2': dict(_FK, tb_noise=0.0, **_G2),
+                    'centres': _CE, 'centres_fwdknee2': dict(_FK, **_CE)}),
+    **_from('S_B', {'ref_g2': _G2}, seeds=(0,)),
+    **_from('S_eq', {'centres': _CE, 'centres_fwdknee2': dict(_FK, **_CE)}, seeds=(0,)),
+    **_from('S_w', {'centres_fwdknee2': dict(_FK, **_CE)}, seeds=(0,))}
 # 5. A second target (target_seed 1)
 RUNGS['dx5'] = _from('S_B_t1', {'ref': {}, 'exact': dict(tb_noise=0.0), 'tail20': dict(tail_drop=20.0)}, seeds=(0,))
 
