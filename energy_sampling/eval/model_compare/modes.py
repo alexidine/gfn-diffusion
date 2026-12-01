@@ -33,7 +33,7 @@ import fd_knn
 
 LINK_A = 0.5         # A: two models' minima closer than this (C2-folded) are one mode
 DRAW_A = 1.0         # A: a draw farther than this from every minimum is attributed to no mode
-BASINS = S.OUT + '/basins_{m}.npz'
+BASINS = S.BAND_OUT + '/basins_{m}.npz'
 
 
 def minima(m, radius, ef, e_max):
@@ -51,7 +51,7 @@ def minima(m, radius, ef, e_max):
     erel = (e[rep] - e[rep].min()) / S.KT
     rep, erel = rep[erel <= e_max], erel[erel <= e_max]
     p, h = S.to_params(ef, torch.as_tensor(v['s'][rep]).float(), radius)
-    return grp[rep], erel, p.numpy(), h.numpy(), v['s'][rep], v['split'][rep] == 1
+    return grp[rep], erel, p.numpy(), h.numpy(), v['s'][rep], S.prior_split(v)[rep] == 1
 
 
 def union_find(n, a, b):
@@ -286,6 +286,7 @@ def cmd_modefigs(a):
                  f'minimum within {a.e_show} kT under some model; {a.which})', x=0.01, ha='left', color=S.INK)
     fig.tight_layout(rect=(0, 0, 1, 0.97))
     out = Path(S.OUT) / f'figs_{a.which}_c2' / f'modes_{a.e_show}kT.png'
+    out.parent.mkdir(exist_ok=True)
     fig.savefig(out, dpi=120)
     print(out)
 
@@ -409,8 +410,9 @@ def cmd_compare(a):
     fig, axes = plt.subplots(2, 5, figsize=(16, 5.6), sharex=True)
     bins = np.linspace(-1, 1, 61)
     for k, ax in enumerate(axes.flat):
-        h, _ = np.histogram(s[A, k], bins=bins, density=True)
-        ax.fill_between(bins[:-1], h, step='post', color=S.GRID, label='prior states (all five)')
+        if len(A):
+            h, _ = np.histogram(s[A, k], bins=bins, density=True)
+            ax.fill_between(bins[:-1], h, step='post', color=S.GRID, label='prior states (all five)')
         for i in range(nm):
             h, _ = np.histogram(s[D[i], k], bins=bins, density=True)
             ax.stairs(h, bins, color=S.COL[i], lw=1.2, label=labels[i])

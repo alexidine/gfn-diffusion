@@ -26,6 +26,7 @@ that model's chart).
        python eval/model_compare/acr_sweep.py stats [--which phase1_exit]     (CPU: tables, OUT/stats_<which>.json)
        python eval/model_compare/acr_sweep.py figs [--which phase1_exit]      (CPU: OUT/figs_<which>/*.png)"""
 import argparse
+import os
 import sys
 import time
 from pathlib import Path
@@ -49,12 +50,44 @@ CKDIR = 'D:/crystal_datasets/acridine/checkpoints_acr_nov25'
 PRIOR = 'D:/crystal_datasets/acridine/priors/acr_nov25/acr_{m}_k0.pt'
 PRIOR_VIZ = 'C:/Users/mikem/AppData/Local/Temp/acr/prior_viz/{m}.npz'   # chart rows of every anchor (prior_extract.py)
 OUT = 'D:/crystal_datasets/acridine/analysis/acr_nov25_compare'
+BAND_OUT = OUT     # per-model band-set files (basins_<m>.npz): the band sets are the same in both batteries
+#: the battery read (environment ACR_BATTERY): acr_nov25 (the MLE-only arms, priors with a held-out split) or acr_nov29
+#: (MLE then TB in one run; priors rebuilt from the same band sets with nothing held out, so the acr_nov25 chart rows in
+#: PRIOR_VIZ name the same states and every one of them is a training state)
+BATTERY = os.environ.get('ACR_BATTERY', 'acr_nov25')
+if BATTERY == 'acr_nov29':
+    SLUG = {'macecspl': 'mace-acr_macecspl_k0-T2.5-39d3ec', 'maceoff24m': 'mace-acr_maceoff24m_k0-T2.5-d4c709',
+            'umas1p1': 'uma-acr_umas1p1_k0-T2.5-7d4989', 'umas1p2': 'uma-acr_umas1p2_k0-T2.5-2d3bf8',
+            'esens': 'uma-acr_esens_k0-T2.5-adcd6b'}
+    CKDIR = 'D:/crystal_datasets/acridine/checkpoints_acr_nov29'
+    OUT = 'D:/crystal_datasets/acridine/analysis/acr_nov29_compare'
+elif BATTERY != 'acr_nov25':
+    raise SystemExit(f'ACR_BATTERY must be acr_nov25 or acr_nov29, got {BATTERY!r}')
 SG, T = 14, 2.5
 KIND_DRAW, KIND_ANCHOR = 0, 1
 
 
 def checkpoint(m, which='phase1_exit'):
-    return f'{CKDIR}/acr_nov25_mle_{m}_{SLUG[m]}_{which}.pt'
+    """model m's checkpoint `which`; on acr_nov29 'latest' is the run's final checkpoint where it has one, else its
+    highest step<N> snapshot (static on the cluster, unlike running.pt, which a live run rewrites mid-copy)"""
+    if BATTERY == 'acr_nov25':
+        return f'{CKDIR}/acr_nov25_mle_{m}_{SLUG[m]}_{which}.pt'
+    if which == 'latest':
+        import re
+        final = f'{CKDIR}/acr_nov29_{m}_{SLUG[m]}_final.pt'
+        if os.path.exists(final):
+            return final
+        steps = [int(x.group(1)) for f in Path(CKDIR).glob(f'acr_nov29_{m}_{SLUG[m]}_step*.pt')
+                 if (x := re.search(r'_step(\d+)\.pt$', f.name))]
+        if not steps:
+            raise SystemExit(f'{m}: no final or step<N> checkpoint in {CKDIR}')
+        return f'{CKDIR}/acr_nov29_{m}_{SLUG[m]}_step{max(steps)}.pt'
+    return f'{CKDIR}/acr_nov29_{m}_{SLUG[m]}_{which}.pt'
+
+
+def prior_split(v):
+    """the battery's split of PRIOR_VIZ's states: acr_nov25's as built (1 held out), acr_nov29's all 0 (training)"""
+    return v['split'] if BATTERY == 'acr_nov25' else np.zeros_like(v['split'])
 
 
 def molecule_row(m):
@@ -197,16 +230,18 @@ def cmd_draw(a):
         p, h = to_params(ef, x, radius[m])
         src.append(np.full(a.n, i)), kind.append(np.full(a.n, KIND_DRAW)), params.append(p), hand.append(h)
         s_src.append(x), energy.append(np.full(a.n, np.nan)), split.append(np.full(a.n, -1))
-        # anchors: a uniform subsample of the prior's anchors with a chart point (states and C2 images alike)
-        z = np.load(PRIOR_VIZ.format(m=m))
-        good = np.flatnonzero(z['ok'])
-        pick = np.sort(g.choice(good, size=min(a.anchors, good.size), replace=False))
-        sa = torch.as_tensor(z['s'][pick]).float()
-        p, h = to_params(ef, sa, radius[m])
-        src.append(np.full(pick.size, i)), kind.append(np.full(pick.size, KIND_ANCHOR)), params.append(p)
-        hand.append(h), s_src.append(sa), energy.append(z['e'][pick]), split.append(z['split'][pick])
-        print(f'{m}: {a.n} draws (step {steps[m]}), {pick.size} of {good.size} anchors, {time.time() - t0:.0f} s',
-              flush=True)
+        # anchors (--anchors > 0): a uniform subsample of the prior's anchors with a chart point (states and C2 images)
+        n_anchor = 0
+        if a.anchors > 0:
+            z = np.load(PRIOR_VIZ.format(m=m))
+            good = np.flatnonzero(z['ok'])
+            pick = np.sort(g.choice(good, size=min(a.anchors, good.size), replace=False))
+            sa = torch.as_tensor(z['s'][pick]).float()
+            p, h = to_params(ef, sa, radius[m])
+            src.append(np.full(pick.size, i)), kind.append(np.full(pick.size, KIND_ANCHOR)), params.append(p)
+            hand.append(h), s_src.append(sa), energy.append(z['e'][pick]), split.append(prior_split(z)[pick])
+            n_anchor = pick.size
+        print(f'{m}: {a.n} draws (step {steps[m]}), {n_anchor} anchors, {time.time() - t0:.0f} s', flush=True)
     src, kind = np.concatenate(src), np.concatenate(kind)
     params, hand, s_src = torch.cat(params), torch.cat(hand), torch.cat(s_src)
     energy, split = np.concatenate(energy), np.concatenate(split)
@@ -310,6 +345,34 @@ def table(title, caption, rows, cols, cells, fmt='{:8.3f}'):
         print(f'{r:<{w}s}' + ''.join(f'{fmt.format(v):>16s}' for v in line))
 
 
+def stats_priors(out, labels, nm, A, H, L, e, thr):
+    """stats section 2: each model's density on each prior's training states (pools drawn with anchors)"""
+    nll = np.full((nm, nm), np.nan)
+    band_rows, band_abandon = [], []
+    for i in range(nm):
+        e0 = e[A[i]].min()
+        nll[i] = [-L[A[i], j].mean() for j in range(nm)]
+        for lo, hi in BANDS:
+            sel = A[i][(e[A[i]] - e0 >= lo * KT) & (e[A[i]] - e0 < hi * KT)]
+            band_rows.append(f'{labels[i]} states {lo}-{hi} kT (n {len(sel):,})')
+            band_abandon.append([float((L[sel, j] < thr[j]).mean()) if len(sel) else np.nan for j in range(nm)])
+    out.update(prior_nll=nll.tolist(), prior_band_rows=band_rows, prior_band_abandoned=band_abandon)
+    table('Mean -L of each prior\'s training states under each sampler (nats; lower = denser)',
+          f'Rows: the prior (each model\'s band set: states within 10 kT of its search minimum and their C2 images), '
+          f'{min(out["n_anchors"]):,}+ training anchors each. The diagonal is the trainer\'s eval_bwd/mle_anchors_ref '
+          f'up to its energy window.', labels, labels, nll)
+    table(f'Fraction of each prior\'s states abandoned by each sampler, by energy band',
+          f'Abandoned: L_col below the {ABANDON_PCT:g}th percentile of L_col over the column model\'s own draws (a '
+          f'state the sampler draws less densely than 99% of what it draws). Energy above the row prior\'s lowest '
+          f'training anchor, 300 K.', band_rows, labels, band_abandon)
+    gap = [(-L[H[i], i].mean()) - (-L[A[i], i].mean()) for i in range(nm)]
+    out['heldout_gap_own'] = gap
+    table('Held-out gap on each model\'s own prior (nats)',
+          'Mean -L on held-out anchors (descent groups held out whole) minus mean -L on training anchors; the same '
+          'model and chart.', labels, ['gap'], [[g] for g in gap])
+
+
+
 def cmd_stats(a):
     import json
     z = np.load(Path(OUT) / f'pool_{a.which}.npz')
@@ -352,30 +415,9 @@ def cmd_stats(a):
     # 2. the priors: each model's density on each prior's states
     thr = np.array([np.percentile(L[D[j], j], ABANDON_PCT) for j in range(nm)])
     out['abandon_threshold'] = thr.tolist()
-    nll = np.full((nm, nm), np.nan)
-    band_rows, band_abandon = [], []
-    for i in range(nm):
-        e0 = e[A[i]].min()
-        nll[i] = [-L[A[i], j].mean() for j in range(nm)]
-        for lo, hi in BANDS:
-            sel = A[i][(e[A[i]] - e0 >= lo * KT) & (e[A[i]] - e0 < hi * KT)]
-            band_rows.append(f'{labels[i]} states {lo}-{hi} kT (n {len(sel):,})')
-            band_abandon.append([float((L[sel, j] < thr[j]).mean()) if len(sel) else np.nan for j in range(nm)])
-    out.update(prior_nll=nll.tolist(), prior_band_rows=band_rows, prior_band_abandoned=band_abandon)
-    table('Mean -L of each prior\'s training states under each sampler (nats; lower = denser)',
-          f'Rows: the prior (each model\'s band set: states within 10 kT of its search minimum and their C2 images), '
-          f'{min(out["n_anchors"]):,}+ training anchors each. The diagonal is the trainer\'s eval_bwd/mle_anchors_ref '
-          f'up to its energy window.', labels, labels, nll)
-    table(f'Fraction of each prior\'s states abandoned by each sampler, by energy band',
-          f'Abandoned: L_col below the {ABANDON_PCT:g}th percentile of L_col over the column model\'s own draws (a '
-          f'state the sampler draws less densely than 99% of what it draws). Energy above the row prior\'s lowest '
-          f'training anchor, 300 K.', band_rows, labels, band_abandon)
-    gap = [(-L[H[i], i].mean()) - (-L[A[i], i].mean()) for i in range(nm)]
-    out['heldout_gap_own'] = gap
-    table('Held-out gap on each model\'s own prior (nats)',
-          'Mean -L on held-out anchors (descent groups held out whole) minus mean -L on training anchors; the same '
-          'model and chart.', labels, ['gap'], [[g] for g in gap])
-
+    has_prior = all(len(x) for x in A)
+    if has_prior:
+        stats_priors(out, labels, nm, A, H, L, e, thr)
     # 3. geometry on one reference chart (MODELS[0]'s), draws only
     wrap = wrap_mask()
     s = z['s_ref']
@@ -408,6 +450,11 @@ def cmd_stats(a):
     # 4. k-NN precision / recall / density / coverage
     cap = a.knn_cap
     sub = [g[np.random.default_rng(1).permutation(len(g))[:cap]] for g in Dg]
+    if not has_prior:
+        path = Path(OUT) / f'stats_{a.which}.json'
+        path.write_text(json.dumps(out, indent=1))
+        print('\n' + str(path) + '  (no prior anchors in the pool: prior sections skipped)')
+        return
     Ag = [x[z['ok_ref'][x]] for x in A]
     subA = [g[np.random.default_rng(2).permutation(len(g))[:cap]] for g in Ag]
     pr_prior = [prdc(emb[subA[i]], emb[sub[i]]) for i in range(nm)]
@@ -709,9 +756,13 @@ def cmd_figs(a):
     for d in D:
         yD.append(y[lo:lo + len(d)])
         lo += len(d)
-    mins = {i: e[(src == i) & (kind == KIND_ANCHOR) & (split == 0)].min() for i in range(nm)}
-    e_rel = (e[A] - np.array([mins[i] for i in src[A]])) / KT
-    ext = (*np.percentile(yA[:, 0], [0.5, 99.5]), *np.percentile(yA[:, 1], [0.5, 99.5]))
+    if len(A):
+        mins = {i: e[(src == i) & (kind == KIND_ANCHOR) & (split == 0)].min() for i in range(nm)}
+        e_rel = (e[A] - np.array([mins[i] for i in src[A]])) / KT
+    else:
+        e_rel = np.zeros(0)
+    yE = yA if len(A) else y
+    ext = (*np.percentile(yE[:, 0], [0.5, 99.5]), *np.percentile(yE[:, 1], [0.5, 99.5]))
     fig, axes = plt.subplots(2, 4, figsize=(16, 8), sharex=True, sharey=True)
     ax = axes[0, 0]
     sc = ax.scatter(yA[:, 0], yA[:, 1], c=e_rel, s=1, cmap='viridis_r', vmin=0, vmax=10, rasterized=True)
@@ -723,7 +774,7 @@ def cmd_figs(a):
         ax.hexbin(yD[i][:, 0], yD[i][:, 1], gridsize=70, bins='log', cmap='Blues', mincnt=1, extent=ext)
         ax.set_title(f'{labels[i]} draws ({len(D[i]):,})', loc='left', fontsize=9, color=COL[i])
     # shared / abandoned: per pooled prior state, how many samplers abandon it
-    n_ab = (L[A] < thr[None, :]).sum(1)
+    n_ab = (L[A] < thr[None, :]).sum(1) if len(A) else np.zeros(0)
     ax = axes.flat[6]
     order = np.argsort(n_ab)
     sc = ax.scatter(yA[order, 0], yA[order, 1], c=n_ab[order], s=1.5, cmap='magma_r', vmin=0, vmax=nm,
@@ -731,7 +782,7 @@ def cmd_figs(a):
     fig.colorbar(sc, ax=ax, fraction=0.04).set_label('samplers abandoning the state')
     ax.set_title('prior states: abandoned by how many samplers', loc='left', fontsize=9, color=INK)
     ax = axes.flat[7]
-    spread = L[A].max(1) - L[A].min(1)
+    spread = L[A].max(1) - L[A].min(1) if len(A) else np.zeros(0)
     sc = ax.scatter(yA[:, 0], yA[:, 1], c=np.clip(spread, 0, 30), s=1, cmap='Oranges', rasterized=True)
     fig.colorbar(sc, ax=ax, fraction=0.04).set_label('max_j L_j - min_j L_j (nats)')
     ax.set_title('prior states: disagreement in density', loc='left', fontsize=9, color=INK)
