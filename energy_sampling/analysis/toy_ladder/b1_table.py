@@ -109,7 +109,7 @@ def main(md=None):
         out.append(section(f'E2 on {st}: stored-row width x stored knee x stored rows per condition',
                            'Rows: ex = exact anchors, exk1 = exact re-kicked at sigma, mle = MLE rows, cw<w> = found-'
                            'mode centres kicked at width w x sigma (32 per mode), cf = crystal law (log-uniform radii '
-                           '0.1-4.2 sigma). k = stored knee, b = stored rows per condition (4 = share 0.2, 16 = 0.5). '
+                           '0.05-2.15 sigma, the crystal child-kick scale). k = stored knee, b = stored rows per condition (4 = share 0.2, 16 = 0.5). '
                            'All with fwd_mean + first-side knee 2. Oracle = ex_k10_b4.', e2))
     for st in ('S_B', 'S_c'):
         e4 = pick(lambda n, st=st: n.startswith(st + '_') and not n.startswith(st + '_m1')
