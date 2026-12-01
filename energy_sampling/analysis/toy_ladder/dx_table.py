@@ -53,26 +53,28 @@ def main(rungs, md):
             groups.setdefault(base, []).append(name)
         head = ['arm', 'TB steps'] + [c[0] for c in COLS]
         rows = []
-        mle_row = None
+        seen_start = set()
         for base, names in groups.items():
             ws = [window(f'{ladder.ROOT}/{rung}/{n}') for n in names]
             if not any(ws):
                 rows.append([base, 'not run'] + [''] * len(COLS))
                 continue
             done = [w for w in ws if w]
-            if mle_row is None:
-                mle_row = ['(MLE start)', '0'] + [fmt(done[0]['mle'][(s, k)], d) for _, s, k, d in COLS]
+            start = os.path.basename(ladder.RUNGS[rung][names[0]].get('init_from', '')).replace('.pt', '') or base
+            if start not in seen_start:   # each start's MLE end, once, above its first arm
+                seen_start.add(start)
+                rows.append([f'({start} MLE end)', '0'] + [fmt(done[0]['mle'][(s, k)], d) for _, s, k, d in COLS])
             rows.append([base, '/'.join(str(w['tb_steps']) for w in done)] +
                         ['/'.join(fmt(w[(s, k)], d) for w in done) for _, s, k, d in COLS])
         print(f'\n## {rung}\n')
         if md:
             print('| ' + ' | '.join(head) + ' |')
             print('|' + '---|' * len(head))
-            for r in ([mle_row] if mle_row else []) + rows:
+            for r in rows:
                 print('| ' + ' | '.join(r) + ' |')
         else:
-            w = [max(len(str(r[i])) for r in [head] + rows + ([mle_row] if mle_row else [])) for i in range(len(head))]
-            for r in [head] + ([mle_row] if mle_row else []) + rows:
+            w = [max(len(str(r[i])) for r in [head] + rows) for i in range(len(head))]
+            for r in [head] + rows:
                 print('  '.join(str(x).rjust(w[i]) for i, x in enumerate(r)))
 
 
