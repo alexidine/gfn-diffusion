@@ -1,0 +1,158 @@
+"""Run zoo (owner, 2026-12-02): MLE on fresh exact draws, the crystal NF baseline on every unconditional problem, then
+random configs from the knob quiver, each run on every problem, watched live on a dashboard so the owner can prune.
+
+  python zoo.py run [--jobs 4]     launch (resumable: a run with a finished summary.json is not run again)
+
+Each sampled config changes 1-3 knobs from the baseline (values drawn uniformly from the knob's non-baseline values).
+Everything lands in ROOT/zoo/: index.jsonl (one line per config: cid, diff, seed list), one run.py directory per run,
+and control.json, re-read before every launch, which steers sampling (the owner's pruning, applied by hand):
+  {"exclude": {"tf_norm": ["none"]},   knob values never sampled again (queued runs with them are dropped)
+   "weights": {"mle_lr": 3.0},         relative odds of a knob being one of the changed ones (default 1)
+   "stop": false}                       true: launch nothing more (running runs finish on their own)
+Running runs are never killed by the sampler. Bound: no launch after MAX_HOURS or MAX_RUNS runs; each run stops itself
+at max_minutes, so the sampler always ends."""
+import json
+import os
+import random
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from ladder import ROOT, PY, CONTROL, _U, _UP2, _M1B  # noqa: E402
+from run import DEFAULTS  # noqa: E402
+
+OUT = f'{ROOT}/zoo'
+MAX_HOURS, MAX_RUNS, CONFIG_SEED = 6.0, 200, 20261202
+BUDGET, DECAY = 10000, 2500
+PROBLEMS = {'U-Base': _U, 'U-Many': _UP2['UM'], 'U-Str': _UP2['US'], 'U-Dim8': _UP2['U8']}
+PROBLEM_DESC = {'U-Base': '4-D, 4 equal round basins', 'U-Many': '4-D, 16 basins of unequal weight',
+                'U-Str': '4-D, 4 stretched basins (stiff/soft width ratio 10)', 'U-Dim8': '8-D, 4 equal round basins'}
+BASE = dict(_M1B, mle_max=BUDGET, mle_decay_steps=DECAY, eval_every=500, max_minutes=60.0, mem_frac=0.2)
+# knob -> (label, values incl. the baseline's). decay_frac is the decay window as a share of the budget.
+QUIVER = {
+    'mle_lr': ('peak learning rate', [1e-4, 1.5e-4, 3e-4, 6e-4]),
+    'mle_batch': ('batch (draws/step)', [256, 512, 1024, 2048]),
+    'decay_frac': ('decay share of budget', [0.25, 0.5, 1.0]),
+    'tf_width': ('transformer width', [128, 256, 512]),
+    'tf_layers': ('transformer layers', [2, 4, 8]),
+    'tf_heads': ('attention heads', [4, 8, 16]),
+    'tf_mlp_ratio': ('MLP ratio', [2, 4, 8]),
+    'tf_norm': ('norm', ['layer', 'rms', 'none']),
+    'tf_dropout': ('dropout', [0.0, 0.1]),
+    'bins': ('spline bins', [24, 32, 48, 64]),
+    'min_bin_height': ('bin-height floor', [0.0, 1e-7]),
+    'tied': ('tied knot derivatives', [0.0, 2.0]),
+    'adam_b2': ('Adam beta2', [0.99, 0.999]),
+    'weight_decay': ('weight decay', [0.0, 1e-4]),
+    'grad_clip': ('grad-norm clip', [0.0, 1.0]),
+    'tf_fp32': ('fp32 layers', [0, 1]),
+}
+BASEVAL = {k: (DECAY / BUDGET if k == 'decay_frac' else BASE.get(k, DEFAULTS[k])) for k in QUIVER}
+for _k, (_l, _v) in QUIVER.items():
+    assert BASEVAL[_k] in _v, (_k, BASEVAL[_k])
+
+
+def label(diff):
+    return '; '.join(f'{QUIVER[k][0]} {v:g}' if isinstance(v, float) else f'{QUIVER[k][0]} {v}' for k, v in diff.items()) or 'baseline'
+
+
+def run_cfg(diff, prob, seed):
+    c = {**CONTROL, **BASE, **PROBLEMS[prob], 'seed': seed}
+    for k, v in diff.items():
+        if k == 'decay_frac':
+            c['mle_decay_steps'] = int(round(v * BUDGET))
+        else:
+            c[k] = v
+    return c
+
+
+def control():
+    f = f'{OUT}/control.json'
+    if not os.path.exists(f):
+        json.dump({'exclude': {}, 'weights': {}, 'stop': False}, open(f, 'w'), indent=1)
+    return json.load(open(f))
+
+
+def allowed(diff, ctl):
+    ex = ctl.get('exclude', {})
+    full = {**BASEVAL, **diff}
+    return not any(full[k] in vs for k, vs in ex.items() if k in full)
+
+
+def sample(rng, ctl, seen):
+    knobs = list(QUIVER)
+    w = [float(ctl.get('weights', {}).get(k, 1.0)) for k in knobs]
+    for _ in range(1000):
+        n = rng.choices([1, 2, 3], [0.4, 0.35, 0.25])[0]
+        ks = set()
+        while len(ks) < n:
+            ks.add(rng.choices(knobs, w)[0])
+        diff = {k: rng.choice([v for v in QUIVER[k][1] if v != BASEVAL[k]]) for k in sorted(ks)}
+        key = json.dumps(diff, sort_keys=True)
+        if key not in seen and allowed(diff, ctl):
+            seen.add(key)
+            return diff
+    return None
+
+
+def done(name):
+    f = f'{OUT}/{name}/summary.json'
+    return os.path.exists(f) and json.load(open(f)).get('stopped') == 'done'
+
+
+def main(jobs):
+    os.makedirs(OUT, exist_ok=True)
+    rng = random.Random(CONFIG_SEED)
+    idx_f = f'{OUT}/index.jsonl'
+    configs = [json.loads(l) for l in open(idx_f)] if os.path.exists(idx_f) else []
+    seen = {json.dumps(c['diff'], sort_keys=True) for c in configs}
+    if not configs:
+        configs.append({'cid': 'z000', 'diff': {}, 'label': 'baseline', 'seeds': [0, 1]})
+        with open(idx_f, 'a') as f:
+            f.write(json.dumps(configs[0]) + '\n')
+    queue = [(c, p, s) for c in configs for s in c['seeds'] for p in PROBLEMS]
+    t0, launched, running = time.time(), 0, []
+    env = dict(os.environ, OMP_NUM_THREADS='2', MKL_NUM_THREADS='2')
+    while True:
+        ctl = control()
+        for name, p, log in [r for r in running if r[1].poll() is not None]:
+            log.close()
+            running.remove((name, p, log))
+            print(f'finished {name}: exit {p.returncode}', flush=True)
+        stopping = ctl.get('stop') or time.time() - t0 > MAX_HOURS * 3600 or launched >= MAX_RUNS
+        while not stopping and len(running) < jobs:
+            queue = [q for q in queue if allowed(q[0]['diff'], ctl)]
+            if not queue:
+                diff = sample(rng, ctl, seen)
+                if diff is None:
+                    stopping = True
+                    break
+                c = {'cid': f'z{len(configs):03d}', 'diff': diff, 'label': label(diff), 'seeds': [0]}
+                configs.append(c)
+                with open(idx_f, 'a') as f:
+                    f.write(json.dumps(c) + '\n')
+                queue = [(c, p, 0) for p in PROBLEMS]
+                print(f'sampled {c["cid"]}: {c["label"]}', flush=True)
+            c, prob, seed = queue.pop(0)
+            name = f'{c["cid"]}_{prob}_s{seed}'
+            if done(name):
+                continue
+            kv = [f'{k}={v}' for k, v in run_cfg(c['diff'], prob, seed).items()]
+            log = open(f'{OUT}/{name}.log', 'w')
+            p = subprocess.Popen([PY, '-u', os.path.join(HERE, 'run.py'), '--name', name, '--battery', 'zoo', *kv],
+                                 stdout=log, stderr=subprocess.STDOUT, cwd=os.path.dirname(os.path.dirname(HERE)), env=env)
+            running.append((name, p, log))
+            launched += 1
+            print(f'started {name} (pid {p.pid})', flush=True)
+        if stopping and not running:
+            print(f'zoo stopped: {launched} runs launched, {len(configs)} configs', flush=True)
+            return
+        time.sleep(5)
+
+
+if __name__ == '__main__':
+    opt = lambda k, d: sys.argv[sys.argv.index(k) + 1] if k in sys.argv else d
+    if sys.argv[1] == 'run':
+        main(int(opt('--jobs', 4)))

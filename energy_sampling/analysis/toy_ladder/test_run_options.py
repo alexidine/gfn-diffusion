@@ -113,8 +113,15 @@ def test_transformer_conditioner_and_mle_optimizer_knobs(tmp_path):
     block's conditioner is a transformer, and the spline settings reach the blocks."""
     a, s = arm(str(tmp_path), 'tf', conditioner='transformer', tf_width=32, tf_layers=2, tf_heads=4, tf_fp32=1,
                blocks=1, bins=8, min_bin_height=1e-7, tied=2.0, adam_b2=0.99, weight_decay=1e-4, grad_clip=1.0,
-               mle_fresh=1, noise=0.0, mle_max=80, mle_decay_steps=20, tb_steps=0)
+               mle_fresh=1, noise=0.0, mle_max=80, mle_decay_steps=20, tb_steps=0, tf_dropout=0.5, tf_ckpt=0)
     blk = a.flow.flow.blocks[0]
+    # dropout reaches the layers' MLPs (train-mode outputs differ, eval-mode ones repeat); recomputation off
+    assert not blk.made.checkpoint_layers
+    mlp, h = blk.made.layers[0].mlp, torch.randn(4, 3, 32)
+    mlp.train()
+    assert not torch.equal(mlp(h), mlp(h))
+    mlp.eval()
+    assert torch.equal(mlp(h), mlp(h))
     assert len(a.flow.flow.blocks) == 1
     assert 'ransformer' in type(blk.made).__name__ or hasattr(blk.made, 'layers'), type(blk.made).__name__
     assert abs(float(blk.min_height.max()) - 1e-7) < 1e-12 and blk.tied == 2.0

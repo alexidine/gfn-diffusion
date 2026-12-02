@@ -122,6 +122,9 @@ DEFAULTS = dict(
     # row's bin heights; tied > 0: knot derivatives tied to the neighbouring bin slopes (the crystal NF uses 1e-7 / 2.0)
     conditioner='made', tf_width=256, tf_layers=4, tf_heads=8, tf_norm='layer', tf_mlp_ratio=4, tf_fp32=0,
     min_bin_height=0.0, tied=0.0,
+    # tf_dropout > 0: dropout on each transformer layer's MLP output while training (a toy-side hook; the crystal
+    # conditioner has none). tf_ckpt 0: no layer recomputation in backward (speed only; same arithmetic)
+    tf_dropout=0.0, tf_ckpt=1,
     # MLE optimizer: Adam (AdamW when weight_decay > 0) with betas (0.9, adam_b2); grad_clip > 0: global grad-norm clip
     adam_b2=0.999, weight_decay=0.0, grad_clip=0.0,
     # MLE
@@ -176,7 +179,7 @@ START_KEYS = ('seed', 'N', 'kinds', 'd_c', 'M', 'sigma', 'smooth', 'mode_amp', '
               'target_seed', 'aniso', 'n_cond', 'n_held', 'm_s', 'kicks', 'noise', 'anchor_mode', 'anchor_modes', 'blocks', 'bins', 'hidden', 'depth',
               'context_dim', 'context_hidden', 'level_hidden', 'mle_rows', 'mle_copies', 'kick_law', 'kick_lo', 'kick_hi',
               'mle_fresh', 'mle_decay_steps', 'mle_lr_end', 'conditioner', 'tf_width', 'tf_layers', 'tf_heads', 'tf_norm',
-              'tf_mlp_ratio', 'min_bin_height', 'tied')
+              'tf_mlp_ratio', 'min_bin_height', 'tied', 'tf_dropout', 'tf_ckpt')
 # the loss centres this harness computes itself (detached level per condition; per-row TB against it, the pooled
 # loss's detached-centre formula with knee beta on stored rows and beta_fwd on q's draws):
 #   exact         L = exact log Z(c) + level_kappa
@@ -249,6 +252,13 @@ class Arm:
                 blk.tied = float(c['tied'])
         if transformer is not None and c['tf_fp32']:
             self.flow.set_bf16(False)
+        if transformer is not None:
+            for blk in blks:
+                blk.made.checkpoint_layers = bool(c['tf_ckpt'])
+                if c['tf_dropout'] > 0:
+                    p = float(c['tf_dropout'])
+                    for layer in blk.made.layers:
+                        layer.mlp.register_forward_hook(lambda m, i, o, p=p: F.dropout(o, p, m.training))
         self.flow.flow.set_condition_scaler(self.C.float())
         self.head_params = list(self.flow.flow.level.parameters())
         hp = {id(p) for p in self.head_params}
