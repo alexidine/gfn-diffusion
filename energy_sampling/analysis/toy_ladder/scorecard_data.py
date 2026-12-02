@@ -107,7 +107,7 @@ DIMS = [  # key, how it is read from a run
 def describe(c):
     t = MixtureTarget(N=c['N'], kinds=c['kinds'], d_c=c['d_c'], M=c['M'], sigma=c['sigma'], smooth=c['smooth'],
                       mode_amp=c['mode_amp'], weight_spread=c['weight_spread'], level_amp=c['level_amp'],
-                      n_feat=c['n_feat'], seed=c['target_seed'])
+                      n_feat=c['n_feat'], seed=c['target_seed'], aniso=c.get('aniso', 1.0))
     C = t.sample_conditions(c['n_cond'], seed=1000 + c['target_seed'])
     g = torch.Generator().manual_seed(0)
     mass = t.mode_mass(C)                                                     # [n, M]

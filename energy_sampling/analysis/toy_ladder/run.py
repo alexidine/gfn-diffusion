@@ -102,7 +102,7 @@ DEFAULTS = dict(
     seed=0,
     # target (target.py)
     N=1, kinds='b', d_c=1, M=1, sigma=0.15, smooth=1.0, mode_amp=0.6, weight_spread=0.0, level_amp=2.0, n_feat=16,
-    target_seed=0,
+    target_seed=0, aniso=1.0,   # aniso r > 1: stretched basins (target.py: stiff/soft width ratio r)
     # anchors
     n_cond=64, n_held=32, m_s=32, kicks=4, noise=0.05,
     # anchor policy: 'p' = exact draws of p (counts per mode follow p's weights); 'equal' = m_s/M exact draws from
@@ -166,7 +166,7 @@ DEFAULTS = dict(
 )
 # settings a saved MLE start fixes (init_from refuses a mismatch)
 START_KEYS = ('seed', 'N', 'kinds', 'd_c', 'M', 'sigma', 'smooth', 'mode_amp', 'weight_spread', 'level_amp', 'n_feat',
-              'target_seed', 'n_cond', 'n_held', 'm_s', 'kicks', 'noise', 'anchor_mode', 'anchor_modes', 'blocks', 'bins', 'hidden', 'depth',
+              'target_seed', 'aniso', 'n_cond', 'n_held', 'm_s', 'kicks', 'noise', 'anchor_mode', 'anchor_modes', 'blocks', 'bins', 'hidden', 'depth',
               'context_dim', 'context_hidden', 'level_hidden', 'mle_rows', 'mle_copies', 'kick_law', 'kick_lo', 'kick_hi',
               'mle_fresh', 'mle_decay_steps', 'mle_lr_end')
 # the loss centres this harness computes itself (detached level per condition; per-row TB against it, the pooled
@@ -206,7 +206,8 @@ class Arm:
         self.gen = torch.Generator(device=self.dev).manual_seed(c['seed'] + 1)
         self.t = MixtureTarget(N=c['N'], kinds=c['kinds'], d_c=c['d_c'], M=c['M'], sigma=c['sigma'],
                                smooth=c['smooth'], mode_amp=c['mode_amp'], weight_spread=c['weight_spread'],
-                               level_amp=c['level_amp'], n_feat=c['n_feat'], seed=c['target_seed'], device=self.dev)
+                               level_amp=c['level_amp'], n_feat=c['n_feat'], seed=c['target_seed'], device=self.dev,
+                               aniso=c['aniso'])
         self.C = self.t.sample_conditions(c['n_cond'], seed=1000 + c['target_seed'])
         self.Ch = self.t.sample_conditions(c['n_held'], seed=2000 + c['target_seed'])
         self.X, self.cid, self.cov, self.X0, self.cid0, self.ancnt = self._anchors(self.C)
@@ -260,11 +261,17 @@ class Arm:
         x = self.kick_rows(x, c['kick_law'], c['noise'], c['kick_lo'], c['kick_hi'], self.gen)
         return x.float(), idx, cov, x0, idx0, cnt
 
-    def kick_rows(self, x, law, noise, lo, hi, gen):
+    def kick_rows(self, x, law, noise, lo, hi, gen, modes=None):
         """Rows x [n, N] (float64) kicked by `law`: 'gauss' N(0, noise^2) per row (none at noise 0); 'loguni' a uniform
         direction at radius sigma x 10^U(log10 lo, log10 hi)."""
         if law == 'gauss':
             return self.t.kick(x, noise, gen=gen) if noise > 0 else x
+        if law == 'hess':   # Gaussian kicks shaped by each basin's own widths (the crystal's Hessian at the minimum):
+            # per row d, N(0, (noise / sigma x sig_md)^2), so noise = sigma is a thermal draw about the minimum
+            if modes is None:
+                raise ValueError("kick law 'hess' needs each row's basin")
+            sc = (noise / self.t.sigma) * self.t.sig_of(modes).to(x.dtype)
+            return self.t.fold(x + sc * torch.randn(x.shape, dtype=x.dtype, generator=gen, device=x.device))
         if law == 'loguni':
             a, b = math.log10(lo), math.log10(hi)
             u = torch.rand(x.shape[0], dtype=torch.float64, generator=gen, device=self.dev)
@@ -428,7 +435,7 @@ class Arm:
         t, M, N = self.t, self.cfg['M'], self.cfg['N']
         none = {'width_t_med': None, 'width_t': None, 'width_kl': None, 'width_r2': None, 'width_res_bins': None,
                 'width_kept': 0.0}
-        k2 = (t.offsets(x, c, m) / t.sigma) ** 2                                # [nS, N]
+        k2 = (t.offsets(x, c, m) / t.sig_of(m)) ** 2                            # [nS, N] (per-mode, per-row widths)
         S = x.shape[0] // n
         cond = torch.arange(n, device=self.dev).repeat_interleave(S)
         g = cond * M + m
@@ -553,8 +560,8 @@ class Arm:
                 g['lr'] = c['mle_lr'] * mult
             if c['mle_fresh']:   # unlimited data: fresh exact draws, kicked like the anchors
                 ci = torch.randint(0, self.C.shape[0], (c['mle_batch'],), device=self.dev, generator=self.gen)
-                x, _ = self.t.sample(self.C[ci], gen=self.gen)
-                x = self.kick_rows(x, c['kick_law'], c['noise'], c['kick_lo'], c['kick_hi'], self.gen)
+                x, mx = self.t.sample(self.C[ci], gen=self.gen)
+                x = self.kick_rows(x, c['kick_law'], c['noise'], c['kick_lo'], c['kick_hi'], self.gen, modes=mx)
                 loss = -self.flow.log_prob(x.float(), Cf[ci]).mean()
             else:
                 i = torch.randint(0, self.X.shape[0], (c['mle_batch'],), device=self.dev, generator=self.gen)
@@ -654,7 +661,8 @@ class Arm:
             else:
                 raise ValueError(f"tb_copies_by {c['tb_copies_by']!r}: equal or mass")
             Xc = self.t.mu(self.C)[cond, mode].repeat_interleave(reps, 0)
-            Xtb = self.kick_rows(Xc, c['tb_kick_law'], c['tb_noise'], c['tb_kick_lo'], c['tb_kick_hi'], g).float()
+            Xtb = self.kick_rows(Xc, c['tb_kick_law'], c['tb_noise'], c['tb_kick_lo'], c['tb_kick_hi'], g,
+                                 modes=mode.repeat_interleave(reps, 0)).float()
             cidtb = cond.repeat_interleave(reps, 0)
         elif c['tb_rows'] != 'anchors':
             raise ValueError(f"tb_rows {c['tb_rows']!r}: anchors, centres or centres_kicked")

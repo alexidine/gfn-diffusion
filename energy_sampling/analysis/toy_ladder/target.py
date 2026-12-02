@@ -29,7 +29,7 @@ def _wrap(u):
 
 class MixtureTarget:
     def __init__(self, N=1, kinds='b', d_c=1, M=1, sigma=0.15, smooth=1.0, mode_amp=0.6, weight_spread=0.0,
-                 level_amp=2.0, n_feat=16, seed=0, device='cpu'):
+                 level_amp=2.0, n_feat=16, seed=0, device='cpu', aniso=1.0):
         kinds = kinds * N if len(kinds) == 1 else kinds
         if len(kinds) != N or set(kinds) - {'b', 'c'}:
             raise ValueError(f"kinds {kinds!r}: one of 'b' (bounded) or 'c' (circular) per row, N = {N}")
@@ -48,8 +48,21 @@ class MixtureTarget:
         self.A = rn(n_feat, M, N) * float(mode_amp)
         self.B = rn(n_feat, M) * float(weight_spread)
         self.L = rn(n_feat) * float(level_amp)
+        # per-mode, per-row widths sig [M, N]: sigma everywhere (aniso 1), or stretched basins (aniso r > 1): in each
+        # mode a random half of the rows (rounded down) are soft, sigma x sqrt(r), the rest stiff, sigma / sqrt(r)
+        # (stiff/soft width ratio r; the geometric-mean width stays sigma for even N). Axis-aligned. Drawn from its own
+        # generator so aniso 1 leaves every other random draw of the target unchanged.
+        self.aniso = float(aniso)
+        self.sig = torch.full((M, N), self.sigma, **dd)
+        if self.aniso != 1.0:
+            ga = torch.Generator().manual_seed(int(seed) + 7777)
+            for m in range(M):
+                soft = torch.randperm(N, generator=ga)[: N // 2]
+                row = torch.full((N,), self.sigma / math.sqrt(self.aniso), dtype=torch.float64)
+                row[soft] = self.sigma * math.sqrt(self.aniso)
+                self.sig[m] = row.to(self.dev)
         # images of a wrapped normal: enough that the truncation is far below float64 resolution
-        n_img = int(math.ceil(8.0 * self.sigma / 2.0)) + 1
+        n_img = int(math.ceil(8.0 * float(self.sig.max()) / 2.0)) + 1
         self.img = torch.arange(-n_img, n_img + 1, **dd) * 2.0
 
     # ---------------------------------------------------------------- condition functions
@@ -74,17 +87,17 @@ class MixtureTarget:
     # ---------------------------------------------------------------- densities
     def _log_box_mass(self, mu):
         """[n, M] log of each mode's mass inside the box (sum over bounded rows; circular rows give 0)."""
-        s = self.sigma
+        s = self.sig
         m = torch.special.ndtr((1 - mu) / s) - torch.special.ndtr((-1 - mu) / s)
         return torch.where(self.circ, torch.zeros_like(m), torch.log(m)).sum(-1)
 
     def _log_comp(self, x, mu):
         """[n, M] log prod_d n_d(x_d; mu_md, sigma) (the per-mode density on the chart, not renormalised)."""
-        s = self.sigma
+        s = self.sig                                                        # [M, N]
         d = x.to(torch.float64)[:, None, :] - mu                           # [n, M, N]
-        lin = -0.5 * (d / s) ** 2 - math.log(s) - 0.5 * _LOG2PI
+        lin = -0.5 * (d / s) ** 2 - torch.log(s) - 0.5 * _LOG2PI
         dw = _wrap(d)[..., None] + self.img                                 # [n, M, N, images]
-        circ = torch.logsumexp(-0.5 * (dw / s) ** 2, -1) - math.log(s) - 0.5 * _LOG2PI
+        circ = torch.logsumexp(-0.5 * (dw / s[..., None]) ** 2, -1) - torch.log(s) - 0.5 * _LOG2PI
         return torch.where(self.circ, circ, lin).sum(-1)
 
     def log_r(self, x, c):
@@ -111,13 +124,17 @@ class MixtureTarget:
         mu = self.mu(c)
         m = torch.multinomial(self.mode_mass(c), 1, generator=gen).squeeze(-1) if modes is None else modes
         mu = mu[torch.arange(n, device=self.dev), m]                       # [n, N]
-        s = self.sigma
+        s = self.sig[m]                                                     # [n, N]
         z = torch.randn(n, self.N, dtype=torch.float64, generator=gen, device=self.dev)
         lo, hi = torch.special.ndtr((-1 - mu) / s), torch.special.ndtr((1 - mu) / s)
         uu = lo + (hi - lo) * torch.rand(n, self.N, dtype=torch.float64, generator=gen, device=self.dev)
         box = (mu + s * torch.special.ndtri(uu.clamp(1e-300, 1 - 1e-16))).clamp(-1.0, 1.0)
         x = torch.where(self.circ, _wrap(mu + s * z), box)
         return x, m
+
+    def sig_of(self, modes):
+        """[n, N] the per-row widths of modes [n]."""
+        return self.sig[modes]
 
     def kick(self, x, scale, gen=None):
         """x plus N(0, scale^2) per row: wrapped on circular rows, reflected at the walls on bounded rows."""
