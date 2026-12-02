@@ -59,6 +59,7 @@ _HOT = '; MLE start: the minima kicked at 2.5 basin widths (hot)'
 _NARROW = '; MLE start: the minima kicked at a log-uniform radius of 0.05-2.15 basin widths (narrow, crystal-like)'
 PROBLEMS += [
     dict(id='U1', short='U-Base', name='Unconditional: one target, 4 round basins, equal weights', base=True,
+         start='minima kicked by a Gaussian of 2.5 basin widths: hot (draws {T}x the target temperature)',
          runs={'exact': ['u1b/S_Uw_cw_mest_lr3e-4_s0'],
                'minima': ['u6/S_Uw_cf_mest_lr3e-4_s0', 'u6/S_Uw1_cf_mest_lr3e-4_s0'],
                'live': ['u10/S_Uw_cf_zcm80_lr3e-4_s0']},
@@ -66,23 +67,28 @@ PROBLEMS += [
                'minima': _MEST + _HOT + '; the 2 runs are 2 MLE starts (MLE seeds 0 and 1), TB seed 0 each; the '
                                        'head-fitted level (head2) on the same starts ends at KL 0.023 (mest 0.021-0.024)',
                'live': _LIVE + _HOT}),
-    dict(id='U2', short='U-Base narrow', name='Unconditional U-Base from a narrow, crystal-like start',
+    dict(id='U2', short='U-Base narrow', name='U-Base, the same target; only the MLE start differs (narrow, crystal-like)',
+         start='minima kicked at a log-uniform 0.05-2.15 basin widths, like the crystal prior: cold (draws {T}x the target temperature)',
          runs={'exact': ['u9/S_Uc_cw_mest_lr3e-4_s0'],
                'minima': ['u3/S_Uc_cf_mest_lr3e-4_s0', 'u3/S_Uc_cf_mest_lr3e-4_s1'],
                'live': ['u10/S_Uc_cf_zcm80_lr3e-4_s0']},
          note={'exact': _THERM.format('') + _NARROW, 'minima': _MEST + _NARROW, 'live': _LIVE + _NARROW}),
     dict(id='U3', short='U-Many', name='Unconditional: 16 basins, unequal weights',
+         start='minima kicked by a Gaussian of 2.5 basin widths: hot (draws {T}x the target temperature)',
          runs={'minima': ['u2/S_UMw_cf_mest_lr3e-4_s0', 'u4/S_UMw_cf_mest_lr3e-4_s1']},
          note={'minima': _MEST + ', 128 per basin (equal: minima carry no weights)' + _HOT}),
     dict(id='U4', short='U-Str', name='Unconditional: stretched basins (stiff/soft width ratio 10)',
+         start="minima kicked 2.5x along each basin's own widths: hot (draws {T}x the target temperature)",
          runs={'exact': ['u2/S_USw_ch_mest_lr3e-4_s0', 'u4/S_USw_ch_mest_lr3e-4_s1', 'u4/S_USw_ch_mest_lr3e-4_s2'],
                'minima': ['u2/S_USw_cf_mest_lr3e-4_s0', 'u6/S_USw_cf_mest_lr3e-4_s1']},
          note={'exact': _THERM.format(", shaped by the basin's own widths") + _HOT.replace('kicked', 'kicked (shaped by their widths)'),
                'minima': _MEST + _HOT.replace('kicked', 'kicked (shaped by their widths)')}),
     dict(id='U5', short='U-Dim8', name='Unconditional: 8 dimensions',
+         start='minima kicked by a Gaussian of 2.5 basin widths: hot (draws {T}x the target temperature)',
          runs={'minima': ['u2/S_U8w_cf_mest_lr3e-4_s0']},
          note={'minima': _MEST + _HOT}),
     dict(id='U6', short='U-Sub', name='Unconditional: the search found 3 of the 4 basins',
+         start='the 3 found minima kicked by a Gaussian of 2.5 basin widths: hot (draws {T}x the target temperature); the 4th basin absent',
          runs={'minima': ['u5/S_Us3w_cf_mest_lr3e-4_s0']},
          note={'minima': _MEST + _HOT + '; MLE and stored rows hold only the 3 found basins'}),
 ]
@@ -237,6 +243,7 @@ def main(out):
             cond='none (unconditional)' if c['d_c'] == 0 else
             f"{c['d_c']} variable, smooth: basin centres travel ~{d['travel_med_sigma']:,.0f} basin widths over its range; "
             f"neighbouring training conditions ~{d['neighbour_shift_med_sigma']:.1f} apart",
+            start=p.get('start', 'set by each setting (see the legend)'),
             target_seed=c['target_seed'], **{k: v for k, v in d.items()}))
         for st, runs in p['runs'].items():
             for key, f in DIMS:
@@ -264,8 +271,13 @@ def main(out):
                                    value=round(sum(vals) / len(vals), 5) if vals else None,
                                    seeds=len(vals), runs=', '.join(r.split('/')[-1] for r in runs),
                                    note=p.get('note', {}).get(st, '')))
+    # the start's temperature as the scorecard itself measures it: MLE-end temp, mean over the 'minima' runs
+    for q in probs:
+        t = [r['mle_value'] for r in scores if r['problem'] == q['id'] and r['setting'] == 'minima' and r['dim'] == 'temp']
+        if '{T}' in q['start']:
+            q['start'] = q['start'].replace('{T}', f'{t[0]:.2g}')
     for q in PLANNED:
-        probs.append(dict(q, run=False, unexampled=None, base=False, sharp='not set' if q['id'] != 'X' else 'not measured',
+        probs.append(dict(q, run=False, unexampled=None, base=False, start='not set', sharp='not set' if q['id'] != 'X' else 'not measured',
                           barrier='not set' if q['id'] != 'X' else 'not measured'))
     # descriptors that differ from the problem's reference, for highlighting: P1 for the conditional problems and for
     # U1; U1 for the other unconditional problems ('ref' names it on the unconditional rows)
@@ -277,6 +289,8 @@ def main(out):
             if q['id'].startswith('U'):
                 q['ref'] = ref['id']
             q['differs'] = [k for k in ('N', 'M', 'weights', 'shape', 'conds') if q[k] != ref[k]]
+            if ('hot' in q['start']) != ('hot' in ref['start']):   # start law (hot vs cold), not its measured temperature
+                q['differs'].append('start')
             if q['sigma'] != ref['sigma']:
                 q['differs'] += ['sharp']
             if (q['unexampled'] != ref['unexampled'] or 'evenly' in q['examples']
