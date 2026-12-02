@@ -138,6 +138,7 @@ DEFAULTS = dict(
     #                    'centres_kicked': tb_copies kicked copies of each found mode's centre (no centre itself), by
     #                    tb_kick_law: 'gauss' at width tb_noise, or 'loguni' at radii sigma x 10^U(tb_kick_lo, tb_kick_hi)
     tb_copies=32, tb_kick_law='gauss', tb_kick_lo=0.1, tb_kick_hi=4.2,
+    tb_copies_by='equal',   # centres_kicked: 'equal' copies per found basin, or 'mass' (in proportion to its mass)
     level_kappa=0.0,   # center 'exact': L(c) = exact log Z(c) + level_kappa (nats)
     head_nf=0,         # > 0: the level head's regression target uses only the first head_nf draws per condition
     knee_mad=0.0,      # > 0 (own-level pooled loss only): each side's knee = knee_mad x its residual scale this step,
@@ -641,9 +642,20 @@ class Arm:
         elif c['tb_rows'] == 'centres_kicked':   # tb_copies kicked copies of each found mode's centre
             g = torch.Generator(device=self.dev).manual_seed(30_000 + max(c['tb_seed'], 0))
             cond, mode = self.cov.nonzero(as_tuple=True)
-            Xc = self.t.mu(self.C)[cond, mode].repeat_interleave(c['tb_copies'], 0)
+            if c['tb_copies_by'] == 'mass':   # copies of each found centre in proportion to its basin's mass (what a
+                # harmonic estimate from the minimum's energy and Hessian gives on the crystal; exact here), the same
+                # total as 'equal', at least 1 per found basin
+                pm = self.t.mode_mass(self.C)[cond, mode]
+                tot = pm.new_zeros(self.C.shape[0]).index_add_(0, cond, pm)
+                nfound = torch.bincount(cond, minlength=self.C.shape[0]).double()
+                reps = (c['tb_copies'] * nfound[cond] * pm / tot[cond]).round().clamp_min(1).long()
+            elif c['tb_copies_by'] == 'equal':
+                reps = torch.full_like(cond, c['tb_copies'])
+            else:
+                raise ValueError(f"tb_copies_by {c['tb_copies_by']!r}: equal or mass")
+            Xc = self.t.mu(self.C)[cond, mode].repeat_interleave(reps, 0)
             Xtb = self.kick_rows(Xc, c['tb_kick_law'], c['tb_noise'], c['tb_kick_lo'], c['tb_kick_hi'], g).float()
-            cidtb = cond.repeat_interleave(c['tb_copies'], 0)
+            cidtb = cond.repeat_interleave(reps, 0)
         elif c['tb_rows'] != 'anchors':
             raise ValueError(f"tb_rows {c['tb_rows']!r}: anchors, centres or centres_kicked")
         self.Xtb, self.cidtb = Xtb, cidtb
