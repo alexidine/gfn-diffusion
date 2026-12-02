@@ -410,7 +410,7 @@ def ustage(start, routes, rows, lrs=('3e-4',), seeds=(0,), extra=None):
             wn = wn if isinstance(wn, str) else wn[0]
             for lr in lrs:
                 arms[f'{wn}_{rn}_lr{lr}'] = dict(rv, **wv, tb_lr=float(lr), **(extra or {}))
-    return {k: dict(v, **_UTB2, strat_samples=512) for k, v in _from(start, arms, seeds=seeds).items()}
+    return {k: {**v, **_UTB2, 'strat_samples': 512, **(extra or {})} for k, v in _from(start, arms, seeds=seeds).items()}
 
 
 # ---------------------------------------------------------------- stages after the u1b read (2026-12-01 ~23:20)
@@ -483,6 +483,16 @@ RUNGS['u6'] = {**ustage('S_Uw', [('exactk18', dict(_ROUTES2['exactz'], level_kap
                **ustage('S_USw', ['mest'], ['cf'], seeds=(1,)),
                **ustage('S_USw', ['mest'], [('ch15', dict(_UROWS['ch'], tb_noise=0.03)),
                                            ('ch067', dict(_UROWS['ch'], tb_noise=0.0133))])}
+
+# u7 (after reading the u2 KL curves): on U-Many, U-Str and U-Dim8 the held 3e-4 LR parks KL at 0.2-0.3 nats with
+# spikes to 1.0, and the 1500-step cosine decay alone brings it to floor + 0.03: the end is set by the LR schedule.
+# Schedules on the two problems still short of the bar during the hold, mest route: decay over the whole post-ramp
+# (ramp 2000, cosine over 4000), and a held 1e-4 (U-Dim8; U-Many's 1e-4 is in u4). Read with u_table --whole.
+_DEC4 = dict(tb_decay_steps=4000)
+RUNGS['u7'] = {**ustage('S_U8w', ['mest'], ['cf'], extra=_DEC4), **ustage('S_U8w', ['mest'], ['cf'], lrs=('1e-4',)),
+               **ustage('S_UMw', ['mest'], [('cf', _cf128)], extra=_DEC4)}
+RUNGS['u7'] = {k.replace('_lr3e-4_s', '_lr3e-4_dec4_s') if v.get('tb_decay_steps') == 4000 else k: v
+               for k, v in RUNGS['u7'].items()}
 
 if __name__ == '__main__':
     cmd, rung = sys.argv[1], sys.argv[2]

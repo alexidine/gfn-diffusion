@@ -24,7 +24,8 @@ every basin -- in whichever basin owns that region, so one draw reads ln(1/(K p_
 p_m 3e-5: +4.2). The basin clause is judged on the CORE readout where an arm has it: core = max |ln q_m/p_m| over
 basins with p_m >= 0.1%, each basin's mass counted within 5 of its own widths of its centre; cout = basins outside
 1.2x beyond 2 SE; chz% = q's draws in no core (haze, reported, not scored). first = calls at the first eval whose
-3-eval running median is under the bar (Mcalls>bar needs it to stay there: hold-phase spikes at a hot LR set it)."""
+3-eval running median is under the bar (Mcalls>bar needs it to stay there: hold-phase spikes at a hot LR set it).
+--whole: both calls columns judged over the whole TB phase, decay included (to compare LR schedules by cost)."""
 import json
 import math
 import os
@@ -39,7 +40,7 @@ def jl(f):
     return [json.loads(x) for x in open(f)] if os.path.exists(f) else []
 
 
-def calls_to_bar(d, s, bar, first=False):
+def calls_to_bar(d, s, bar, first=False, whole=False):
     """Calls at the first eval after which the 3-eval running median of KL stays <= bar, over the evals before the
     LR decay; None = never within them. first=True: calls at the first eval whose running median is <= bar (whether
     or not it stays)."""
@@ -49,7 +50,7 @@ def calls_to_bar(d, s, bar, first=False):
     if not me:
         return None
     t0 = me[0]['step']
-    stop = c['tb_steps'] - c.get('tb_decay_steps', 0)
+    stop = c['tb_steps'] if whole else c['tb_steps'] - c.get('tb_decay_steps', 0)
     ev = [(0, me[0]['train']['kl_med'])] + [(r['step'] - t0, r['train']['kl_med']) for r in R_
                                            if r['phase'] == 'tb' and 'train' in r and r['step'] - t0 <= stop]
     if len(ev) < 3:
@@ -65,7 +66,7 @@ def calls_to_bar(d, s, bar, first=False):
     return med[i][0] * c['conds_per_step'] * c['fwd_per_cond'] / 1e6 if i < len(med) else float('inf')
 
 
-def rows(bat, bar):
+def rows(bat, bar, whole=False):
     out = []
     d = f'{R}/{bat}'
     if not os.path.isdir(d):
@@ -91,8 +92,8 @@ def rows(bat, bar):
         last = alltb[-1]['step'] if alltb else 0
         tail = [r['train']['kl_med'] for r in alltb if r['step'] >= last - 500]
         out.append(dict(fam=f'{bat}:{n.rsplit("_s", 1)[0]}', kl=w.get('train_kl_med'), klh=h.get('train_kl_med'),
-                        calls=None if bar is None else calls_to_bar(f'{d}/{n}', s, bar),
-                        first=None if bar is None else calls_to_bar(f'{d}/{n}', s, bar, first=True),
+                        calls=None if bar is None else calls_to_bar(f'{d}/{n}', s, bar, whole=whole),
+                        first=None if bar is None else calls_to_bar(f'{d}/{n}', s, bar, first=True, whole=whole),
                         cmax=max(cmx) if cmx else None, cout=max(cout) if cout else None,
                         chaze=sum(chz) / len(chz) if chz else None,
                         lost=w.get('train_lost_modes'), T=(w.get('train_width_t_med') or float('nan')) ** 2,
@@ -114,7 +115,7 @@ def main(argv):
     bats = [a for i, a in enumerate(argv) if not a.startswith('--') and (i == 0 or not argv[i - 1].startswith('--'))]
     fams = defaultdict(list)
     for b in bats:
-        for r in rows(b, bar):
+        for r in rows(b, bar, whole='--whole' in argv):
             fams[r['fam']].append(r)
     cols = ['endmed', 'spread', 'kl', 'klh', 'calls', 'first', 'lost', 'T', 'massE', 'haze', 'lvl', 'pos', 'satf', 'strat',
             'ess', 'sout', 'cmax', 'cout', 'chaze', 'mins']
