@@ -8,7 +8,9 @@ Everything lands in ROOT/zoo/: index.jsonl (one line per config: cid, diff, seed
 and control.json, re-read before every launch, which steers sampling (the owner's pruning, applied by hand):
   {"exclude": {"tf_norm": ["none"]},   knob values never sampled again (queued runs with them are dropped)
    "weights": {"mle_lr": 3.0},         relative odds of a knob being one of the changed ones (default 1)
-   "stop": false}                       true: launch nothing more (running runs finish on their own)
+   "stop": false,                       true: launch nothing more (running runs finish on their own)
+   "sample": true}                      false: run what the index lists (new seeds, failed runs) but sample no new
+                                        configs; the sampler ends when that queue is empty
 Running runs are never killed by the sampler. Bound: no launch after MAX_HOURS or MAX_RUNS runs; each run stops itself
 at max_minutes, so the sampler always ends."""
 import json
@@ -69,6 +71,8 @@ def run_cfg(diff, prob, seed):
             c['mle_decay_steps'] = int(round(v * BUDGET))
         else:
             c[k] = v
+    if c.get('mle_batch', 512) * c.get('tf_width', 256) >= 2048 * 512:   # z008 U-Dim8 ran out of memory at 0.2
+        c['mem_frac'] = 0.35
     return c
 
 
@@ -128,6 +132,9 @@ def main(jobs):
         stopping = ctl.get('stop') or time.time() - t0 > MAX_HOURS * 3600 or launched >= MAX_RUNS
         while not stopping and len(running) < jobs:
             queue = [q for q in queue if allowed(q[0]['diff'], ctl)]
+            if not queue and ctl.get('sample', True) is False:
+                stopping = True
+                break
             if not queue:
                 diff = sample(rng, ctl, seen)
                 if diff is None:
