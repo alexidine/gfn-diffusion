@@ -252,13 +252,15 @@ class Arm:
         if c['mle_rows'] == 'draws':
             x = x.repeat_interleave(c['kicks'], 0)
             idx = idx.repeat_interleave(c['kicks'], 0)
+            mrow = m.repeat_interleave(c['kicks'], 0)
         elif c['mle_rows'] == 'centres':   # mle_copies copies of each found mode's centre
             cond, mode = cov.nonzero(as_tuple=True)
             x = self.t.mu(C)[cond, mode].repeat_interleave(c['mle_copies'], 0)
             idx = cond.repeat_interleave(c['mle_copies'], 0)
+            mrow = mode.repeat_interleave(c['mle_copies'], 0)
         else:
             raise ValueError(f"mle_rows {c['mle_rows']!r}: draws or centres")
-        x = self.kick_rows(x, c['kick_law'], c['noise'], c['kick_lo'], c['kick_hi'], self.gen)
+        x = self.kick_rows(x, c['kick_law'], c['noise'], c['kick_lo'], c['kick_hi'], self.gen, modes=mrow)
         return x.float(), idx, cov, x0, idx0, cnt
 
     def kick_rows(self, x, law, noise, lo, hi, gen, modes=None):
