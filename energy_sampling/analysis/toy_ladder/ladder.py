@@ -432,6 +432,15 @@ RUNGS['u2m'] = ustage('S_UMw', _R4, [('cf', _cf128), ('cfm', dict(_cf128, tb_cop
 RUNGS['u2s'] = ustage('S_USw', _R4, ['ch', 'cf'])
 RUNGS['u2d'] = {**ustage('S_U8w', _R4, ['cf']), **ustage('S_U8wk', ['mest', 'head2'], ['cf'])}
 
+# u3 (U-Base, protocol knobs around the winners): MLE start heat -- S_Uc, the crystal-like narrow start (centres kicked
+# log-uniformly 0.05-2.15 sigma; T ~0.5 at hand-over) vs the hot S_Uw; and draws per step -- 64 fresh + 16 stored per
+# step (a quarter of the calls per step, same 6000 steps) vs 256 + 64.
+_START['S_Uc'] = dict(_U, mle_rows='centres', mle_copies=512, kick_law='loguni', kick_lo=0.05, kick_hi=2.15)
+RUNGS['u3_start'] = {'S_Uc': dict(_START['S_Uc'], tb_steps=0, save_mle=f'{STARTS}/S_Uc.pt')}
+RUNGS['u3'] = {**ustage('S_Uc', ['mest', 'head2', 'livepool'], ['cf'], seeds=(0, 1)),
+               **{k.replace('_lr3e-4', '_lr3e-4_b64'): dict(v, fwd_per_cond=64, bwd_per_cond=16)
+                  for k, v in ustage('S_Uw', ['mest', 'head2'], ['cf'], seeds=(0, 1)).items()}}
+
 # queues for the full machine: the U-Base screen + confirm in one launcher; the harder problems (after u2_prep's
 # starts exist) in another
 RUNGS['u1bc'] = {**RUNGS['u1b'], **RUNGS['u1c']}
