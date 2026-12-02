@@ -3,6 +3,11 @@ random configs from the knob quiver, each run on every problem, watched live on 
 
   python zoo.py run [--jobs 4]     launch (resumable: a run with a finished summary.json is not run again)
 
+ZOO_LEVEL=2 (environment) selects level 2 (owner, 2026-12-02, after level 1 showed most architecture knobs inert on
+the easy problems): harder problems (rotated stretched basins, 64 basins, 12-D) with U-Many and U-Str kept as anchors,
+and a quiver of the regimes level 1 left out (warmup length, where the decay ends, weight averaging, learning rate
+scaled with width, two blocks, Fourier input features), 2-4 knobs per config. Output in ROOT/zoo2/.
+
 Each sampled config changes 1-3 knobs from the baseline (values drawn uniformly from the knob's non-baseline values).
 Everything lands in ROOT/zoo/: index.jsonl (one line per config: cid, diff, seed list), one run.py directory per run,
 and control.json, re-read before every launch, which steers sampling (the owner's pruning, applied by hand):
@@ -25,8 +30,10 @@ sys.path.insert(0, HERE)
 from ladder import ROOT, PY, CONTROL, _U, _UP2, _M1B  # noqa: E402
 from run import DEFAULTS  # noqa: E402
 
-OUT = f'{ROOT}/zoo'
-MAX_HOURS, MAX_RUNS, CONFIG_SEED = 6.0, 200, 20261202
+LEVEL = int(os.environ.get('ZOO_LEVEL', '1'))
+OUT = f'{ROOT}/zoo' if LEVEL == 1 else f'{ROOT}/zoo{LEVEL}'
+MAX_HOURS, MAX_RUNS, CONFIG_SEED = 6.0, 200, 20261202 + (LEVEL - 1)
+N_KNOBS = ([1, 2, 3], [0.4, 0.35, 0.25]) if LEVEL == 1 else ([2, 3, 4], [0.4, 0.35, 0.25])
 BUDGET, DECAY = 10000, 2500
 PROBLEMS = {'U-Base': _U, 'U-Many': _UP2['UM'], 'U-Str': _UP2['US'], 'U-Dim8': _UP2['U8']}
 PROBLEM_DESC = {'U-Base': '4-D, 4 equal round basins', 'U-Many': '4-D, 16 basins of unequal weight',
@@ -51,13 +58,40 @@ QUIVER = {
     'grad_clip': ('grad-norm clip', [0.0, 1.0]),
     'tf_fp32': ('fp32 layers', [0, 1]),
 }
-BASEVAL = {k: (DECAY / BUDGET if k == 'decay_frac' else BASE.get(k, DEFAULTS[k])) for k in QUIVER}
+if LEVEL == 2:
+    PROBLEMS = {'U-Many': _UP2['UM'], 'U-Str': _UP2['US'],
+                'U-Rot': dict(_U, kinds='cccc', aniso=10.0, rot=1),
+                'U-Many64': dict(_U, M=64, weight_spread=1.0, anchor_mode='equal'),
+                'U-Dim12': dict(_U, N=12, kinds='bc' * 6)}
+    PROBLEM_DESC = {'U-Many': '4-D, 16 basins of unequal weight', 'U-Str': '4-D, 4 stretched basins, axis-aligned',
+                    'U-Rot': '4-D, 4 stretched basins (ratio 10) at random angles to the rows',
+                    'U-Many64': '4-D, 64 basins of unequal weight', 'U-Dim12': '12-D, 4 equal round basins'}
+    QUIVER = {
+        'mle_lr': ('peak learning rate', [1e-4, 1.5e-4, 3e-4, 6e-4]),
+        'lr_width': ('learning rate scaled by 256 / width', [0, 1]),
+        'mle_ramp': ('warmup steps', [200, 1000, 2000]),
+        'mle_lr_end': ('decay ends at (x peak)', [0.1, 0.01, 0.0]),
+        'decay_frac': ('decay share of budget', [0.25, 0.5, 1.0]),
+        'mle_batch': ('batch (draws/step)', [512, 1024, 2048]),
+        'mle_ema': ('weight average (EMA decay)', [0.0, 0.99, 0.999]),
+        'grad_clip': ('grad-norm clip', [0.0, 1.0]),
+        'adam_b2': ('Adam beta2', [0.99, 0.999]),
+        'tf_width': ('transformer width', [64, 128, 256, 512]),
+        'tf_layers': ('transformer layers', [1, 2, 4, 8]),
+        'blocks': ('flow blocks', [1, 2]),
+        'fourier_k': ('Fourier input features (k)', [0, 2, 4]),
+        'bins': ('spline bins', [24, 32, 48, 64]),
+    }
+BASEVAL = {k: (0 if k == 'lr_width' else DECAY / BUDGET if k == 'decay_frac' else BASE.get(k, DEFAULTS[k]))
+           for k in QUIVER}
 for _k, (_l, _v) in QUIVER.items():
     assert BASEVAL[_k] in _v, (_k, BASEVAL[_k])
 
 
 def label(diff):
     def val(k, v):   # min_bin_height 0 = no override: the spline library's own floor _MIN_BIN 1e-3 stays
+        if k == 'lr_width':
+            return 'on' if v else 'off'
         if k == 'min_bin_height' and not v:
             return '1e-3 (library default)'
         return f'{v:g}' if isinstance(v, float) else f'{v}'
@@ -69,10 +103,15 @@ def run_cfg(diff, prob, seed):
     for k, v in diff.items():
         if k == 'decay_frac':
             c['mle_decay_steps'] = int(round(v * BUDGET))
-        else:
+        elif k != 'lr_width':
             c[k] = v
+    if diff.get('lr_width'):   # applied after the other knobs, so it scales whatever peak LR the config has
+        c['mle_lr'] = c['mle_lr'] * 256.0 / c.get('tf_width', 256)
     if c.get('mle_batch', 512) * c.get('tf_width', 256) >= 2048 * 512:   # z008 U-Dim8 ran out of memory at 0.2
         c['mem_frac'] = 0.35
+    if LEVEL > 1:   # GPU memory cap from the activation size (batch x width x rows), 0.2 at the baseline, at most 0.45
+        est = c.get('mle_batch', 512) * c.get('tf_width', 256) * c['N'] * c.get('blocks', 1) / (512 * 256 * 4)
+        c['mem_frac'] = min(0.45, max(c['mem_frac'], 0.2 * est ** 0.5))
     return c
 
 
@@ -93,11 +132,13 @@ def sample(rng, ctl, seen):
     knobs = list(QUIVER)
     w = [float(ctl.get('weights', {}).get(k, 1.0)) for k in knobs]
     for _ in range(1000):
-        n = rng.choices([1, 2, 3], [0.4, 0.35, 0.25])[0]
+        n = rng.choices(*N_KNOBS)[0]
         ks = set()
         while len(ks) < n:
             ks.add(rng.choices(knobs, w)[0])
         diff = {k: rng.choice([v for v in QUIVER[k][1] if v != BASEVAL[k]]) for k in sorted(ks)}
+        if diff.get('lr_width') and 'tf_width' not in diff:   # scaling by 256 / width is a no-op at the base width
+            continue
         key = json.dumps(diff, sort_keys=True)
         if key not in seen and allowed(diff, ctl):
             seen.add(key)

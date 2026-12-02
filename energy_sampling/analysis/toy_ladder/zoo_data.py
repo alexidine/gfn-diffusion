@@ -17,7 +17,7 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from zoo import OUT, PROBLEMS, PROBLEM_DESC, QUIVER, BASEVAL, BUDGET, run_cfg, label  # noqa: E402
+from zoo import OUT, LEVEL, PROBLEMS, PROBLEM_DESC, QUIVER, BASEVAL, BUDGET, run_cfg, label  # noqa: E402
 
 K = 20   # trace points per mean (trace every 10 steps -> 200-step mean)
 # 'solved' (owner, 2026-12-02): every basin of p mass >= 1e-3 covered (q >= 0.1 p), populations within POP_KT kT,
@@ -31,7 +31,8 @@ def entropy(c):
     from target import MixtureTarget
     t = MixtureTarget(N=c['N'], kinds=c['kinds'], d_c=c['d_c'], M=c['M'], sigma=c['sigma'], smooth=c['smooth'],
                       mode_amp=c['mode_amp'], weight_spread=c['weight_spread'], level_amp=c['level_amp'],
-                      n_feat=c['n_feat'], seed=c['target_seed'], device='cpu', aniso=c.get('aniso') or 1.0)
+                      n_feat=c['n_feat'], seed=c['target_seed'], device='cpu', aniso=c.get('aniso') or 1.0,
+                      rot=c.get('rot', 0))
     C = t.sample_conditions(c['n_cond'], seed=1000 + c['target_seed'])
     g = torch.Generator().manual_seed(0)
     ci = torch.randint(0, C.shape[0], (200000,), generator=g)
@@ -141,6 +142,7 @@ def build():
     configs = jl(f'{OUT}/index.jsonl')
     runs = [one_run(c, p, s, H) for c in configs for s in c['seeds'] for p in PROBLEMS]
     return {'updated': time.strftime('%Y-%m-%d %H:%M'),
+            'title': 'MLE run zoo' + ('' if LEVEL == 1 else f', level {LEVEL}') + ': time series by problem',
             'budget_note': f'{BUDGET // 1000}k MLE steps per run; peak LR held, then cosine decay to 0.1x over the '
                            f'shaded window (default the last {int(BASEVAL["decay_frac"] * BUDGET)} steps)',
             'solved_rule': {'pop_kt': POP_KT, 't_lo': T_LO, 't_hi': T_HI, 'hot': HOT, 'p_min': 1e-3, 'q_count': 1000},
