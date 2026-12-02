@@ -56,7 +56,7 @@ _THERM = ('stored rows: each minimum kicked by one basin width{}, which on this 
 _LIVE = ('the live unconditional route modelled in the toy: per-row TB on stored rows only at knee 80, level head fitted '
          'on the mean of fresh log w (toy loss zc, head on the mean); stored rows: the crystal law')
 _HOT = '; MLE start: the minima kicked at 2.5 basin widths (hot)'
-_NARROW = '; MLE start: the minima kicked at a log-uniform radius of 0.05-2.15 basin widths (narrow, crystal-like)'
+_NARROW = '; MLE start: the minima kicked at a log-uniform radius of 0.05-2.15 basin widths (narrow: log-uniform kick radius)'
 PROBLEMS += [
     dict(id='U1', short='U-Base', name='One target, 4 round basins, equal weights', base=True,
          start='minima kicked by a Gaussian of 2.5 basin widths: hot (draws {T}x the target temperature)',
@@ -67,8 +67,8 @@ PROBLEMS += [
                'minima': _MEST + _HOT + '; the 2 runs are 2 MLE starts (MLE seeds 0 and 1), TB seed 0 each; the '
                                        'head-fitted level (head2) on the same starts ends at KL 0.023 (mest 0.021-0.024)',
                'live': _LIVE + _HOT}),
-    dict(id='U2', short='U-Base narrow', name='U-Base, the same target; only the MLE start differs (narrow, crystal-like)',
-         start='minima kicked at a log-uniform 0.05-2.15 basin widths, like the crystal prior: cold (draws {T}x the target temperature)',
+    dict(id='U2', short='U-Base narrow', name='U-Base, the same target; only the MLE start differs (log-uniform kick radius, mostly small)',
+         start='minima kicked at a log-uniform radius of 0.05-2.15 basin widths (median 0.33; a thermal draw sits ~2 out): cold (draws {T}x the target temperature)',
          runs={'exact': ['u9/S_Uc_cw_mest_lr3e-4_s0'],
                'minima': ['u3/S_Uc_cf_mest_lr3e-4_s0', 'u3/S_Uc_cf_mest_lr3e-4_s1'],
                'live': ['u10/S_Uc_cf_zcm80_lr3e-4_s0']},
