@@ -378,6 +378,21 @@ RUNGS['u1b'] = {k: dict(v, **_UTB2) for k, v in _from('S_Uw', {
     f'{rw}_{r}_lr3e-4': dict(rv, **_UROWS[rw], tb_lr=3e-4) for rw in ('cf', 'cw') for r, rv in _ROUTES2.items()},
     seeds=(0,)).items()}
 
+# u2_prep (supersedes the exact-draw u2_prep above): minima-producible hot starts (found centres, equal copies, Gaussian
+# kicks of 2.5 sigma; Hessian-shaped on stretched basins) and fresh-draw MLE floors for the harder problems, one axis
+# at a time from U-Base: U-Many (M 16, weight_spread 2.5; anchors 'equal' so all 16 basins are found and MLE sees FLAT
+# weights, as minima carry no weights: TB must move the mass), U-Str (stretched: aniso 10), U-Dim8 (N 8). A
+# heat-matched U-Dim8 start (noise 0.0323: start KL like S_Uw's) separates start heat from dimension.
+_UP2 = {'UM': dict(_U, M=16, weight_spread=2.5, anchor_mode='equal'), 'US': dict(_U, aniso=10.0),
+        'U8': dict(_U, N=8, kinds='bc' * 4)}
+_MINW = dict(mle_rows='centres', kick_law='gauss', noise=0.05)
+for _k, _v in _UP2.items():
+    _START[f'S_{_k}w'] = {**_v, **_MINW, 'mle_copies': 2048 // _v['M'], **({'kick_law': 'hess'} if _k == 'US' else {})}
+_START['S_U8wk'] = dict(_START['S_U8w'], noise=0.0323)
+RUNGS['u2_prep'] = {**{f'S_{k}w': dict(_START[f'S_{k}w'], tb_steps=0, save_mle=f'{STARTS}/S_{k}w.pt') for k in _UP2},
+                    'S_U8wk': dict(_START['S_U8wk'], tb_steps=0, save_mle=f'{STARTS}/S_U8wk.pt'),
+                    **{f'floor_{k}': dict(v, **_MLE, mle_fresh=1, seed=0) for k, v in _UP2.items()}}
+
 if __name__ == '__main__':
     cmd, rung = sys.argv[1], sys.argv[2]
     opt = lambda k, d: sys.argv[sys.argv.index(k) + 1] if k in sys.argv else d
