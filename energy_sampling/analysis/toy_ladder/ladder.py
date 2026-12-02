@@ -457,6 +457,15 @@ RUNGS['u4'] = {'floor_UMs': dict(RUNGS['u2_prep']['floor_UM'], strat_samples=512
                **ustage('S_UMw', ['mest', 'head2'], [('cf', _cf128)], lrs=('1e-4',), seeds=(0, 1)),
                **ustage('S_USw', ['mest', 'head2'], ['ch'], seeds=(1, 2))}
 
+# u5 U-Sub (review round 3, goals lens: every rung so far hands TB every basin; a crystal search finds only part of the
+# support). U-Base with the search finding 3 of the 4 basins (S_Us3w) or 2 (S_Us2w): MLE and TB stored rows hold only the
+# found basins, so the missing ones can come only from q's fresh draws. Measurement first, no exploration knob: does
+# any level route recover an unfound basin, and what does missing one do to the found ones?
+_START['S_Us3w'] = dict(_START['S_Uw'], anchor_mode='subset', anchor_modes=3)
+_START['S_Us2w'] = dict(_START['S_Uw'], anchor_mode='subset', anchor_modes=2)
+RUNGS['u5_start'] = {k: dict(_START[k], tb_steps=0, save_mle=f'{STARTS}/{k}.pt') for k in ('S_Us3w', 'S_Us2w')}
+RUNGS['u5'] = {**ustage('S_Us3w', _R4, ['cf']), **ustage('S_Us2w', ['mest', 'head2'], ['cf'])}
+
 if __name__ == '__main__':
     cmd, rung = sys.argv[1], sys.argv[2]
     opt = lambda k, d: sys.argv[sys.argv.index(k) + 1] if k in sys.argv else d
