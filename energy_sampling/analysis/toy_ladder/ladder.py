@@ -446,6 +446,17 @@ RUNGS['u3'] = {**ustage('S_Uc', ['mest', 'head2', 'livepool'], ['cf'], seeds=(0,
 RUNGS['u1bc'] = {**RUNGS['u1b'], **RUNGS['u1c']}
 RUNGS['u2'] = {**RUNGS['u2m'], **RUNGS['u2s'], **RUNGS['u2d']}
 
+# u4 (after the u2m / u2s read, 2026-12-02 ~01:00). U-Many, equal copies, level at log Z: end median 0.110-0.118 (floor
+# 0.064, bar 0.164) but the held-LR evals never stay under the bar (0.18-0.25 at 3e-4), and basin 4 (4.3% of p, 14 sigma
+# from basin 9) reads 0.70-0.75x in every route incl. exact log Z; mass copies starve the 0.2-0.5% basins (0.1-0.6x).
+# U-Str, Hessian-shaped rows: mest / head2 / exactz pass on seed 0. u4: the U-Many floor again with the per-basin
+# readout (is basin 4's deficit the flow's, before any TB?), U-Many equal copies on seed 1 and at a held LR of 1e-4,
+# and U-Str 'ch' seeds 1-2.
+RUNGS['u4'] = {'floor_UMs': dict(RUNGS['u2_prep']['floor_UM'], strat_samples=512),
+               **ustage('S_UMw', ['mest', 'head2'], [('cf', _cf128)], seeds=(1,)),
+               **ustage('S_UMw', ['mest', 'head2'], [('cf', _cf128)], lrs=('1e-4',), seeds=(0, 1)),
+               **ustage('S_USw', ['mest', 'head2'], ['ch'], seeds=(1, 2))}
+
 if __name__ == '__main__':
     cmd, rung = sys.argv[1], sys.argv[2]
     opt = lambda k, d: sys.argv[sys.argv.index(k) + 1] if k in sys.argv else d
