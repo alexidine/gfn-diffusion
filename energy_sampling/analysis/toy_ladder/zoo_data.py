@@ -7,6 +7,7 @@ H(p) + KL(p||q), so this is a running KL estimate), as 200-step means, and the K
 a 200k-draw Monte Carlo estimate from the exact target (cached in zoo/H.json)."""
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -18,6 +19,10 @@ sys.path.insert(0, HERE)
 from zoo import OUT, PROBLEMS, PROBLEM_DESC, QUIVER, BASEVAL, BUDGET, run_cfg, label  # noqa: E402
 
 K = 20   # trace points per mean (trace every 10 steps -> 200-step mean)
+# 'solved' (owner, 2026-12-02): every basin of p mass >= 1e-3 covered (q >= 0.1 p), populations within POP_KT kT,
+# core in-basin temperature (median-based) in [T_LO, T_HI] on every row of every basin q holds >= 1000 draws of,
+# and at most HOT of q's draws above the target's 99.9th energy percentile (thermal: 0.001)
+POP_KT, T_LO, T_HI, HOT = 0.5, 0.8, 1.25, 0.01
 
 
 def entropy(c):
@@ -68,7 +73,7 @@ def one_run(c, prob, seed, H):
     decay_from = BUDGET - int(cfg['mle_decay_steps'])
     r = {'name': name, 'cid': c['cid'], 'problem': prob, 'seed': seed, 'budget': BUDGET, 'decay_from': decay_from,
          'line': {'step': [], 'wall': [], 'kl': []}, 'evals': {'step': [], 'wall': [], 'kl': []},
-         'kl_end': None, 'kl_at_decay': None, 'steps_done': 0, 'minutes': None, 'error': None}
+         'kl_end': None, 'kl_at_decay': None, 'solved_step': None, 'solved_end': None, 'has_temp': False, 'steps_done': 0, 'minutes': None, 'error': None}
     if not os.path.isdir(d):
         r['status'] = 'queued'
         return r
@@ -76,6 +81,30 @@ def one_run(c, prob, seed, H):
     es = [e['step'] for e in ev]
     ew = [e.get('wall_s', 0.0) / 60 for e in ev]
     r['evals'] = {'step': es, 'wall': [rnd(w) for w in ew], 'kl': [rnd(e['train']['kl_mean']) for e in ev]}
+    # populations and coverage: from the run's eval record, or (runs started before the readouts) from per_mode.jsonl
+    pm = {e['step']: e for e in jl(f'{d}/per_mode.jsonl')}
+    pop, lost, tlo, thi, hot, ok = [], [], [], [], [], []
+    for e in ev:
+        tr_ = e['train']
+        if 'pop_err_kt' in tr_:
+            pe, cl = tr_['pop_err_kt'], tr_['cov_lost']
+        elif e['step'] in pm:
+            q_, p_ = pm[e['step']]['q'][0], pm[e['step']]['p'][0]
+            big = [(a, b) for a, b in zip(q_, p_) if b >= 1e-3]
+            pe = max(abs(math.log(max(a, 1e-6) / b)) for a, b in big) if big else None
+            cl = sum(a < 0.1 * b for a, b in big)
+        else:
+            pe = cl = None
+        lo, hi, hm = tr_.get('temp_lo'), tr_.get('temp_hi'), tr_.get('hot_mass')
+        pop.append(rnd(pe, 3)); lost.append(cl); tlo.append(rnd(lo, 3)); thi.append(rnd(hi, 3)); hot.append(rnd(hm, 3))
+        ok.append(None if lo is None or pe is None or hm is None else
+                  bool(cl == 0 and pe <= POP_KT and T_LO <= lo and hi <= T_HI and hm <= HOT))
+    r['evals'].update({'pop': pop, 'lost': lost, 'tlo': tlo, 'thi': thi, 'hot': hot, 'ok': ok,
+                       'terr': [None if a is None else rnd(max(abs(math.log(a)), abs(math.log(b))), 3) for a, b in zip(tlo, thi)]})
+    hit = [s_ for s_, o in zip(es, ok) if o]
+    r['solved_step'] = hit[0] if hit else None
+    r['solved_end'] = ok[-1] if ok else None
+    r['has_temp'] = any(v is not None for v in hot)   # runs with the full readout (median temperature + hot mass)
     tr = [e for e in jl(f'{d}/trace.jsonl') if 'loss' in e]
     if len(tr) >= K:
         st = np.array([e['step'] for e in tr], float)
@@ -112,6 +141,7 @@ def build():
     return {'updated': time.strftime('%Y-%m-%d %H:%M'),
             'budget_note': f'{BUDGET // 1000}k MLE steps per run; peak LR held, then cosine decay to 0.1x over the '
                            f'shaded window (default the last {int(BASEVAL["decay_frac"] * BUDGET)} steps)',
+            'solved_rule': {'pop_kt': POP_KT, 't_lo': T_LO, 't_hi': T_HI, 'hot': HOT, 'p_min': 1e-3, 'q_count': 1000},
             'problems': [{'name': p, 'desc': PROBLEM_DESC[p], 'H': rnd(H[p], 5)} for p in PROBLEMS],
             'knobs': [{'name': k, 'label': l, 'base': BASEVAL[k], 'values': v} for k, (l, v) in QUIVER.items()],
             'configs': [{'cid': c['cid'], 'diff': c['diff'], 'label': label(c['diff'])} for c in configs],

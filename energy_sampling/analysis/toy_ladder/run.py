@@ -399,6 +399,7 @@ class Arm:
                'p_mass_unc': float(mass_p[unc].sum() / n), 'q_mass_unc': float(mass_q[unc].sum() / n),
                'lost_modes': int(lost.sum()), 'big_modes': int(big.sum()),
                'nonfinite_q': float(1 - fin.float().mean()), **width}
+        out.update(self._thermal(xq, rep, mass_q, mass_p, lr - log_z[:, None], log_p))
         if c['strat_samples'] > 0:   # per-basin q_m / p_m, defensive-mixture estimate (no energy calls)
             # q_m = int q(x) resp_m(x) dx, estimated from K of q's eval draws plus K exact draws of p(.|m) as a 50/50
             # mixture proposal: weight q(x) resp_m(x) / (q(x)/2 + p(x|m)/2), p(x|m) = p(x) resp_m(x) / p_m. Every weight
@@ -511,6 +512,54 @@ class Arm:
                             'q_cond': sel.repeat_interleave(min(m, S)).tolist(),
                             'st_logp': lp_s[cs < k].tolist(), 'st_logq': (res_s + lp_s)[cs < k].tolist(),
                             'st_cond': cs[cs < k].tolist()}
+        return out
+
+    # the owner's 'solved' criterion (2026-12-02): q covers every low-energy basin, with roughly thermal populations
+    # between basins and inside each. Basins counted: p mass >= 1e-3 (within ~7 kT of the free energy).
+    # the core temperature is a median: its sampling noise is ~ sqrt(5.4 / n) relative, ~7% at the 1000 draws asked
+    THERMAL_P_MIN, THERMAL_Q_COUNT = 1e-3, 1000
+
+    @torch.no_grad()
+    def _thermal(self, xq, rep, mass_q, mass_p, lp_q=None, lp_p=None):
+        """Readouts from q's own eval draws, per condition, worst over conditions:
+        cov_lost: basins (p mass >= 1e-3) where q holds < 0.1 x p's mass; cov_of: how many such basins;
+        pop_err_kt: max |ln(q_m / p_m)| over them (nats = kT), q_m floored at 1e-6;
+        temp_lo / temp_hi: the core in-basin temperature T_m,d = median_q(k_d^2 | m) / median(chi2_1), k = (x - mu_m)_d
+        / sigma_m,d, draws assigned to their most responsible basin; 1 for a thermal basin; a median, so a thin far
+        tail of q cannot move it (that tail is hot_mass). Min and max over basins q holds >= 200 draws of and over
+        rows (basins with >= 1000 draws; fewer are too noisy to judge); temp_err = max |ln T|.
+        hot_mass (with lp_q, lp_p [n, S]: log p of q's and of p's eval draws): the share of q's draws above p's 99.9th
+        energy percentile, i.e. log p below the 0.1% quantile of p's own draws (0.001 for a thermal q)."""
+        t, n = self.t, mass_q.shape[0]
+        big = mass_p >= self.THERMAL_P_MIN
+        lr = (mass_q.clamp_min(1e-6).log() - mass_p.clamp_min(1e-12).log()).abs()
+        out = {'cov_lost': int((big & (mass_q < 0.1 * mass_p)).sum()), 'cov_of': int(big.sum()),
+               'pop_err_kt': float(lr[big].max()) if bool(big.any()) else None}
+        x = xq.double()
+        S = x.shape[0] // n
+        m = t.resp(x, rep).argmax(-1)                                          # [nS] hardest basin
+        d = t.offsets(x, rep, m)                                               # [nS, N] (wrapped)
+        k2 = (d / t.sig_of(m)) ** 2
+        cond = torch.arange(n, device=x.device).repeat_interleave(S)
+        Ts = []
+        for ci in range(n):
+            for mi in range(mass_p.shape[1]):
+                if not bool(big[ci, mi]):
+                    continue
+                sel = (cond == ci) & (m == mi)
+                if int(sel.sum()) >= self.THERMAL_Q_COUNT:
+                    Ts.append(k2[sel].median(0).values / 0.454936423119573)   # median of chi2_1
+        if Ts:
+            Tk = torch.stack(Ts)
+            out.update({'temp_lo': float(Tk.min()), 'temp_hi': float(Tk.max()), 'temp_err': float(Tk.log().abs().max())})
+        else:
+            out.update({'temp_lo': None, 'temp_hi': None, 'temp_err': None})
+        if lp_q is not None and lp_p is not None:
+            thr = torch.quantile(lp_p.float(), 1e-3, dim=1, keepdim=True).double()   # [n, 1]
+            lq = torch.where(torch.isfinite(lp_q), lp_q, torch.full_like(lp_q, -1e30))
+            out['hot_mass'] = float((lq < thr).double().mean(1).max())
+        else:
+            out['hot_mass'] = None
         return out
 
     @torch.no_grad()

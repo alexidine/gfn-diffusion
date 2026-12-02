@@ -127,3 +127,39 @@ def test_transformer_conditioner_and_mle_optimizer_knobs(tmp_path):
     assert abs(float(blk.min_height.max()) - 1e-7) < 1e-12 and blk.tied == 2.0
     loss = [json.loads(l)['loss'] for l in open(os.path.join(str(tmp_path), 'tf', 'trace.jsonl'))]
     assert loss[-1] < loss[0], (loss[0], loss[-1])
+
+
+def test_thermal_readouts_are_exact_on_target_draws(tmp_path):
+    """The 'solved' readouts (_thermal): fed exact draws of p in place of q's, every basin is covered, the population
+    error is sampling noise, the core in-basin temperature is 1 on every row and the high-energy mass is p's own 0.1%;
+    draws widened 1.2x about their centres read T ~ 1.44 (temperature = variance ratio); 2% of the draws replaced by
+    uniform points on the chart leave T near 1 (median) and read as ~2% high-energy mass. Round, stretched and
+    many-basin targets."""
+    for aniso, M in ((1.0, 4), (10.0, 4), (1.0, 16)):
+        a, _ = arm(str(tmp_path), f'th{int(aniso)}_{M}', N=4, kinds='bcbc', M=M, sigma=0.02, d_c=0, n_cond=1, n_held=1,
+                   aniso=aniso, weight_spread=2.5 if M == 16 else 0.0, mle_fresh=1, noise=0.0, mle_max=2, tb_steps=0,
+                   eval_samples=256)
+        t, C = a.t, a.C[:1]
+        S = 40000
+        rep = C.repeat_interleave(S, 0)
+        g = torch.Generator().manual_seed(0)
+        x, m = t.sample(rep, gen=g)
+        xp, _ = t.sample(rep, gen=g)
+        lz = t.log_z(C)
+        lp = lambda y: (t.log_r(y.double(), rep) - lz).view(1, S)
+        mp = t.mode_mass(C)
+        mass = lambda y: t.resp(y.double(), rep).mean(0, keepdim=True)
+        o = a._thermal(x, rep, mass(x), mp, lp(x), lp(xp))
+        assert o['cov_lost'] == 0 and o['cov_of'] >= 4, o
+        assert o['pop_err_kt'] < 0.35, o
+        assert 0.8 < o['temp_lo'] and o['temp_hi'] < 1.25, o   # exact draws pass the solved band
+        assert o['hot_mass'] < 0.003, o
+        xw = t.fold(t.mu(rep)[torch.arange(S), m] + 1.2 * t.offsets(x, rep, m))
+        o2 = a._thermal(xw, rep, mass(xw), mp, lp(xw), lp(xp))
+        assert 1.15 < o2['temp_lo'] and o2['temp_hi'] < 1.7, o2   # 1.44 in the bulk; crowded basins reassign some draws
+        xt = x.clone()
+        k = S // 50
+        xt[:k] = torch.rand(k, x.shape[1], generator=g, dtype=x.dtype) * 2 - 1
+        o3 = a._thermal(xt, rep, mass(xt), mp, lp(xt), lp(xp))
+        assert 0.8 < o3['temp_lo'] and o3['temp_hi'] < 1.25, o3
+        assert 0.015 < o3['hot_mass'] < 0.03, o3
