@@ -131,6 +131,11 @@ DEFAULTS = dict(
     # exponential moving average of the flow's weights (decay min(mle_ema, (1 + t) / (10 + t)) at step t); the
     # training loss in trace.jsonl stays the raw weights'. The raw weights carry on into TB.
     fourier_k=0, mle_ema=0.0,
+    # spline_init 'quantile' (transformer conditioner): the first block's splines start with knots at the quantiles
+    # of each row's flattened marginal p^(1/8) + 5% uniform, read from 50,000 exact draws (the toy's stand-in for a
+    # covering prior) and set as a per-row output bias (CausalTransformerConditioner.set_row_bias). 'even': the
+    # identity start (even knots).
+    spline_init='even',
     # MLE optimizer: Adam (AdamW when weight_decay > 0) with betas (0.9, adam_b2); grad_clip > 0: global grad-norm clip
     adam_b2=0.999, weight_decay=0.0, grad_clip=0.0,
     # MLE
@@ -185,7 +190,7 @@ START_KEYS = ('seed', 'N', 'kinds', 'd_c', 'M', 'sigma', 'smooth', 'mode_amp', '
               'target_seed', 'aniso', 'rot', 'n_cond', 'n_held', 'm_s', 'kicks', 'noise', 'anchor_mode', 'anchor_modes', 'blocks', 'bins', 'hidden', 'depth',
               'context_dim', 'context_hidden', 'level_hidden', 'mle_rows', 'mle_copies', 'kick_law', 'kick_lo', 'kick_hi',
               'mle_fresh', 'mle_decay_steps', 'mle_lr_end', 'conditioner', 'tf_width', 'tf_layers', 'tf_heads', 'tf_norm',
-              'tf_mlp_ratio', 'min_bin_height', 'tied', 'tf_dropout', 'tf_ckpt', 'fourier_k')
+              'tf_mlp_ratio', 'min_bin_height', 'tied', 'tf_dropout', 'tf_ckpt', 'fourier_k', 'spline_init')
 # the loss centres this harness computes itself (detached level per condition; per-row TB against it, the pooled
 # loss's detached-centre formula with knee beta on stored rows and beta_fwd on q's draws):
 #   exact         L = exact log Z(c) + level_kappa
@@ -264,6 +269,12 @@ class Arm:
             for blk in blks:
                 blk.add_fourier(int(c['fourier_k']))
                 blk.made.grow_features(blk.feat_dim.tolist(), init='zero')
+        if c['spline_init'] == 'quantile':
+            if transformer is None:
+                raise ValueError("spline_init quantile needs conditioner transformer (a per-row output bias)")
+            self._quantile_start(float(c['min_bin_height']) or None)
+        elif c['spline_init'] != 'even':
+            raise ValueError(f"spline_init {c['spline_init']!r}: 'even' or 'quantile'")
         if transformer is not None:
             for blk in blks:
                 blk.made.checkpoint_layers = bool(c['tf_ckpt'])
@@ -705,6 +716,60 @@ class Arm:
     @torch.no_grad()
     def held_nll(self):
         return float(-self._log_q(self.Xh, self.Ch[self.cidh].float()).mean())
+
+    @torch.no_grad()
+    def _quantile_start(self, h_min, n=50000, G=4096, b=0.125, a=0.05):
+        """The first block's splines from data: per live row, knots at the quantiles of the row's marginal raised to b
+        and mixed with a uniform share a (so each basin and each gap gets bins), heights = the data's mass between
+        knots, the circular seam turned to the emptiest point; set as a per-row bias on the conditioner's output."""
+        from energies.prior_flow import _MIN_BIN, _SOFTPLUS_ONE
+        from models.spline_flow import _wrap
+        f = self.flow.flow
+        blk = f.blocks[0]
+        K = int(blk.n_bins)
+        ci = torch.randint(0, self.C.shape[0], (n,), device=self.dev, generator=self.gen)
+        x, _ = self.t.sample(self.C[ci], gen=self.gen)
+        x = x[:, self.flow.live_idx].to(f.mu.dtype)
+        z = torch.where(f.is_wrap, _wrap(x), (x - f.mu) / f.sd).clamp(-1.0, 1.0).cpu().numpy()
+        edges = np.linspace(-1.0, 1.0, G + 1)
+        xg, dx = 0.5 * (edges[1:] + edges[:-1]), 2.0 / G
+        kern = np.exp(-0.5 * (np.arange(-8, 9) / 2.0) ** 2)
+        kern /= kern.sum()
+        bias = torch.zeros(blk.made.d, blk.made.n_params, dtype=torch.float64)
+        head = blk.made.head.bias.detach().double().cpu()
+        for i in range(blk.made.d):
+            circ = bool(f.is_wrap[i])
+            if not (circ or bool(blk.is_bounded[i])):   # standardised linear rows have tails: left at identity
+                continue
+            p = np.histogram(z[:, i], bins=edges)[0].astype(np.float64)
+            p = (np.convolve(np.concatenate([p[-8:], p, p[:8]]), kern, 'valid') if circ else
+                 np.convolve(p, kern, 'same')) + 1e-12
+            p /= p.sum() * dx
+            s, zg, pz = 0.0, xg, p
+            if circ:   # the seam (a fixed knot at +-1) moved to the emptiest point: z' = wrap(z + s)
+                s = 1.0 - float(xg[np.argmin(p)])
+                zg = xg + s - 2.0 * np.round((xg + s) / 2.0)
+                o = np.argsort(zg)
+                zg, pz = zg[o], pz[o]
+            ze = np.concatenate([[-1.0], zg + dx / 2])
+            cz = np.concatenate([[0.0], np.cumsum(pz * dx)])
+            cz /= cz[-1]
+            pb = pz ** b
+            pb = (1 - a) * pb / (pb.sum() * dx) + a / 2.0
+            cb = np.concatenate([[0.0], np.cumsum(pb * dx)])
+            cb /= cb[-1]
+            xk = np.interp(np.linspace(0, 1, K + 1), cb, ze)
+            xk[0], xk[-1] = -1.0, 1.0
+            xk = np.maximum.accumulate(xk)
+            w, h = np.diff(xk) / 2.0, np.diff(np.interp(xk, ze, cz))
+            lo_w, lo_h = _MIN_BIN, (_MIN_BIN if h_min is None else h_min)
+            w, h = np.maximum(w, lo_w * 1.0001), np.maximum(h, lo_h * 1.5)
+            w, h = w / w.sum(), h / h.sum()
+            aw, ah = np.log(np.maximum(w - lo_w, 1e-300)), np.log(np.maximum(h - lo_h, 1e-300))
+            aw, ah = np.maximum(aw - aw.max(), -700.0), np.maximum(ah - ah.max(), -700.0)
+            th = np.concatenate([aw, ah, np.full(K, _SOFTPLUS_ONE), [s if circ else 0.0]])
+            bias[i] = torch.tensor(th) - head
+        blk.made.set_row_bias(bias)
 
     def run_mle(self):
         c = self.cfg

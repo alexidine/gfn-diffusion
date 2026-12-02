@@ -135,6 +135,17 @@ class CausalTransformerConditioner(nn.Module):
         with torch.no_grad():
             self.head.bias.zero_()
             self.head.bias[2 * n_bins:3 * n_bins] = _SOFTPLUS_ONE
+        # row_bias [d, n_params] (row order): an opt-in per-row offset on the head's output, added in forward and in
+        # decode alike, so each row can start from its own spline layout (set_row_bias). None, and absent from the
+        # state dict, unless set.
+        self.register_parameter('row_bias', None)
+
+    def set_row_bias(self, bias):
+        """Give every row its own learnable offset on the head's output, bias [d, n_params] in row order (e.g. the
+        difference between a data-quantile spline layout and the head's identity bias)."""
+        if tuple(bias.shape) != (self.d, self.n_params):
+            raise ValueError(f"row_bias of shape {tuple(bias.shape)}, expected {(self.d, self.n_params)}")
+        self.row_bias = nn.Parameter(bias.detach().to(self.head.bias.dtype).to(self.head.bias.device).clone())
 
     def grow_features(self, feat_dim, init='zero'):
         """Read the feature columns `feat_dim`, this conditioner's columns followed by added ones (nf fourier_k,
@@ -198,7 +209,10 @@ class CausalTransformerConditioner(nn.Module):
                 h = (checkpoint(layer, h, mem, mem_mask, use_reentrant=False)
                      if torch.is_grad_enabled() and self.checkpoint_layers else layer(h, mem, mem_mask))
         out = self.head(self.ln(h.to(feats.dtype)))       # [b, d, n_params], slot order
-        return out[:, self.slot_of_dim].reshape(b, self.d * self.n_params)
+        out = out[:, self.slot_of_dim]                      # row order
+        if self.row_bias is not None:
+            out = out + self.row_bias.to(out.dtype)
+        return out.reshape(b, self.d * self.n_params)
 
     @torch.no_grad()
     def decode(self, feats_of, solve_row, b, dtype, ctx=None, extra_of=None):
@@ -249,6 +263,8 @@ class CausalTransformerConditioner(nn.Module):
                     tok, cache[li] = _layer_step(layer, tok, cache[li], mem_kv[li], mem_mask)
             params = self.head(self.ln(tok.to(dtype)))[:, 0]                      # [b, n_params]
             prev = int(self.order[j])
+            if self.row_bias is not None:
+                params = params + self.row_bias[prev].to(params.dtype)
             solve_row(prev, params)
 
 

@@ -180,3 +180,33 @@ def test_ema_fourier_blocks_and_rotated_target(tmp_path):
     assert all(math.isfinite(e['train']['kl_mean']) for e in ev) and ev[-1]['train']['hot_mass'] is not None
     lr = [json.loads(l)['lr'] for l in open(os.path.join(str(tmp_path), 'l2', 'trace.jsonl'))]
     assert lr[-1] < 1e-5, lr[-1]   # decayed to (nearly) zero: the last logged step is one before the end
+
+
+def test_quantile_spline_start(tmp_path):
+    """spline_init quantile: the first block's splines start from the data's flattened quantiles via a per-row output
+    bias. At step 0 the KL is the product-of-marginals KL (ln 64 on U-Base; even start 11 nats); drawing (decode) and density (forward)
+    read the same bias, so base points map to draws and back; an unset conditioner has no row_bias in its state."""
+    kw = dict(N=4, M=4, sigma=0.02, d_c=0, n_cond=1, n_held=1, conditioner='transformer', tf_width=32, tf_layers=1,
+              tf_heads=4, tf_fp32=1, blocks=1, bins=32, min_bin_height=1e-7, tied=2.0, mle_fresh=1, noise=0.0,
+              mle_max=2, eval_every=1000, eval_samples=4096, tb_steps=0)
+    init_kl = {}
+    for kinds, extra in (('bcbc', {}), ('cccc', dict(aniso=10.0, rot=1))):
+        for si in ('even', 'quantile'):
+            name = f'q_{kinds}_{si}'
+            a, _ = arm(str(tmp_path), name, kinds=kinds, spline_init=si, **extra, **kw)
+            ev = [json.loads(l) for l in open(os.path.join(str(tmp_path), name, 'metrics.jsonl'))]
+            init_kl[(kinds, si)] = ev[0]['train']['kl_mean']
+            made = a.flow.flow.blocks[0].made
+            assert (made.row_bias is not None) == (si == 'quantile')
+            assert ('row_bias' in ''.join(made.state_dict())) == (si == 'quantile')
+            if si == 'quantile':
+                c = a.C[:1].float().repeat(512, 1)
+                with torch.no_grad():
+                    x, z = a.flow.sample(512, c, return_base=True)
+                    z1 = a.flow.to_base(x, c)[0]
+                assert float((z1 - z).abs().max()) < 1e-3, float((z1 - z).abs().max())
+    # a marginal-only start reaches the KL of the product of the rows' marginals: on U-Base each row has 4 separate
+    # basins, so 4^4 combinations of which 4 are real: KL = ln 64
+    assert abs(init_kl[('bcbc', 'quantile')] - math.log(64)) < 0.15, init_kl
+    for kinds in ('bcbc', 'cccc'):
+        assert init_kl[(kinds, 'quantile')] < 0.7 * init_kl[(kinds, 'even')], init_kl
