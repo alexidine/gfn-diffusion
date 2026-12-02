@@ -412,6 +412,26 @@ def ustage(start, routes, rows, lrs=('3e-4',), seeds=(0,), extra=None):
                 arms[f'{wn}_{rn}_lr{lr}'] = dict(rv, **wv, tb_lr=float(lr), **(extra or {}))
     return {k: dict(v, **_UTB2, strat_samples=512) for k, v in _from(start, arms, seeds=seeds).items()}
 
+
+# ---------------------------------------------------------------- stages after the u1b read (2026-12-01 ~23:20)
+# u1b (cf rows, LR 3e-4, seed 0): levels at log Z win -- mest 0.018 and head2 0.018 (end median; floor 0.03), both hold
+# within the bar from 0.33M calls; mean levels 0.115-0.159 and too cold (T 0.74-0.81). u1c confirms on U-Base: seeds 1-2
+# at 3e-4, LR 1e-3 (calls), and a half-length run (3000 TB steps, 1000 ramp, 750 decay: half the calls).
+_HALF = dict(tb_steps=3000, tb_ramp=1000, tb_decay_steps=750)
+RUNGS['u1c'] = {**ustage('S_Uw', ['mest', 'head2'], ['cf'], seeds=(1, 2)),
+                **ustage('S_Uw', ['mest', 'head2'], ['cf'], lrs=('1e-3',), seeds=(0, 1)),
+                **{k.replace('_lr3e-4', '_lr3e-4_half'): dict(v, **_HALF)
+                   for k, v in ustage('S_Uw', ['mest', 'head2'], ['cf'], seeds=(0, 1)).items()}}
+# harder problems: the two winners, the exact-log Z reference and the live pooled loss as the baseline; 2048 stored
+# rows on every problem (16 basins x 128 on U-Many). U-Many: equal copies (minima carry no weights) and mass copies
+# (harmonic estimate). U-Str: Hessian-shaped thermal rows 'ch' and the crystal law 'cf'. U-Dim8: from the hot start and
+# the heat-matched one.
+_R4 = ['mest', 'head2', 'exactz', 'livepool']
+_cf128 = dict(_UROWS['cf'], tb_copies=128)
+RUNGS['u2m'] = ustage('S_UMw', _R4, [('cf', _cf128), ('cfm', dict(_cf128, tb_copies_by='mass'))])
+RUNGS['u2s'] = ustage('S_USw', _R4, ['ch', 'cf'])
+RUNGS['u2d'] = {**ustage('S_U8w', _R4, ['cf']), **ustage('S_U8wk', ['mest', 'head2'], ['cf'])}
+
 if __name__ == '__main__':
     cmd, rung = sys.argv[1], sys.argv[2]
     opt = lambda k, d: sys.argv[sys.argv.index(k) + 1] if k in sys.argv else d
