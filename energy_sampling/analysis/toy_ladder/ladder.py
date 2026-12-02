@@ -556,6 +556,17 @@ RUNGS['u10'] = {'S_Ucw_start': dict(_START['S_Ucw'], tb_steps=0, save_mle=f'{STA
                 'floor_UMs2': dict(RUNGS['u2_prep']['floor_UM'], strat_samples=512, seed=2),
                 **ustage('S_USw', ['mest'], [('ch067', dict(_UROWS['ch'], tb_noise=0.0133))], seeds=(1,)),
                 **ustage('S_Ucw', ['mest', 'head2'], ['cf'])}   # last: they load S_Ucw_start's output
+# (g) live reach (CPU read 2026-12-02 ~05:00, MIPCAS prior mipcas_elj_oct05a_k10_v2.pt vs the Hessian sidecar
+# anchor_shapes_e01bd1.pt): the live MLE children and TB stored rows are log-uniform kicks of radius 0.0032-0.075
+# latent against a thermal rms radius ~0.23 (0.014-0.33x; kept-row median 0.04x), 11% of stored rows the minima
+# themselves. Toy analogue at N 4 (thermal radius 2 sigma): radius 0.028-0.66 sigma, for the MLE start (S_Ul) and the
+# stored rows ('cl'). TB from it with live-reach rows, with crystal-law cf rows, and with the lift deleted.
+_START['S_Ul'] = dict(_START['S_Uc'], kick_lo=0.028, kick_hi=0.66)
+_cl = dict(_UROWS['cf'], tb_kick_lo=0.028, tb_kick_hi=0.66)
+RUNGS['u10'] = {**{k: v for k, v in RUNGS['u10'].items() if k == 'S_Ucw_start'},
+                'S_Ul_start': dict(_START['S_Ul'], tb_steps=0, save_mle=f'{STARTS}/S_Ul.pt'),
+                **{k: v for k, v in RUNGS['u10'].items() if k != 'S_Ucw_start'},
+                **ustage('S_Ul', ['mest', _NL], [('cl', _cl)]), **ustage('S_Ul', ['mest'], ['cf'])}
 
 if __name__ == '__main__':
     cmd, rung = sys.argv[1], sys.argv[2]
