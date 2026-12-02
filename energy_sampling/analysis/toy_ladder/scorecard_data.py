@@ -132,6 +132,10 @@ def describe(c):
     small = mass.min(-1).values
     # how far basin centres move with the condition, in basin widths: path length over the whole condition range
     # (c from -1 to 1, d_c 1) and the shift between neighbouring training conditions (sorted)
+    if c['d_c'] == 0:   # unconditional: one target, nothing moves
+        return dict(fill_1_in=float(torch.exp(-fill.median())), barrier_med_kT=float(barrier.median()),
+                    barrier_p10_kT=float(barrier.quantile(0.1)), smallest_share_med=float(small.median()),
+                    smallest_share_min=float(small.min()), travel_med_sigma=None, neighbour_shift_med_sigma=None)
     grid = torch.linspace(-1, 1, 801, dtype=torch.float64)[:, None]
 
     def step(m):   # [k, M, N] consecutive centre differences, wrapped on circular rows -> [k-1, M] lengths in sigma
@@ -176,8 +180,9 @@ def main(out):
             barrier=f"{d['barrier_med_kT']:,.0f} kT (lowest pair, median; 10% of conditions under {d['barrier_p10_kT']:,.0f})",
             conds=f"{c['n_cond']} / {c['n_held']}",
             examples=examples(c)[0], unexampled=examples(c)[1], short=p['short'],
-            cond=f"{c['d_c']} variable, smooth: basin centres travel ~{d['travel_med_sigma']:,.0f} basin widths over its range; "
-                 f"neighbouring training conditions ~{d['neighbour_shift_med_sigma']:.1f} apart",
+            cond='none (unconditional)' if c['d_c'] == 0 else
+            f"{c['d_c']} variable, smooth: basin centres travel ~{d['travel_med_sigma']:,.0f} basin widths over its range; "
+            f"neighbouring training conditions ~{d['neighbour_shift_med_sigma']:.1f} apart",
             target_seed=c['target_seed'], **{k: v for k, v in d.items()}))
         for st, runs in p['runs'].items():
             for key, f in DIMS:
