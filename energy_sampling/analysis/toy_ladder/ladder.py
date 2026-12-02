@@ -192,23 +192,50 @@ def _b1():
 RUNGS['b1'] = _b1()
 
 
-def launch(rung, jobs, out=None):
+def launch(rung, jobs, out=None, adopt=''):
     """Runs a rung's arms, `jobs` at a time (a new one starts as soon as any finishes); an arm whose summary.json
     says it finished ('stopped': 'done') is skipped, so a stopped launch can be resumed by re-running it; an arm that
-    stopped on its wall-time bound is run again."""
+    stopped on its wall-time bound is run again.
+
+    adopt 'name=pid,...': arms still running under an earlier launcher (stopped without its children, e.g. to change
+    `jobs`). They are not started again, and they count against `jobs` until their process exits (each arm stops itself
+    at max_minutes, so the wait is bounded). The pid must be that arm's run.py process; a mismatch stops the launch;
+    a pid that has already exited is not adopted."""
+    import psutil
     out = out or rung
+    adopted = []
+    for item in filter(None, adopt.split(',')):
+        name, pid = item.split('=')
+        try:
+            pr = psutil.Process(int(pid))
+        except psutil.NoSuchProcess:   # exited already: a finished arm is skipped below, an unfinished one runs again
+            print(f'adopt: {name} (pid {pid}) has already exited', flush=True)
+            continue
+        if f'--name {name} ' not in ' '.join(pr.cmdline()) + ' ':
+            raise SystemExit(f'adopt: pid {pid} is not run.py --name {name}')
+        adopted.append((name, pr))
+    adopted_names = {n for n, _ in adopted}
     os.makedirs(f'{ROOT}/{out}', exist_ok=True)
 
     def done(n):
         f = f'{ROOT}/{out}/{n}/summary.json'
         return os.path.exists(f) and json.load(open(f)).get('stopped') == 'done'
 
-    arms = [(n, ov) for n, ov in RUNGS[rung].items() if not done(n)]
+    arms = [(n, ov) for n, ov in RUNGS[rung].items() if not done(n) and n not in adopted_names]
     print(f'{len(arms)} arms to run ({len(RUNGS[rung]) - len(arms)} already done)', flush=True)
     env = dict(os.environ, OMP_NUM_THREADS='2', MKL_NUM_THREADS='2')
     running = []
-    while arms or running:
-        while arms and len(running) < jobs:
+    while arms or running or adopted:
+        def alive(pr):
+            try:
+                return pr.is_running() and pr.status() != psutil.STATUS_ZOMBIE
+            except psutil.NoSuchProcess:
+                return False
+        for name, pr in [a for a in adopted if not alive(a[1])]:
+            adopted.remove((name, pr))
+            print(f'finished {name} (adopted)' if done(name) else
+                  f'adopted {name} exited unfinished: not rerun in this launch, rerun by the next resume', flush=True)
+        while arms and len(running) + len(adopted) < jobs:
             name, ov = arms.pop(0)
             kv = [f'{k}={v}' for k, v in {**CONTROL, **ov}.items()]
             log = open(f'{ROOT}/{out}/{name}.log', 'w')
@@ -217,12 +244,12 @@ def launch(rung, jobs, out=None):
                                  env=env)
             running.append((name, p, log))
             print(f'started {name} (pid {p.pid})', flush=True)
-        done = [r for r in running if r[1].poll() is not None]   # bounded: each arm stops itself at max_minutes
-        for name, p, log in done:
+        ended = [r for r in running if r[1].poll() is not None]   # bounded: each arm stops itself at max_minutes
+        for name, p, log in ended:
             log.close()
             running.remove((name, p, log))
             print(f'finished {name}: exit {p.returncode}', flush=True)
-        if not done:
+        if not ended:
             time.sleep(2.0)
 
 
@@ -269,6 +296,6 @@ if __name__ == '__main__':
     cmd, rung = sys.argv[1], sys.argv[2]
     opt = lambda k, d: sys.argv[sys.argv.index(k) + 1] if k in sys.argv else d
     if cmd == 'run':
-        launch(rung, int(opt('--jobs', 3)), opt('--as', None))
+        launch(rung, int(opt('--jobs', 3)), opt('--as', None), opt('--adopt', ''))
     else:
         table(rung, opt('--as', None))
