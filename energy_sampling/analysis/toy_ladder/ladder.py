@@ -466,6 +466,24 @@ _START['S_Us2w'] = dict(_START['S_Uw'], anchor_mode='subset', anchor_modes=2)
 RUNGS['u5_start'] = {k: dict(_START[k], tb_steps=0, save_mle=f'{STARTS}/{k}.pt') for k in ('S_Us3w', 'S_Us2w')}
 RUNGS['u5'] = {**ustage('S_Us3w', _R4, ['cf']), **ustage('S_Us2w', ['mest', 'head2'], ['cf'])}
 
+# u6: settling arms from review round 3 (protocol lens), all with the core per-basin readout.
+#  - U-Base: is a level 1.8 nats below log Z enough on its own to fail like the mean levels (exact log Z - 1.8)?
+#  - U-Base: mest / head2 cf TB seed 0 again (u1b's seed 0 had no per-basin readout), and from a second MLE start
+#    (S_Uw1: MLE seed 1; every earlier seed shared one start).
+#  - U-Many: mass copies on TB seed 1 (pairs u4's equal-copy seed 1).
+#  - U-Str: crystal-law rows on TB seed 1 (pairs u4's ch seeds), and Hessian-shaped rows with the widths mis-scaled
+#    (kick 1.5x and 0.67x the thermal width): on these Gaussian basins ch at the thermal width is p itself, so only a
+#    mis-scaled ch says whether the shape, not the oracle, carries the result.
+_START['S_Uw1'] = dict(_START['S_Uw'], seed=1)
+RUNGS['u6_start'] = {'S_Uw1': dict(_START['S_Uw1'], tb_steps=0, save_mle=f'{STARTS}/S_Uw1.pt')}
+RUNGS['u6'] = {**ustage('S_Uw', [('exactk18', dict(_ROUTES2['exactz'], level_kappa=-1.8))], ['cf']),
+               **ustage('S_Uw', ['mest', 'head2'], ['cf']),
+               **ustage('S_Uw1', ['mest', 'head2'], ['cf']),
+               **ustage('S_UMw', ['mest'], [('cfm', dict(_cf128, tb_copies_by='mass'))], seeds=(1,)),
+               **ustage('S_USw', ['mest'], ['cf'], seeds=(1,)),
+               **ustage('S_USw', ['mest'], [('ch15', dict(_UROWS['ch'], tb_noise=0.03)),
+                                           ('ch067', dict(_UROWS['ch'], tb_noise=0.0133))])}
+
 if __name__ == '__main__':
     cmd, rung = sys.argv[1], sys.argv[2]
     opt = lambda k, d: sys.argv[sys.argv.index(k) + 1] if k in sys.argv else d
