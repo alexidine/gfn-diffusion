@@ -373,6 +373,16 @@ class Arm:
             lres_q = t.resp(xqk, rk).clamp_min(1e-300).log().view(n, K, M)
             lr_m = torch.zeros(n, M, dtype=torch.float64, device=self.dev)
             se_m = torch.zeros(n, M, dtype=torch.float64, device=self.dev)
+            # core readout: the same estimate restricted to each basin's core, offsets within CORE_R of its centre in
+            # units of its own per-row widths (sum_d (off_d / sig_md)^2 < CORE_R^2), over p's core mass p_m f_m (f_m
+            # from the exact p(.|m) draws). A q draw far from every basin (haze) then counts in no basin -- with plain
+            # resp it lands in whichever basin owns that region and one draw reads +ln(1/(K p_m)) on a tiny basin --
+            # and is reported as its own share (core_haze = q's draws in no core).
+            lrc_m = torch.zeros(n, M, dtype=torch.float64, device=self.dev)
+            sec_m = torch.zeros(n, M, dtype=torch.float64, device=self.dev)
+            fc_m = torch.zeros(n, M, dtype=torch.float64, device=self.dev)
+            incore = torch.zeros(n, K, dtype=torch.bool, device=self.dev)
+            R2 = 25.0   # CORE_R = 5
             L2 = math.log(2.0)
             for m in range(M):
                 xm, _ = t.sample(rk, gen=self.gen, modes=torch.full((n * K,), m, dtype=torch.long, device=self.dev))
@@ -387,6 +397,18 @@ class Arm:
                 lr_m[:, m] = lqm - pm[:, 0]
                 w = torch.exp(lw - lqm[:, None])
                 se_m[:, m] = w.std(1) / math.sqrt(2 * K)                          # ~ SE of ln(q_m_hat)
+                mm = torch.full((n * K,), m, dtype=torch.long, device=self.dev)
+                sg = t.sig_of(mm)
+                cq = ((t.offsets(xqk, rk, mm) / sg) ** 2).sum(1).view(n, K) < R2
+                cp = ((t.offsets(xm, rk, mm) / sg) ** 2).sum(1).view(n, K) < R2
+                incore |= cq
+                fm = cp.double().mean(1).clamp_min(1.0 / K)
+                lwc = torch.where(torch.cat([cq, cp], 1), lw, torch.full_like(lw, -1e30))
+                lqc = lme(lwc, 1)
+                lrc_m[:, m] = lqc - pm[:, 0] - fm.log()
+                fc_m[:, m] = fm
+                wc = torch.exp(lwc - lqc[:, None])
+                sec_m[:, m] = wc.std(1) / math.sqrt(2 * K)
             sm5 = mass_p < 0.05
             band = math.log(1.2) + 2 * se_m
             out['strat_max_lr'] = float(lr_m.abs().max())
@@ -395,6 +417,15 @@ class Arm:
             out['strat_out12'] = int((lr_m.abs() > band).sum())                 # outside 1.2x beyond 2 SE
             out['strat_se_max'] = float(se_m.max())
             out['strat_lr'] = [[round(float(v), 4) for v in row] for row in lr_m[:4]]
+            big3 = mass_p >= 1e-3   # basins scored by the core readout (p_m >= 0.1%)
+            bandc = math.log(1.2) + 2 * sec_m
+            out['strat_core_max_lr'] = float(lrc_m[big3].abs().max()) if bool(big3.any()) else None
+            out['strat_core_out12'] = int(((lrc_m.abs() > bandc) & big3).sum())
+            out['strat_core_lost'] = int(((lrc_m + 2 * sec_m < math.log(0.1)) & big3).sum())
+            out['strat_core_se_max'] = float(sec_m[big3].max()) if bool(big3.any()) else None
+            out['strat_core_fmin'] = float(fc_m.min())
+            out['strat_core_haze'] = float((~incore).double().mean())
+            out['strat_core_lr'] = [[round(float(v), 4) for v in row] for row in lrc_m[:4]]
         # small-basin allocation: q's mass over p's on the modes holding < 1% and < 5% of p's mass (pooled over the
         # conditions), and q's shortfall on each condition's top mode
         for tag, th in (('small1', 0.01), ('small5', 0.05)):
