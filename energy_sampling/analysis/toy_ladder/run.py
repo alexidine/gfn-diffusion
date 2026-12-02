@@ -140,6 +140,8 @@ DEFAULTS = dict(
     tb_copies=32, tb_kick_law='gauss', tb_kick_lo=0.1, tb_kick_hi=4.2,
     level_kappa=0.0,   # center 'exact': L(c) = exact log Z(c) + level_kappa (nats)
     head_nf=0,         # > 0: the level head's regression target uses only the first head_nf draws per condition
+    head_target='lme',  # the head's regression target per condition: 'lme' = log-mean-exp of the draws' log R - log q
+    #                    (importance estimate of log Z); 'mean' = their plain mean (Jensen bound; the live emp_z target)
     tail_drop=0.0,     # > 0: q's draws whose log R - log q is more than this many nats below their condition's median
     #                    over the step's draws leave the TB loss (not the head's target)
     mle_mix=0.0,       # > 0: TB loss + mle_mix x NLL of mle_batch of TB's stored rows
@@ -690,20 +692,25 @@ class Arm:
                     vg, st = pooled_condition_vargrad(f, b, beta=c['beta'], center=c['center'], **kw)
                     stats.update(st)
                     loss = vg.mean()
+                elif c['loss'] == 'zc':   # the live Z(c) route: per-row TB on the STORED rows only, against the
+                    # detached level head; q's fresh draws train only the head (live freeze_policy), knee beta
+                    d = self.flow.level(self.C[cb].float()).detach() + lq_b - lr_b
+                    ad = d.abs()
+                    loss = torch.where(ad < c['beta'], 0.5 * d ** 2, c['beta'] * (ad - 0.5 * c['beta'])).mean()
                 elif c['loss'] == 'tb':
                     cc = torch.cat([cf_l, cb])
                     d = (self.flow.level(self.C[cc].float()) + torch.cat([lq_fl, lq_b]) - torch.cat([lr_fl, lr_b]))
                     loss = (c['beta'] * torch.nn.functional.smooth_l1_loss(
                         d, torch.zeros_like(d), reduction='none', beta=c['beta'])).mean()
                 else:
-                    raise ValueError(f"loss {c['loss']!r}: vargrad, pooled or tb")
+                    raise ValueError(f"loss {c['loss']!r}: vargrad, pooled, zc or tb")
                 if c['tail_drop'] <= 0:   # each row's offset d = L - u from the step's level, over the rows the
                     with torch.no_grad():  # loss sees (after the stored-side subsample)
                         uf, ub = (lr_fl - lq_fl).detach(), (lr_b - lq_b).detach()
                         nbg = torch.bincount(gb, minlength=B)
                         if own:
                             Lc = L
-                        elif c['loss'] == 'tb' or c['center'] == 'head':
+                        elif c['loss'] in ('tb', 'zc') or c['center'] == 'head':
                             Lc = self.flow.level(self.C[ci].float()).detach()
                         elif c['center'] == 'head_stored':
                             h = self.flow.level(self.C[ci].float()).detach()
@@ -732,7 +739,8 @@ class Arm:
                 loss = loss - c['mle_mix'] * self.flow.log_prob(Xtb[i], Cf[cidtb[i]]).mean()
             if c['loss'] != 'tb':   # the head regressed onto each condition's log-mean-exp of the draws' log w
                 lw = (lr_f - lq_f).detach().view(B, nf)
-                tgt = lme(lw[:, :c['head_nf']] if c['head_nf'] > 0 else lw, 1)
+                lw = lw[:, :c['head_nf']] if c['head_nf'] > 0 else lw
+                tgt = lme(lw, 1) if c['head_target'] == 'lme' else lw.mean(1)
                 hl = torch.nn.functional.smooth_l1_loss(self.flow.level(self.C[ci].float()), tgt)
                 loss = loss + hl
             opt.zero_grad(set_to_none=True)

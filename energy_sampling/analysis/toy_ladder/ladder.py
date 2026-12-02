@@ -211,6 +211,31 @@ RUNGS['u0'] = {f'{k}_s{s}': dict(v, seed=s) for s in (0, 1) for k, v in {
     'c0_fresh_small': dict(_B, **_MLE, mle_fresh=1),
     'c0_fresh_big': dict(_B, **_MLE, **_BIG, mle_fresh=1)}.items()}
 
+# u1: TB loss route x TB LR on U-Base (PROPOSED, needs the owner's go). Start S_U: MLE on the 2048 exact draws
+# kicked 4 times at 2.5 sigma (hot, mode-covering; the S_B recipe without a condition). TB stores the exact draws
+# (the ceiling's rows), 256 fresh + 64 stored per step, 6000 TB steps: geometric ramp from 0.01x over 2000, hold,
+# cosine to 0.1x over the last 1500 (read the hold and the end). Routes:
+#   livepool  the live pooled VarGrad: centre = mean of all rows in the graph, one knee 40 on every row
+#   pool10    the same with knee 10
+#   fk2       detached mean of the fresh draws as the level, fresh knee 2, stored knee 10 (the toy recipe)
+#   head2     detached log Z head (regressed on the fresh draws' log-mean-exp) as the level, fresh knee 2, stored 10
+#   zc / zc80 the live Z(c) route: per-row TB on stored rows only against the detached head, which is fitted on the
+#             fresh draws' plain mean (live emp_z); stored knee 10 / 80 (live children's knee)
+#   exactz    the exact log Z as the level, fresh knee 2, stored 10 (reference)
+# Each at TB LR 1e-4, 3e-4, 1e-3; and livepool / fk2 at 3e-4 with the old 500-step ramp. 2 TB seeds.
+_START['S_U'] = dict(_U, noise=0.05)
+RUNGS['u1_start'] = {'S_U': dict(_START['S_U'], tb_steps=0, save_mle=f'{STARTS}/S_U.pt')}
+_UTB = dict(tb_steps=6000, tb_ramp=2000, tb_decay_steps=1500, tb_noise=0.0, max_minutes=60.0)
+_ROUTES = {'livepool': dict(center='mean', beta=40.0), 'pool10': dict(center='mean', beta=10.0),
+           'fk2': dict(center='fwd_mean', beta_fwd=2.0), 'head2': dict(center='head', beta_fwd=2.0, head_prefit=300),
+           'zc': dict(loss='zc', head_target='mean', head_prefit=300),
+           'zc80': dict(loss='zc', beta=80.0, head_target='mean', head_prefit=300),
+           'exactz': dict(center='exact', beta_fwd=2.0)}
+RUNGS['u1'] = {**{k: dict(v, **_UTB) for k, v in _from('S_U', {
+    f'{r}_lr{lr}': dict(rv, tb_lr=float(lr)) for r, rv in _ROUTES.items() for lr in ('1e-4', '3e-4', '1e-3')}).items()},
+    **{k: dict(v, **dict(_UTB, tb_ramp=500)) for k, v in _from('S_U', {
+        f'{r}_lr3e-4_ramp500': dict(_ROUTES[r], tb_lr=3e-4) for r in ('livepool', 'fk2')}).items()}}
+
 
 def launch(rung, jobs, out=None, adopt=''):
     """Runs a rung's arms, `jobs` at a time (a new one starts as soon as any finishes); an arm whose summary.json
