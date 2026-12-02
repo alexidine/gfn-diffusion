@@ -42,7 +42,7 @@ QUIVER = {
     'tf_norm': ('norm', ['layer', 'rms', 'none']),
     'tf_dropout': ('dropout', [0.0, 0.1]),
     'bins': ('spline bins', [24, 32, 48, 64]),
-    'min_bin_height': ('bin-height floor', [0.0, 1e-7]),
+    'min_bin_height': ('bin-height floor (0 = library default 1e-3)', [0.0, 1e-7]),
     'tied': ('tied knot derivatives', [0.0, 2.0]),
     'adam_b2': ('Adam beta2', [0.99, 0.999]),
     'weight_decay': ('weight decay', [0.0, 1e-4]),
@@ -55,7 +55,11 @@ for _k, (_l, _v) in QUIVER.items():
 
 
 def label(diff):
-    return '; '.join(f'{QUIVER[k][0]} {v:g}' if isinstance(v, float) else f'{QUIVER[k][0]} {v}' for k, v in diff.items()) or 'baseline'
+    def val(k, v):   # min_bin_height 0 = no override: the spline library's own floor _MIN_BIN 1e-3 stays
+        if k == 'min_bin_height' and not v:
+            return '1e-3 (library default)'
+        return f'{v:g}' if isinstance(v, float) else f'{v}'
+    return '; '.join(f'{QUIVER[k][0].split(" (")[0]} {val(k, v)}' for k, v in diff.items()) or 'baseline'
 
 
 def run_cfg(diff, prob, seed):

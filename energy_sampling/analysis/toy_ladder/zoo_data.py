@@ -15,7 +15,7 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from zoo import OUT, PROBLEMS, PROBLEM_DESC, QUIVER, BASEVAL, BUDGET, run_cfg  # noqa: E402
+from zoo import OUT, PROBLEMS, PROBLEM_DESC, QUIVER, BASEVAL, BUDGET, run_cfg, label  # noqa: E402
 
 K = 20   # trace points per mean (trace every 10 steps -> 200-step mean)
 
@@ -114,7 +114,7 @@ def build():
                            f'shaded window (default the last {int(BASEVAL["decay_frac"] * BUDGET)} steps)',
             'problems': [{'name': p, 'desc': PROBLEM_DESC[p], 'H': rnd(H[p], 5)} for p in PROBLEMS],
             'knobs': [{'name': k, 'label': l, 'base': BASEVAL[k], 'values': v} for k, (l, v) in QUIVER.items()],
-            'configs': [{'cid': c['cid'], 'diff': c['diff'], 'label': c['label']} for c in configs],
+            'configs': [{'cid': c['cid'], 'diff': c['diff'], 'label': label(c['diff'])} for c in configs],
             'runs': runs}
 
 
