@@ -141,8 +141,13 @@ DEFAULTS = dict(
     level_kappa=0.0,   # center 'exact': L(c) = exact log Z(c) + level_kappa (nats)
     head_nf=0,         # > 0: the level head's regression target uses only the first head_nf draws per condition
     knee_mad=0.0,      # > 0 (own-level pooled loss only): each side's knee = knee_mad x its residual scale this step,
-    #                    1.4826 x median |u - L| over that side's rows (a robust sigma; Huber's 1.345 sigma keeps 95%
-    #                    efficiency for Gaussian residuals), floored at 0.1 nat; replaces beta / beta_fwd
+    #                    1.4826 x median |u - L| over that side's rows (about the shared level L, so it includes the
+    #                    side's offset from L), floored at 0.1 nat; replaces beta / beta_fwd. (Huber's 1.345 sigma is an
+    #                    estimation-efficiency rule for the level; it does not justify clipping the stored side's pull.)
+    knee_side='both',  # with knee_mad: 'both' sides MAD-scaled, or 'fresh' only (stored keeps beta)
+    strat_samples=0,   # > 0: per-basin mass readout q_m / p_m = E over x ~ p(.|m) of q(x)/p(x), this many exact draws
+    #                    per basin per eval condition (no energy calls); reports the worst |ln q_m/p_m| overall and on
+    #                    basins under 5% of p, and basins with q_m < 0.1 p_m at any mass
     head_target='lme',  # the head's regression target per condition: 'lme' = log-mean-exp of the draws' log R - log q
     #                    (importance estimate of log Z); 'mean' = their plain mean (Jensen bound; the live emp_z target)
     tail_drop=0.0,     # > 0: q's draws whose log R - log q is more than this many nats below their condition's median
@@ -343,6 +348,26 @@ class Arm:
                'p_mass_unc': float(mass_p[unc].sum() / n), 'q_mass_unc': float(mass_q[unc].sum() / n),
                'lost_modes': int(lost.sum()), 'big_modes': int(big.sum()),
                'nonfinite_q': float(1 - fin.float().mean()), **width}
+        if c['strat_samples'] > 0:   # per-basin q_m / p_m from exact draws inside each basin (no energy calls)
+            K, M = int(c['strat_samples']), mass_p.shape[1]
+            lr_m = torch.zeros(n, M, dtype=torch.float64, device=self.dev)
+            ess_m = torch.zeros(n, M, dtype=torch.float64, device=self.dev)
+            for m in range(M):
+                rm = C.repeat_interleave(K, 0)
+                xm, _ = t.sample(rm, gen=self.gen, modes=torch.full((n * K,), m, dtype=torch.long, device=self.dev))
+                lpm = t.log_r(xm, rm) - log_z.repeat_interleave(K)
+                lqm = self._log_q(xm.float(), rm.float()).double()
+                lw_m = (lqm - lpm).view(n, K)
+                lr_m[:, m] = lme(lw_m, 1)   # log E[q/p]
+                wm = torch.softmax(lw_m, 1)
+                ess_m[:, m] = 1.0 / (wm * wm).sum(1) / K   # < ~0.1: q much wider than p here, ratio biased low
+            sm5 = mass_p < 0.05
+            out['strat_max_lr'] = float(lr_m.abs().max())
+            out['strat_max_lr_small'] = float(lr_m[sm5].abs().max()) if bool(sm5.any()) else None
+            out['strat_lost_any'] = int((lr_m < math.log(0.1)).sum())
+            out['strat_out12'] = int((lr_m.abs() > math.log(1.2)).sum())
+            out['strat_lr'] = [[round(float(v), 4) for v in row] for row in lr_m[:4]]
+            out['strat_ess_min'] = float(ess_m.min())
         # small-basin allocation: q's mass over p's on the modes holding < 1% and < 5% of p's mass (pooled over the
         # conditions), and q's shortfall on each condition's top mode
         for tag, th in (('small1', 0.01), ('small5', 0.05)):
@@ -556,6 +581,20 @@ class Arm:
         self.record({'loss': loss.item(), 'held_nll': self.held_nll(), 'event': 'mle_end:' + self.mle_trigger})
 
     # ---------------------------------------------------------------- TB
+    def _mest(self, uf, ub, gb, kf, kb, iters=60):
+        """[B] the Huber M-estimate per group: the root in L of sum_f clamp(uf - L, +-kf) + sum_b clamp(ub - L, +-kb),
+        which is monotone decreasing in L; bisection on [min u - k, max u + k] (60 halvings)."""
+        B = uf.shape[0]
+        z = torch.zeros(B, dtype=torch.float64, device=uf.device)
+        k = max(kf, kb)
+        lo = torch.minimum(uf.min(1).values, z.clone().fill_(float('inf')).scatter_reduce(0, gb, ub, 'amin')) - k
+        hi = torch.maximum(uf.max(1).values, z.clone().fill_(-float('inf')).scatter_reduce(0, gb, ub, 'amax')) + k
+        for _ in range(iters):
+            mid = 0.5 * (lo + hi)
+            psi = (uf - mid[:, None]).clamp(-kf, kf).sum(1) + z.index_add(0, gb, (ub - mid[gb]).clamp(-kb, kb))
+            lo, hi = torch.where(psi > 0, mid, lo), torch.where(psi > 0, hi, mid)
+        return 0.5 * (lo + hi)
+
     def _knees(self, uf, ub, L, gb):
         """(fresh knee, stored knee) for the own-level pooled loss: beta_fwd (or beta) and beta, or with knee_mad > 0
         knee_mad x 1.4826 x median |u - L| per side (floored at 0.1 nat). uf [B, nf], ub [n_b], L [B]."""
@@ -564,7 +603,10 @@ class Arm:
             return (c['beta_fwd'] if c['beta_fwd'] > 0 else c['beta']), c['beta']
         sf = float((uf - L[:, None]).abs().median()) * 1.4826
         sb = float((ub - L[gb]).abs().median()) * 1.4826 if ub.numel() else sf
-        return max(c['knee_mad'] * sf, 0.1), max(c['knee_mad'] * sb, 0.1)
+        kf = max(c['knee_mad'] * sf, 0.1)
+        if c['knee_side'] == 'fresh':   # MAD knee on the fresh side only; the stored side keeps beta (its pull on
+            return kf, c['beta']        # thinly held basins is the restoring force)
+        return kf, max(c['knee_mad'] * sb, 0.1)
 
     def run_tb(self):
         c = self.cfg
@@ -692,17 +734,20 @@ class Arm:
                             L = (uf.sum(1) + torch.zeros(B, dtype=torch.float64, device=self.dev).index_add_(0, gb, ubd)) / (nf + nbg_)
                             for _rnd in range(2 if c['knee_mad'] > 0 else 1):
                                 kf_, kb_ = self._knees(uf, ubd, L, gb)
-                                for _ in range(40):
-                                    rf, rb = uf - L[:, None], ubd - L[gb]
-                                    z = torch.zeros(B, dtype=torch.float64, device=self.dev)
-                                    psi = rf.clamp(-kf_, kf_).sum(1) + z.index_add(0, gb, rb.clamp(-kb_, kb_))
-                                    cnt = (rf.abs() < kf_).double().sum(1) + z.index_add(0, gb, (rb.abs() < kb_).double())
-                                    L = L + (psi / cnt.clamp_min(1.0)).clamp(-max(kf_, kb_), max(kf_, kb_))
+                                L = self._mest(uf, ubd, gb, kf_, kb_)
+                            self._mest_knees = (kf_, kb_)
                         else:
                             L = uf.mean(1)
                         L = L.float()
-                    kf, kb = self._knees(u_f.detach().view(B, nf).double(), u_b.detach().double(), L.double(), gb)
+                    if c['center'] == 'mest':
+                        kf, kb = self._mest_knees
+                    else:
+                        kf, kb = self._knees(u_f.detach().view(B, nf).double(), u_b.detach().double(), L.double(), gb)
                     stats['knee_f'], stats['knee_b'] = kf, kb
+                    self._step_knees = (kf, kb)
+                    with torch.no_grad():   # where the level sits between J_f and J_b (0 = J_f, 1 = J_b)
+                        jf, jb = float(u_f.detach().mean()), float(u_b.detach().mean())
+                        stats['lvl_pos'] = (float(L.mean()) - jf) / (jb - jf) if abs(jb - jf) > 1e-6 else float('nan')
                     d = torch.cat([L.repeat_interleave(nf) - u_f, L[gb] - u_b])
                     knee = torch.cat([torch.full_like(u_f, kf), torch.full_like(u_b, kb)])
                     ad = d.abs()
@@ -749,12 +794,14 @@ class Arm:
                         else:   # 'mean' / 'mean_detached': each group's mean over its present rows
                             Lc = (uf.view(B, nf).sum(1) + torch.zeros(B, device=self.dev).index_add_(0, gb, ub)) / (
                                 nf + nbg)
-                        kf = c['beta_fwd'] if c['beta_fwd'] > 0 else c['beta']
+                        sk = getattr(self, '_step_knees', None) if own else None
+                        kf, kb_s = sk if sk else ((c['beta_fwd'] if c['beta_fwd'] > 0 else c['beta']), c['beta'])
+                        self._step_knees = None
                         db, df = Lc[gb] - ub, Lc.repeat_interleave(nf) - uf
                         acc.setdefault('no_stored_frac', []).append(float((nbg == 0).float().mean()))
                         for k, v in (('off_b_p10', torch.quantile(db, 0.1)), ('off_b_p50', db.median()),
-                                     ('off_b_mean', db.mean()), ('sat_b', (db.abs() > c['beta']).float().mean()),
-                                     ('pull_b', db.clamp(-c['beta'], c['beta']).mean()),
+                                     ('off_b_mean', db.mean()), ('sat_b', (db.abs() > kb_s).float().mean()),
+                                     ('pull_b', db.clamp(-kb_s, kb_s).mean()),
                                      ('sat_f', (df.abs() > kf).float().mean()), ('coef_f', df.clamp(-kf, kf).mean()),
                                      ('lvl_err', (Lc.double() - self.t.log_z(self.C[ci])).mean())):
                             acc.setdefault(k, []).append(float(v))
@@ -781,7 +828,8 @@ class Arm:
             self.trace_line(loss, c['tb_lr'] * mult)
             if self.step % c['eval_every'] == 0 or s == c['tb_steps'] - 1:
                 extra = {'loss': loss.item(), 'lr': c['tb_lr'] * mult, 'calls': calls, 'stored_rows': n_stored}
-                for k in ('pooled_lambda_b', 'pooled_knee_frac', 'tail_dropped', 'pooled_mixed_frac', 'knee_f', 'knee_b'):
+                for k in ('pooled_lambda_b', 'pooled_knee_frac', 'tail_dropped', 'pooled_mixed_frac', 'knee_f', 'knee_b',
+                          'lvl_pos'):
                     if k in stats:
                         extra[k] = float(stats[k])
                 extra.update({k: round(sum(v) / len(v), 4) for k, v in acc.items()})   # interval means

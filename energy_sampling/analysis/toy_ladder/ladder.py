@@ -357,6 +357,27 @@ for _k, _v in _UP.items():
 RUNGS['u2_prep'] = {**{f'S_{k}': dict(_START[f'S_{k}'], tb_steps=0, save_mle=f'{STARTS}/S_{k}.pt') for k in _UP},
                     **{f'floor_{k}': dict(v, **_MLE, mle_fresh=1, seed=0) for k, v in _UP.items()}}
 
+# ---------------------------------------------------------------- overnight review round 1 (2026-12-01 ~22:20) redesign
+# The u1a screen stored EXACT draws, where block 1 showed level routes cannot be told apart (S_B exact rows: every level
+# 0.18-0.30; crystal-law rows: 0.25-0.54); it is stopped after 2 arms. u1b screens the routes on crystal-producible
+# stored rows from a minima-producible hot start. S_Uw: MLE on the 4 found basin centres, 512 copies each kicked by
+# Gaussian noise 0.05 (2.5 sigma, hot and mode-covering, like S_U but from minima). Stored rows: the centres kicked
+# (512 copies each = 2048 rows) at one basin width (cw, thermal) or by the crystal's log-uniform law 0.05-2.15 sigma (cf).
+# head2 / zc without head prefit (it scored uncounted draws and fitted the wrong target; the head settles within ~50 steps).
+_START['S_Uw'] = dict(_U, mle_rows='centres', mle_copies=512, kick_law='gauss', noise=0.05)
+RUNGS['u1b_start'] = {'S_Uw': dict(_START['S_Uw'], tb_steps=0, save_mle=f'{STARTS}/S_Uw.pt')}
+_UROWS = {'cw': dict(tb_rows='centres_kicked', tb_kick_law='gauss', tb_noise=0.02, tb_copies=512),
+          'cf': dict(tb_rows='centres_kicked', tb_kick_law='loguni', tb_kick_lo=0.05, tb_kick_hi=2.15, tb_copies=512)}
+_UTB2 = dict(tb_steps=6000, tb_ramp=2000, tb_decay_steps=1500, max_minutes=60.0)
+_ROUTES2 = {'livepool': dict(center='mean', beta=40.0), 'fk2': dict(center='fwd_mean', beta_fwd=2.0),
+            'meandet': dict(center='mean_detached', beta_fwd=2.0), 'mest': dict(center='mest', beta_fwd=2.0),
+            'mestmadf': dict(center='mest', knee_mad=1.345, knee_side='fresh'),
+            'head2': dict(center='head', beta_fwd=2.0), 'zc': dict(loss='zc', head_target='mean'),
+            'exactz': dict(center='exact', beta_fwd=2.0)}
+RUNGS['u1b'] = {k: dict(v, **_UTB2) for k, v in _from('S_Uw', {
+    f'{rw}_{r}_lr3e-4': dict(rv, **_UROWS[rw], tb_lr=3e-4) for rw in ('cf', 'cw') for r, rv in _ROUTES2.items()},
+    seeds=(0,)).items()}
+
 if __name__ == '__main__':
     cmd, rung = sys.argv[1], sys.argv[2]
     opt = lambda k, d: sys.argv[sys.argv.index(k) + 1] if k in sys.argv else d
