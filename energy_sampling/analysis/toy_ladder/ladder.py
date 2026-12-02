@@ -393,6 +393,22 @@ RUNGS['u2_prep'] = {**{f'S_{k}w': dict(_START[f'S_{k}w'], tb_steps=0, save_mle=f
                     'S_U8wk': dict(_START['S_U8wk'], tb_steps=0, save_mle=f'{STARTS}/S_U8wk.pt'),
                     **{f'floor_{k}': dict(v, **_MLE, mle_fresh=1, seed=0) for k, v in _UP2.items()}}
 
+
+def ustage(start, routes, rows, lrs=('3e-4',), seeds=(0,), extra=None):
+    """Arms for one unconditional stage: TB from saved start `start` for each route (name in _ROUTES2 or a dict), each
+    stored-row recipe (name -> overrides; _UROWS names allowed), TB LR and TB seed; 6000 TB steps, 2000-step ramp,
+    1500-step cosine decay; per-basin readout on (strat_samples 512)."""
+    arms = {}
+    for rn in routes:
+        rv = _ROUTES2[rn] if isinstance(rn, str) else rn[1]
+        rn = rn if isinstance(rn, str) else rn[0]
+        for wn in rows:
+            wv = _UROWS[wn] if isinstance(wn, str) else wn[1]
+            wn = wn if isinstance(wn, str) else wn[0]
+            for lr in lrs:
+                arms[f'{wn}_{rn}_lr{lr}'] = dict(rv, **wv, tb_lr=float(lr), **(extra or {}))
+    return {k: dict(v, **_UTB2, strat_samples=512) for k, v in _from(start, arms, seeds=seeds).items()}
+
 if __name__ == '__main__':
     cmd, rung = sys.argv[1], sys.argv[2]
     opt = lambda k, d: sys.argv[sys.argv.index(k) + 1] if k in sys.argv else d
