@@ -432,6 +432,11 @@ RUNGS['u2m'] = ustage('S_UMw', _R4, [('cf', _cf128), ('cfm', dict(_cf128, tb_cop
 RUNGS['u2s'] = ustage('S_USw', _R4, ['ch', 'cf'])
 RUNGS['u2d'] = {**ustage('S_U8w', _R4, ['cf']), **ustage('S_U8wk', ['mest', 'head2'], ['cf'])}
 
+# queues for the full machine: the U-Base screen + confirm in one launcher; the harder problems (after u2_prep's
+# starts exist) in another
+RUNGS['u1bc'] = {**RUNGS['u1b'], **RUNGS['u1c']}
+RUNGS['u2'] = {**RUNGS['u2m'], **RUNGS['u2s'], **RUNGS['u2d']}
+
 if __name__ == '__main__':
     cmd, rung = sys.argv[1], sys.argv[2]
     opt = lambda k, d: sys.argv[sys.argv.index(k) + 1] if k in sys.argv else d
