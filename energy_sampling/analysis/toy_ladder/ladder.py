@@ -350,3 +350,16 @@ if __name__ == '__main__':
         launch(rung, int(opt('--jobs', 3)), opt('--as', None), opt('--adopt', ''))
     else:
         table(rung, opt('--as', None))
+# u1a: the u1 screen, TB seed 0 only (29 runs); winners get more seeds in later stages
+RUNGS['u1a'] = {k: v for k, v in RUNGS['u1'].items() if k.endswith('_s0')}
+
+# ---------------------------------------------------------------- harder unconditional problems (overnight 2026-12-02)
+# One axis at a time from U-Base: U-Many (16 basins, weight_spread 2.5: top 47%, 7 under 1%, smallest 3e-5; lowest
+# barrier 25 kT), U-Dim8 (N 8; 262 kT), U-Dim12 (N 12; 981 kT). For each: the fresh-draw MLE floor (default flow,
+# 20000 steps) and the hot MLE start (2048 exact draws x 4 kicks at 2.5 sigma, like S_U).
+_UP = {'UM': dict(_U, M=16, weight_spread=2.5), 'U8': dict(_U, N=8, kinds='bc' * 4),
+       'U12': dict(_U, N=12, kinds='bc' * 6)}
+for _k, _v in _UP.items():
+    _START[f'S_{_k}'] = dict(_v, noise=0.05)
+RUNGS['u2_prep'] = {**{f'S_{k}': dict(_START[f'S_{k}'], tb_steps=0, save_mle=f'{STARTS}/S_{k}.pt') for k in _UP},
+                    **{f'floor_{k}': dict(v, **_MLE, mle_fresh=1, seed=0) for k, v in _UP.items()}}
