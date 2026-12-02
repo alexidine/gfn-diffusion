@@ -494,6 +494,20 @@ RUNGS['u7'] = {**ustage('S_U8w', ['mest'], ['cf'], extra=_DEC4), **ustage('S_U8w
 RUNGS['u7'] = {k.replace('_lr3e-4_s', '_lr3e-4_dec4_s') if v.get('tb_decay_steps') == 4000 else k: v
                for k, v in RUNGS['u7'].items()}
 
+# u8 (after the u3 / u5 / u6 read, 2026-12-02 02:05). (a) The crystal-like narrow start S_Uc hands TB a cold q (T 0.67)
+# and mest / head2 end at 0.15-0.22 nats (hot start 0.018), still falling at 6000 steps, with ~98% of fresh rows past
+# their knee of 2: is the fresh-side knee capping how fast q heats? mest at fresh knees 5 and 10, and the MAD knee on
+# the fresh side. (b) Draws per step: 64 + 16 per step reached the bar at 0.09M calls (first crossing) vs 0.27-0.33M at
+# 256 + 64; push to 32 + 8 and 16 + 4 on U-Base (2 TB seeds), and try 64 + 16 on U-Many and U-Dim8.
+def _b(arms, f, b):
+    return {k.replace('_lr', f'_b{f}_lr'): dict(v, fwd_per_cond=f, bwd_per_cond=b) for k, v in arms.items()}
+RUNGS['u8'] = {**ustage('S_Uc', [('mestk5', dict(_ROUTES2['mest'], beta_fwd=5.0)),
+                                 ('mestk10', dict(_ROUTES2['mest'], beta_fwd=10.0)), 'mestmadf'], ['cf']),
+               **_b(ustage('S_Uw', ['mest'], ['cf'], seeds=(0, 1)), 32, 8),
+               **_b(ustage('S_Uw', ['mest'], ['cf'], seeds=(0, 1)), 16, 4),
+               **_b(ustage('S_U8w', ['mest'], ['cf']), 64, 16),
+               **_b(ustage('S_UMw', ['mest'], [('cf', _cf128)]), 64, 16)}
+
 if __name__ == '__main__':
     cmd, rung = sys.argv[1], sys.argv[2]
     opt = lambda k, d: sys.argv[sys.argv.index(k) + 1] if k in sys.argv else d
