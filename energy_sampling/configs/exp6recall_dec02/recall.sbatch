@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH --time=04:00:00
-#SBATCH --mem=64G
+#SBATCH --mem=128G
 #SBATCH --cpus-per-task=32
 #SBATCH --tasks-per-node=1
 #SBATCH --account=torch_pr_226_chemistry
@@ -10,7 +10,7 @@
 
 # exp6recall_dec02: search recall of tuned_v2 exp-6 against the Day FIT+DMA landscapes (eval/exp6_calibration/
 # recall_day.py), CPU only. Array task a = Day molecule a of STEMS. Its space groups are split over WORKERS processes
-# (THREADS threads each): Day structures relaxed under exp-6 (reference), then N random starts per group (search);
+# (THREADS threads each; 8 workers in 64 GB were OOM-killed at 2,000 starts, 2026-12-02): Day structures relaxed under exp-6 (reference), then N random starts per group (search);
 # then the molecule's readout (DATA/<stem>_recall.json). The data folder was prepared locally (seeds, molecule files,
 # panel.json). Resumable: a resubmission redoes only runs without minima files.
 #   sbatch recall.sbatch            (from this directory)
@@ -25,8 +25,8 @@ BATTERY=${WORKDIR}/configs/exp6recall_dec02
 DATA=/scratch/mk8347/data/crystal_datasets/exp6_recall_day_dec02
 PARAMS=/scratch/mk8347/data/crystal_datasets/exp6_calibration_nov30/tuned_v2.json
 N=${N:-2000}
-WORKERS=${WORKERS:-8}
-THREADS=${THREADS:-4}
+WORKERS=${WORKERS:-4}
+THREADS=${THREADS:-8}
 STEMS=(debfoi keqsoq vanlax ocydeo tifxov magxav txctdd waptow spirdo ruhtev backey hermib eqixei ticjeu fafkom gilxad pigwek caxpun cpflur izalom)
 STEM=${STEMS[${SLURM_ARRAY_TASK_ID:-0}]}
 LOGS=${BATTERY}/joblogs
