@@ -1,6 +1,7 @@
 import contextlib
 import copy
 import gc
+import inspect
 from argparse import Namespace
 from time import sleep
 from typing import Optional, Tuple
@@ -16,7 +17,8 @@ from mxtaltools.common.geometry_utils import lat2sph_rotvec
 from mxtaltools.common.utils import log_rescale_positive, is_cuda_oom
 from mxtaltools.constants.space_group_feature_tensor import SG_FEATURE_TENSOR
 from mxtaltools.constants.space_group_info import SYM_OPS
-from mxtaltools.dataset_utils.data_class_methods.crystal_analysis import COMPUTES_REQUIRE_CLUSTER
+from mxtaltools.dataset_utils.data_class_methods.crystal_analysis import (COMPUTES_REQUIRE_CLUSTER, EXP6_DEFAULT_CHARGES,
+                                                                          EXP6_DEFAULT_PARAMS, MolCrystalAnalysis)
 from mxtaltools.dataset_utils.data_classes import MolCrystalData
 from mxtaltools.dataset_utils.utils import collate_data_list
 from mxtaltools.mlip_interfaces.AL_mace_utils import load_mace_model, drain_mace_phase_timing
@@ -38,6 +40,26 @@ ANALYSIS_ONLY_KEYS = ('penalty_nats', 'log_reference_nats')
 # derivative of the energy (a hard cutoff drops every pair crossing it from the gradient).
 LJ_FAMILY = ('lj', 'qlj', 'elj')
 LJ_ENVELOPE_A = 1.0
+#: energy routes whose analyze output is already per molecule (kJ/mol), so generator_energy does not divide it by z_prime
+PER_MOLECULE_ENERGY_FUNCTIONS = ('uma', 'mace', 'exp6')
+#: energy_config.exp6_kwargs as the exp6 route resolves it when a key is absent: MXtalTools' own 'exp6' compute defaults
+EXP6_KWARGS_DEFAULT = {'params': EXP6_DEFAULT_PARAMS, 'charges': EXP6_DEFAULT_CHARGES}
+#: the keys energy_config.exp6_kwargs accepts: compute_exp6_energy's exp6_* arguments, without the prefix (the crystal
+#: search's exp6_kwargs convention). analyze forwards every keyword to every compute, so a misspelt key would be inert
+EXP6_KWARGS_KEYS = tuple(p[len('exp6_'):] for p in
+                         inspect.signature(MolCrystalAnalysis.compute_exp6_energy).parameters
+                         if p.startswith('exp6_'))
+
+
+def exp6_settings(value):
+    """energy_config.exp6_kwargs resolved: a plain dict (yaml nests dicts as Namespaces) over EXP6_KWARGS_DEFAULT,
+    keys sorted. Raises on a key compute_exp6_energy does not take (EXP6_KWARGS_KEYS)."""
+    d = {} if value is None else (dict(vars(value)) if hasattr(value, '__dict__') else dict(value))
+    bad = sorted(set(d) - set(EXP6_KWARGS_KEYS))
+    if bad:
+        raise ValueError(f'energy_config.exp6_kwargs: unknown keys {bad}; the exp6 compute takes {list(EXP6_KWARGS_KEYS)}')
+    out = dict(EXP6_KWARGS_DEFAULT, **d)
+    return {k: out[k] for k in sorted(out)}
 
 
 def mlip_dispersion_settings(value):
@@ -288,6 +310,7 @@ class MolecularCrystal(BaseSet):
                  lambda_mix: float = 1.0,  # 1 = pure physical target; 0 = pure prior-flow target (the null test). Schedulable via balance.anneal_coeffs.
                  energy_reference: Optional[str] = None,  # 'seed_min': score the physical leg against each condition's lowest seed energy (set_energy_reference); None: no reference
                  crystal_coordinates: str = 'latent',  # 'latent': x is the trainer latent; 'fd': x is crystal_fd's fundamental-domain chart in [-1, 1]^d (energies/fd_coordinates.py), Z' = 1 only, its rows in the slots of energies/fd_coordinates.py::FDSlotLayout over space_groups
+                 exp6_kwargs: Optional[dict] = None,  # exp6 route only: the 'exp6' compute's options without the exp6_ prefix (the crystal search's exp6_kwargs), e.g. {'params': <parameter set name or exp6_params/1 JSON path>, 'charges': 'mmff'}; absent keys take EXP6_KWARGS_DEFAULT. Not read on any other route
                  ):
 
         super(MolecularCrystal, self).__init__()
@@ -403,6 +426,22 @@ class MolecularCrystal(BaseSet):
         self.density_reference_temperature = None
         self.internal_oom_recovery = internal_oom_recovery
         self.analyze_kwargs = effective_analyze_kwargs(energy_function, analyze_kwargs)   # yaml nests dicts as Namespaces
+        # the exp6 route: the typed exp-6 field's options reach analyze as its exp6_* keywords, and so every identity
+        # that reads self.analyze_kwargs (noised_prior.identity). One home for them: analyze_kwargs may not carry any
+        self.exp6_kwargs = None
+        if self.energy_function == 'exp6':
+            stray = sorted(k for k in self.analyze_kwargs if k.startswith('exp6_'))
+            if stray:
+                raise ValueError(f'energy_config.analyze_kwargs carries {stray}: set the exp6 options in '
+                                 f'energy_config.exp6_kwargs (without the exp6_ prefix)')
+            if abs(float(lj_coeff) - 1.0) > 1e-9:   # read inside compute_eLJ_energy only: inert here
+                raise ValueError(f'energy_config.lj_coeff {lj_coeff!r} on the exp6 route, which is in kJ/mol per '
+                                 f'molecule with no correction factor: set it to 1.0')
+            self.exp6_kwargs = exp6_settings(exp6_kwargs)
+            from mxtaltools.analysis.exp6_ff import parameter_set
+            parameter_set(self.exp6_kwargs['params'])   # an unknown name or unreadable file raises here, not mid-run
+            self.analyze_kwargs.update({f'exp6_{k}': v for k, v in self.exp6_kwargs.items()})
+            print(f'exp6 energy: {self.exp6_kwargs}')
         self.host_gas_phase_reference = bool(host_gas_phase_reference)
         # mol_id -> isolated-molecule MLIP energy, filled lazily on first sight of
         # each molecule. Deliberately NOT checkpointed: it is a pure function of the
@@ -1260,7 +1299,7 @@ class MolecularCrystal(BaseSet):
             density_energy = density_penalty(crystal_batch.packing_coeff)
             self.assert_lj_coeff_stamped(crystal_batch)
             mol_energy = getattr(crystal_batch, self.energy_function)
-            if self.energy_function not in ['uma', 'mace']:
+            if self.energy_function not in PER_MOLECULE_ENERGY_FUNCTIONS:   # exp6: already per molecule, kJ/mol
                 mol_energy = mol_energy / crystal_batch.z_prime
 
             if self.energy_function in ['lj', 'qlj', 'elj'] and self.lj_rescale is not None:
@@ -1325,7 +1364,7 @@ class MolecularCrystal(BaseSet):
             # that nothing downstream would flag.
             crystal_energy = self.prior_knn.energy(latents)
 
-        elif self.energy_function in ['lj', 'qlj', 'elj', 'silu', 'uma', 'mace']:
+        elif self.energy_function in ['lj', 'qlj', 'elj', 'silu', 'uma', 'mace', 'exp6']:
             # NO `self.lj_coeff *` HERE ANY MORE: `.elj` arrives already scaled,
             # because compute_eLJ_energy multiplies by the batch's own lj_coeff
             # (stamp_lj_coeff writes it). Multiplying again would square the

@@ -967,6 +967,13 @@ def get_problem_definition(args) -> dict:
         d = energy_config['mlip_dispersion']
         d = dict(vars(d)) if hasattr(d, '__dict__') else dict(d)
         energy_config['mlip_dispersion'] = {k: d[k] for k in sorted(d)}
+    # exp6_kwargs (the exp6 route's parameter set and charges) is identity on that route, as resolved (an absent key and
+    # its default name the same problem), and absent on every other route, which does not read it
+    if args.energy_function == 'exp6':
+        from energies.molecular_crystal import exp6_settings
+        energy_config['exp6_kwargs'] = exp6_settings(energy_config.get('exp6_kwargs'))
+    else:
+        energy_config.pop('exp6_kwargs', None)
 
     definition = {
         # explicit schema version -- bump when adding/removing a field below

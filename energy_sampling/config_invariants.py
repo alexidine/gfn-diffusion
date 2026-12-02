@@ -249,7 +249,7 @@ def batch_ceiling_above_floor(cfg: dict) -> list[Violation]:
 # must make the angular check ABSTAIN, not assume. A false pass costs a crash at
 # model construction; a false failure costs trust in every other rule here.
 _ANGULAR_ENERGY_FUNCTIONS = frozenset({
-    'elj', 'lj', 'qlj', 'uma', 'mace', 'combo', 'silu', 'silu_energy',
+    'elj', 'lj', 'qlj', 'exp6', 'uma', 'mace', 'combo', 'silu', 'silu_energy',
     'simple_density', 'ellipsoid_overlap', 'crystal_harmonic', 'crystal_multiharmonic',
     # latent_knn scores a REAL crystal parameterization (is_crystal True), so it
     # carries cell angles despite being scored in latent space.
