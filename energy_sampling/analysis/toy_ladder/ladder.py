@@ -498,7 +498,9 @@ RUNGS['u7'] = {k.replace('_lr3e-4_s', '_lr3e-4_dec4_s') if v.get('tb_decay_steps
 # u8 (after the u3 / u5 / u6 read, 2026-12-02 02:05). (a) The crystal-like narrow start S_Uc hands TB a cold q (T 0.67)
 # and mest / head2 end at 0.15-0.22 nats (hot start 0.018), still falling at 6000 steps, with ~98% of fresh rows past
 # their knee of 2: is the fresh-side knee capping how fast q heats? mest at fresh knees 5 and 10, and the MAD knee on
-# the fresh side. (b) Draws per step: 64 + 16 per step reached the bar at 0.09M calls (first crossing) vs 0.27-0.33M at
+# the fresh side. CORRECTION (review round 4): 0.98 was the level position (lvl_pos), not the knee share; sat_f was
+# 0.39 at TB entry falling to 0.03-0.08. Under mest a wider fresh knee also lowers the level, so these arms confound
+# knee and level. (b) Draws per step: 64 + 16 per step reached the bar at 0.09M calls (first crossing) vs 0.27-0.33M at
 # 256 + 64; push to 32 + 8 and 16 + 4 on U-Base (2 TB seeds), and try 64 + 16 on U-Many and U-Dim8.
 def _b(arms, f, b):
     return {k.replace('_lr', f'_b{f}_lr'): dict(v, fwd_per_cond=f, bwd_per_cond=b) for k, v in arms.items()}
@@ -528,6 +530,32 @@ RUNGS['u9'] = {**_b({k.replace('_lr3e-4', '_lr3e-4_x4'): v for k, v in ustage('S
                **ustage('S_Uw', ['mest'], [('cfw', _cfw(4))]),
                **ustage('S_UMw', ['mest'], [('cfw', _cfw(4, 128)), ('cw', dict(_UROWS['cw'], tb_copies=128))]),
                **ustage('S_U8w', ['mest'], [('cfw', _cfw(8))])}
+
+# u10 (review round 4, ~04:30): (a) delete the stored-row lift: at L = log Z the fixed point q = p does not depend on the
+# stored rows, but a mean stored pull (pull_b < 0, sustained by haze) turns the stored term into an MLE onto the row
+# law, and the crystal law's density ~ r^-N is a spike at the minima. center exact_nolift (L = log Z + the stored rows'
+# mean offset, so the mean pull is ~0) on the narrow start (2 TB seeds) and on U-Str's narrow thermal rows (ch067).
+# (b) live-faithful level routes: the live unconditional_tb trains q by per-row TB on stored rows only at knee 80
+# against a head fitted to the MEAN of fresh log w (toy 'zc'); the same with the head on the log-mean-exp (one key).
+# (c) floor seeds (U-Many 1-2, U-Dim8 1; readout on): the U-Many floor's two streams read 0.0635 and 0.102.
+# (d) start heat at no energy cost: the narrow start's MLE with its kick range out to 1.75 sigma sqrt(N) (S_Ucw).
+# (e) is the small-batch call advantage the step-counted ramp? 256 + 64 with a 500-step ramp, 2 seeds.
+# (f) ch067 on a second TB seed (its fail was one excursion in the decay).
+_START['S_Ucw'] = dict(_START['S_Uc'], kick_hi=3.5)
+_ZC = {'zcm80': dict(loss='zc', head_target='mean', beta=80.0), 'zcl80': dict(loss='zc', head_target='lme', beta=80.0)}
+_NL = ('nolift', dict(center='exact_nolift', beta_fwd=2.0))
+RUNGS['u10'] = {'S_Ucw_start': dict(_START['S_Ucw'], tb_steps=0, save_mle=f'{STARTS}/S_Ucw.pt'),
+                **ustage('S_Uc', [_NL], ['cf'], seeds=(0, 1)),
+                **ustage('S_Uc', [(k, v) for k, v in _ZC.items()], ['cf']),
+                'floor_UMs1': dict(RUNGS['u2_prep']['floor_UM'], strat_samples=512, seed=1),
+                'floor_U8s1': dict(RUNGS['u2_prep']['floor_U8'], strat_samples=512, seed=1),
+                **ustage('S_USw', [_NL], [('ch067', dict(_UROWS['ch'], tb_noise=0.0133))]),
+                **ustage('S_Uw', [(k, v) for k, v in _ZC.items()], ['cf']),
+                **{k.replace('_lr3e-4', '_lr3e-4_r500'): v
+                   for k, v in ustage('S_Uw', ['mest'], ['cf'], seeds=(0, 1), extra=dict(tb_ramp=500)).items()},
+                'floor_UMs2': dict(RUNGS['u2_prep']['floor_UM'], strat_samples=512, seed=2),
+                **ustage('S_USw', ['mest'], [('ch067', dict(_UROWS['ch'], tb_noise=0.0133))], seeds=(1,)),
+                **ustage('S_Ucw', ['mest', 'head2'], ['cf'])}   # last: they load S_Ucw_start's output
 
 if __name__ == '__main__':
     cmd, rung = sys.argv[1], sys.argv[2]
