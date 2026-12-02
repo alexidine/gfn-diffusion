@@ -20,8 +20,14 @@ Frames are dropped when not labelled, when their shortest intermolecular contact
 holes), or when more than E_MAX above their molecule's lowest MLIP frame.
 
 Molecules are split once (seeded) into fit and validation (--val_frac); the validation readout, for FIT and for the
-current values, is written at every --eval_every steps; the step (FIT included) with the lowest validation SELECT
-(the RMS energy residual below 10 kJ/mol, the region the search surrogate must get right) is kept.
+current values, is written at every --eval_every steps; the step (FIT included) with the lowest validation score is
+kept: the RMS energy residual below 10 kJ/mol plus the normalised gradient RMS at the MLIP's minima, each divided by
+its value at FIT (so a step cannot buy energy accuracy by giving the minima's cells back).
+
+minimum   (--w_min) every molecule of a step also brings its MLIP-minimum frames ('mace_csp_min'), and the mean over
+          them of ((g_exp6 - g_mlip) / sigma_k)^2 on their active coordinates is added: at an MLIP minimum g_mlip is ~0,
+          so this asks exp-6 to have its minimum at the MLIP's cell. Without it (2026-12-01 run, w_min 0) the tuned
+          field's minima were 3.8% denser than MACE-CSP's on 47 known crystals (median), FIT's 5.4% less dense.
 
 The learning rate ramps linearly from 0 over the first --warmup steps.
 
@@ -49,7 +55,15 @@ RANK_MIN_GAP = 0.5  # readout only: MLIP-minimum pairs closer than this are not 
 # bound the prototype (2026-11-25) drove one pair to A 1832, B 4.75, C 21.4 by step ~110: no repulsive wall
 BOUND = dict(logA=1.0, B=0.5, logC=1.0, logs=0.5)
 # the readout that picks the kept step; the all-frames weighted RMS rose while this fell in the prototype (2026-11-25)
-SELECT = 'low_rms_kJ'
+SELECT = ('low_rms_kJ', 'min_grad_rms')
+MLIP_MIN = 'mace_csp_min'  # frames source of the MLIP's own minima
+
+
+def select_score(v, v0):
+    """Sum over SELECT of the validation readout divided by its value at FIT (lower is better)."""
+    if any(v.get(k) is None or not v0.get(k) for k in SELECT):
+        return math.inf
+    return sum(v[k] / v0[k] for k in SELECT)
 
 
 class Params(torch.nn.Module):
@@ -234,6 +248,13 @@ def evaluate(frames, idx, params, refresh, create_graph):
     return e.double().cpu() if not create_graph else e.double(), g.double().cpu() if not create_graph else g.double()
 
 
+def minimum_term(frames, idx, g):
+    """Mean normalised squared gradient residual over frames ``idx`` (MLIP minima) on their active coordinates."""
+    m = frames.active[idx].to(g.device).to(g.dtype)
+    gg = (g - frames.g_mlip[idx].to(g.device)) / frames.sigma.to(g.device)
+    return (m * gg ** 2).sum() / m.sum().clamp_min(1e-12)
+
+
 def molecule_terms(frames, idx, e, g):
     """(energy term, gradient term) of one molecule's frames."""
     dev = e.device
@@ -252,7 +273,7 @@ def molecule_terms(frames, idx, e, g):
 def readout(frames, mols, params, refresh):
     """Validation metrics: weighted within-molecule RMS of the energy residual (kJ/mol), RMS of it below 10 kJ/mol,
     normalised gradient RMS, and the fraction of MLIP-minimum pairs (> 0.5 kJ/mol apart) in the MLIP's order."""
-    res = dict(w_rms=[], low_rms=[], grad_rms=[], order_right=0, order_pairs=0)
+    res = dict(w_rms=[], low_rms=[], grad_rms=[], min_grad=[], order_right=0, order_pairs=0)
     for mol in mols:
         idx = frames.of(mol)
         if not len(idx):
@@ -269,6 +290,9 @@ def readout(frames, mols, params, refresh):
             res['low_rms'].append(float(torch.sqrt(((d[low] - d[low].mean()) ** 2).mean())))
         m = frames.active[idx]
         res['grad_rms'].append(float(torch.sqrt((((g - frames.g_mlip[idx]) / frames.sigma)[m] ** 2).mean())))
+        mm = [j for j, i in enumerate(idx) if str(frames.source[i]) == MLIP_MIN]
+        if mm:
+            res['min_grad'].append(float(torch.sqrt(minimum_term(frames, idx[mm], g[mm]))))
         mins = [j for j, i in enumerate(idx) if str(frames.source[i]).endswith('_min')]
         for a in range(len(mins)):
             for b in range(a + 1, len(mins)):
@@ -279,6 +303,7 @@ def readout(frames, mols, params, refresh):
     return dict(w_rms_kJ=float(np.median(res['w_rms'])) if res['w_rms'] else None,
                 low_rms_kJ=float(np.median(res['low_rms'])) if res['low_rms'] else None,
                 grad_rms=float(np.median(res['grad_rms'])) if res['grad_rms'] else None,
+                min_grad_rms=float(np.median(res['min_grad'])) if res['min_grad'] else None,
                 order_right=res['order_right'] / max(res['order_pairs'], 1), order_pairs=res['order_pairs'])
 
 
@@ -303,6 +328,7 @@ def main():
     ap.add_argument('--molecules', type=int, default=6, help='molecules per step')
     ap.add_argument('--frames_per', type=int, default=16, help='random frames per molecule per step')
     ap.add_argument('--w_grad', type=float, default=0.1)
+    ap.add_argument('--w_min', type=float, default=1.0, help='weight of the gradient at the MLIP minima (0: off)')
     ap.add_argument('--val_frac', type=float, default=0.15)
     ap.add_argument('--eval_every', type=int, default=100)
     ap.add_argument('--device', default='cuda')
@@ -323,19 +349,23 @@ def main():
     fit0 = readout(frames, frames.val_mols, params, refresh)
     print(f'validation at FIT: {fit0}', flush=True)
     # FIT itself is a candidate: if no step beats it on validation, the file is FIT (best step 0)
-    best = (fit0[SELECT] if fit0[SELECT] is not None else math.inf, params.spec(), 0)
+    best = (select_score(fit0, fit0), params.spec(), 0)
     history, t0, cut = [], time.time(), [0, {}]
     for step in range(1, a.steps + 1):
         opt.zero_grad()
-        le = lg = 0.0
+        le = lg = lm = 0.0
         for mol in rng.choice(frames.fit_mols, min(a.molecules, len(frames.fit_mols)), replace=False):
             pool = frames.of(mol)
             pick = rng.choice(pool, min(a.frames_per, len(pool)), replace=False)
-            e, g = evaluate(frames, pick, params, refresh, create_graph=True)
-            a_, b_ = molecule_terms(frames, pick, e, g)
+            mins = frames.of(mol, MLIP_MIN) if a.w_min > 0 else np.zeros(0, dtype=int)
+            both = np.concatenate([pick, mins])
+            e, g = evaluate(frames, both, params, refresh, create_graph=True)
+            a_, b_ = molecule_terms(frames, pick, e[:len(pick)], g[:len(pick)])
             le, lg = le + a_, lg + b_
+            if len(mins):
+                lm = lm + minimum_term(frames, mins, g[len(pick):])
         k = min(a.molecules, len(frames.fit_mols))
-        loss = (le + a.w_grad * lg) / k
+        loss = (le + a.w_grad * lg + a.w_min * lm) / k
         loss.backward()
         if step == 1:  # the parameters must reach the energy: a silent detach would fit nothing
             dead = [k for k, v in (('A', params.dlogA), ('B', params.dB), ('C', params.dlogC), ('charge scale', params.dlogs))
@@ -355,7 +385,7 @@ def main():
                       f'{cut[0]} steps so far', flush=True)
         if step % a.eval_every == 0 or step == a.steps:
             v = readout(frames, frames.val_mols, params, refresh)
-            score = v[SELECT] if v[SELECT] is not None else math.inf
+            score = select_score(v, fit0)
             history.append(dict(step=step, loss=float(loss), val=v, s=time.time() - t0))
             print(f'step {step}: loss {float(loss):.3f}; validation {v}; {time.time() - t0:.0f} s', flush=True)
             if score < best[0]:
