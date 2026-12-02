@@ -8,7 +8,8 @@ runs it came from). Scoring the values (0-4) is the page's job; this file only g
 
 Values are means of the last 4 TB evals (`window4` in each run's summary.json). The haze share is the eval's
 `train_ghost_frac` where the run has it (block 1), else the share of the last 4 TB evals' parity draws (8 training
-conditions x 128 draws each) with log q - log p > 20 nats (dx batteries)."""
+conditions x 128 draws each) with log q - log p > 20 nats (dx batteries). Unconditional problems (U*, d_c 0) leave the
+dimensions that need conditions (COND_ONLY) at None."""
 import json
 import math
 import os
@@ -45,13 +46,56 @@ PROBLEMS = [
          runs={'exact': ['dx7/S_sub_exact_tail20_s0']},
          note={'exact': 'bound on fresh draws = drop draws more than 20 nats below the median (no clip run on exact draws)'}),
 ]
+# unconditional problems (ladder.py, '# u1b' block onward): one target, no conditions; every run starts MLE from the
+# basin minima a search would give, never from exact draws. 'exact' here = TB stored rows that are exact draws of p
+# (thermal kicks of the minima on an equal-weight Gaussian target), not the conditional problems' exact-draw MLE.
+_MEST = ('level route: Huber M-estimate of log Z over fresh and stored rows (mest); stored rows: the found minima kicked '
+         'at a log-uniform radius of 0.05-2.15 basin widths (the crystal law)')
+_THERM = ('stored rows: each minimum kicked by one basin width{}, which on this Gaussian target with equal basin weights '
+          'are exact draws of p; MLE starts from the minima, not from exact draws; level route mest')
+_LIVE = ('the live unconditional route modelled in the toy: per-row TB on stored rows only at knee 80, level head fitted '
+         'on the mean of fresh log w (toy loss zc, head on the mean); stored rows: the crystal law')
+_HOT = '; MLE start: the minima kicked at 2.5 basin widths (hot)'
+_NARROW = '; MLE start: the minima kicked at a log-uniform radius of 0.05-2.15 basin widths (narrow, crystal-like)'
+PROBLEMS += [
+    dict(id='U1', short='U-Base', name='Unconditional: one target, 4 round basins, equal weights', base=True,
+         runs={'exact': ['u1b/S_Uw_cw_mest_lr3e-4_s0'],
+               'minima': ['u6/S_Uw_cf_mest_lr3e-4_s0', 'u6/S_Uw1_cf_mest_lr3e-4_s0'],
+               'live': ['u10/S_Uw_cf_zcm80_lr3e-4_s0']},
+         note={'exact': _THERM.format('') + _HOT,
+               'minima': _MEST + _HOT + '; the 2 runs are 2 MLE starts (MLE seeds 0 and 1), TB seed 0 each; the '
+                                       'head-fitted level (head2) on the same starts ends at KL 0.023 (mest 0.021-0.024)',
+               'live': _LIVE + _HOT}),
+    dict(id='U2', short='U-Base narrow', name='Unconditional U-Base from a narrow, crystal-like start',
+         runs={'exact': ['u9/S_Uc_cw_mest_lr3e-4_s0'],
+               'minima': ['u3/S_Uc_cf_mest_lr3e-4_s0', 'u3/S_Uc_cf_mest_lr3e-4_s1'],
+               'live': ['u10/S_Uc_cf_zcm80_lr3e-4_s0']},
+         note={'exact': _THERM.format('') + _NARROW, 'minima': _MEST + _NARROW, 'live': _LIVE + _NARROW}),
+    dict(id='U3', short='U-Many', name='Unconditional: 16 basins, unequal weights',
+         runs={'minima': ['u2/S_UMw_cf_mest_lr3e-4_s0', 'u4/S_UMw_cf_mest_lr3e-4_s1']},
+         note={'minima': _MEST + ', 128 per basin (equal: minima carry no weights)' + _HOT}),
+    dict(id='U4', short='U-Str', name='Unconditional: stretched basins (stiff/soft width ratio 10)',
+         runs={'exact': ['u2/S_USw_ch_mest_lr3e-4_s0', 'u4/S_USw_ch_mest_lr3e-4_s1', 'u4/S_USw_ch_mest_lr3e-4_s2'],
+               'minima': ['u2/S_USw_cf_mest_lr3e-4_s0', 'u6/S_USw_cf_mest_lr3e-4_s1']},
+         note={'exact': _THERM.format(", shaped by the basin's own widths") + _HOT.replace('kicked', 'kicked (shaped by their widths)'),
+               'minima': _MEST + _HOT.replace('kicked', 'kicked (shaped by their widths)')}),
+    dict(id='U5', short='U-Dim8', name='Unconditional: 8 dimensions',
+         runs={'minima': ['u2/S_U8w_cf_mest_lr3e-4_s0']},
+         note={'minima': _MEST + _HOT}),
+    dict(id='U6', short='U-Sub', name='Unconditional: the search found 3 of the 4 basins',
+         runs={'minima': ['u5/S_Us3w_cf_mest_lr3e-4_s0']},
+         note={'minima': _MEST + _HOT + '; MLE and stored rows hold only the 3 found basins'}),
+]
+# dimensions that need conditions: None on an unconditional problem (its 'held' eval is a second draw of the same target)
+COND_ONLY = {'heldout'}
 # not run: descriptors as planned (docs/design/toy_ladder_mastery_map.md section 3); none measured
 PLANNED = [
-    dict(id='N1', short='Dim-8/12', name='More dimensions', N='8 or 12', M='4', weights='equal', shape='round', cond='1 variable, smooth',
-         conds='64 / 32', examples='every basin', differs=['N']),
-    dict(id='N2', short='Stretched', name='Stretched basins', N='4', M='4', weights='equal', shape='stretched, stiff/soft width ratio 10',
-         cond='1 variable, smooth', conds='64 / 32', examples='every basin', differs=['shape']),
-    dict(id='N3', short='Many-small', name='Many basins, most of them small', N='4', M='16', weights='most basins under 1% of the mass',
+    dict(id='N1', short='Dim-8/12', name='More dimensions, conditional (unconditional 8-D run as U-Dim8)', N='8 or 12', M='4',
+         weights='equal', shape='round', cond='1 variable, smooth', conds='64 / 32', examples='every basin', differs=['N']),
+    dict(id='N2', short='Stretched', name='Stretched basins, conditional (unconditional run as U-Str)', N='4', M='4', weights='equal',
+         shape='stretched, stiff/soft width ratio 10', cond='1 variable, smooth', conds='64 / 32', examples='every basin', differs=['shape']),
+    dict(id='N3', short='Many-small', name='Many basins, most of them small, conditional (unconditional run as U-Many)', N='4', M='16',
+         weights='most basins under 1% of the mass',
          shape='round', cond='1 variable, smooth', conds='64 / 32', examples='every basin', differs=['M', 'weights']),
     dict(id='N4', short='Rough-cond', name='Rough, sparse conditions', N='4', M='4', weights='equal', shape='round',
          cond='4 variables, rough', conds='16-256 / 32', examples='1-4 basins found per condition; some none',
@@ -135,7 +179,8 @@ def describe(c):
     if c['d_c'] == 0:   # unconditional: one target, nothing moves
         return dict(fill_1_in=float(torch.exp(-fill.median())), barrier_med_kT=float(barrier.median()),
                     barrier_p10_kT=float(barrier.quantile(0.1)), smallest_share_med=float(small.median()),
-                    smallest_share_min=float(small.min()), travel_med_sigma=None, neighbour_shift_med_sigma=None)
+                    smallest_share_min=float(small.min()), travel_med_sigma=None, neighbour_shift_med_sigma=None,
+                    largest_share=float(mass.max()), n_under_1pct=int((mass < 0.01).sum()))
     grid = torch.linspace(-1, 1, 801, dtype=torch.float64)[:, None]
 
     def step(m):   # [k, M, N] consecutive centre differences, wrapped on circular rows -> [k-1, M] lengths in sigma
@@ -154,6 +199,10 @@ def examples(c):
     """Exact-draw examples per basin in the training conditions, from the saved MLE start's anchor counts."""
     st = torch.load(c['init_from'], map_location='cpu', weights_only=False)
     n = st['ancnt'].flatten()
+    if c.get('mle_rows', 'draws') == 'centres':   # minima only: one per found basin; the anchor draws only pick them
+        found = int((n > 0).sum())
+        return (f"basin minima only, no exact draws: {found} of the {n.numel()} basins found"
+                f"{' (one target)' if c['d_c'] == 0 else ''}"), n.numel() - found
     txt = (f"{c['m_s']} exact draws per condition, picked by basin mass" if c['anchor_mode'] == 'p' else
            f"{c['m_s']} exact draws per condition, split evenly over {c['anchor_modes']} of its {c['M']} basins")
     txt += f"; per basin {int(n.min())}-{int(n.max())} (median {int(n.median())})"
@@ -171,14 +220,19 @@ def main(out):
         first = next(iter(p['runs'].values()))[0]
         c = load(first)[2]
         d = describe(c)
+        unc = c['d_c'] == 0
         probs.append(dict(
             id=p['id'], name=p['name'], run=True, base=p.get('base', False), N=str(c['N']), M=str(c['M']),
             weights='equal' if c['weight_spread'] == 0 else
+            (f"unequal: largest basin {100 * d['largest_share']:.0f}%, smallest {100 * d['smallest_share_min']:.2g}%; "
+             f"{d['n_under_1pct']} of {c['M']} under 1% of the mass") if unc else
             f"unequal: smallest basin {100 * d['smallest_share_med']:.0f}% (median), {100 * d['smallest_share_min']:.1f}% (least)",
-            shape='round', sigma=c['sigma'],
+            shape='round' if c.get('aniso', 1.0) == 1.0 else f"stretched, stiff/soft width ratio {c['aniso']:g}",
+            sigma=c['sigma'],
             sharp=f"basins fill 1/{d['fill_1_in']:,.0f} of the space",
-            barrier=f"{d['barrier_med_kT']:,.0f} kT (lowest pair, median; 10% of conditions under {d['barrier_p10_kT']:,.0f})",
-            conds=f"{c['n_cond']} / {c['n_held']}",
+            barrier=f"{d['barrier_med_kT']:,.0f} kT (lowest pair)" if unc else
+            f"{d['barrier_med_kT']:,.0f} kT (lowest pair, median; 10% of conditions under {d['barrier_p10_kT']:,.0f})",
+            conds='1 / none' if unc else f"{c['n_cond']} / {c['n_held']}",
             examples=examples(c)[0], unexampled=examples(c)[1], short=p['short'],
             cond='none (unconditional)' if c['d_c'] == 0 else
             f"{c['d_c']} variable, smooth: basin centres travel ~{d['travel_med_sigma']:,.0f} basin widths over its range; "
@@ -186,6 +240,11 @@ def main(out):
             target_seed=c['target_seed'], **{k: v for k, v in d.items()}))
         for st, runs in p['runs'].items():
             for key, f in DIMS:
+                if unc and key in COND_ONLY:
+                    scores.append(dict(problem=p['id'], setting=st, dim=key, mle_value=None, value=None, seeds=0,
+                                       runs=', '.join(r.split('/')[-1] for r in runs),
+                                       note='needs conditions: not measured on an unconditional problem'))
+                    continue
                 vals = []
                 for run in runs:
                     v = f(run, load(run)[1])
@@ -208,16 +267,24 @@ def main(out):
     for q in PLANNED:
         probs.append(dict(q, run=False, unexampled=None, base=False, sharp='not set' if q['id'] != 'X' else 'not measured',
                           barrier='not set' if q['id'] != 'X' else 'not measured'))
-    # P1 descriptors that differ from P1, for highlighting
+    # descriptors that differ from the problem's reference, for highlighting: P1 for the conditional problems and for
+    # U1; U1 for the other unconditional problems ('ref' names it on the unconditional rows)
     base = probs[0]
+    ubase = next((q for q in probs if q['id'] == 'U1'), None)
     for q in probs[1:]:
         if q['run']:
-            q['differs'] = [k for k in ('N', 'M', 'weights', 'shape', 'conds') if q[k] != base[k]]
-            if q['sigma'] != base['sigma']:
+            ref = ubase if q['id'].startswith('U') and q is not ubase else base
+            if q['id'].startswith('U'):
+                q['ref'] = ref['id']
+            q['differs'] = [k for k in ('N', 'M', 'weights', 'shape', 'conds') if q[k] != ref[k]]
+            if q['sigma'] != ref['sigma']:
                 q['differs'] += ['sharp']
-            if q['unexampled'] != base['unexampled'] or 'evenly' in q['examples']:
+            if (q['unexampled'] != ref['unexampled'] or 'evenly' in q['examples']
+                    or ('minima only' in q['examples']) != ('minima only' in ref['examples'])):
                 q['differs'] += ['examples']
-            if q['target_seed'] != base['target_seed']:
+            if q['cond'].startswith('none') != ref['cond'].startswith('none'):
+                q['differs'].append('cond')
+            if q['target_seed'] != ref['target_seed']:
                 q['differs'].append('layout')
     base['differs'] = []
     code = open(os.path.abspath(__file__), encoding='utf-8').read()
