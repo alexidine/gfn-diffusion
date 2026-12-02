@@ -105,3 +105,18 @@ def test_exact_nolift_and_stats(tmp_path):
         assert k in e, k
     for k in ('width_t_med', 'small5_ratio', 'top_deficit', 'tst_core_deficit', 'rkl_trim_med'):
         assert k in e['train'], k
+
+
+def test_transformer_conditioner_and_mle_optimizer_knobs(tmp_path):
+    """conditioner transformer (the crystal NF's), with the crystal's spline floor and tied derivatives, trains by MLE
+    on fresh exact draws under the optimizer knobs (AdamW + beta2 + global grad-norm clip): the loss falls, every
+    block's conditioner is a transformer, and the spline settings reach the blocks."""
+    a, s = arm(str(tmp_path), 'tf', conditioner='transformer', tf_width=32, tf_layers=2, tf_heads=4, tf_fp32=1,
+               blocks=1, bins=8, min_bin_height=1e-7, tied=2.0, adam_b2=0.99, weight_decay=1e-4, grad_clip=1.0,
+               mle_fresh=1, noise=0.0, mle_max=80, mle_decay_steps=20, tb_steps=0)
+    blk = a.flow.flow.blocks[0]
+    assert len(a.flow.flow.blocks) == 1
+    assert 'ransformer' in type(blk.made).__name__ or hasattr(blk.made, 'layers'), type(blk.made).__name__
+    assert abs(float(blk.min_height.max()) - 1e-7) < 1e-12 and blk.tied == 2.0
+    loss = [json.loads(l)['loss'] for l in open(os.path.join(str(tmp_path), 'tf', 'trace.jsonl'))]
+    assert loss[-1] < loss[0], (loss[0], loss[-1])

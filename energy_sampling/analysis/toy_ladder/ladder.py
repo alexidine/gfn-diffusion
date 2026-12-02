@@ -578,6 +578,32 @@ _START['S_Ug15'] = dict(_START['S_Uw'], noise=0.03)
 RUNGS['u11'] = {**{f'{k}_start': dict(_START[k], tb_steps=0, save_mle=f'{STARTS}/{k}.pt') for k in ('S_Ug10', 'S_Ug15')},
                 **ustage('S_Ug10', ['mest'], ['cf']), **ustage('S_Ug15', ['mest'], ['cf'])}
 
+# m1 (owner, 2026-12-02 ~16:30): learning to train. MLE only, on FRESH exact draws of the target every step (no
+# stored rows, no level, no TB), so only the model and the optimizer move the KL curve. The flow is the crystal NF's
+# (configs/mk_dev.yaml flow.nf: 1 block, causal-transformer conditioner 256 x 4 layers x 8 heads, 32 bins, bin floor
+# 1e-7, tied derivatives 2.0, context 128 / 512); one knob changed per arm from that baseline (M1B, LR 3e-4, batch 512,
+# Adam betas (0.9, 0.999), 20000 steps, cosine decay to 0.1x over the last 5000). U-Base, seed 0 (+ a baseline seed 1
+# for the run-to-run spread). Question: which settings make KL(p||q) fall faster per step and per second, and which
+# change the slope rather than shift the curve. Readout: the KL curve (metrics.jsonl every 1000 steps; trace.jsonl
+# loss every 10), steps to KL 0.1 / 0.05, converged or still falling. Not in this round: weight averaging (EMA) and
+# reduce-on-plateau (not built).
+_XNF = dict(conditioner='transformer', tf_width=256, tf_layers=4, tf_heads=8, tf_norm='layer', tf_mlp_ratio=4,
+            tf_fp32=0, blocks=1, bins=32, min_bin_height=1e-7, tied=2.0, context_dim=128, context_hidden=512,
+            hidden=512, depth=2)
+_M1B = dict(_U, **dict(_MLE, max_minutes=240.0), mle_fresh=1, **_XNF, mle_lr=3e-4)
+_M1 = {'B': {}, 'B_s1': dict(seed=1),
+       'lr1e-4': dict(mle_lr=1e-4), 'lr1e-3': dict(mle_lr=1e-3),
+       'cosall': dict(mle_decay_steps=19800),
+       'bat128': dict(mle_batch=128), 'bat2048': dict(mle_batch=2048),
+       'b2_099': dict(adam_b2=0.99), 'wd1e-4': dict(weight_decay=1e-4), 'clip1': dict(grad_clip=1.0),
+       'L2': dict(tf_layers=2), 'L8': dict(tf_layers=8), 'W128': dict(tf_width=128), 'W512': dict(tf_width=512),
+       'bins16': dict(bins=16), 'bins64': dict(bins=64),
+       'made_ref': dict(conditioner='made', blocks=2, bins=8, hidden=64, depth=2, context_dim=32, context_hidden=64,
+                        min_bin_height=0.0, tied=0.0, mle_lr=1e-3),
+       'B_long': dict(mle_max=80000)}
+RUNGS['m1'] = {f'M1{k}': dict(_M1B, **v) for k, v in _M1.items()}
+RUNGS['m1_smoke'] = {'M1B_smoke': dict(_M1B, mle_max=600, mle_decay_steps=200, eval_every=200)}
+
 if __name__ == '__main__':
     cmd, rung = sys.argv[1], sys.argv[2]
     opt = lambda k, d: sys.argv[sys.argv.index(k) + 1] if k in sys.argv else d

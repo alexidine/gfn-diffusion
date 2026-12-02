@@ -117,6 +117,13 @@ DEFAULTS = dict(
     mle_rows='draws', mle_copies=32, kick_law='gauss', kick_lo=0.1, kick_hi=4.2,
     # flow
     blocks=2, bins=8, hidden=64, depth=2, context_dim=32, context_hidden=64, level_hidden=64,
+    # conditioner: 'made' (hidden x depth) or 'transformer' (the crystal NF's causal transformer: tf_width, tf_layers,
+    # tf_heads, tf_norm, MLP tf_mlp_ratio x width; bf16 layers unless tf_fp32). min_bin_height > 0: floor on every
+    # row's bin heights; tied > 0: knot derivatives tied to the neighbouring bin slopes (the crystal NF uses 1e-7 / 2.0)
+    conditioner='made', tf_width=256, tf_layers=4, tf_heads=8, tf_norm='layer', tf_mlp_ratio=4, tf_fp32=0,
+    min_bin_height=0.0, tied=0.0,
+    # MLE optimizer: Adam (AdamW when weight_decay > 0) with betas (0.9, adam_b2); grad_clip > 0: global grad-norm clip
+    adam_b2=0.999, weight_decay=0.0, grad_clip=0.0,
     # MLE
     mle_lr=1e-3, mle_batch=512, mle_max=4000, mle_min=200, mle_eval_every=100, mle_patience=5, mle_tol=1e-3,
     mle_ramp=200, lr_from=0.01,
@@ -168,7 +175,8 @@ DEFAULTS = dict(
 START_KEYS = ('seed', 'N', 'kinds', 'd_c', 'M', 'sigma', 'smooth', 'mode_amp', 'weight_spread', 'level_amp', 'n_feat',
               'target_seed', 'aniso', 'n_cond', 'n_held', 'm_s', 'kicks', 'noise', 'anchor_mode', 'anchor_modes', 'blocks', 'bins', 'hidden', 'depth',
               'context_dim', 'context_hidden', 'level_hidden', 'mle_rows', 'mle_copies', 'kick_law', 'kick_lo', 'kick_hi',
-              'mle_fresh', 'mle_decay_steps', 'mle_lr_end')
+              'mle_fresh', 'mle_decay_steps', 'mle_lr_end', 'conditioner', 'tf_width', 'tf_layers', 'tf_heads', 'tf_norm',
+              'tf_mlp_ratio', 'min_bin_height', 'tied')
 # the loss centres this harness computes itself (detached level per condition; per-row TB against it, the pooled
 # loss's detached-centre formula with knee beta on stored rows and beta_fwd on q's draws):
 #   exact         L = exact log Z(c) + level_kappa
@@ -213,11 +221,34 @@ class Arm:
         self.X, self.cid, self.cov, self.X0, self.cid0, self.ancnt = self._anchors(self.C)
         self.Xh, self.cidh, self.covh, _, _, self.ancnth = self._anchors(self.Ch)
         kinds = self.t.kinds
+        if c['conditioner'] not in ('made', 'transformer'):
+            raise ValueError(f"conditioner {c['conditioner']!r}: made or transformer")
+        transformer = ((int(c['tf_width']), int(c['tf_layers']), int(c['tf_heads']), c['tf_norm'])
+                       if c['conditioner'] == 'transformer' else None)
         self.flow = ConditionalLatentFlow(
             dim=c['N'], wrap_mask=[k == 'c' for k in kinds], dead_rows=(), cond_dim=c['d_c'],
             context_dim=c['context_dim'], context_hidden=c['context_hidden'], n_blocks=c['blocks'], n_bins=c['bins'],
-            hidden=(c['hidden'],) * c['depth'], bound=5.0, seed=c['seed'],
+            hidden=(c['hidden'],) * c['depth'], bound=5.0, seed=c['seed'], transformer=transformer,
+            mlp_ratio=int(c['tf_mlp_ratio']),
             bounded_rows=[i for i, k in enumerate(kinds) if k == 'b'], level_hidden=c['level_hidden']).to(self.dev)
+        # the crystal NF's spline settings (models/nf_policy.py, read the same way): a floor on the bin heights of the
+        # uniform-base rows (1e-3 on the others) and knot derivatives tied to the neighbouring bin slopes
+        blks = self.flow.flow.blocks
+        if c['min_bin_height'] > 0:
+            h0 = float(c['min_bin_height'])
+            if not h0 < 1.0 / c['bins']:
+                raise ValueError(f"min_bin_height {h0:g} must lie below 1/bins")
+            for blk in blks:
+                floor = torch.where(torch.ones_like(blk.is_wrap), torch.full_like(blk.bound, h0),
+                                    torch.full_like(blk.bound, 1e-3))
+                if 'min_height' in blk.__dict__:
+                    delattr(blk, 'min_height')
+                blk.register_buffer('min_height', floor, persistent=False)
+        if c['tied'] > 0:
+            for blk in blks:
+                blk.tied = float(c['tied'])
+        if transformer is not None and c['tf_fp32']:
+            self.flow.set_bf16(False)
         self.flow.flow.set_condition_scaler(self.C.float())
         self.head_params = list(self.flow.flow.level.parameters())
         hp = {id(p) for p in self.head_params}
@@ -606,7 +637,9 @@ class Arm:
 
     def run_mle(self):
         c = self.cfg
-        opt = torch.optim.Adam(self.flow_params, lr=c['mle_lr'])
+        okw = dict(lr=c['mle_lr'], betas=(0.9, float(c['adam_b2'])))
+        opt = (torch.optim.AdamW(self.flow_params, weight_decay=float(c['weight_decay']), **okw) if c['weight_decay'] > 0
+               else torch.optim.Adam(self.flow_params, **okw))
         dec = int(c['mle_decay_steps'])
         seg = (schedule(c['mle_lr'], c['mle_ramp'], c['lr_from'], hold_steps=max(c['mle_max'] - c['mle_ramp'] - dec, 0),
                         decay_steps=dec, lr_end=c['mle_lr_end']) if dec else schedule(c['mle_lr'], c['mle_ramp'], c['lr_from']))
@@ -626,6 +659,8 @@ class Arm:
                 loss = -self.flow.log_prob(self.X[i], Cf[self.cid[i]]).mean()
             opt.zero_grad(set_to_none=True)
             loss.backward()
+            if c['grad_clip'] > 0:
+                torch.nn.utils.clip_grad_norm_(self.flow_params, float(c['grad_clip']))
             opt.step()
             self.step += 1
             self.trace_line(loss, c['mle_lr'] * mult)
