@@ -284,8 +284,8 @@ def launch(rung, jobs, out=None, adopt=''):
                 return False
         for name, pr in [a for a in adopted if not alive(a[1])]:
             adopted.remove((name, pr))
-            print(f'finished {name} (adopted)' if done(name) else
-                  f'adopted {name} exited unfinished: not rerun in this launch, rerun by the next resume', flush=True)
+            print(f'finished {name} (adopted)' if done(name) else   # (an arm of another rung reads as unfinished here)
+                  f'adopted {name} exited without a finished summary in {out}/: not rerun by this launch', flush=True)
         while arms and len(running) + len(adopted) < jobs:
             name, ov = arms.pop(0)
             kv = [f'{k}={v}' for k, v in {**CONTROL, **ov}.items()]
