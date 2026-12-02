@@ -8,6 +8,7 @@ a 200k-draw Monte Carlo estimate from the exact target (cached in zoo/H.json).""
 import argparse
 import json
 import math
+import re
 import os
 import sys
 import time
@@ -126,7 +127,8 @@ def one_run(c, prob, seed, H):
         return r
     log = f'{OUT}/{name}.log'
     txt = open(log, errors='replace').read() if os.path.exists(log) else ''
-    if 'Traceback' in txt:
+    last = ([l for l in txt.strip().splitlines() if l.strip()] or [''])[-1]
+    if 'Traceback' in txt or re.match(r'^\w*(Error|Exception)', last):   # a SyntaxError at start prints no Traceback
         r['status'] = 'failed'
         r['error'] = [l for l in txt.strip().splitlines() if l.strip()][-1][:300]
     else:
