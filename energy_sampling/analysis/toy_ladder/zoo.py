@@ -36,7 +36,8 @@ MAX_HOURS = float(os.environ.get('ZOO_HOURS', '6.0'))   # no launch after this; 
 MAX_RUNS, CONFIG_SEED = int(os.environ.get('ZOO_MAX_RUNS', '200')), 20261202 + (LEVEL - 1)
 GPU_GB = float(os.environ.get('ZOO_GPU_GB', '0'))   # > 0 (cluster): per-run memory caps sized from the card
 N_KNOBS = {1: ([1, 2, 3], [0.4, 0.35, 0.25]), 2: ([2, 3, 4], [0.4, 0.35, 0.25]),
-           3: ([2, 3, 4, 5], [0.3, 0.3, 0.25, 0.15])}[LEVEL]
+           3: ([2, 3, 4, 5], [0.3, 0.3, 0.25, 0.15]), 4: ([1], [1.0])}[LEVEL]
+FIXED = None   # a designed level: every config listed up front, none sampled
 BUDGET, DECAY = 10000, 2500
 PROBLEMS = {'U-Base': _U, 'U-Many': _UP2['UM'], 'U-Str': _UP2['US'], 'U-Dim8': _UP2['U8']}
 PROBLEM_DESC = {'U-Base': '4-D, 4 equal round basins', 'U-Many': '4-D, 16 basins of unequal weight',
@@ -118,6 +119,17 @@ if LEVEL == 3:   # owner, 2026-12-02: a wide random run over every problem, easy
         'bins': ('spline bins', [16, 24, 32, 48, 64]),
         'tied': ('tied knot derivatives', [0.0, 2.0]),
     }
+if LEVEL == 4:   # owner, 2026-12-02: does a data-quantile spline start (run.py spline_init) beat the even start?
+    PROBLEMS = {'U-Base': _U, 'U-Many': _UP2['UM'], 'U-Dim8': _UP2['U8'],
+                'U-Rot': dict(_U, kinds='cccc', aniso=10.0, rot=1),
+                'U-Many64': dict(_U, M=64, weight_spread=1.0, anchor_mode='equal')}
+    PROBLEM_DESC = {'U-Base': '4-D, 4 equal round basins', 'U-Many': '4-D, 16 basins of unequal weight',
+                    'U-Dim8': '8-D, 4 equal round basins',
+                    'U-Rot': '4-D, 4 stretched basins (ratio 10) at random angles to the rows',
+                    'U-Many64': '4-D, 64 basins of unequal weight'}
+    BASE = dict(BASE, max_minutes=30.0)
+    QUIVER = {'spline_init': ('spline start', ['even', 'quantile']), 'bins': ('spline bins', [16, 32])}
+    FIXED = [{'spline_init': 'quantile'}, {'bins': 16}, {'bins': 16, 'spline_init': 'quantile'}]
 BASEVAL = {k: (0 if k == 'lr_width' else DECAY / BUDGET if k == 'decay_frac' else BASE.get(k, DEFAULTS[k]))
            for k in QUIVER}
 for _k, (_l, _v) in QUIVER.items():
@@ -197,8 +209,12 @@ def main(jobs):
     seen = {json.dumps(c['diff'], sort_keys=True) for c in configs}
     if not configs:
         configs.append({'cid': 'z000', 'diff': {}, 'label': 'baseline', 'seeds': [0, 1]})
+        for diff in FIXED or []:   # a designed level lists every config up front, 2 seeds each
+            configs.append({'cid': f'z{len(configs):03d}', 'diff': diff, 'label': label(diff), 'seeds': [0, 1]})
+            seen.add(json.dumps(diff, sort_keys=True))
         with open(idx_f, 'a') as f:
-            f.write(json.dumps(configs[0]) + '\n')
+            for c in configs:
+                f.write(json.dumps(c) + '\n')
     queue = [(c, p, s) for c in configs for s in c['seeds'] for p in PROBLEMS]
     t0, launched, running = time.time(), 0, []
     th = os.environ.get('ZOO_OMP', '2')   # CPU threads per run
@@ -212,7 +228,7 @@ def main(jobs):
         stopping = ctl.get('stop') or time.time() - t0 > MAX_HOURS * 3600 or launched >= MAX_RUNS
         while not stopping and len(running) < jobs:
             queue = [q for q in queue if allowed(q[0]['diff'], ctl)]
-            if not queue and ctl.get('sample', True) is False:
+            if not queue and (ctl.get('sample', True) is False or FIXED is not None):
                 stopping = True
                 break
             if not queue:
