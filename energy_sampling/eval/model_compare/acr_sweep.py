@@ -39,6 +39,7 @@ import torch
 from energies.molecular_crystal import MolecularCrystal
 from models.nf_policy import build_policy
 from utils import get_gfn_init_state, uniform_discretizer
+import fd_knn as _fdk
 
 MODELS = ['macecspl', 'maceoff24m', 'umas1p1', 'umas1p2', 'esens']
 LABELS = {'macecspl': 'MACE-CSP + D3', 'maceoff24m': 'MACE-OFF24', 'umas1p1': 'UMA-s 1.1', 'umas1p2': 'UMA-s 1.2',
@@ -65,6 +66,11 @@ elif BATTERY != 'acr_nov25':
     raise SystemExit(f'ACR_BATTERY must be acr_nov25 or acr_nov29, got {BATTERY!r}')
 SG, T = 14, 2.5
 KIND_DRAW, KIND_ANCHOR = 0, 1
+#: map distances by fold name (fd_knn): c2 folds acridine's C2 alone, which leaves each crystal at two chart points
+#: (its mirror twin: acridine is planar, so the description with the handedness flipped is the same crystal); full
+#: folds both
+FOLDS = {'c2': _fdk.C2_ACRIDINE, 'full': _fdk.FOLD_ACRIDINE}
+FOLD_TEXT = {'none': '', 'c2': ' folded by C2 only', 'full': ' folded by C2 and the mirror'}
 
 
 def checkpoint(m, which='phase1_exit'):
@@ -509,8 +515,8 @@ def map_set(z, a, g, k):
         torch.cuda.set_per_process_memory_fraction(0.4)
     torch.set_num_threads(4)
     t0 = time.time()
-    if fold == 'c2':   # the distance folded by the molecule's C2: min(d(A, B), d(A, C2 B))
-        idx, dist, npairs = fd_knn.knn_graph_folded(z['params'][fit], z['hand'][fit], SG, RG, fd_knn.C2_ACRIDINE,
+    if fold in FOLDS:   # the distance folded by the molecule's symmetry: min over B's descriptions
+        idx, dist, npairs = fd_knn.knn_graph_folded(z['params'][fit], z['hand'][fit], SG, RG, FOLDS[fold],
                                                     k=k - 1, candidates=max(64, 2 * k), device=a.device)
     else:
         idx, dist, npairs = fd_knn.knn_graph(z['params'][fit], z['hand'][fit], SG, RG, k=k - 1,
@@ -621,19 +627,11 @@ def cmd_landmarks(a):
         torch.cuda.set_per_process_memory_fraction(0.4)
     torch.set_num_threads(4)
     t0 = time.time()
-    ti, td = fd_knn.brute(LP, LH, z['params'][fit], z['hand'][fit], SG, RG, k=LM_K, device=a.device)
-    if a.fold == 'c2':   # the folded distance: the landmark's C2 image against the same points, the smaller kept
-        Pi, Hi = fd_knn.images(LP, LH, fd_knn.C2_ACRIDINE)
-        ti2, td2 = fd_knn.brute(Pi, Hi, z['params'][fit], z['hand'][fit], SG, RG, k=LM_K, device=a.device)
-        both_i, both_d = np.concatenate([ti, ti2], 1), np.concatenate([td, td2], 1)
-        ti, td = [], []
-        for r in range(len(LP)):
-            best = {}
-            for j, d in zip(both_i[r], both_d[r]):
-                best[j] = min(best.get(j, np.inf), d)
-            jj = sorted(best, key=best.get)[:LM_K]
-            ti.append(jj), td.append([best[j] for j in jj])
-        ti, td = np.array(ti), np.array(td)
+    if a.fold in FOLDS:   # the folded distance: min over the map points' descriptions
+        ti, td = fd_knn.brute_folded(LP, LH, z['params'][fit], z['hand'][fit], SG, RG, FOLDS[a.fold], k=LM_K,
+                                     device=a.device)
+    else:
+        ti, td = fd_knn.brute(LP, LH, z['params'][fit], z['hand'][fit], SG, RG, k=LM_K, device=a.device)
     print(f'landmark distances: {time.time() - t0:.0f} s', flush=True)
     pos = np.median(y[ti], axis=1)
     who = np.full(len(fit), -1)
@@ -702,7 +700,7 @@ def cmd_landmarks(a):
     fig.text(0.01, 0.01, f'Black: the experimental structures (old-MACE optimised); coloured: the same form relaxed '
              f'under each model (on a ring, ticked to its\nplace). Each placed at the median map position of its '
              f'{LM_K} nearest map points in the '
-             f'glued FD distance{" folded by C2" if a.fold == "c2" else ""}.', color=MUTED, fontsize=8)
+             f'glued FD distance{FOLD_TEXT[a.fold]}.', color=MUTED, fontsize=8)
     fig.tight_layout(rect=(0, 0.03, 1, 1))
     out = fig_dir / f'landmarks_{a.n_neighbors}_{a.min_dist}.png'
     fig.savefig(out, dpi=130)
@@ -788,7 +786,7 @@ def cmd_figs(a):
     ax.set_title('prior states: disagreement in density', loc='left', fontsize=9, color=INK)
     for ax in axes.flat:
         ax.set_xlim(ext[:2]), ax.set_ylim(ext[2:]), ax.set_xticks([]), ax.set_yticks([])
-    fig.suptitle(f'One map for all five samplers: UMAP of the glued FD distance{" folded by C2" if a.fold == "c2" else ""} (k-NN graph, n_neighbors {a.n_neighbors}, min_dist {a.min_dist}) over training '
+    fig.suptitle(f'One map for all five samplers: UMAP of the glued FD distance{FOLD_TEXT[a.fold]} (k-NN graph, n_neighbors {a.n_neighbors}, min_dist {a.min_dist}) over training '
                  f'anchors of all priors and every model\'s draws ({a.which})', x=0.01, ha='left', color=INK)
     fig.text(0.01, 0.005, f'Abandoned: L_j below the {ABANDON_PCT:g}th percentile of sampler j\'s density on its own '
              f'draws. UMAP distances are not quantitative; neighbourhoods are.', color=MUTED, fontsize=8)
@@ -884,11 +882,12 @@ if __name__ == '__main__':
     f.add_argument('--own_min', type=int, default=5)
     f.add_argument('--n_neighbors', type=int, default=50)
     f.add_argument('--min_dist', type=float, default=0.5)
-    f.add_argument('--fold', default='none', choices=['none', 'c2'],
-                   help="c2: the map's distance folded by acridine's C2, min(d(A, B), d(A, C2 B))")
+    f.add_argument('--fold', default='full', choices=['none', 'c2', 'full'],
+                   help="the map's distance folded by acridine's symmetry: c2 its C2 alone (incomplete: the same "
+                        "crystal can sit at its mirror twin), full C2 and the mirror (fd_knn.FOLD_ACRIDINE)")
     lm = sub.add_parser('landmarks')
     lm.add_argument('--which', default='phase1_exit')
-    lm.add_argument('--fold', default='c2', choices=['none', 'c2'])
+    lm.add_argument('--fold', default='full', choices=['none', 'c2', 'full'])
     lm.add_argument('--n_neighbors', type=int, default=50)
     lm.add_argument('--min_dist', type=float, default=0.5)
     lm.add_argument('--device', default='cuda')
@@ -899,6 +898,6 @@ if __name__ == '__main__':
     ug.add_argument('--device', default='cuda')
     ug.add_argument('--grid_n_neighbors', type=int, nargs='+', default=[15, 50, 150])
     ug.add_argument('--grid_min_dist', type=float, nargs='+', default=[0.1, 0.5, 0.9])
-    ug.add_argument('--fold', default='none', choices=['none', 'c2'])
+    ug.add_argument('--fold', default='full', choices=['none', 'c2', 'full'])
     a = ap.parse_args()
     {'draw': cmd_draw, 'stats': cmd_stats, 'figs': cmd_figs, 'umapgrid': cmd_umapgrid, 'landmarks': cmd_landmarks}[a.cmd](a)

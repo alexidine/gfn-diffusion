@@ -2,7 +2,7 @@
 
 A MODE is a search minimum: each prior state carries the minimum its descent ended in (basin_group, MXtalTools
 crystal_search.basin_set: group_id), a state and its C2 image in the same group. A model's minimum is represented by
-its lowest prior state. Minima of different models are the same mode when their C2-folded glued FD distance
+its lowest prior state. Minima of different models are the same mode when their fully folded (C2 + mirror) glued FD distance
 (fd_knn.knn_graph_folded) is below LINK_A, joined transitively over cross-model links only (a model's own minima are
 never merged with each other directly).
 
@@ -11,7 +11,7 @@ Per mode and model:
               absent when the model's search has no minimum linked to the mode (within its 10 kT band)
   density     the model's exact density at the mode (acr_sweep's L_j, against the common reference measure), its
               highest over the mode's member minima, as a percentile of L_j over the model's own draws
-  draw share  the share of the model's draws whose nearest minimum (C2-folded FD) belongs to the mode and lies within
+  draw share  the share of the model's draws whose nearest minimum (fully folded (C2 + mirror) FD) belongs to the mode and lies within
               DRAW_A of the draw
 
 usage: python eval/model_compare/modes.py build [--e_max 10] [--device cuda]    (OUT/modes_<which>.npz, tables)
@@ -31,7 +31,7 @@ import torch
 import acr_sweep as S
 import fd_knn
 
-LINK_A = 0.5         # A: two models' minima closer than this (C2-folded) are one mode
+LINK_A = 0.5         # A: two models' minima closer than this (fully folded (C2 + mirror)) are one mode
 DRAW_A = 1.0         # A: a draw farther than this from every minimum is attributed to no mode
 BASINS = S.BAND_OUT + '/basins_{m}.npz'
 
@@ -91,9 +91,9 @@ def cmd_build(a):
     owner, grp, erel, held = np.concatenate(owner), np.concatenate(grp), np.concatenate(erel), np.concatenate(held)
     P, H, s_src = np.concatenate(P), np.concatenate(H), np.concatenate(s_src)
     n = len(owner)
-    # 2. cross-model links in the C2-folded FD distance
+    # 2. cross-model links in the fully folded (C2 + mirror) FD distance
     t0 = time.time()
-    gi, gd, npairs = fd_knn.knn_graph_folded(P, H, S.SG, S.RG, fd_knn.C2_ACRIDINE, k=20, candidates=64, device=dev)
+    gi, gd, npairs = fd_knn.knn_graph_folded(P, H, S.SG, S.RG, fd_knn.FOLD_ACRIDINE, k=20, candidates=64, device=dev)
     src = np.repeat(np.arange(n), gi.shape[1])
     dst, dd = gi.reshape(-1), gd.reshape(-1)
     ok = (dst >= 0) & np.isfinite(dd) & (dd < LINK_A) & (owner[src] != owner[np.maximum(dst, 0)])
@@ -118,24 +118,25 @@ def cmd_build(a):
         del gfn
         torch.cuda.empty_cache()
         L[okc.numpy(), j] = (lq - lr[okc]).numpy()
-    # the C2 image of each minimum is the same crystal: its density counts too (the sampler draws either)
-    Pi, Hi = fd_knn.images(P, H, fd_knn.C2_ACRIDINE)
+    # every other description of each minimum (C2 image, mirror twin, both: fd_knn.FOLD_ACRIDINE) is the same crystal at
+    # another chart point: its density counts too (the sampler draws any of them). Li: the highest over those three.
     Li = np.full((n, nm), -np.inf)
-    for j, m in enumerate(models):
-        # an image is a different chart point: canonicalise it first (the chart map alone needs canonical input)
-        from mxtaltools.crystal_fd.metric import canonical
-        fc = ef.fd_coordinates_for(S.SG, radius[m])
-        r = fc.from_params(torch.as_tensor(Pi), torch.as_tensor(Hi))
-        okc = r.ok
-        s_j = torch.zeros(n, ef.data_ndim)
-        s_j[okc] = ef.fd_layout.pack(S.SG, r.s[okc].float())
-        lr = torch.zeros(n, dtype=torch.float64)
-        lr[okc] = fc.to_params(r.s[okc].double())[2].double()
-        gfn, _, _ = S.load_policy(m, dev, a.which)
-        lq = S.log_q(gfn, ef, rows[m], s_j[okc], dev)
-        del gfn
-        torch.cuda.empty_cache()
-        Li[okc.numpy(), j] = (lq - lr[okc]).numpy()
+    for R0, fl in fd_knn.FOLD_ACRIDINE[1:]:
+        Pi, Hi = fd_knn.images(P, H, R0, fl)
+        for j, m in enumerate(models):
+            # an image is a different chart point: canonicalise it first (the chart map alone needs canonical input)
+            fc = ef.fd_coordinates_for(S.SG, radius[m])
+            r = fc.from_params(torch.as_tensor(Pi), torch.as_tensor(Hi))
+            okc = r.ok
+            s_j = torch.zeros(n, ef.data_ndim)
+            s_j[okc] = ef.fd_layout.pack(S.SG, r.s[okc].float())
+            lr = torch.zeros(n, dtype=torch.float64)
+            lr[okc] = fc.to_params(r.s[okc].double())[2].double()
+            gfn, _, _ = S.load_policy(m, dev, a.which)
+            lq = S.log_q(gfn, ef, rows[m], s_j[okc], dev)
+            del gfn
+            torch.cuda.empty_cache()
+            Li[okc.numpy(), j] = np.maximum(Li[okc.numpy(), j], (lq - lr[okc]).numpy())
     Lmax = np.maximum(L, Li)
     D = [np.flatnonzero((pool['src'] == j) & (pool['kind'] == S.KIND_DRAW)) for j in range(nm)]
     pct = np.zeros((n, nm))
@@ -145,16 +146,13 @@ def cmd_build(a):
     P_mode = np.full((nmode, nm), np.nan)
     for k in range(n):
         P_mode[mode[k]] = np.fmax(P_mode[mode[k]], pct[k])
-    # 4. draws -> nearest minimum (C2-folded), its mode when within DRAW_A
+    # 4. draws -> nearest minimum (fully folded (C2 + mirror)), its mode when within DRAW_A
     share = np.zeros((nmode, nm))
     attributed = np.zeros(nm)
     for j in range(nm):
         q = D[j]
-        i1, d1 = fd_knn.knn(pool['params'][q], pool['hand'][q], P, H, S.SG, S.RG, k=1, candidates=32, device=dev)
-        qi, qh = fd_knn.images(pool['params'][q], pool['hand'][q], fd_knn.C2_ACRIDINE)
-        i2, d2 = fd_knn.knn(qi, qh, P, H, S.SG, S.RG, k=1, candidates=32, device=dev)
-        near = np.where(d1[:, 0] <= d2[:, 0], i1[:, 0], i2[:, 0])
-        dmin = np.minimum(d1[:, 0], d2[:, 0])
+        ni, nd = fd_knn.knn_folded(pool['params'][q], pool['hand'][q], P, H, S.SG, S.RG, k=1, candidates=32, device=dev)
+        near, dmin = ni[:, 0], nd[:, 0]
         inside = dmin < DRAW_A
         attributed[j] = inside.mean()
         np.add.at(share[:, j], mode[near[inside]], 1.0 / len(q))
@@ -162,11 +160,8 @@ def cmd_build(a):
               f'{np.median(dmin):.2f} A', flush=True)
     # landmarks: which mode holds each known form
     form, lsrc, LP, LH = S.landmark_set(models)
-    li1, ld1 = fd_knn.brute(LP, LH, P, H, S.SG, S.RG, k=1, device=dev)
-    lpi, lph = fd_knn.images(LP, LH, fd_knn.C2_ACRIDINE)
-    li2, ld2 = fd_knn.brute(lpi, lph, P, H, S.SG, S.RG, k=1, device=dev)
-    lnear = np.where(ld1[:, 0] <= ld2[:, 0], li1[:, 0], li2[:, 0])
-    ld = np.minimum(ld1[:, 0], ld2[:, 0])
+    li, ldd = fd_knn.brute_folded(LP, LH, P, H, S.SG, S.RG, k=1, device=dev)
+    lnear, ld = li[:, 0], ldd[:, 0]
     landmarks = [dict(form=form[r], source=('experimental' if lsrc[r] < 0 else models[lsrc[r]]),
                       mode=int(mode[lnear[r]]), distance=float(ld[r])) for r in range(len(LP))]
     np.savez(Path(S.OUT) / f'modes_{a.which}.npz', owner=owner, group=grp, erel=erel, params=P, hand=H, s_src=s_src,
@@ -183,7 +178,7 @@ def summarize(which):
     nm = len(models)
     E, P_mode, share = z['E'], z['P_mode'], z['share']
     lm = json.loads((Path(S.OUT) / f'modes_{which}_landmarks.json').read_text())
-    print(f'\nModes ({len(E)} from {len(z["owner"])} minima; linked across models under {LINK_A} A, C2-folded FD)')
+    print(f'\nModes ({len(E)} from {len(z["owner"])} minima; linked across models under {LINK_A} A, fully folded (C2 + mirror) FD)')
     present = ~np.isnan(E)
     table = []
     for t in (1, 2, 3, 10):
@@ -201,7 +196,7 @@ def summarize(which):
         low[i] = [(E[sel, j] <= 2).mean() for j in range(nm)]
     S.table('Landscape agreement: of the modes within 2 kT under the row model, the share the column model\'s search '
             'found (within its 10 kT band)', 'A minimum is found when one of the column model\'s minima lies within '
-            f'{LINK_A} A (C2-folded FD), joined transitively.', labels, labels, has)
+            f'{LINK_A} A (fully folded (C2 + mirror) FD), joined transitively.', labels, labels, has)
     S.table('... and the share the column model also puts within 2 kT', '', labels, labels, low)
     # sampler side: of the modes low under the row model, the share each column sampler abandons (its density there
     # below the 1st percentile of its own draws)
@@ -285,7 +280,7 @@ def cmd_modefigs(a):
     fig.suptitle(f'The low modes of the five landscapes and how each sampler treats them ({len(rows)} modes with a '
                  f'minimum within {a.e_show} kT under some model; {a.which})', x=0.01, ha='left', color=S.INK)
     fig.tight_layout(rect=(0, 0, 1, 0.97))
-    out = Path(S.OUT) / f'figs_{a.which}_c2' / f'modes_{a.e_show}kT.png'
+    out = Path(S.OUT) / f'figs_{a.which}_full' / f'modes_{a.e_show}kT.png'
     out.parent.mkdir(exist_ok=True)
     fig.savefig(out, dpi=120)
     print(out)
@@ -293,7 +288,7 @@ def cmd_modefigs(a):
 
 def cmd_angles(a):
     """three more comparisons: (1) overlap as a function of resolution, from compare's nearest-neighbour distances;
-    (2) mode occupancy as a discrete distribution: each draw assigned to its nearest minimum's mode (C2-folded FD,
+    (2) mode occupancy as a discrete distribution: each draw assigned to its nearest minimum's mode (fully folded (C2 + mirror) FD,
     within DRAW_A, else 'none'), Jensen-Shannon between the samplers with a split-half noise floor, and the effective
     number of modes exp(H); (3) whether the exact densities rank states alike: Spearman of L_i and L_j over the pooled
     draws of all five"""
@@ -307,7 +302,7 @@ def cmd_angles(a):
     models = list(z['models'])
     labels = [S.LABELS[m] for m in models]
     nm = len(models)
-    out_dir = Path(S.OUT) / f'figs_{a.which}_c2'
+    out_dir = Path(S.OUT) / f'figs_{a.which}_full'
     res = {}
     # 1. overlap vs resolution: share of row draws with a column draw within r, over the share with an own draw within r
     NN = np.load(out_dir / 'nn_draws.npy')
@@ -319,7 +314,7 @@ def cmd_angles(a):
             cov = np.array([(NN[i, j] < r).mean() for r in rs])
             ax.plot(rs, cov, color=S.COL[j], lw=2.2 if i == j else 1.2, label=labels[j])
         ax.set_xscale('log')
-        ax.set_xlabel('resolution r (A, C2-folded FD)')
+        ax.set_xlabel('resolution r (A, fully folded (C2 + mirror) FD)')
         ax.set_title(f'{labels[i]} draws with a column draw within r', loc='left', fontsize=9, color=S.COL[i])
     axes[0].set_ylabel('share of draws')
     axes[-1].legend(fontsize=7, loc='upper left', bbox_to_anchor=(1.0, 1.0))
@@ -330,7 +325,7 @@ def cmd_angles(a):
     res['overlap_at'] = {f'{r:g}': [[float((NN[i, j] < r).mean()) for j in range(nm)] for i in range(nm)]
                          for r in (0.25, 0.5, 1.0)}
     for r in (0.25, 0.5, 1.0):
-        S.table(f'Share of row draws with a column draw within {r} A (C2-folded FD)',
+        S.table(f'Share of row draws with a column draw within {r} A (fully folded (C2 + mirror) FD)',
                 f'{NN.shape[2]:,} draws per model, equal sets; the diagonal (own draws, self excluded) is the '
                 'reference.', labels, labels, res['overlap_at'][f'{r:g}'])
     # 2. mode occupancy
@@ -340,11 +335,8 @@ def cmd_angles(a):
     assign = []
     for j in range(nm):
         q = D[j]
-        i1, d1 = fd_knn.knn(z['params'][q], z['hand'][q], P, H, S.SG, S.RG, k=1, candidates=32, device=a.device)
-        qi, qh = fd_knn.images(z['params'][q], z['hand'][q], fd_knn.C2_ACRIDINE)
-        i2, d2 = fd_knn.knn(qi, qh, P, H, S.SG, S.RG, k=1, candidates=32, device=a.device)
-        near = np.where(d1[:, 0] <= d2[:, 0], i1[:, 0], i2[:, 0])
-        dmin = np.minimum(d1[:, 0], d2[:, 0])
+        ni, nd = fd_knn.knn_folded(z['params'][q], z['hand'][q], P, H, S.SG, S.RG, k=1, candidates=32, device=a.device)
+        near, dmin = ni[:, 0], nd[:, 0]
         assign.append(np.where(dmin < DRAW_A, mode[near], nmode))   # nmode = no mode
     def dist(x):
         return np.bincount(x, minlength=nmode + 1) / len(x)
@@ -371,7 +363,7 @@ def cmd_angles(a):
     res.update(mode_js=J.tolist(), mode_js_half=Jh.tolist(), mode_js_floor=floor, n_eff_modes=neff,
                none_share=[float(p[nmode]) for p in pd])
     S.table('Jensen-Shannon divergence between the samplers\' mode occupancies (nats; ln 2 = 0.693 is disjoint)',
-            f'Each draw assigned to the mode of its nearest minimum (C2-folded FD, within {DRAW_A} A, else a "none" '
+            f'Each draw assigned to the mode of its nearest minimum (fully folded (C2 + mirror) FD, within {DRAW_A} A, else a "none" '
             f'bin); {nmode} modes. Computed on half-size sets so the diagonal is the split-half noise floor.',
             labels, labels, [[floor[i] if i == j else Jh[i, j] for j in range(nm)] for i in range(nm)])
     S.table('Mode occupancy per sampler', 'Effective number of modes visited, exp(entropy) of the occupancy over all '
@@ -391,7 +383,7 @@ def cmd_angles(a):
 
 def cmd_compare(a):
     """per chart row marginal histograms of the draws (and the pooled prior), and nearest-neighbour distance
-    histograms (C2-folded glued FD) between the models' draws"""
+    histograms (fully folded (C2 + mirror) glued FD) between the models' draws"""
     plt = _plt()
     torch.set_num_threads(4)
     if a.device == 'cuda':
@@ -400,7 +392,7 @@ def cmd_compare(a):
     models = list(z['models'])
     labels = [S.LABELS[m] for m in models]
     nm = len(models)
-    out_dir = Path(S.OUT) / f'figs_{a.which}_c2'
+    out_dir = Path(S.OUT) / f'figs_{a.which}_full'
     out_dir.mkdir(exist_ok=True)
     s, ok = z['s_ref'], z['ok_ref']
     D = [np.flatnonzero((z['src'] == i) & (z['kind'] == S.KIND_DRAW) & ok) for i in range(nm)]
@@ -430,14 +422,11 @@ def cmd_compare(a):
     NN = np.zeros((nm, nm, n))
     for i in range(nm):
         qp, qh = z['params'][sub[i]], z['hand'][sub[i]]
-        qi, qhi = fd_knn.images(qp, qh, fd_knn.C2_ACRIDINE)
         for j in range(nm):
             dp, dh = z['params'][sub[j]], z['hand'][sub[j]]
-            _, d1 = fd_knn.knn(qp, qh, dp, dh, S.SG, S.RG, k=1, candidates=32, device=a.device, exclude_self=(i == j))
-            _, d2 = fd_knn.knn(qi, qhi, dp, dh, S.SG, S.RG, k=1, candidates=32, device=a.device)
-            if i == j:   # a draw's own C2 image is the same crystal, not a neighbour
-                d2 = np.where(d2 < 1e-6, np.inf, d2)
-            NN[i, j] = np.minimum(d1[:, 0], d2[:, 0])
+            _, d1 = fd_knn.knn_folded(qp, qh, dp, dh, S.SG, S.RG, k=1, candidates=32, device=a.device,
+                                      exclude_self=(i == j))
+            NN[i, j] = d1[:, 0]
         print(f'{models[i]}: median NN distance to ' + ', '.join(f'{models[j]} {np.median(NN[i, j]):.2f}'
                                                                  for j in range(nm)) + ' A', flush=True)
     np.save(out_dir / 'nn_draws.npy', NN)
@@ -449,7 +438,7 @@ def cmd_compare(a):
             ax.stairs(h / n, bins, color=S.COL[j], lw=2.2 if i == j else 1.2, ls='-' if i == j else '-',
                       label=labels[j] + (' (own draws)' if i == j else ''))
         ax.set_xscale('log')
-        ax.set_xlabel('nearest draw of the column model (A, C2-folded FD)')
+        ax.set_xlabel('nearest draw of the column model (A, fully folded (C2 + mirror) FD)')
         ax.set_title(f'from {labels[i]} draws', loc='left', fontsize=9, color=S.COL[i])
     axes[0].set_ylabel('fraction of draws')
     axes[-1].legend(fontsize=7, loc='upper left', bbox_to_anchor=(1.0, 1.0))

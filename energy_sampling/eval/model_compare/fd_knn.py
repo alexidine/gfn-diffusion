@@ -189,30 +189,88 @@ def knn_graph(params, hand, sg, rg, k=15, candidates=64, copies_per=8, device='c
 
 #: acridine's C2, the turn about the middle principal axis of the molecule's standard frame (atoms matched to 1e-3 A)
 C2_ACRIDINE = np.diag([-1.0, 1.0, -1.0])
+#: every description of one acridine crystal: (R0, hand sign) with the orientation R -> R R0^T and the handedness
+#: h -> sign h. Acridine is planar, so its mirror image is itself: the mirror through the molecular plane (the standard
+#: frame's third axis) leaves every atom in place, and the description with h flipped at the same R is the same crystal
+#: (equal, by the minimum over these four, to MXtalTools metric.twin_canonical with sigma = diag(1, 1, -1)). COMPACK
+#: matched 20 of 20 molecules at 0.19-0.45 A RMSD in pairs that the C2-only fold put 2.7-4.9 A apart (acr_nov29,
+#: 2026-12-01).
+FOLD_ACRIDINE = ((np.eye(3), 1.0), (C2_ACRIDINE, 1.0), (np.eye(3), -1.0), (C2_ACRIDINE, -1.0))
 
 
-def images(params, hand, R0):
+def images(params, hand, R0, flip=1.0):
     """cell parameters of each crystal with its molecule presented as R0 [3, 3] (a proper rotation that maps the molecule
     onto itself): the orientation R becomes R R0^T, cell and centroid unchanged (FDCoordinates.reframe's operation;
-    R0 is diagonal, so it is unchanged by the handedness mirror)"""
+    R0 is diagonal, so it is unchanged by the handedness mirror); the handedness times flip (-1: the mirror twin of a
+    planar molecule, FOLD_ACRIDINE)"""
     from mxtaltools.common.geometry_utils import rotmat2rotvec_stable, rotvec2rotmat
     p = torch.as_tensor(params, dtype=F64).clone()
     R = rotvec2rotmat(p[:, 9:12])
     p[:, 9:12] = rotmat2rotvec_stable(R @ torch.as_tensor(R0, dtype=F64).T)
-    return p.numpy(), np.asarray(hand)
+    return p.numpy(), float(flip) * np.asarray(hand)
 
 
-def knn_graph_folded(params, hand, sg, rg, R0, k=15, **kw):
-    """knn_graph in the distance folded by the molecular symmetry R0: d_R0(A, B) = min(d(A, B), d(A, R0 B)), each
-    crystal's own image at 0 (not a neighbour). The graph is built on the crystals and their images together
-    (d(R0 A, R0 B) = d(A, B), so the four cross pairs hold the two values twice) and each edge is mapped to its two
-    owners, keeping the smaller distance per pair. Returns ([n, k] indices, [n, k] distances, exact pairs)."""
+def _fold_ops(fold):
+    """a fold as a tuple of (R0, hand sign): a bare [3, 3] R0 is the old two-description fold (identity, R0)"""
+    if isinstance(fold, np.ndarray) and fold.shape == (3, 3):
+        return ((np.eye(3), 1.0), (fold, 1.0))
+    return tuple(fold)
+
+
+def brute_folded(params_q, hand_q, params_db, hand_db, sg, rg, fold=FOLD_ACRIDINE, k=15, device='cpu'):
+    """brute's exact k nearest in the folded distance: min over the database crystal's descriptions in fold"""
+    ii, dd = [], []
+    for R0, fl in _fold_ops(fold):
+        pb, hb = images(params_db, hand_db, R0, fl)
+        i, d = brute(params_q, hand_q, pb, hb, sg, rg, k=min(k, len(pb)), device=device)
+        ii.append(i), dd.append(d)
+    ii, dd = np.concatenate(ii, 1), np.concatenate(dd, 1)
+    out_i, out_d = np.full((len(ii), k), -1, dtype=np.int64), np.full((len(ii), k), np.inf)
+    for r in range(len(ii)):
+        best = {}
+        for j, d in zip(ii[r], dd[r]):
+            best[j] = min(best.get(j, np.inf), d)
+        jj = sorted(best, key=best.get)[:k]
+        out_i[r, :len(jj)], out_d[r, :len(jj)] = jj, [best[j] for j in jj]
+    return out_i, out_d
+
+
+def knn_folded(params_q, hand_q, params_db, hand_db, sg, rg, fold=FOLD_ACRIDINE, k=1, exclude_self=False, **kw):
+    """knn's k nearest in the folded distance: each query presented in every description of fold (the fold is a group,
+    so d(g A, B) = d(A, g^-1 B)), the smallest distance per database crystal kept. exclude_self: the query set is the
+    database (same order); a crystal's own descriptions are not its neighbours."""
+    ii, dd = [], []
+    for R0, fl in _fold_ops(fold):
+        pq, hq = images(params_q, hand_q, R0, fl)
+        i, d = knn(pq, hq, params_db, hand_db, sg, rg, k=k + int(exclude_self), **kw)
+        ii.append(i), dd.append(d)
+    ii, dd = np.concatenate(ii, 1), np.concatenate(dd, 1)
+    out_i, out_d = np.full((len(ii), k), -1, dtype=np.int64), np.full((len(ii), k), np.inf)
+    for r in range(len(ii)):
+        best = {}
+        for j, d in zip(ii[r], dd[r]):
+            if j < 0 or (exclude_self and j == r):
+                continue
+            best[j] = min(best.get(j, np.inf), d)
+        jj = sorted(best, key=best.get)[:k]
+        out_i[r, :len(jj)], out_d[r, :len(jj)] = jj, [best[j] for j in jj]
+    return out_i, out_d
+
+
+def knn_graph_folded(params, hand, sg, rg, fold=FOLD_ACRIDINE, k=15, **kw):
+    """knn_graph in the distance folded by the molecular symmetry: d(A, B) minimised over B's descriptions in fold
+    (FOLD_ACRIDINE, or a bare R0 [3, 3] for the identity and R0 alone), each crystal's own descriptions at 0 (not
+    neighbours). The graph is built on every description of every crystal together (the fold is a group, so the cross
+    pairs hold each value several times) and each edge is mapped to its two owners, keeping the smaller distance per
+    pair. Returns ([n, k] indices, [n, k] distances, exact pairs)."""
     n = len(params)
-    pi, hi = images(params, hand, R0)
-    P2 = np.concatenate([np.asarray(params, dtype=np.float64), pi])
-    H2 = np.concatenate([np.asarray(hand), hi])
-    idx, dist, npairs = knn_graph(P2, H2, sg, rg, k=2 * k + 2, **kw)
-    src = np.repeat(np.arange(2 * n) % n, idx.shape[1])
+    ops = _fold_ops(fold)
+    m = len(ops)
+    parts = [images(params, hand, R0, fl) for R0, fl in ops]
+    P2 = np.concatenate([p for p, _ in parts])
+    H2 = np.concatenate([h for _, h in parts])
+    idx, dist, npairs = knn_graph(P2, H2, sg, rg, k=m * (k + 1), **kw)
+    src = np.repeat(np.arange(m * n) % n, idx.shape[1])
     dst = idx.reshape(-1) % n
     dd = dist.reshape(-1)
     keep = (idx.reshape(-1) >= 0) & (src != dst) & np.isfinite(dd)
