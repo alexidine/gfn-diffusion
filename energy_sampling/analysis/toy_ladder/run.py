@@ -1120,7 +1120,7 @@ def parse(argv):
             raise SystemExit(f'unknown key {k!r}; known: {sorted(cfg)}')
         cfg[k] = type(cfg[k])(v) if not isinstance(cfg[k], bool) else v.lower() in ('1', 'true', 'yes')
     cfg['name'], cfg['battery'] = a.name, a.battery
-    out = a.out or f'D:/crystal_datasets/local_runs/toy_ladder/{a.battery}/{a.name}'
+    out = a.out or f"{os.environ.get('TOY_ROOT', 'D:/crystal_datasets/local_runs/toy_ladder')}/{a.battery}/{a.name}"
     return cfg, out
 
 

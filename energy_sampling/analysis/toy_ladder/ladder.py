@@ -15,7 +15,7 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = 'D:/crystal_datasets/local_runs/toy_ladder'
+ROOT = os.environ.get('TOY_ROOT', 'D:/crystal_datasets/local_runs/toy_ladder')   # TOY_ROOT: cluster runs
 PY = sys.executable
 
 CONTROL = dict(tb_steps=4000, tb_decay_steps=1500)
@@ -47,7 +47,7 @@ RUNGS['rung2c'] = {'r2c_draws64': dict(_SH['N4_s02'], fwd_per_cond=64), 'r2c_bet
 # ---------------------------------------------------------------- diagnosis battery (2026-11-30 overnight)
 # Why TB loses modes / forward KL on sharp targets. Every TB arm starts from a saved MLE start (init_from) and runs
 # 2 TB seeds; the battery's questions are in docs/results once it closes. Starts: tb_steps=0 save_mle.
-STARTS = 'D:/crystal_datasets/local_runs/toy_ladder/starts'
+STARTS = f'{ROOT}/starts'
 _B = dict(N=4, kinds='bcbc', M=4, sigma=0.02)                       # the sharp reference target
 _START = {'S_B': _B, 'S_B_t1': dict(_B, target_seed=1), 'S_s05': dict(_B, sigma=0.05),
           'S_s05_n17': dict(_B, sigma=0.05, noise=0.0167), 'S_big': dict(_B, hidden=256, blocks=4)}

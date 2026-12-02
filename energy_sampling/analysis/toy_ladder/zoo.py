@@ -32,8 +32,11 @@ from run import DEFAULTS  # noqa: E402
 
 LEVEL = int(os.environ.get('ZOO_LEVEL', '1'))
 OUT = f'{ROOT}/zoo' if LEVEL == 1 else f'{ROOT}/zoo{LEVEL}'
-MAX_HOURS, MAX_RUNS, CONFIG_SEED = 6.0, 200, 20261202 + (LEVEL - 1)
-N_KNOBS = ([1, 2, 3], [0.4, 0.35, 0.25]) if LEVEL == 1 else ([2, 3, 4], [0.4, 0.35, 0.25])
+MAX_HOURS = float(os.environ.get('ZOO_HOURS', '6.0'))   # no launch after this; each run then stops itself
+MAX_RUNS, CONFIG_SEED = int(os.environ.get('ZOO_MAX_RUNS', '200')), 20261202 + (LEVEL - 1)
+GPU_GB = float(os.environ.get('ZOO_GPU_GB', '0'))   # > 0 (cluster): per-run memory caps sized from the card
+N_KNOBS = {1: ([1, 2, 3], [0.4, 0.35, 0.25]), 2: ([2, 3, 4], [0.4, 0.35, 0.25]),
+           3: ([2, 3, 4, 5], [0.3, 0.3, 0.25, 0.15])}[LEVEL]
 BUDGET, DECAY = 10000, 2500
 PROBLEMS = {'U-Base': _U, 'U-Many': _UP2['UM'], 'U-Str': _UP2['US'], 'U-Dim8': _UP2['U8']}
 PROBLEM_DESC = {'U-Base': '4-D, 4 equal round basins', 'U-Many': '4-D, 16 basins of unequal weight',
@@ -82,6 +85,39 @@ if LEVEL == 2:
         'fourier_k': ('Fourier input features (k)', [0, 2, 4]),
         'bins': ('spline bins', [24, 32, 48, 64]),
     }
+if LEVEL == 3:   # owner, 2026-12-02: a wide random run over every problem, easy and hard, on one cluster GPU
+    PROBLEMS = {'U-Base': _U, 'U-Many': _UP2['UM'], 'U-Str': _UP2['US'], 'U-Dim8': _UP2['U8'],
+                'U-Rot': dict(_U, kinds='cccc', aniso=10.0, rot=1),
+                'U-Many64': dict(_U, M=64, weight_spread=1.0, anchor_mode='equal'),
+                'U-Dim12': dict(_U, N=12, kinds='bc' * 6)}
+    PROBLEM_DESC = {'U-Base': '4-D, 4 equal round basins', 'U-Many': '4-D, 16 basins of unequal weight',
+                    'U-Str': '4-D, 4 stretched basins (ratio 10), axis-aligned',
+                    'U-Dim8': '8-D, 4 equal round basins',
+                    'U-Rot': '4-D, 4 stretched basins (ratio 10) at random angles to the rows',
+                    'U-Many64': '4-D, 64 basins of unequal weight', 'U-Dim12': '12-D, 4 equal round basins'}
+    BASE = dict(BASE, max_minutes=30.0)
+    QUIVER = {
+        'mle_lr': ('peak learning rate', [1e-4, 1.5e-4, 3e-4, 6e-4, 1e-3]),
+        'lr_width': ('learning rate scaled by 256 / width', [0, 1]),
+        'mle_ramp': ('warmup steps', [200, 1000, 2000]),
+        'mle_lr_end': ('decay ends at (x peak)', [0.1, 0.01, 0.0]),
+        'decay_frac': ('decay share of budget', [0.25, 0.5, 1.0]),
+        'mle_batch': ('batch (draws/step)', [256, 512, 1024, 2048]),
+        'mle_ema': ('weight average (EMA decay)', [0.0, 0.99, 0.999]),
+        'grad_clip': ('grad-norm clip', [0.0, 1.0]),
+        'adam_b2': ('Adam beta2', [0.95, 0.99, 0.999]),
+        'weight_decay': ('weight decay', [0.0, 1e-4]),
+        'tf_width': ('transformer width', [64, 128, 256, 512]),
+        'tf_layers': ('transformer layers', [1, 2, 4, 8]),
+        'tf_heads': ('attention heads', [4, 8, 16]),
+        'tf_mlp_ratio': ('MLP ratio', [2, 4, 8]),
+        'tf_norm': ('norm', ['layer', 'rms', 'none']),
+        'tf_dropout': ('dropout', [0.0, 0.1]),
+        'blocks': ('flow blocks', [1, 2, 3]),
+        'fourier_k': ('Fourier input features (k)', [0, 2, 4]),
+        'bins': ('spline bins', [16, 24, 32, 48, 64]),
+        'tied': ('tied knot derivatives', [0.0, 2.0]),
+    }
 BASEVAL = {k: (0 if k == 'lr_width' else DECAY / BUDGET if k == 'decay_frac' else BASE.get(k, DEFAULTS[k]))
            for k in QUIVER}
 for _k, (_l, _v) in QUIVER.items():
@@ -112,6 +148,8 @@ def run_cfg(diff, prob, seed):
     if LEVEL > 1:   # GPU memory cap from the activation size (batch x width x rows), 0.2 at the baseline, at most 0.45
         est = c.get('mle_batch', 512) * c.get('tf_width', 256) * c['N'] * c.get('blocks', 1) / (512 * 256 * 4)
         c['mem_frac'] = min(0.45, max(c['mem_frac'], 0.2 * est ** 0.5))
+        if GPU_GB > 0:   # a cap in GB (3.2 GB at the baseline, the local card's 0.2), as a fraction of this card
+            c['mem_frac'] = min(0.5, 3.2 * max(1.0, est) ** 0.5 / GPU_GB)
     return c
 
 
@@ -163,7 +201,8 @@ def main(jobs):
             f.write(json.dumps(configs[0]) + '\n')
     queue = [(c, p, s) for c in configs for s in c['seeds'] for p in PROBLEMS]
     t0, launched, running = time.time(), 0, []
-    env = dict(os.environ, OMP_NUM_THREADS='2', MKL_NUM_THREADS='2')
+    th = os.environ.get('ZOO_OMP', '2')   # CPU threads per run
+    env = dict(os.environ, OMP_NUM_THREADS=th, MKL_NUM_THREADS=th)
     while True:
         ctl = control()
         for name, p, log in [r for r in running if r[1].poll() is not None]:
@@ -193,7 +232,7 @@ def main(jobs):
                 continue
             kv = [f'{k}={v}' for k, v in run_cfg(c['diff'], prob, seed).items()]
             log = open(f'{OUT}/{name}.log', 'w')
-            p = subprocess.Popen([PY, '-u', os.path.join(HERE, 'run.py'), '--name', name, '--battery', 'zoo', *kv],
+            p = subprocess.Popen([PY, '-u', os.path.join(HERE, 'run.py'), '--name', name, '--battery', os.path.basename(OUT), *kv],
                                  stdout=log, stderr=subprocess.STDOUT, cwd=os.path.dirname(os.path.dirname(HERE)), env=env)
             running.append((name, p, log))
             launched += 1
