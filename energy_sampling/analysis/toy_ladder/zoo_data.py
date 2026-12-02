@@ -75,7 +75,7 @@ def one_run(c, prob, seed, H):
     r = {'name': name, 'cid': c['cid'], 'problem': prob, 'seed': seed, 'budget': BUDGET, 'decay_from': decay_from,
          'line': {'step': [], 'wall': [], 'kl': []}, 'evals': {'step': [], 'wall': [], 'kl': []},
          'kl_end': None, 'kl_at_decay': None, 'solved_step': None, 'solved_end': None, 'has_temp': False, 'steps_done': 0, 'minutes': None, 'error': None}
-    if not os.path.isdir(d):
+    if not os.path.isdir(d) and not os.path.exists(f'{OUT}/{name}.log'):
         r['status'] = 'queued'
         return r
     ev = [e for e in jl(f'{d}/metrics.jsonl') if isinstance(e.get('train'), dict) and e['train'].get('kl_mean') is not None]
@@ -128,7 +128,7 @@ def one_run(c, prob, seed, H):
     log = f'{OUT}/{name}.log'
     txt = open(log, errors='replace').read() if os.path.exists(log) else ''
     last = ([l for l in txt.strip().splitlines() if l.strip()] or [''])[-1]
-    if 'Traceback' in txt or re.match(r'^\w*(Error|Exception)', last):   # a SyntaxError at start prints no Traceback
+    if 'Traceback' in txt or re.match(r'^\w*(Error|Exception)\b', last):   # a SyntaxError at start prints no Traceback
         r['status'] = 'failed'
         r['error'] = [l for l in txt.strip().splitlines() if l.strip()][-1][:300]
     else:
