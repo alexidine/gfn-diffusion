@@ -140,6 +140,9 @@ DEFAULTS = dict(
     tb_copies=32, tb_kick_law='gauss', tb_kick_lo=0.1, tb_kick_hi=4.2,
     level_kappa=0.0,   # center 'exact': L(c) = exact log Z(c) + level_kappa (nats)
     head_nf=0,         # > 0: the level head's regression target uses only the first head_nf draws per condition
+    knee_mad=0.0,      # > 0 (own-level pooled loss only): each side's knee = knee_mad x its residual scale this step,
+    #                    1.4826 x median |u - L| over that side's rows (a robust sigma; Huber's 1.345 sigma keeps 95%
+    #                    efficiency for Gaussian residuals), floored at 0.1 nat; replaces beta / beta_fwd
     head_target='lme',  # the head's regression target per condition: 'lme' = log-mean-exp of the draws' log R - log q
     #                    (importance estimate of log Z); 'mean' = their plain mean (Jensen bound; the live emp_z target)
     tail_drop=0.0,     # > 0: q's draws whose log R - log q is more than this many nats below their condition's median
@@ -168,7 +171,7 @@ START_KEYS = ('seed', 'N', 'kinds', 'd_c', 'M', 'sigma', 'smooth', 'mode_amp', '
 #   fwd_median    L = median of log R - log q over the condition's draws this step
 #   fwd_lme       L = log-mean-exp of the same (the per-step importance estimate of log Z)
 #   fwd_mean_h    L = mean of the same: pooled center fwd_mean, recomputed here (a check on this path)
-OWN_CENTERS = ('exact', 'exact_nolift', 'fwd_median', 'fwd_lme', 'fwd_mean_h')
+OWN_CENTERS = ('exact', 'exact_nolift', 'fwd_median', 'fwd_lme', 'fwd_mean_h', 'mest')
 
 
 def lme(v, dim=-1):
@@ -553,6 +556,16 @@ class Arm:
         self.record({'loss': loss.item(), 'held_nll': self.held_nll(), 'event': 'mle_end:' + self.mle_trigger})
 
     # ---------------------------------------------------------------- TB
+    def _knees(self, uf, ub, L, gb):
+        """(fresh knee, stored knee) for the own-level pooled loss: beta_fwd (or beta) and beta, or with knee_mad > 0
+        knee_mad x 1.4826 x median |u - L| per side (floored at 0.1 nat). uf [B, nf], ub [n_b], L [B]."""
+        c = self.cfg
+        if c['knee_mad'] <= 0:
+            return (c['beta_fwd'] if c['beta_fwd'] > 0 else c['beta']), c['beta']
+        sf = float((uf - L[:, None]).abs().median()) * 1.4826
+        sb = float((ub - L[gb]).abs().median()) * 1.4826 if ub.numel() else sf
+        return max(c['knee_mad'] * sf, 0.1), max(c['knee_mad'] * sb, 0.1)
+
     def run_tb(self):
         c = self.cfg
         self.phase = 'tb'
@@ -671,12 +684,27 @@ class Arm:
                             L = uf.median(1).values
                         elif c['center'] == 'fwd_lme':
                             L = lme(uf, 1)
+                        elif c['center'] == 'mest':   # Huber M-estimate of the level over BOTH sides: the L at
+                            # which the clipped pulls of fresh (knee kf) and stored rows (knee beta) cancel, so it
+                            # sits between J_f and J_b and no single row moves it by more than its knee
+                            ubd = u_b.detach().double()
+                            nbg_ = torch.bincount(gb, minlength=B).double()
+                            L = (uf.sum(1) + torch.zeros(B, dtype=torch.float64, device=self.dev).index_add_(0, gb, ubd)) / (nf + nbg_)
+                            for _rnd in range(2 if c['knee_mad'] > 0 else 1):
+                                kf_, kb_ = self._knees(uf, ubd, L, gb)
+                                for _ in range(40):
+                                    rf, rb = uf - L[:, None], ubd - L[gb]
+                                    z = torch.zeros(B, dtype=torch.float64, device=self.dev)
+                                    psi = rf.clamp(-kf_, kf_).sum(1) + z.index_add(0, gb, rb.clamp(-kb_, kb_))
+                                    cnt = (rf.abs() < kf_).double().sum(1) + z.index_add(0, gb, (rb.abs() < kb_).double())
+                                    L = L + (psi / cnt.clamp_min(1.0)).clamp(-max(kf_, kb_), max(kf_, kb_))
                         else:
                             L = uf.mean(1)
                         L = L.float()
-                    kf = c['beta_fwd'] if c['beta_fwd'] > 0 else c['beta']
+                    kf, kb = self._knees(u_f.detach().view(B, nf).double(), u_b.detach().double(), L.double(), gb)
+                    stats['knee_f'], stats['knee_b'] = kf, kb
                     d = torch.cat([L.repeat_interleave(nf) - u_f, L[gb] - u_b])
-                    knee = torch.cat([torch.full_like(u_f, kf), torch.full_like(u_b, c['beta'])])
+                    knee = torch.cat([torch.full_like(u_f, kf), torch.full_like(u_b, kb)])
                     ad = d.abs()
                     loss = torch.where(ad < knee, 0.5 * d ** 2, knee * (ad - 0.5 * knee)).mean()
                     stats['pooled_knee_frac'] = (ad.detach() > knee).float().mean()
@@ -753,7 +781,7 @@ class Arm:
             self.trace_line(loss, c['tb_lr'] * mult)
             if self.step % c['eval_every'] == 0 or s == c['tb_steps'] - 1:
                 extra = {'loss': loss.item(), 'lr': c['tb_lr'] * mult, 'calls': calls, 'stored_rows': n_stored}
-                for k in ('pooled_lambda_b', 'pooled_knee_frac', 'tail_dropped', 'pooled_mixed_frac'):
+                for k in ('pooled_lambda_b', 'pooled_knee_frac', 'tail_dropped', 'pooled_mixed_frac', 'knee_f', 'knee_b'):
                     if k in stats:
                         extra[k] = float(stats[k])
                 extra.update({k: round(sum(v) / len(v), 4) for k, v in acc.items()})   # interval means

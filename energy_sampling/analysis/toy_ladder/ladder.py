@@ -211,12 +211,16 @@ RUNGS['u0'] = {f'{k}_s{s}': dict(v, seed=s) for s in (0, 1) for k, v in {
     'c0_fresh_small': dict(_B, **_MLE, mle_fresh=1),
     'c0_fresh_big': dict(_B, **_MLE, **_BIG, mle_fresh=1)}.items()}
 
-# u1: TB loss route x TB LR on U-Base (PROPOSED, needs the owner's go). Start S_U: MLE on the 2048 exact draws
+# u1: TB loss route x TB LR on U-Base (PROPOSED, needs the owner's go; 58 runs). Start S_U: MLE on the 2048 exact draws
 # kicked 4 times at 2.5 sigma (hot, mode-covering; the S_B recipe without a condition). TB stores the exact draws
 # (the ceiling's rows), 256 fresh + 64 stored per step, 6000 TB steps: geometric ramp from 0.01x over 2000, hold,
 # cosine to 0.1x over the last 1500 (read the hold and the end). Routes:
 #   livepool  the live pooled VarGrad: centre = mean of all rows in the graph, one knee 40 on every row
-#   pool10    the same with knee 10
+#   meandet   the same level detached (row-count-weighted between J_f and J_b), fresh knee 2, stored knee 10:
+#             live-available today (pooled_center mean_detached + pooled_beta_fwd)
+#   mest      the level as the Huber M-estimate over fresh (knee 2) and stored (knee 10) rows: where their clipped
+#             pulls cancel, so a stranded draw moves it by at most the fresh knee
+#   mestmad   the same with each side's knee = 1.345 x its residual scale (1.4826 MAD) this step
 #   fk2       detached mean of the fresh draws as the level, fresh knee 2, stored knee 10 (the toy recipe)
 #   head2     detached log Z head (regressed on the fresh draws' log-mean-exp) as the level, fresh knee 2, stored 10
 #   zc / zc80 the live Z(c) route: per-row TB on stored rows only against the detached head, which is fitted on the
@@ -226,7 +230,9 @@ RUNGS['u0'] = {f'{k}_s{s}': dict(v, seed=s) for s in (0, 1) for k, v in {
 _START['S_U'] = dict(_U, noise=0.05)
 RUNGS['u1_start'] = {'S_U': dict(_START['S_U'], tb_steps=0, save_mle=f'{STARTS}/S_U.pt')}
 _UTB = dict(tb_steps=6000, tb_ramp=2000, tb_decay_steps=1500, tb_noise=0.0, max_minutes=60.0)
-_ROUTES = {'livepool': dict(center='mean', beta=40.0), 'pool10': dict(center='mean', beta=10.0),
+_ROUTES = {'livepool': dict(center='mean', beta=40.0),
+           'meandet': dict(center='mean_detached', beta_fwd=2.0),
+           'mest': dict(center='mest', beta_fwd=2.0), 'mestmad': dict(center='mest', knee_mad=1.345),
            'fk2': dict(center='fwd_mean', beta_fwd=2.0), 'head2': dict(center='head', beta_fwd=2.0, head_prefit=300),
            'zc': dict(loss='zc', head_target='mean', head_prefit=300),
            'zc80': dict(loss='zc', beta=80.0, head_target='mean', head_prefit=300),
