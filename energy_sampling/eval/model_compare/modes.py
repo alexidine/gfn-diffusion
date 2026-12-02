@@ -119,7 +119,8 @@ def cmd_build(a):
         torch.cuda.empty_cache()
         L[okc.numpy(), j] = (lq - lr[okc]).numpy()
     # every other description of each minimum (C2 image, mirror twin, both: fd_knn.FOLD_ACRIDINE) is the same crystal at
-    # another chart point: its density counts too (the sampler draws any of them). Li: the highest over those three.
+    # another chart point: its density counts too (the sampler draws any of them). Li: the three summed (log), so
+    # Lmax below is the crystal-level density, as acr_sweep fold makes the pool's L.
     Li = np.full((n, nm), -np.inf)
     for R0, fl in fd_knn.FOLD_ACRIDINE[1:]:
         Pi, Hi = fd_knn.images(P, H, R0, fl)
@@ -136,8 +137,8 @@ def cmd_build(a):
             lq = S.log_q(gfn, ef, rows[m], s_j[okc], dev)
             del gfn
             torch.cuda.empty_cache()
-            Li[okc.numpy(), j] = np.maximum(Li[okc.numpy(), j], (lq - lr[okc]).numpy())
-    Lmax = np.maximum(L, Li)
+            Li[okc.numpy(), j] = np.logaddexp(Li[okc.numpy(), j], (lq - lr[okc]).numpy())
+    Lmax = np.logaddexp(L, Li)
     D = [np.flatnonzero((pool['src'] == j) & (pool['kind'] == S.KIND_DRAW)) for j in range(nm)]
     pct = np.zeros((n, nm))
     for j in range(nm):

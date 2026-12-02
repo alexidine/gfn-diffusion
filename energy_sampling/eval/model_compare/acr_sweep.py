@@ -275,6 +275,87 @@ def cmd_draw(a):
     print(out)
 
 
+def score_descriptions(ef, params, hand, models, rows, radius, which, dev, ops):
+    """L_j at each description in ops (fd_knn fold ops) of every crystal: [n, len(ops), n_models], -inf where the
+    description has no row on model j's chart. A description is canonicalised onto each chart (from_params), as
+    modes.py scores a minimum's images."""
+    import fd_knn
+    n = len(params)
+    out = np.full((n, len(ops), len(models)), -np.inf)
+    for j, m in enumerate(models):
+        fc = ef.fd_coordinates_for(SG, radius[m])
+        gfn, _, _ = load_policy(m, dev, which)
+        for o, (R0, fl) in enumerate(ops):
+            pi, hi = fd_knn.images(params, hand, R0, fl)
+            for lo in range(0, n, 50000):
+                r = fc.from_params(torch.as_tensor(pi[lo:lo + 50000]), torch.as_tensor(hi[lo:lo + 50000]))
+                ok = r.ok
+                s_j = ef.fd_layout.pack(SG, r.s[ok].float())
+                lr = fc.to_params(r.s[ok].double())[2].double()
+                lq = log_q(gfn, ef, rows[m], s_j, dev)
+                idx = lo + torch.nonzero(ok).flatten().numpy()
+                out[idx, o, j] = (lq - lr).numpy()
+            print(f'  {m}: description {o} scored', flush=True)
+        del gfn
+        torch.cuda.empty_cache()
+    return out
+
+
+def cmd_fold(a):
+    """Crystal-level densities for the pool: each point's density under every model summed over its four descriptions
+    (fd_knn.FOLD_ACRIDINE: itself, C2 image, mirror twin, both), which the chart holds at four separate points. The
+    pool file keeps the single-description L as L_single, the per-description values as L_desc, and L becomes the
+    crystal-level log density (logsumexp over descriptions). --n_sub > 0 keeps that many points per (model, kind)
+    group, at random, and drops the rest (the density costs ~2.4 ms per point and description on the shared GPU). The
+    pool as it was is copied to pool_<which>_single.npz."""
+    import shutil
+    import fd_knn
+    dev = a.device
+    torch.set_num_threads(4)
+    if dev == 'cuda':
+        torch.cuda.set_per_process_memory_fraction(0.4)
+    path = Path(OUT) / f'pool_{a.which}.npz'
+    z = dict(np.load(path))
+    if 'L_desc' in z:
+        raise SystemExit(f'{path} already holds crystal-level densities (L_desc present)')
+    shutil.copyfile(path, Path(OUT) / f'pool_{a.which}_single.npz')
+    if a.n_sub > 0:
+        g = np.random.default_rng(0)
+        keep = []
+        for key in np.unique(z['src'] * 2 + z['kind']):
+            ix = np.flatnonzero(z['src'] * 2 + z['kind'] == key)
+            keep.append(np.sort(g.choice(ix, min(a.n_sub, len(ix)), replace=False)))
+        keep = np.concatenate(keep)
+        n0 = len(z['src'])
+        z = {k: (v[keep] if isinstance(v, np.ndarray) and v.ndim and len(v) == n0 else v) for k, v in z.items()}
+        print(f'subsampled to {len(keep):,} points ({a.n_sub:,} per model and kind)', flush=True)
+    models = list(z['models'])
+    ef = energy_function(dev)
+    rows = {m: molecule_row(m) for m in models}
+    radius = {m: float(rows[m].radius.reshape(-1)[0]) for m in models}
+    t0 = time.time()
+    Ld = score_descriptions(ef, z['params'].astype(np.float64), z['hand'].astype(np.float64), models, rows, radius,
+                            a.which, dev, fd_knn.FOLD_ACRIDINE)
+    both = np.isfinite(Ld[:, 0]) & np.isfinite(z['L'])
+    diff = np.abs(Ld[:, 0][both] - z['L'][both])
+    print(f'scored {len(Ld):,} points x {Ld.shape[1]} descriptions x {len(models)} models: {time.time() - t0:.0f} s; '
+          f'identity description vs the stored L: |diff| median {np.median(diff):.4f}, 99th pct '
+          f'{np.percentile(diff, 99):.4f}, max {diff.max():.4f} nats (log_q repeats differ by up to ~0.16 nats on the '
+          f'GPU: median 0.007 on 2,000 eSEN-S points, 2026-12-02)', flush=True)
+    if np.median(diff) > 0.05:
+        raise SystemExit('the identity description does not reproduce the stored L: not writing')
+    with np.errstate(divide='ignore'):
+        Lc = np.logaddexp.reduce(Ld, axis=1)
+    gain = Lc - z['L']
+    fin = np.isfinite(gain)
+    print(f'crystal-level minus single-description log q: median {np.median(gain[fin]):.3f}, 5th/95th pct '
+          f'{np.percentile(gain[fin], 5):.3f} / {np.percentile(gain[fin], 95):.3f} nats (log 4 = 1.386 if the four '
+          f'descriptions carry equal density)')
+    z.update(L_single=z['L'], L_desc=Ld, L=Lc)
+    np.savez(path, **z)
+    print(path)
+
+
 # ---------------------------------------------------------------- statistics (CPU, from the pool file alone)
 
 ROWS = ['log c', 'log a', 'log b', 's (monoclinic angle)', 't_x', 't_y', 't_z', 'theta (axis polar)',
@@ -899,5 +980,9 @@ if __name__ == '__main__':
     ug.add_argument('--grid_n_neighbors', type=int, nargs='+', default=[15, 50, 150])
     ug.add_argument('--grid_min_dist', type=float, nargs='+', default=[0.1, 0.5, 0.9])
     ug.add_argument('--fold', default='full', choices=['none', 'c2', 'full'])
+    fo = sub.add_parser('fold')
+    fo.add_argument('--which', default='phase1_exit')
+    fo.add_argument('--device', default='cuda')
+    fo.add_argument('--n_sub', type=int, default=0)
     a = ap.parse_args()
-    {'draw': cmd_draw, 'stats': cmd_stats, 'figs': cmd_figs, 'umapgrid': cmd_umapgrid, 'landmarks': cmd_landmarks}[a.cmd](a)
+    {'fold': cmd_fold, 'draw': cmd_draw, 'stats': cmd_stats, 'figs': cmd_figs, 'umapgrid': cmd_umapgrid, 'landmarks': cmd_landmarks}[a.cmd](a)
