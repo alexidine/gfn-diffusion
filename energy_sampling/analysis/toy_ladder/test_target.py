@@ -55,3 +55,33 @@ def test_mode_mass_and_kick():
     x, _ = t.sample(c)
     y = t.kick(x, 0.7)
     assert bool((y.abs() <= 1.0).all())
+
+
+def test_rotated_basins_match_a_full_covariance_gaussian():
+    """rot: each basin is N(mu_m, R_m diag(sig_m^2) R_m^T) on the torus (nearest image). The density equals the full-
+    covariance Gaussian mixture near the basins, exact draws whitened in the basin frame have unit variance on every
+    axis, log Z is the level plus logsumexp of the weights, and the rotations are proper (det +1, orthogonal)."""
+    t = MixtureTarget(N=4, kinds='cccc', d_c=0, M=4, sigma=0.02, aniso=10.0, rot=1, seed=0)
+    assert torch.allclose(t.R @ t.R.transpose(1, 2), torch.eye(4, dtype=torch.float64).expand(4, 4, 4), atol=1e-12)
+    C = t.sample_conditions(1, seed=1000)
+    rep = C.repeat_interleave(20000, 0)
+    g = torch.Generator().manual_seed(0)
+    x, m = t.sample(rep, gen=g)
+    k = t.offsets(x, rep, m) / t.sig_of(m)
+    assert torch.allclose(k.var(0), torch.ones(4, dtype=torch.float64), atol=0.05), k.var(0)
+    mu, lw = t.mu(C)[0], t.log_w(C)[0]
+    comps = [torch.distributions.MultivariateNormal(mu[j], covariance_matrix=t.R[j] @ torch.diag(t.sig[j] ** 2) @ t.R[j].T)
+             for j in range(4)]
+    xs = x[:500]
+    ref = torch.logsumexp(torch.stack([lw[j] + comps[j].log_prob(mu[j] + _wrap_t(xs - mu[j])) for j in range(4)], -1), -1)
+    got = t.log_r(xs, rep[:500]) - t.level(rep[:500])
+    assert torch.allclose(got, ref, atol=1e-8), (got - ref).abs().max()
+    assert torch.allclose(t.log_z(C) - t.level(C), torch.logsumexp(lw, -1, keepdim=True).squeeze(-1), atol=1e-12)
+    # the stretched axes are not row-aligned any more: in the chart frame the covariance has off-diagonal terms
+    d = _wrap_t(x[m == 0] - mu[0])
+    cc = torch.corrcoef(d.T)
+    assert (cc - torch.diag(torch.diag(cc))).abs().max() > 0.3, cc
+
+
+def _wrap_t(u):
+    return u - 2.0 * torch.round(u / 2.0)

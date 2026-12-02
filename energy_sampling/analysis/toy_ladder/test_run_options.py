@@ -163,3 +163,20 @@ def test_thermal_readouts_are_exact_on_target_draws(tmp_path):
         o3 = a._thermal(xt, rep, mass(xt), mp, lp(xt), lp(xp))
         assert 0.8 < o3['temp_lo'] and o3['temp_hi'] < 1.25, o3
         assert 0.015 < o3['hot_mass'] < 0.03, o3
+
+
+def test_ema_fourier_blocks_and_rotated_target(tmp_path):
+    """The level-2 zoo knobs run: weight averaging (mle_ema: evaluations read the average, the raw weights are back
+    afterwards), Fourier input features on the transformer conditioner (fourier_k), two blocks, a rotated-basin target
+    (rot), warmup length and decay to zero."""
+    a, s = arm(str(tmp_path), 'l2', N=4, kinds='cccc', M=4, sigma=0.02, aniso=10.0, rot=1, d_c=0, n_cond=1, n_held=1,
+               conditioner='transformer', tf_width=32, tf_layers=1, tf_heads=4, tf_fp32=1, blocks=2, bins=8,
+               fourier_k=2, mle_ema=0.99, mle_ramp=40, mle_lr_end=0.0, mle_fresh=1, noise=0.0, mle_max=80,
+               mle_decay_steps=20, eval_every=40, eval_samples=256, tb_steps=0)
+    assert len(a.flow.flow.blocks) == 2 and a.flow.flow.blocks[0].fourier_k == 2
+    loss = [json.loads(l)['loss'] for l in open(os.path.join(str(tmp_path), 'l2', 'trace.jsonl'))]
+    assert loss[-1] < loss[0], (loss[0], loss[-1])
+    ev = [json.loads(l) for l in open(os.path.join(str(tmp_path), 'l2', 'metrics.jsonl'))]
+    assert all(math.isfinite(e['train']['kl_mean']) for e in ev) and ev[-1]['train']['hot_mass'] is not None
+    lr = [json.loads(l)['lr'] for l in open(os.path.join(str(tmp_path), 'l2', 'trace.jsonl'))]
+    assert lr[-1] < 1e-5, lr[-1]   # decayed to (nearly) zero: the last logged step is one before the end

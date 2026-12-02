@@ -102,7 +102,8 @@ DEFAULTS = dict(
     seed=0,
     # target (target.py)
     N=1, kinds='b', d_c=1, M=1, sigma=0.15, smooth=1.0, mode_amp=0.6, weight_spread=0.0, level_amp=2.0, n_feat=16,
-    target_seed=0, aniso=1.0,   # aniso r > 1: stretched basins (target.py: stiff/soft width ratio r)
+    target_seed=0, aniso=1.0, rot=0,   # rot 1 (all rows circular): basins turned to random angles (target.py)
+      # aniso r > 1: stretched basins (target.py: stiff/soft width ratio r)
     # anchors
     n_cond=64, n_held=32, m_s=32, kicks=4, noise=0.05,
     # anchor policy: 'p' = exact draws of p (counts per mode follow p's weights); 'equal' = m_s/M exact draws from
@@ -125,6 +126,11 @@ DEFAULTS = dict(
     # tf_dropout > 0: dropout on each transformer layer's MLP output while training (a toy-side hook; the crystal
     # conditioner has none). tf_ckpt 0: no layer recomputation in backward (speed only; same arithmetic)
     tf_dropout=0.0, tf_ckpt=1,
+    # fourier_k > 0: conditioner features sin/cos(2^j pi x), j = 1..k, as the crystal NF's nf fourier_k (transformer
+    # conditioner only; the added input weights start at zero). mle_ema in (0, 1): every MLE evaluation reads an
+    # exponential moving average of the flow's weights (decay min(mle_ema, (1 + t) / (10 + t)) at step t); the
+    # training loss in trace.jsonl stays the raw weights'. The raw weights carry on into TB.
+    fourier_k=0, mle_ema=0.0,
     # MLE optimizer: Adam (AdamW when weight_decay > 0) with betas (0.9, adam_b2); grad_clip > 0: global grad-norm clip
     adam_b2=0.999, weight_decay=0.0, grad_clip=0.0,
     # MLE
@@ -176,10 +182,10 @@ DEFAULTS = dict(
 )
 # settings a saved MLE start fixes (init_from refuses a mismatch)
 START_KEYS = ('seed', 'N', 'kinds', 'd_c', 'M', 'sigma', 'smooth', 'mode_amp', 'weight_spread', 'level_amp', 'n_feat',
-              'target_seed', 'aniso', 'n_cond', 'n_held', 'm_s', 'kicks', 'noise', 'anchor_mode', 'anchor_modes', 'blocks', 'bins', 'hidden', 'depth',
+              'target_seed', 'aniso', 'rot', 'n_cond', 'n_held', 'm_s', 'kicks', 'noise', 'anchor_mode', 'anchor_modes', 'blocks', 'bins', 'hidden', 'depth',
               'context_dim', 'context_hidden', 'level_hidden', 'mle_rows', 'mle_copies', 'kick_law', 'kick_lo', 'kick_hi',
               'mle_fresh', 'mle_decay_steps', 'mle_lr_end', 'conditioner', 'tf_width', 'tf_layers', 'tf_heads', 'tf_norm',
-              'tf_mlp_ratio', 'min_bin_height', 'tied', 'tf_dropout', 'tf_ckpt')
+              'tf_mlp_ratio', 'min_bin_height', 'tied', 'tf_dropout', 'tf_ckpt', 'fourier_k')
 # the loss centres this harness computes itself (detached level per condition; per-row TB against it, the pooled
 # loss's detached-centre formula with knee beta on stored rows and beta_fwd on q's draws):
 #   exact         L = exact log Z(c) + level_kappa
@@ -218,7 +224,7 @@ class Arm:
         self.t = MixtureTarget(N=c['N'], kinds=c['kinds'], d_c=c['d_c'], M=c['M'], sigma=c['sigma'],
                                smooth=c['smooth'], mode_amp=c['mode_amp'], weight_spread=c['weight_spread'],
                                level_amp=c['level_amp'], n_feat=c['n_feat'], seed=c['target_seed'], device=self.dev,
-                               aniso=c['aniso'])
+                               aniso=c['aniso'], rot=c['rot'])
         self.C = self.t.sample_conditions(c['n_cond'], seed=1000 + c['target_seed'])
         self.Ch = self.t.sample_conditions(c['n_held'], seed=2000 + c['target_seed'])
         self.X, self.cid, self.cov, self.X0, self.cid0, self.ancnt = self._anchors(self.C)
@@ -252,6 +258,12 @@ class Arm:
                 blk.tied = float(c['tied'])
         if transformer is not None and c['tf_fp32']:
             self.flow.set_bf16(False)
+        if int(c['fourier_k']) > 0:
+            if transformer is None:
+                raise ValueError("fourier_k needs conditioner transformer (the MADE cannot grow its inputs)")
+            for blk in blks:
+                blk.add_fourier(int(c['fourier_k']))
+                blk.made.grow_features(blk.feat_dim.tolist(), init='zero')
         if transformer is not None:
             for blk in blks:
                 blk.made.checkpoint_layers = bool(c['tf_ckpt'])
@@ -704,6 +716,22 @@ class Arm:
                         decay_steps=dec, lr_end=c['mle_lr_end']) if dec else schedule(c['mle_lr'], c['mle_ramp'], c['lr_from']))
         Cf = self.C.float()
         best, since, nll = math.inf, 0, None
+        ema_b = float(c['mle_ema'])
+        ema = [p.detach().clone() for p in self.flow_params] if ema_b > 0 else None
+
+        def swapped(fn):   # run fn with the averaged weights in place, then put the raw ones back
+            if ema is None:
+                return fn()
+            raw = [p.detach().clone() for p in self.flow_params]
+            with torch.no_grad():
+                for p, e in zip(self.flow_params, ema):
+                    p.copy_(e)
+            try:
+                return fn()
+            finally:
+                with torch.no_grad():
+                    for p, r in zip(self.flow_params, raw):
+                        p.copy_(r)
         for s in range(c['mle_max']):
             mult = lr_schedule_value(seg, s)[0]
             for g in opt.param_groups:
@@ -721,16 +749,21 @@ class Arm:
             if c['grad_clip'] > 0:
                 torch.nn.utils.clip_grad_norm_(self.flow_params, float(c['grad_clip']))
             opt.step()
+            if ema is not None:
+                b = min(ema_b, (1.0 + s) / (10.0 + s))
+                with torch.no_grad():
+                    for p, e in zip(self.flow_params, ema):
+                        e.mul_(b).add_(p.detach(), alpha=1.0 - b)
             self.step += 1
             self.trace_line(loss, c['mle_lr'] * mult)
             if self.step % c['mle_eval_every'] == 0:
-                nll = self.held_nll()
+                nll = swapped(self.held_nll)
                 if nll < best - c['mle_tol']:
                     best, since = nll, 0
                 else:
                     since += 1
             if self.step % c['eval_every'] == 0:
-                self.record({'loss': loss.item(), 'held_nll': nll, 'lr': c['mle_lr'] * mult})
+                swapped(lambda: self.record({'loss': loss.item(), 'held_nll': nll, 'lr': c['mle_lr'] * mult}))
             if (not dec and self.step >= c['mle_min'] and since >= c['mle_patience']) or self.out_of_time():
                 break
         self.mle_steps = self.step
@@ -738,7 +771,7 @@ class Arm:
         self.mle_lr_end = c['mle_lr'] * mult
         self.mle_trigger = ('patience' if not dec and since >= c['mle_patience'] else
                             ('time' if self.out_of_time() else 'mle_max'))
-        self.record({'loss': loss.item(), 'held_nll': self.held_nll(), 'event': 'mle_end:' + self.mle_trigger})
+        swapped(lambda: self.record({'loss': loss.item(), 'held_nll': self.held_nll(), 'event': 'mle_end:' + self.mle_trigger}))
 
     # ---------------------------------------------------------------- TB
     def _mest(self, uf, ub, gb, kf, kb, iters=60):

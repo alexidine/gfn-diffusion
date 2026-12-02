@@ -15,7 +15,14 @@ mu_md(c), log w_m(c) and the level b(c) are smooth random functions of c in R^{d
 phi(c) = sqrt(2/K) cos(c W + u), W ~ N(0, smooth^2), times fixed Gaussian weights. `smooth` is the condition-smoothness
 dial (the features' frequency), `mode_amp` how far a mode centre moves over the condition range, `weight_spread` how
 unequal the mode weights are, `level_amp` the spread of log Z(c) across conditions (nats). Conditions are drawn
-uniform on [-1, 1]^{d_c}. All arithmetic is float64."""
+uniform on [-1, 1]^{d_c}. All arithmetic is float64.
+
+rot (all rows circular): each basin's axes are turned by its own random rotation R_m, so a stretched basin (aniso) lies
+at an angle to the chart's rows: n_m(x) = N(R_m^T wrap(x - mu_m); 0, diag(sig_m^2)), nearest periodic image only
+(exact to far below float64 resolution while the widest basin width is << the period 2). An autoregressive flow then
+has to shift each conditional with the earlier rows. log Z is unchanged (every basin integrates to 1 on the torus).
+offsets() and sig_of() then speak in the basin's own frame (R_m^T d, the axis widths), so whitened offsets d / sig
+mean the same thing with or without rotation."""
 import math
 
 import torch
@@ -29,7 +36,7 @@ def _wrap(u):
 
 class MixtureTarget:
     def __init__(self, N=1, kinds='b', d_c=1, M=1, sigma=0.15, smooth=1.0, mode_amp=0.6, weight_spread=0.0,
-                 level_amp=2.0, n_feat=16, seed=0, device='cpu', aniso=1.0):
+                 level_amp=2.0, n_feat=16, seed=0, device='cpu', aniso=1.0, rot=0):
         kinds = kinds * N if len(kinds) == 1 else kinds
         if len(kinds) != N or set(kinds) - {'b', 'c'}:
             raise ValueError(f"kinds {kinds!r}: one of 'b' (bounded) or 'c' (circular) per row, N = {N}")
@@ -61,6 +68,15 @@ class MixtureTarget:
                 row = torch.full((N,), self.sigma / math.sqrt(self.aniso), dtype=torch.float64)
                 row[soft] = self.sigma * math.sqrt(self.aniso)
                 self.sig[m] = row.to(self.dev)
+        self.rot = bool(rot)
+        if self.rot:
+            if not all(k == 'c' for k in kinds):
+                raise ValueError("rot needs every row circular (kinds 'c' * N)")
+            if float(self.sig.max()) > 0.2:
+                raise ValueError("rot keeps the nearest periodic image only: basin widths must stay <= 0.2")
+            gr = torch.Generator().manual_seed(int(seed) + 9999)
+            q, r = torch.linalg.qr(torch.randn(M, N, N, generator=gr, dtype=torch.float64))
+            self.R = (q * torch.sign(torch.diagonal(r, dim1=-2, dim2=-1))[:, None, :]).to(self.dev)   # [M, N, N]
         # images of a wrapped normal: enough that the truncation is far below float64 resolution
         n_img = int(math.ceil(8.0 * float(self.sig.max()) / 2.0)) + 1
         self.img = torch.arange(-n_img, n_img + 1, **dd) * 2.0
@@ -95,6 +111,9 @@ class MixtureTarget:
         """[n, M] log prod_d n_d(x_d; mu_md, sigma) (the per-mode density on the chart, not renormalised)."""
         s = self.sig                                                        # [M, N]
         d = x.to(torch.float64)[:, None, :] - mu                           # [n, M, N]
+        if self.rot:   # basin frame y = R_m^T wrap(d), nearest image
+            y = torch.einsum('nmd,mde->nme', _wrap(d), self.R)
+            return (-0.5 * (y / s) ** 2 - torch.log(s) - 0.5 * _LOG2PI).sum(-1)
         lin = -0.5 * (d / s) ** 2 - torch.log(s) - 0.5 * _LOG2PI
         dw = _wrap(d)[..., None] + self.img                                 # [n, M, N, images]
         circ = torch.logsumexp(-0.5 * (dw / s[..., None]) ** 2, -1) - torch.log(s) - 0.5 * _LOG2PI
@@ -129,6 +148,8 @@ class MixtureTarget:
         lo, hi = torch.special.ndtr((-1 - mu) / s), torch.special.ndtr((1 - mu) / s)
         uu = lo + (hi - lo) * torch.rand(n, self.N, dtype=torch.float64, generator=gen, device=self.dev)
         box = (mu + s * torch.special.ndtri(uu.clamp(1e-300, 1 - 1e-16))).clamp(-1.0, 1.0)
+        if self.rot:
+            return _wrap(mu + torch.einsum('nde,ne->nd', self.R[m], s * z)), m
         x = torch.where(self.circ, _wrap(mu + s * z), box)
         return x, m
 
@@ -153,7 +174,10 @@ class MixtureTarget:
         return torch.where(self.circ, _wrap(y), refl.clamp(-1.0, 1.0))
 
     def offsets(self, x, c, modes):
-        """[n, N] x minus the centre of mode modes[i] of condition c[i], per row (wrapped on circular rows)."""
+        """[n, N] x minus the centre of mode modes[i] of condition c[i], per row (wrapped on circular rows); with rot,
+        in the basin's own frame (R_m^T d)."""
         mu = self.mu(c)[torch.arange(x.shape[0], device=self.dev), modes]
         d = x.to(torch.float64) - mu
+        if self.rot:   # the basin's own frame
+            return torch.einsum('nd,nde->ne', _wrap(d), self.R[modes])
         return torch.where(self.circ, _wrap(d), d)
