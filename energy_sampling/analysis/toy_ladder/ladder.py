@@ -568,6 +568,16 @@ RUNGS['u10'] = {**{k: v for k, v in RUNGS['u10'].items() if k == 'S_Ucw_start'},
                 **{k: v for k, v in RUNGS['u10'].items() if k != 'S_Ucw_start'},
                 **ustage('S_Ul', ['mest', _NL], [('cl', _cl)]), **ustage('S_Ul', ['mest'], ['cf'])}
 
+# u11 (after the u10 read, 2026-12-02 ~05:45): the hot start S_Uw (MLE on the minima with Gaussian kicks of 2.5 basin
+# widths per coordinate) reaches the bar at 0.2-0.33M calls; every log-uniform start (S_Uc 0.05-2.15, S_Ucw out to 3.5,
+# S_Ul at live reach 0.028-0.66 widths) ends 0.13-0.19 at 6000 TB steps whatever the stored rows or level. MLE costs no
+# energy calls on the crystal, so the start's kick law is a free knob: Gaussian MLE kicks at 1.0 and 1.5 basin widths
+# (S_Ug10, S_Ug15) against 2.5 (S_Uw), then mest on cf rows.
+_START['S_Ug10'] = dict(_START['S_Uw'], noise=0.02)
+_START['S_Ug15'] = dict(_START['S_Uw'], noise=0.03)
+RUNGS['u11'] = {**{f'{k}_start': dict(_START[k], tb_steps=0, save_mle=f'{STARTS}/{k}.pt') for k in ('S_Ug10', 'S_Ug15')},
+                **ustage('S_Ug10', ['mest'], ['cf']), **ustage('S_Ug15', ['mest'], ['cf'])}
+
 if __name__ == '__main__':
     cmd, rung = sys.argv[1], sys.argv[2]
     opt = lambda k, d: sys.argv[sys.argv.index(k) + 1] if k in sys.argv else d
