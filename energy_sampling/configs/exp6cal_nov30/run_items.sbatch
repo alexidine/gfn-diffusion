@@ -40,6 +40,9 @@ done
 if ! grep -q "mace_csp='/scratch/mk8347/models/day_models/mace_csp_25.2_large.model'" ${WORKDIR}/eval/exp6_recall/make_configs.py; then
     echo "FATAL: make_configs.SITES has no cluster MACE-CSP path -- git pull gfn-diffusion" >&2; exit 1
 fi
+if ! grep -q "def _tie_lattice" ${PROJECT_ROOT}/MXtalTools/mxtaltools/crystal_search/minima.py; then
+    echo "FATAL: MXtalTools predates _tie_lattice (MLIP minima in tetragonal/trigonal/hexagonal cells are dropped) -- git pull MXtalTools" >&2; exit 1
+fi
 if ! grep -q "exp6_kwargs" ${PROJECT_ROOT}/MXtalTools/mxtaltools/crystal_search/stream_search.py; then
     echo "FATAL: MXtalTools predates the stream's exp6_kwargs (3b8b7ef2) -- git pull MXtalTools" >&2; exit 1
 fi

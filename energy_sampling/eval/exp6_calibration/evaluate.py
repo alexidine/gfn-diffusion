@@ -14,6 +14,7 @@ usage: python -m eval.exp6_calibration.evaluate OUT TUNED_JSON {baseline,roundtr
 Writes OUT/eval_baseline.json and OUT/eval_roundtrip.json and prints labelled tables.
 """
 import argparse
+import contextlib
 import json
 import os
 
@@ -89,13 +90,39 @@ def baseline(out, tuned, device):
     return res
 
 
-def roundtrip_one(out, name, tuned, window, slots):
-    """The round trip of one held-out molecule; saved to OUT/eval_parts/rt_<name>.json (None: nothing to test)."""
+@contextlib.contextmanager
+def plain_fd():
+    """Basin comparison without the molecule's self-symmetries (identity description only): for a molecule over
+    basins.self_symmetries' automorphism cap. Stricter -- two descriptions of one crystal related by a molecular
+    symmetry count as different -- so a round trip judged this way errs toward 'lost'."""
+    from eval.exp6_recall import basins as B
+    orig = B.self_symmetries
+    B.self_symmetries = lambda *a, **k: [(torch.eye(3, dtype=torch.float64), 0.0, 1.0)]
+    try:
+        yield
+    finally:
+        B.self_symmetries = orig
+
+
+def symmetric_or_plain(fn, *args):
+    """fn(*args), retried under plain_fd when the molecule has too many automorphisms; (result, used plain FD)."""
+    try:
+        return fn(*args), False
+    except RuntimeError as e:
+        if 'automorphisms' not in str(e):
+            raise
+        with plain_fd():
+            return fn(*args), True
+
+
+def roundtrip_one(out, name, tuned, window, slots, tag=''):
+    """The round trip of one held-out molecule; saved to OUT/eval_parts<tag>/rt_<name>.json (None: nothing to test).
+    ``tag`` names a separate evaluation (its own exp-6 and MLIP runs and results) over the same molecules."""
     from eval.exp6_calibration import roundtrip as RT
     from eval.exp6_recall.mirror_test import clean
     from eval.exp6_recall.mlip_basins import window as basin_window
     from eval.exp6_recall.make_configs import KT
-    path = os.path.join(out, 'eval_parts', f'rt_{name}.json')
+    path = os.path.join(out, f'eval_parts{tag}', f'rt_{name}.json')
     if os.path.exists(path):
         return json.load(open(path))
     panel = json.load(open(os.path.join(out, 'panel.json')))
@@ -106,26 +133,21 @@ def roundtrip_one(out, name, tuned, window, slots):
     mol = os.path.join(out, panel[name]['mol'])
     mins = list(torch.load(src, weights_only=False))
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    try:
-        reps, _ = basin_window(mins, C.MLIP, window, 10 ** 6, panel[name]['sg'], mol)
-    except RuntimeError as e:  # too many graph automorphisms for the symmetry-aware basin merge
-        row = dict(skipped=str(e))
-        json.dump(row, open(path, 'w'))
-        return row
-    seeds = os.path.join(out, f'{name}_rt_seeds.pt')
+    (reps, _), plain = symmetric_or_plain(basin_window, mins, C.MLIP, window, 10 ** 6, panel[name]['sg'], mol)
+    seeds = os.path.join(out, f'{name}_rt_seeds{"_plain" if plain else ""}.pt')
     if not os.path.exists(seeds):
         torch.save([clean(x) for x in reps], seeds)
     f0 = min(float(x.minimum_f) for x in mins)
-    row = dict(sg=panel[name]['sg'], e_kJ=[(float(x.minimum_f) - f0) * KT[C.MLIP] for x in reps])
+    row = dict(sg=panel[name]['sg'], plain_fd=plain, e_kJ=[(float(x.minimum_f) - f0) * KT[C.MLIP] for x in reps])
     for arm, exp6 in (('FIT', None), ('tuned', tuned)):
-        e6 = RT.seeds_run(out, name, 'exp6', f'rt{arm}', seeds, slots, exp6)
+        e6 = RT.seeds_run(out, name, 'exp6', f'rt{arm}{tag}', seeds, slots, exp6)
         keep = [j for j, x in enumerate(e6) if x is not None]
-        back_seeds = os.path.join(out, f'{name}_rt{arm}_back_seeds.pt')
+        back_seeds = os.path.join(out, f'{name}_rt{arm}{tag}_back_seeds.pt')
         if not os.path.exists(back_seeds):
             torch.save([clean(e6[j]) for j in keep], back_seeds)
-        back = RT.seeds_run(out, name, C.MLIP, f'rt{arm}back', back_seeds, slots) if keep else []
+        back = RT.seeds_run(out, name, C.MLIP, f'rt{arm}{tag}back', back_seeds, slots) if keep else []
         pairs = [(j, b) for j, b in zip(keep, back) if b is not None]
-        lab, _ = RT.labels(panel[name]['sg'], mol, list(reps) + [b for _, b in pairs])
+        (lab, _), _ = symmetric_or_plain(RT.labels, panel[name]['sg'], mol, list(reps) + [b for _, b in pairs])
         outcome = ['lost in a relaxation'] * len(reps)
         for k, (j, _) in enumerate(pairs):
             outcome[j] = 'kept' if lab[len(reps) + k] == lab[j] else 'lost'
@@ -134,11 +156,11 @@ def roundtrip_one(out, name, tuned, window, slots):
     return row
 
 
-def roundtrip_summary(out, window):
-    d = os.path.join(out, 'eval_parts')
+def roundtrip_summary(out, window, tag=''):
+    d = os.path.join(out, f'eval_parts{tag}')
     res = {f[3:-5]: json.load(open(os.path.join(d, f))) for f in sorted(os.listdir(d)) if f.startswith('rt_')}
     res = {k: v for k, v in res.items() if 'skipped' not in v and v.get('e_kJ')}
-    json.dump(res, open(os.path.join(out, 'eval_roundtrip.json'), 'w'), indent=1)
+    json.dump(res, open(os.path.join(out, f'eval_roundtrip{tag}.json'), 'w'), indent=1)
     print(f"\nRound trip of each distinct MACE-CSP minimum within {window:g} kJ/mol of its molecule's lowest "
           f"({len(res)} held-out molecules): exp-6 relax, then MACE-CSP relax back; kept = same basin.")
     print(f'{"field":6s} {"minima":>6s} {"kept":>5s} {"lost":>5s} {"undetermined":>12s} {"lowest kept":>11s}')
@@ -182,12 +204,12 @@ def known_prepare(kdir, n_target):
     return panel
 
 
-def known_one(kdir, name, tuned, slots):
+def known_one(kdir, name, tuned, slots, tag=''):
     """One known crystal: its experimental structure relaxed by the MLIP and by each exp-6 field (volume change), and
     the MLIP-relaxed structure round-tripped through each exp-6 field. Saved to KDIR/eval_parts/<name>.json."""
     from eval.exp6_calibration import roundtrip as RT
     from eval.exp6_recall.mirror_test import clean
-    path = os.path.join(kdir, 'eval_parts', f'{name}.json')
+    path = os.path.join(kdir, f'eval_parts{tag}', f'{name}.json')
     if os.path.exists(path):
         return json.load(open(path))
     panel = json.load(open(os.path.join(kdir, 'panel.json')))
@@ -196,7 +218,8 @@ def known_one(kdir, name, tuned, slots):
     r = dict(refcode=panel[name].get('refcode'), sg=panel[name]['sg'])
     relaxed = {}
     for arm, energy, exp6 in (('MLIP', C.MLIP, None), ('FIT', 'exp6', None), ('tuned', 'exp6', tuned)):
-        x = RT.seeds_run(kdir, name, energy, f'exp{arm}', seeds, slots, exp6)[0]
+        # the MLIP's relaxation from experiment does not depend on exp-6: shared by every tag
+        x = RT.seeds_run(kdir, name, energy, f'exp{arm}' + (tag if arm != 'MLIP' else ''), seeds, slots, exp6)[0]
         relaxed[arm] = x
         r[f'{arm}_volume_change_pct'] = None if x is None else 100.0 * (cell_volume(x) / v0 - 1.0)
     if relaxed['MLIP'] is not None:
@@ -204,32 +227,30 @@ def known_one(kdir, name, tuned, slots):
         if not os.path.exists(m_seeds):
             torch.save([clean(relaxed['MLIP'])], m_seeds)
         for arm, exp6 in (('FIT', None), ('tuned', tuned)):
-            x6 = RT.seeds_run(kdir, name, 'exp6', f'rt{arm}', m_seeds, slots, exp6)[0]
+            x6 = RT.seeds_run(kdir, name, 'exp6', f'rt{arm}{tag}', m_seeds, slots, exp6)[0]
             if x6 is None:
                 r[f'{arm}_roundtrip'] = 'lost in a relaxation'
                 continue
-            b_seeds = os.path.join(kdir, f'{name}_rt{arm}_back_seeds.pt')
+            b_seeds = os.path.join(kdir, f'{name}_rt{arm}{tag}_back_seeds.pt')
             if not os.path.exists(b_seeds):
                 torch.save([clean(x6)], b_seeds)
-            back = RT.seeds_run(kdir, name, C.MLIP, f'rt{arm}back', b_seeds, slots)[0]
+            back = RT.seeds_run(kdir, name, C.MLIP, f'rt{arm}{tag}back', b_seeds, slots)[0]
             if back is None:
                 r[f'{arm}_roundtrip'] = 'lost in a relaxation'
                 continue
-            try:
-                lab, _ = RT.labels(panel[name]['sg'], os.path.join(kdir, panel[name]['mol']), [relaxed['MLIP'], back])
-            except RuntimeError:  # too many graph automorphisms for the symmetry-aware basin merge
-                r[f'{arm}_roundtrip'] = 'undetermined (symmetry)'
-                continue
+            (lab, _), plain = symmetric_or_plain(RT.labels, panel[name]['sg'], os.path.join(kdir, panel[name]['mol']),
+                                                 [relaxed['MLIP'], back])
+            r['plain_fd'] = r.get('plain_fd', False) or plain
             r[f'{arm}_roundtrip'] = 'kept' if lab[0] == lab[1] else 'lost'
     os.makedirs(os.path.dirname(path), exist_ok=True)
     json.dump(r, open(path, 'w'))
     return r
 
 
-def known_summary(kdir):
-    d = os.path.join(kdir, 'eval_parts')
+def known_summary(kdir, tag=''):
+    d = os.path.join(kdir, f'eval_parts{tag}')
     res = {f[:-5]: json.load(open(os.path.join(d, f))) for f in sorted(os.listdir(d)) if f.endswith('.json')}
-    json.dump(res, open(os.path.join(kdir, 'eval_known.json'), 'w'), indent=1)
+    json.dump(res, open(os.path.join(kdir, f'eval_known{tag}.json'), 'w'), indent=1)
     print(f'\nKnown crystals ({len(res)} experimental CSD structures of Day-set molecules, none fitted): relaxed from '
           f'experiment (cell volume change); round trip of the MACE-CSP-relaxed structure through exp-6 and back.')
     print(f'{"field":6s} {"structures":>10s} {"median |dV| %":>13s} {"|dV| > 5 %":>10s} {"round trip kept":>15s}')
@@ -252,6 +273,7 @@ def main():
     s = json.load(open(os.path.join(a.out, 'settings.json')))
     tuned = os.path.join(a.out, s['tuned'])
     kdir = os.path.join(a.out, s['known_dir'])
+    tag = s.get('eval_tag', '')
     if a.step == 'known_prepare':
         known_prepare(kdir, a.n_known)
         return
@@ -263,14 +285,14 @@ def main():
     panel = json.load(open(os.path.join(a.out, 'panel.json')))
     if a.step == 'roundtrip':  # every held-out molecule in this process (the array runs them as task items)
         for name in [k for k, v in panel.items() if v['role'] == 'panel']:
-            roundtrip_one(a.out, name, tuned, s['relax_window'], s['slots'])
+            roundtrip_one(a.out, name, tuned, s['relax_window'], s['slots'], tag)
     if a.step == 'known':
         for name in json.load(open(os.path.join(kdir, 'panel.json'))):
-            known_one(kdir, name, tuned, s['slots'])
+            known_one(kdir, name, tuned, s['slots'], tag)
     if a.step in ('roundtrip', 'summary'):
-        roundtrip_summary(a.out, s['relax_window'])
+        roundtrip_summary(a.out, s['relax_window'], tag)
     if a.step in ('known', 'summary'):
-        known_summary(kdir)
+        known_summary(kdir, tag)
 
 
 if __name__ == '__main__':

@@ -37,7 +37,10 @@ SITES = {
 SLOTS = {'elj': 250, 'exp6': 250, 'uma': 96, 'mace': 96, 'mace_csp': 96}  # starts in flight; an MLIP holds far fewer rows per call
 # the polish's tolerance (kT); None: MXtalTools' default (1e-4, MLIP_TOL on an MLIP). exp-6's float32 energy repeats to
 # 5.5e-5 kT (imidazole, 2026-11-10), so at 1e-4 its polish stalled short of the test
-POLISH_TOL = {'elj': None, 'exp6': 1e-3, 'uma': None, 'mace': None, 'mace_csp': None}
+# 1e-3 -> 1e-2 kT (2026-12-02): every one of 24 exp-6 polishes that stalled or hit the cap on 50 known crystals sat at a
+# minimum (no negative curvature, flat-direction gradient < 2e-14) with a Newton decrement of 1.0e-3 to 8.2e-3 kT, which
+# float32 exp-6 steps could not reduce: their minima were discarded. 1e-2 kT is 0.025 kJ/mol, 10x below the basin merge
+POLISH_TOL = {'elj': None, 'exp6': 1e-2, 'uma': None, 'mace': None, 'mace_csp': None}
 # the 65 Sohncke space groups (no improper element): a crystal and its mirror image are different crystals
 SOHNCKE = {1, 3, 4, 5, *range(16, 25), *range(75, 81), *range(89, 99), *range(143, 147), *range(149, 156),
            *range(168, 174), *range(177, 183), *range(195, 200), *range(207, 215)}

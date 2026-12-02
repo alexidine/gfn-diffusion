@@ -29,9 +29,31 @@ def settings(out):
     return json.load(open(os.path.join(out, 'settings.json')))
 
 
+def set_aside_empty_relaxation(out, name):
+    """A relaxation that stored no minimum (before MXtalTools' _tie_lattice, every MACE-CSP relaxation in most
+    tetragonal, trigonal and hexagonal cells: exp6cal_nov30) is moved, with the molecule's frames built from it, to
+    OUT/superseded_empty_relax/, so the item redoes them. True when it moved something."""
+    import glob
+    import shutil
+    run = K.run_names(name)[C.MLIP]
+    mins = os.path.join(out, run + '_minima.pt')
+    if not os.path.exists(mins) or len(torch.load(mins, weights_only=False)):
+        return False
+    dest = os.path.join(out, 'superseded_empty_relax')
+    os.makedirs(dest, exist_ok=True)
+    for f in glob.glob(os.path.join(out, run + '*')):
+        shutil.move(f, os.path.join(dest, os.path.basename(f)))
+    part = os.path.join(out, 'mol_parts', name)
+    if os.path.isdir(part):
+        shutil.move(part, os.path.join(dest, f'mol_parts_{name}'))
+    print(f'{name}: empty MLIP relaxation set aside; redoing it, its frames and labels', flush=True)
+    return True
+
+
 def molecule(out, name):
     s = settings(out)
     K.searches(out, [name], s['exp6_starts'])
+    set_aside_empty_relaxation(out, name)
     K.relaxations(out, [name], s['relax_window'], s['slots'])
     d = os.path.join(out, 'mol_parts', name)
     os.makedirs(d, exist_ok=True)
@@ -79,10 +101,11 @@ def run_item(out, item, name):
         merge(out)
     elif item == 'roundtrip':
         s = settings(out)
-        V.roundtrip_one(out, name, os.path.join(out, s['tuned']), s['relax_window'], s['slots'])
+        V.roundtrip_one(out, name, os.path.join(out, s['tuned']), s['relax_window'], s['slots'], s.get('eval_tag', ''))
     elif item == 'known':
         s = settings(out)
-        V.known_one(os.path.join(out, s['known_dir']), name, os.path.join(out, s['tuned']), s['slots'])
+        V.known_one(os.path.join(out, s['known_dir']), name, os.path.join(out, s['tuned']), s['slots'],
+                    s.get('eval_tag', ''))
     else:
         raise SystemExit(f'unknown item {item}')
     print(f'{item} {name or ""}: done in {time.time() - t:.0f} s', flush=True)
