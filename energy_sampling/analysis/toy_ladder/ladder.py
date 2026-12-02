@@ -191,6 +191,26 @@ def _b1():
 
 RUNGS['b1'] = _b1()
 
+# ---------------------------------------------------------------- unconditional problems (owner, 2026-12-02)
+# U-Base: Base's target with no condition variable (d_c 0): one fixed 4-basin target (box, circle, box, circle rows,
+# sigma 0.02, equal weights). The step budget matches the conditional recipe's draws per step (16 x 16 fresh,
+# 16 x 4 stored) in one group; 2048 exact draws = 64 conditions x 32; "held-out" is a second draw set of the same p
+# (a validation set, not generalisation).
+_U = dict(N=4, kinds='bcbc', M=4, sigma=0.02, d_c=0, n_cond=1, n_held=1, m_s=2048, conds_per_step=1, fwd_per_cond=256,
+          bwd_per_cond=64, eval_conds=1, eval_samples=16384)
+# u0: what the flow can express. MLE only (tb_steps 0) for 20000 steps (LR 1e-3, cosine to 0.1x over the last 5000),
+# on FRESH exact draws every step (mle_fresh, noise 0: unlimited data), default flow (2 blocks, MADE 64 x 2) and a
+# bigger one (4 blocks x 256); against MLE on the fixed 2048 exact draws (memorisation); and the conditional Base
+# (64 conditions) with fresh draws, for the cost of the condition. 2 MLE seeds each.
+_MLE = dict(tb_steps=0, mle_max=20000, mle_decay_steps=5000, eval_every=1000, kicks=1, noise=0.0, max_minutes=60.0)
+_BIG = dict(hidden=256, blocks=4)
+RUNGS['u0'] = {f'{k}_s{s}': dict(v, seed=s) for s in (0, 1) for k, v in {
+    'u0_fresh_small': dict(_U, **_MLE, mle_fresh=1),
+    'u0_fresh_big': dict(_U, **_MLE, **_BIG, mle_fresh=1),
+    'u0_fixed_small': dict(_U, **_MLE),
+    'c0_fresh_small': dict(_B, **_MLE, mle_fresh=1),
+    'c0_fresh_big': dict(_B, **_MLE, **_BIG, mle_fresh=1)}.items()}
+
 
 def launch(rung, jobs, out=None, adopt=''):
     """Runs a rung's arms, `jobs` at a time (a new one starts as soon as any finishes); an arm whose summary.json

@@ -120,6 +120,12 @@ DEFAULTS = dict(
     # MLE
     mle_lr=1e-3, mle_batch=512, mle_max=4000, mle_min=200, mle_eval_every=100, mle_patience=5, mle_tol=1e-3,
     mle_ramp=200, lr_from=0.01,
+    # mle_fresh=1: every MLE step trains on mle_batch FRESH exact draws of p at random training conditions, kicked
+    # by the same law as the anchors (kick_law / noise; noise 0 = exact draws): unlimited data, so the MLE end
+    # measures what the flow can express, not what it memorised. The anchors still feed held_nll and TB.
+    # mle_decay_steps > 0: cosine decay of the MLE LR to mle_lr_end x over the last mle_decay_steps of mle_max, and
+    # MLE runs exactly mle_max steps (no patience stop)
+    mle_fresh=0, mle_decay_steps=0, mle_lr_end=0.1,
     # TB
     loss='pooled', center='mean', beta=10.0, tb_steps=3000, tb_lr=3e-4, tb_ramp=500, tb_decay_steps=0,
     tb_lr_end=0.1, conds_per_step=16, fwd_per_cond=16, bwd_per_cond=4, head_lr=3e-3, switch='fresh', tween_steps=500,
@@ -150,7 +156,8 @@ DEFAULTS = dict(
 # settings a saved MLE start fixes (init_from refuses a mismatch)
 START_KEYS = ('seed', 'N', 'kinds', 'd_c', 'M', 'sigma', 'smooth', 'mode_amp', 'weight_spread', 'level_amp', 'n_feat',
               'target_seed', 'n_cond', 'n_held', 'm_s', 'kicks', 'noise', 'anchor_mode', 'anchor_modes', 'blocks', 'bins', 'hidden', 'depth',
-              'context_dim', 'context_hidden', 'level_hidden', 'mle_rows', 'mle_copies', 'kick_law', 'kick_lo', 'kick_hi')
+              'context_dim', 'context_hidden', 'level_hidden', 'mle_rows', 'mle_copies', 'kick_law', 'kick_lo', 'kick_hi',
+              'mle_fresh', 'mle_decay_steps', 'mle_lr_end')
 # the loss centres this harness computes itself (detached level per condition; per-row TB against it, the pooled
 # loss's detached-centre formula with knee beta on stored rows and beta_fwd on q's draws):
 #   exact         L = exact log Z(c) + level_kappa
@@ -504,15 +511,23 @@ class Arm:
     def run_mle(self):
         c = self.cfg
         opt = torch.optim.Adam(self.flow_params, lr=c['mle_lr'])
-        seg = schedule(c['mle_lr'], c['mle_ramp'], c['lr_from'])
+        dec = int(c['mle_decay_steps'])
+        seg = (schedule(c['mle_lr'], c['mle_ramp'], c['lr_from'], hold_steps=max(c['mle_max'] - c['mle_ramp'] - dec, 0),
+                        decay_steps=dec, lr_end=c['mle_lr_end']) if dec else schedule(c['mle_lr'], c['mle_ramp'], c['lr_from']))
         Cf = self.C.float()
         best, since, nll = math.inf, 0, None
         for s in range(c['mle_max']):
             mult = lr_schedule_value(seg, s)[0]
             for g in opt.param_groups:
                 g['lr'] = c['mle_lr'] * mult
-            i = torch.randint(0, self.X.shape[0], (c['mle_batch'],), device=self.dev, generator=self.gen)
-            loss = -self.flow.log_prob(self.X[i], Cf[self.cid[i]]).mean()
+            if c['mle_fresh']:   # unlimited data: fresh exact draws, kicked like the anchors
+                ci = torch.randint(0, self.C.shape[0], (c['mle_batch'],), device=self.dev, generator=self.gen)
+                x, _ = self.t.sample(self.C[ci], gen=self.gen)
+                x = self.kick_rows(x, c['kick_law'], c['noise'], c['kick_lo'], c['kick_hi'], self.gen)
+                loss = -self.flow.log_prob(x.float(), Cf[ci]).mean()
+            else:
+                i = torch.randint(0, self.X.shape[0], (c['mle_batch'],), device=self.dev, generator=self.gen)
+                loss = -self.flow.log_prob(self.X[i], Cf[self.cid[i]]).mean()
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
@@ -526,12 +541,13 @@ class Arm:
                     since += 1
             if self.step % c['eval_every'] == 0:
                 self.record({'loss': loss.item(), 'held_nll': nll, 'lr': c['mle_lr'] * mult})
-            if (self.step >= c['mle_min'] and since >= c['mle_patience']) or self.out_of_time():
+            if (not dec and self.step >= c['mle_min'] and since >= c['mle_patience']) or self.out_of_time():
                 break
         self.mle_steps = self.step
         self.mle_opt = opt
         self.mle_lr_end = c['mle_lr'] * mult
-        self.mle_trigger = 'patience' if since >= c['mle_patience'] else ('time' if self.out_of_time() else 'mle_max')
+        self.mle_trigger = ('patience' if not dec and since >= c['mle_patience'] else
+                            ('time' if self.out_of_time() else 'mle_max'))
         self.record({'loss': loss.item(), 'held_nll': self.held_nll(), 'event': 'mle_end:' + self.mle_trigger})
 
     # ---------------------------------------------------------------- TB
@@ -770,6 +786,8 @@ class Arm:
             self.run_tb()
         end = self.records[-1]
         tb = [r for r in self.records if r['phase'] == 'tb']
+        if not tb:   # an MLE-only run (tb_steps 0): window4 = the last 4 MLE evals
+            tb = [r for r in self.records if r['phase'] == 'mle' and 'train' in r]
         win, hold = {}, {}   # the last 4 TB evals' means (steadier than one eval); and the LR-hold evals' means
         c = self.cfg         # (TB LR at tb_lr, at least 500 steps past the ramp): the level before any decay
         hold_recs = [r for r in tb if abs(r.get('lr', 0) - c['tb_lr']) < 1e-12 * c['tb_lr'] + 1e-15
