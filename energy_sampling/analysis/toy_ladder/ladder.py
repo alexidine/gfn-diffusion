@@ -8,6 +8,7 @@ Each rung's arms are run.py overrides on top of CONTROL (the rung-0 settings tha
 against its own control. Outputs: D:/crystal_datasets/local_runs/toy_ladder/<rung>/<arm>/ (metrics.jsonl,
 summary.json) and <arm>.log beside them."""
 import json
+import math
 import os
 import subprocess
 import sys
@@ -507,6 +508,26 @@ RUNGS['u8'] = {**ustage('S_Uc', [('mestk5', dict(_ROUTES2['mest'], beta_fwd=5.0)
                **_b(ustage('S_Uw', ['mest'], ['cf'], seeds=(0, 1)), 16, 4),
                **_b(ustage('S_U8w', ['mest'], ['cf']), 64, 16),
                **_b(ustage('S_UMw', ['mest'], [('cf', _cf128)]), 64, 16)}
+
+# u9 (after the u8 / u7 / u6 / u4 read, 2026-12-02 03:45). (a) Rows narrower than the basin cool q: on U-Str 'ch' at
+# 0.67x the thermal width ends 0.197 (1.0x: 0.077-0.084, 1.5x: 0.088); on the narrow start S_Uc wider fresh knees made
+# it colder (knee 5: 0.37, knee 10: 0.52; level 0.7-1.1 below log Z), so the knee is not what caps its heating. The
+# crystal law 'cf' has radius <= 2.15 sigma, below the thermal radius sigma sqrt(N) at N 8 and in its tail at N 4.
+# 'cfw': the same law out to 1.75 sigma sqrt(N) (~97th percentile of the thermal radius). On S_Uc: exact log Z (is the
+# level the cap?), cfw and thermal 'cw' rows (is row reach the cap?), and cf at twice the TB steps (just slow?); cfw on
+# the hot start and the harder problems (does reach help or cost?). (b) 64 + 16 per step at EQUAL calls (4x the steps,
+# ramp and decay) on U-Dim8 and U-Many, where 6000 steps of 64 + 16 ended 0.165 and 0.234.
+def _cfw(N, copies=512):
+    return dict(_UROWS['cf'], tb_kick_hi=round(1.75 * math.sqrt(N), 2), tb_copies=copies)
+_X4 = dict(tb_steps=24000, tb_ramp=8000, tb_decay_steps=6000, max_minutes=90.0)
+RUNGS['u9'] = {**_b({k.replace('_lr3e-4', '_lr3e-4_x4'): v for k, v in ustage('S_U8w', ['mest'], ['cf'], extra=_X4).items()}, 64, 16),
+               **ustage('S_Uc', ['exactz'], ['cf']),
+               **ustage('S_Uc', ['mest'], [('cfw', _cfw(4)), 'cw']),
+               **_b({k.replace('_lr3e-4', '_lr3e-4_x4'): v for k, v in ustage('S_UMw', ['mest'], [('cf', _cf128)], extra=_X4).items()}, 64, 16),
+               **{k.replace('_lr3e-4', '_lr3e-4_long'): v for k, v in ustage('S_Uc', ['mest'], ['cf'], extra=dict(tb_steps=12000)).items()},
+               **ustage('S_Uw', ['mest'], [('cfw', _cfw(4))]),
+               **ustage('S_UMw', ['mest'], [('cfw', _cfw(4, 128)), ('cw', dict(_UROWS['cw'], tb_copies=128))]),
+               **ustage('S_U8w', ['mest'], [('cfw', _cfw(8))])}
 
 if __name__ == '__main__':
     cmd, rung = sys.argv[1], sys.argv[2]
