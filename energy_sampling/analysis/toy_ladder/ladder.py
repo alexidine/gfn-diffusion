@@ -343,13 +343,6 @@ def table(rung, out=None):
         print(' '.join(_fmt(fn(s), w) for _, w, fn in COLS))
 
 
-if __name__ == '__main__':
-    cmd, rung = sys.argv[1], sys.argv[2]
-    opt = lambda k, d: sys.argv[sys.argv.index(k) + 1] if k in sys.argv else d
-    if cmd == 'run':
-        launch(rung, int(opt('--jobs', 3)), opt('--as', None), opt('--adopt', ''))
-    else:
-        table(rung, opt('--as', None))
 # u1a: the u1 screen, TB seed 0 only (29 runs); winners get more seeds in later stages
 RUNGS['u1a'] = {k: v for k, v in RUNGS['u1'].items() if k.endswith('_s0')}
 
@@ -363,3 +356,11 @@ for _k, _v in _UP.items():
     _START[f'S_{_k}'] = dict(_v, noise=0.05)
 RUNGS['u2_prep'] = {**{f'S_{k}': dict(_START[f'S_{k}'], tb_steps=0, save_mle=f'{STARTS}/S_{k}.pt') for k in _UP},
                     **{f'floor_{k}': dict(v, **_MLE, mle_fresh=1, seed=0) for k, v in _UP.items()}}
+
+if __name__ == '__main__':
+    cmd, rung = sys.argv[1], sys.argv[2]
+    opt = lambda k, d: sys.argv[sys.argv.index(k) + 1] if k in sys.argv else d
+    if cmd == 'run':
+        launch(rung, int(opt('--jobs', 3)), opt('--as', None), opt('--adopt', ''))
+    else:
+        table(rung, opt('--as', None))
