@@ -47,7 +47,7 @@ BASE = dict(_M1B, mle_max=BUDGET, mle_decay_steps=DECAY, eval_every=500, max_min
 QUIVER = {
     'mle_lr': ('peak learning rate', [1e-4, 1.5e-4, 3e-4, 6e-4]),
     'mle_batch': ('batch (draws/step)', [256, 512, 1024, 2048]),
-    'decay_frac': ('decay share of budget', [0.25, 0.5, 1.0]),
+    'decay_frac': ('LR decay window, share of steps', [0.25, 0.5, 1.0]),
     'tf_width': ('transformer width', [128, 256, 512]),
     'tf_layers': ('transformer layers', [2, 4, 8]),
     'tf_heads': ('attention heads', [4, 8, 16]),
@@ -73,17 +73,17 @@ if LEVEL == 2:
     QUIVER = {
         'mle_lr': ('peak learning rate', [1e-4, 1.5e-4, 3e-4, 6e-4]),
         'lr_width': ('learning rate scaled by 256 / width', [0, 1]),
-        'mle_ramp': ('warmup steps', [200, 1000, 2000]),
-        'mle_lr_end': ('decay ends at (x peak)', [0.1, 0.01, 0.0]),
-        'decay_frac': ('decay share of budget', [0.25, 0.5, 1.0]),
+        'mle_ramp': ('LR warm-up steps', [200, 1000, 2000]),
+        'mle_lr_end': ('LR at the end, x peak', [0.1, 0.01, 0.0]),
+        'decay_frac': ('LR decay window, share of steps', [0.25, 0.5, 1.0]),
         'mle_batch': ('batch (draws/step)', [512, 1024, 2048]),
-        'mle_ema': ('weight average (EMA decay)', [0.0, 0.99, 0.999]),
+        'mle_ema': ('weight averaging, EMA decay (0.999 = last ~1000 steps)', [0.0, 0.99, 0.999]),
         'grad_clip': ('grad-norm clip', [0.0, 1.0]),
         'adam_b2': ('Adam beta2', [0.99, 0.999]),
         'tf_width': ('transformer width', [64, 128, 256, 512]),
         'tf_layers': ('transformer layers', [1, 2, 4, 8]),
         'blocks': ('flow blocks', [1, 2]),
-        'fourier_k': ('Fourier input features (k)', [0, 2, 4]),
+        'fourier_k': ('sin/cos input features, k (up to 2^k pi x)', [0, 2, 4]),
         'bins': ('spline bins', [24, 32, 48, 64]),
     }
 if LEVEL == 3:   # owner, 2026-12-02: a wide random run over every problem, easy and hard, on one cluster GPU
@@ -100,11 +100,11 @@ if LEVEL == 3:   # owner, 2026-12-02: a wide random run over every problem, easy
     QUIVER = {
         'mle_lr': ('peak learning rate', [1e-4, 1.5e-4, 3e-4, 6e-4, 1e-3]),
         'lr_width': ('learning rate scaled by 256 / width', [0, 1]),
-        'mle_ramp': ('warmup steps', [200, 1000, 2000]),
-        'mle_lr_end': ('decay ends at (x peak)', [0.1, 0.01, 0.0]),
-        'decay_frac': ('decay share of budget', [0.25, 0.5, 1.0]),
+        'mle_ramp': ('LR warm-up steps', [200, 1000, 2000]),
+        'mle_lr_end': ('LR at the end, x peak', [0.1, 0.01, 0.0]),
+        'decay_frac': ('LR decay window, share of steps', [0.25, 0.5, 1.0]),
         'mle_batch': ('batch (draws/step)', [256, 512, 1024, 2048]),
-        'mle_ema': ('weight average (EMA decay)', [0.0, 0.99, 0.999]),
+        'mle_ema': ('weight averaging, EMA decay (0.999 = last ~1000 steps)', [0.0, 0.99, 0.999]),
         'grad_clip': ('grad-norm clip', [0.0, 1.0]),
         'adam_b2': ('Adam beta2', [0.95, 0.99, 0.999]),
         'weight_decay': ('weight decay', [0.0, 1e-4]),
@@ -115,7 +115,7 @@ if LEVEL == 3:   # owner, 2026-12-02: a wide random run over every problem, easy
         'tf_norm': ('norm', ['layer', 'rms', 'none']),
         'tf_dropout': ('dropout', [0.0, 0.1]),
         'blocks': ('flow blocks', [1, 2, 3]),
-        'fourier_k': ('Fourier input features (k)', [0, 2, 4]),
+        'fourier_k': ('sin/cos input features, k (up to 2^k pi x)', [0, 2, 4]),
         'bins': ('spline bins', [16, 24, 32, 48, 64]),
         'tied': ('tied knot derivatives', [0.0, 2.0]),
     }
@@ -136,14 +136,44 @@ for _k, (_l, _v) in QUIVER.items():
     assert BASEVAL[_k] in _v, (_k, BASEVAL[_k])
 
 
+def _g(v):
+    return f'{v:g}' if isinstance(v, float) else str(v)
+
+
+# one phrase per knob value, saying what the run does differently from the baseline
+TITLE = {
+    'mle_lr': lambda v: f'peak LR {_g(v)}',
+    'lr_width': lambda v: 'peak LR scaled by 256 / width' if v else 'peak LR not scaled by width',
+    'mle_ramp': lambda v: f'LR warm-up over {v} steps',
+    'mle_lr_end': lambda v: 'LR decays to 0' if v == 0 else f'LR decays to {_g(v)} x peak',
+    'decay_frac': lambda v: ('LR decays over the whole run' if v >= 1 else
+                             f'LR decays over the last {round(100 * v)}% of steps'),
+    'mle_batch': lambda v: f'batch {v} draws',
+    'mle_ema': lambda v: ('no weight averaging' if not v else
+                          f'evaluated on a running average of the weights over ~{round(1 / (1 - v))} steps'),
+    'grad_clip': lambda v: f'grad-norm clip at {_g(v)}' if v else 'no grad clip',
+    'adam_b2': lambda v: f'Adam beta2 {_g(v)}',
+    'weight_decay': lambda v: f'weight decay {_g(v)}' if v else 'no weight decay',
+    'tf_width': lambda v: f'transformer {v} wide',
+    'tf_layers': lambda v: f'transformer {v} layer{"s" if v != 1 else ""}',
+    'tf_heads': lambda v: f'{v} attention heads',
+    'tf_mlp_ratio': lambda v: f'transformer MLP {v}x wide',
+    'tf_norm': lambda v: {'layer': 'LayerNorm', 'rms': 'RMSNorm', 'none': 'no normalisation'}.get(v, str(v)),
+    'tf_dropout': lambda v: f'dropout {_g(v)}' if v else 'no dropout',
+    'tf_fp32': lambda v: 'transformer in fp32' if v else 'transformer in bf16',
+    'blocks': lambda v: f'{v} flow block{"s" if v != 1 else ""}',
+    'fourier_k': lambda v: (f'sin/cos input features up to {2 ** v} pi x' if v else 'no extra sin/cos input features'),
+    'bins': lambda v: f'{v} spline bins',
+    'min_bin_height': lambda v: (f'bin heights floored at {_g(v)}' if v else
+                                 'bin heights floored at 1e-3 (library default)'),
+    'tied': lambda v: 'knot slopes tied to the neighbouring bins' if v else 'knot slopes free',
+    'spline_init': lambda v: ('spline starts from the data quantiles' if v == 'quantile' else
+                              'spline starts with even knots'),
+}
+
+
 def label(diff):
-    def val(k, v):   # min_bin_height 0 = no override: the spline library's own floor _MIN_BIN 1e-3 stays
-        if k == 'lr_width':
-            return 'on' if v else 'off'
-        if k == 'min_bin_height' and not v:
-            return '1e-3 (library default)'
-        return f'{v:g}' if isinstance(v, float) else f'{v}'
-    return '; '.join(f'{QUIVER[k][0].split(" (")[0]} {val(k, v)}' for k, v in diff.items()) or 'baseline'
+    return '; '.join(TITLE[k](v) if k in TITLE else f'{QUIVER[k][0]} {_g(v)}' for k, v in diff.items()) or 'baseline'
 
 
 def run_cfg(diff, prob, seed):
