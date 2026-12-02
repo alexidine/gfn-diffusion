@@ -367,7 +367,10 @@ RUNGS['u2_prep'] = {**{f'S_{k}': dict(_START[f'S_{k}'], tb_steps=0, save_mle=f'{
 _START['S_Uw'] = dict(_U, mle_rows='centres', mle_copies=512, kick_law='gauss', noise=0.05)
 RUNGS['u1b_start'] = {'S_Uw': dict(_START['S_Uw'], tb_steps=0, save_mle=f'{STARTS}/S_Uw.pt')}
 _UROWS = {'cw': dict(tb_rows='centres_kicked', tb_kick_law='gauss', tb_noise=0.02, tb_copies=512),
-          'cf': dict(tb_rows='centres_kicked', tb_kick_law='loguni', tb_kick_lo=0.05, tb_kick_hi=2.15, tb_copies=512)}
+          'cf': dict(tb_rows='centres_kicked', tb_kick_law='loguni', tb_kick_lo=0.05, tb_kick_hi=2.15, tb_copies=512),
+          # 'ch': thermal rows shaped by each basin's own widths (Hessian at the minimum); = 'cw' on round basins.
+          # On stretched basins 'cw' is isotropic: ~10 nats above the minimum instead of the thermal N/2 = 2.
+          'ch': dict(tb_rows='centres_kicked', tb_kick_law='hess', tb_noise=0.02, tb_copies=512)}
 _UTB2 = dict(tb_steps=6000, tb_ramp=2000, tb_decay_steps=1500, max_minutes=60.0)
 _ROUTES2 = {'livepool': dict(center='mean', beta=40.0), 'fk2': dict(center='fwd_mean', beta_fwd=2.0),
             'meandet': dict(center='mean_detached', beta_fwd=2.0), 'mest': dict(center='mest', beta_fwd=2.0),
@@ -382,13 +385,13 @@ RUNGS['u1b'] = {k: dict(v, **_UTB2) for k, v in _from('S_Uw', {
 # kicks of 2.5 sigma; Hessian-shaped on stretched basins) and fresh-draw MLE floors for the harder problems, one axis
 # at a time from U-Base: U-Many (M 16, weight_spread 2.5; anchors 'equal' so all 16 basins are found and MLE sees FLAT
 # weights, as minima carry no weights: TB must move the mass), U-Str (stretched: aniso 10), U-Dim8 (N 8). A
-# heat-matched U-Dim8 start (noise 0.0323: start KL like S_Uw's) separates start heat from dimension.
+# heat-matched U-Dim8 start (noise 0.0372: start KL like S_Uw's, review round 2) separates start heat from dimension.
 _UP2 = {'UM': dict(_U, M=16, weight_spread=2.5, anchor_mode='equal'), 'US': dict(_U, aniso=10.0),
         'U8': dict(_U, N=8, kinds='bc' * 4)}
 _MINW = dict(mle_rows='centres', kick_law='gauss', noise=0.05)
 for _k, _v in _UP2.items():
     _START[f'S_{_k}w'] = {**_v, **_MINW, 'mle_copies': 2048 // _v['M'], **({'kick_law': 'hess'} if _k == 'US' else {})}
-_START['S_U8wk'] = dict(_START['S_U8w'], noise=0.0323)
+_START['S_U8wk'] = dict(_START['S_U8w'], noise=0.0372)   # centres + kick: per-row KL 0.5(1/T - 1 + ln T), T = (noise/sigma)^2; 0.0372 matches S_Uw's measured start KL 2.12 at N 8
 RUNGS['u2_prep'] = {**{f'S_{k}w': dict(_START[f'S_{k}w'], tb_steps=0, save_mle=f'{STARTS}/S_{k}w.pt') for k in _UP2},
                     'S_U8wk': dict(_START['S_U8wk'], tb_steps=0, save_mle=f'{STARTS}/S_U8wk.pt'),
                     **{f'floor_{k}': dict(v, **_MLE, mle_fresh=1, seed=0) for k, v in _UP2.items()}}

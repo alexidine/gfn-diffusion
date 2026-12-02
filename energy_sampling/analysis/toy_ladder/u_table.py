@@ -11,9 +11,14 @@ Mcalls>bar = q draws scored (millions) until KL stays at or below floor + --bar 
 in it. lost = basins over 5% of p's mass with q under 10% of it; T = (q width / p width)^2 within basins; massE = mean
 |q - p| basin mass; haze = % of q's draws with log q - log p > 20; lvl = level minus log Z (hold); pos = where the level
 sits between J_f (0, mean log w of fresh draws) and J_b (1, of stored rows); satf = share of fresh rows past their knee;
-strat = worst |ln q_m/p_m| over basins from exact draws inside each basin (needs strat_samples; '*' = ESS < 0.1, biased
-low); min = wall minutes. Read hold differences under ~0.04 nat between TB LRs as noise (u0: KL swings 0.04-0.08 at a
-held LR of 1e-3)."""
+strat = worst |ln q_m/p_m| over basins and the last 4 evals (defensive-mixture estimate, finite variance; needs
+strat_samples; '*' = old-estimator arm with ESS < 0.1); out = most basins outside 1.2x beyond 2 SE in one eval; min = wall minutes.
+endmed = median of the TB evals in the last 500 TB steps (LR <= ~0.3x; one spike cannot set it) and spread = their
+max - min: call two routes tied when their endmed gap is below max(0.02, the larger spread). KL end (window4 mean)
+is kept but can carry a mid-decay spike. At a held TB LR of 3e-4 KL swings 0.2-0.6 nats eval to eval on minima rows.
+PASS RULE for 'conquered' (written before reading the stages; owner's bar): on minima-built stored rows, endmed <=
+floor + 0.1 on every seed, Mcalls>bar not 'never' (the held-LR evals stay at the bar), lost 0, and every basin within
+1.2x beyond 2 SE (strat column: out = basins outside; needs strat_samples). Haze, T, lvl are diagnostics."""
 import json
 import math
 import os
@@ -68,12 +73,19 @@ def rows(bat, bar):
                        if any(r.get(k) is not None for r in tb) else None)
         st = [r['train'].get('strat_max_lr') for r in tb if r['train'].get('strat_max_lr') is not None]
         ess = [r['train'].get('strat_ess_min') for r in tb if r['train'].get('strat_ess_min') is not None]
+        sout = [r['train'].get('strat_out12') for r in tb if r['train'].get('strat_out12') is not None]
+        alltb = [r for r in jl(f'{d}/{n}/metrics.jsonl') if r['phase'] == 'tb' and 'train' in r]
+        last = alltb[-1]['step'] if alltb else 0
+        tail = [r['train']['kl_med'] for r in alltb if r['step'] >= last - 500]
         out.append(dict(fam=f'{bat}:{n.rsplit("_s", 1)[0]}', kl=w.get('train_kl_med'), klh=h.get('train_kl_med'),
                         calls=None if bar is None else calls_to_bar(f'{d}/{n}', s, bar),
                         lost=w.get('train_lost_modes'), T=(w.get('train_width_t_med') or float('nan')) ** 2,
                         massE=w.get('train_mass_err_cov'), haze=w.get('train_ghost_frac'),
                         lvl=h.get('lvl_err', w.get('lvl_err')), pos=m('lvl_pos'), satf=w.get('sat_f'),
-                        strat=(sum(st) / len(st)) if st else None, ess=min(ess) if ess else None,
+                        strat=max(st) if st else None, ess=min(ess) if ess else None,
+                        sout=max(sout) if sout else None,
+                        endmed=statistics.median(tail) if tail else None,
+                        spread=(max(tail) - min(tail)) if tail else None,
                         mins=s.get('wall_s', 0) / 60))
     return out
 
@@ -82,13 +94,14 @@ def main(argv):
     opt = lambda k, d: argv[argv.index(k) + 1] if k in argv else d
     floor = float(opt('--floor', 'nan'))
     bar = None if math.isnan(floor) else floor + float(opt('--bar', 0.1))
-    key = opt('--sort', 'calls')
+    key = opt('--sort', 'endmed')
     bats = [a for i, a in enumerate(argv) if not a.startswith('--') and (i == 0 or not argv[i - 1].startswith('--'))]
     fams = defaultdict(list)
     for b in bats:
         for r in rows(b, bar):
             fams[r['fam']].append(r)
-    cols = ['kl', 'klh', 'calls', 'lost', 'T', 'massE', 'haze', 'lvl', 'pos', 'satf', 'strat', 'ess', 'mins']
+    cols = ['endmed', 'spread', 'kl', 'klh', 'calls', 'lost', 'T', 'massE', 'haze', 'lvl', 'pos', 'satf', 'strat', 'ess',
+            'sout', 'mins']
 
     def mean(rs, k):
         v = [r[k] for r in rs if r[k] is not None and not (isinstance(r[k], float) and math.isnan(r[k]))]
@@ -100,17 +113,17 @@ def main(argv):
     sk = lambda t: (t[2][key] is None, t[2][key] if t[2][key] is not None else 0, t[2]['kl'] or 0)
     table.sort(key=sk)
     print(f"bar = floor {floor:.3f} + {float(opt('--bar', 0.1)):.2f} = {bar if bar is None else round(bar, 3)} nats")
-    print(f"{'arm family':40s} n {'KL end':>6s} {'(seeds)':>11s} {'gap':>6s} {'KLhold':>6s} {'Mcalls>bar':>10s} "
-          f"{'lost':>4s} {'T':>4s} {'massE':>5s} {'haze%':>5s} {'lvl':>5s} {'pos':>5s} {'satf':>4s} {'strat':>6s} {'min':>4s}")
+    print(f"{'arm family':40s} n {'endmed':>6s} {'sprd':>5s} {'KL end':>6s} {'(seeds)':>11s} {'gap':>6s} {'KLhold':>6s} {'Mcalls>bar':>10s} "
+          f"{'lost':>4s} {'T':>4s} {'massE':>5s} {'haze%':>5s} {'lvl':>5s} {'pos':>5s} {'satf':>4s} {'strat':>6s} {'out':>3s} {'min':>4s}")
     f2 = lambda v, fmt: (fmt.format(v) if v is not None and not (isinstance(v, float) and math.isnan(v)) else '-')
     for f, n, m, kls in table:
-        gap = m['kl'] - floor if (m['kl'] is not None and not math.isnan(floor)) else None
+        gap = m['endmed'] - floor if (m['endmed'] is not None and not math.isnan(floor)) else None
         calls = 'never' if m['calls'] == float('inf') else f2(m['calls'], '{:10.2f}')
         strat = f2(m['strat'], '{:5.2f}') + ('*' if (m['ess'] is not None and m['ess'] < 0.1) else ' ')
-        print(f"{f:40s} {n} {f2(m['kl'], '{:6.3f}')} {('/'.join(f'{k:.2f}' for k in kls if k is not None)):>11s} "
+        print(f"{f:40s} {n} {f2(m['endmed'], '{:6.3f}')} {f2(m['spread'], '{:5.2f}')} {f2(m['kl'], '{:6.3f}')} {('/'.join(f'{k:.2f}' for k in kls if k is not None)):>11s} "
               f"{f2(gap, '{:+6.3f}')} {f2(m['klh'], '{:6.3f}')} {calls:>10s} {f2(m['lost'], '{:4.1f}')} {f2(m['T'], '{:4.2f}')} "
               f"{f2(m['massE'], '{:5.3f}')} {f2(None if m['haze'] is None else 100 * m['haze'], '{:5.2f}')} "
-              f"{f2(m['lvl'], '{:5.1f}')} {f2(m['pos'], '{:5.2f}')} {f2(m['satf'], '{:4.2f}')} {strat:>6s} {f2(m['mins'], '{:4.1f}')}")
+              f"{f2(m['lvl'], '{:5.1f}')} {f2(m['pos'], '{:5.2f}')} {f2(m['satf'], '{:4.2f}')} {strat:>6s} {f2(m['sout'], '{:3.0f}')} {f2(m['mins'], '{:4.1f}')}")
 
 
 if __name__ == '__main__':

@@ -358,26 +358,43 @@ class Arm:
                'p_mass_unc': float(mass_p[unc].sum() / n), 'q_mass_unc': float(mass_q[unc].sum() / n),
                'lost_modes': int(lost.sum()), 'big_modes': int(big.sum()),
                'nonfinite_q': float(1 - fin.float().mean()), **width}
-        if c['strat_samples'] > 0:   # per-basin q_m / p_m from exact draws inside each basin (no energy calls)
+        if c['strat_samples'] > 0:   # per-basin q_m / p_m, defensive-mixture estimate (no energy calls)
+            # q_m = int q(x) resp_m(x) dx, estimated from K of q's eval draws plus K exact draws of p(.|m) as a 50/50
+            # mixture proposal: weight q(x) resp_m(x) / (q(x)/2 + p(x|m)/2), p(x|m) = p(x) resp_m(x) / p_m. Every weight
+            # is <= 2 q/(q + p(.|m)) <= 2, so the variance is finite however wide or narrow q is (the plain
+            # E_{p(.|m)}[q/p] it replaces is heavy-tailed when q is wider than p). SE from the per-draw weights.
             K, M = int(c['strat_samples']), mass_p.shape[1]
+            K = min(K, S)
+            lpm_all = mass_p.clamp_min(1e-300).log()                            # [n, M]
+            xqk = xq.view(n, S, -1)[:, :K].reshape(n * K, -1).double()
+            rk = C.repeat_interleave(K, 0)
+            lq_q = lq[:, :K]
+            lp_q = (lr - log_z[:, None])[:, :K]
+            lres_q = t.resp(xqk, rk).clamp_min(1e-300).log().view(n, K, M)
             lr_m = torch.zeros(n, M, dtype=torch.float64, device=self.dev)
-            ess_m = torch.zeros(n, M, dtype=torch.float64, device=self.dev)
+            se_m = torch.zeros(n, M, dtype=torch.float64, device=self.dev)
+            L2 = math.log(2.0)
             for m in range(M):
-                rm = C.repeat_interleave(K, 0)
-                xm, _ = t.sample(rm, gen=self.gen, modes=torch.full((n * K,), m, dtype=torch.long, device=self.dev))
-                lpm = t.log_r(xm, rm) - log_z.repeat_interleave(K)
-                lqm = self._log_q(xm.float(), rm.float()).double()
-                lw_m = (lqm - lpm).view(n, K)
-                lr_m[:, m] = lme(lw_m, 1)   # log E[q/p]
-                wm = torch.softmax(lw_m, 1)
-                ess_m[:, m] = 1.0 / (wm * wm).sum(1) / K   # < ~0.1: q much wider than p here, ratio biased low
+                xm, _ = t.sample(rk, gen=self.gen, modes=torch.full((n * K,), m, dtype=torch.long, device=self.dev))
+                lp_m = (t.log_r(xm, rk) - log_z.repeat_interleave(K)).view(n, K)
+                lq_m = self._log_q(xm.float(), rk.float()).double().view(n, K)
+                lres_m = t.resp(xm, rk).clamp_min(1e-300).log()[:, m].view(n, K)
+                pm = lpm_all[:, m:m + 1]
+                lwq = lq_q + lres_q[..., m] - torch.logaddexp(lq_q, lp_q + lres_q[..., m] - pm) + L2
+                lwp = lq_m + lres_m - torch.logaddexp(lq_m, lp_m + lres_m - pm) + L2
+                lw = torch.nan_to_num(torch.cat([lwq, lwp], 1), nan=-1e30, neginf=-1e30)
+                lqm = lme(lw, 1)
+                lr_m[:, m] = lqm - pm[:, 0]
+                w = torch.exp(lw - lqm[:, None])
+                se_m[:, m] = w.std(1) / math.sqrt(2 * K)                          # ~ SE of ln(q_m_hat)
             sm5 = mass_p < 0.05
+            band = math.log(1.2) + 2 * se_m
             out['strat_max_lr'] = float(lr_m.abs().max())
             out['strat_max_lr_small'] = float(lr_m[sm5].abs().max()) if bool(sm5.any()) else None
-            out['strat_lost_any'] = int((lr_m < math.log(0.1)).sum())
-            out['strat_out12'] = int((lr_m.abs() > math.log(1.2)).sum())
+            out['strat_lost_any'] = int((lr_m + 2 * se_m < math.log(0.1)).sum())
+            out['strat_out12'] = int((lr_m.abs() > band).sum())                 # outside 1.2x beyond 2 SE
+            out['strat_se_max'] = float(se_m.max())
             out['strat_lr'] = [[round(float(v), 4) for v in row] for row in lr_m[:4]]
-            out['strat_ess_min'] = float(ess_m.min())
         # small-basin allocation: q's mass over p's on the modes holding < 1% and < 5% of p's mass (pooled over the
         # conditions), and q's shortfall on each condition's top mode
         for tag, th in (('small1', 0.01), ('small5', 0.05)):
@@ -455,19 +472,27 @@ class Arm:
         cnt = cnt.clamp_min(1)
         y = rr - (torch.zeros(G, dtype=torch.float64, device=self.dev).index_add_(0, g, rr) / cnt)[g]
         y = y.clamp(-30.0, 30.0)
-        X = k2 - (torch.zeros(G, N, dtype=torch.float64, device=self.dev).index_add_(0, g, k2) / cnt[:, None])[g]
-        slope = torch.linalg.lstsq(X, y[:, None]).solution.squeeze(-1)          # [N]
+        aniso = getattr(t, 'aniso', 1.0) != 1.0
+        if aniso:   # stretched basins: one width per class (each draw's basin's stiff rows, its soft rows), not per
+            # row index (a row is stiff in some basins and soft in others)
+            stiff = (t.sig_of(m) < t.sigma)[keep][ok]
+            k2 = torch.stack([(k2 * stiff).sum(1), (k2 * ~stiff).sum(1)], 1)
+        D = k2.shape[1]
+        X = k2 - (torch.zeros(G, D, dtype=torch.float64, device=self.dev).index_add_(0, g, k2) / cnt[:, None])[g]
+        slope = torch.linalg.lstsq(X, y[:, None]).solution.squeeze(-1)          # [D]
         r2 = float(1.0 - ((y - X @ slope) ** 2).sum() / (y ** 2).sum().clamp_min(1e-12))
         a = 1.0 - 2.0 * slope
         tt = torch.where(a > 0, a.clamp_min(1e-12) ** -0.5, torch.full_like(a, float('inf')))
-        wkl = float((torch.log(tt) + 0.5 / tt ** 2 - 0.5).sum()) if bool(torch.isfinite(tt).all()) else None
+        mult = (N / 2.0) if aniso else 1.0   # rows per class
+        wkl = float(mult * (torch.log(tt) + 0.5 / tt ** 2 - 0.5).sum()) if bool(torch.isfinite(tt).all()) else None
         kk = k2.sum(1)
         edges = [0.0] + [float(v) for v in self._chi2_quantiles(N, (0.25, 0.5, 0.75, 0.95, 0.99))] + [float('inf')]
         bins = []
         for lo, hi in zip(edges[:-1], edges[1:]):
             s = (kk >= lo) & (kk < hi)
             bins.append(round(float(y[s].mean()), 3) if int(s.sum()) >= 16 else None)
-        return {'width_t_med': float(tt.median()), 'width_t': [round(float(v), 3) for v in tt], 'width_kl': wkl,
+        tmed = float(torch.exp(torch.log(tt).mean())) if aniso else float(tt.median())   # aniso: geometric mean
+        return {'width_t_med': tmed, 'width_t': [round(float(v), 3) for v in tt], 'width_kl': wkl,
                 'width_r2': r2, 'width_res_bins': bins, 'width_kept': float(g.numel() / max(r.numel(), 1))}
 
     @staticmethod
