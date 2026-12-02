@@ -6,7 +6,8 @@ dV = V_exp6 / V_MACE - 1. Published FIT and the run's tuned set are read from th
 relaxations (<name>_exp6_seeds_rt{FIT,tuned}); each further parameter file given is relaxed here (exp-6 only, no MLIP
 call) into OUT, a new folder holding copies of the molecule files.
 
-usage: python -m eval.exp6_calibration.volume_check KDIR OUT [LABEL=PARAMS_JSON ...]
+usage: python -m eval.exp6_calibration.volume_check KDIR OUT [--tag EVAL_TAG] [LABEL=PARAMS_JSON ...]
+(--tag: the evaluation's eval_tag, e.g. _v2, whose round-trip relaxations give FIT and the tuned set)
 Prints a labelled table and writes OUT/volume_check.json.
 """
 import json
@@ -37,7 +38,13 @@ def relaxed(kdir, name, tag):
 
 def main():
     from eval.exp6_calibration import roundtrip as RT
-    kdir, out, extra = sys.argv[1], sys.argv[2], dict(a.split('=', 1) for a in sys.argv[3:])
+    args = sys.argv[1:]
+    etag = ''
+    if '--tag' in args:
+        i = args.index('--tag')
+        etag = args[i + 1]
+        del args[i:i + 2]
+    kdir, out, extra = args[0], args[1], dict(a.split('=', 1) for a in args[2:])
     os.makedirs(out, exist_ok=True)
     panel = json.load(open(os.path.join(kdir, 'panel.json')))
     if not os.path.exists(os.path.join(out, 'panel.json')):
@@ -49,7 +56,7 @@ def main():
             continue
         v_mace = cell_volume(torch.load(seed, weights_only=False)[0])
         row = {}
-        for label, tag in (('FIT', 'rtFIT'), ('tuned run', 'rttuned')):
+        for label, tag in (('FIT', f'rtFIT{etag}'), ('tuned run', f'rttuned{etag}')):
             x = relaxed(kdir, name, tag)
             row[label] = None if x is None else 100.0 * (cell_volume(x) / v_mace - 1.0)
         for label, params in extra.items():
