@@ -41,7 +41,7 @@ pg, w_eff, mus, sig = row_density(t, c, 0, None, xg)
 K, hmin = 16, 1e-7
 inits = dict(spline1d.standard_inits(xg, pg, dx, K, hmin, False))
 fits = {}
-for name, lab in (('uniform', 'even layout (the flow\'s own start)'), ('q_b0.125_a0.05', 'flattened-quantile knots')):
+for name, lab in (('uniform', 'even knots (as the flow starts)'), ('q_b0.125_a0.05', 'flattened-quantile knots')):
     r = spline1d.fit(xg, pg, dx, K, False, hmin, inits=[(name, inits[name])], n_polish=1)
     fits[name] = (lab, r)
 axA = fig.add_subplot(gs[0, :2])
@@ -86,7 +86,7 @@ axD.set_yticklabels(labels, fontsize=7)
 axD.invert_yaxis()
 axD.set_xlabel('KL(p||q) per row (nats), bin-height floor 1e-3')
 axD.set_title('(D) floor leak = (bins left in empty space) x h_min', fontsize=10, loc='left')
-axD.legend(fontsize=8, loc='lower right')
+axD.legend(fontsize=8, loc='center right')
 
 # ---- (B) bins needed vs number of basins
 axB = fig.add_subplot(gs[1, 0])
@@ -118,7 +118,7 @@ axC.axhline(0.005, color='0.4', lw=0.8, ls='--')
 axC.set_xscale('log', base=2); axC.set_yscale('log')
 axC.set_xticks([8, 16, 32, 64]); axC.set_xticklabels(['8', '16', '32', '64'])
 axC.set_xlabel('bins'); axC.set_ylabel('best 1-D KL per row (nats)')
-axC.set_title('(C) 4 basins, narrower: more bins needed, and a floor\nnear 0.001-0.002 below width 0.005 (unresolved)', fontsize=10, loc='left')
+axC.set_title('(C) 4 basins, narrower: more bins needed', fontsize=10, loc='left')
 axC.legend(fontsize=7)
 
 # ---- the rule, as text
