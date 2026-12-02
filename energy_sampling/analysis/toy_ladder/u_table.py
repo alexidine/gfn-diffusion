@@ -1,23 +1,56 @@
-"""Results table for the unconditional (d_c 0) stages: one row per finished arm, seed-averaged by arm family.
+"""Results table for the unconditional (d_c 0) stages: one row per arm family (seeds pooled), best first.
 
-    python analysis/toy_ladder/u_table.py <battery> [<battery> ...] [--floor <KL nats>] [--sort kl_end]
+    python analysis/toy_ladder/u_table.py <battery> [<battery> ...] --floor <KL nats> [--bar <nats above floor>]
+                                          [--sort calls|kl|klh]
 
-Columns: end = mean of the last 4 TB evals (inside the LR decay); hold = mean of the evals at the held TB LR, 500+ steps
-past the ramp (before the decay). KL = KL(p||q) in nats (one condition, 16384 draws per eval); gap = KL end minus the
-MLE floor (--floor: the fresh-draw MLE KL of the same flow on the same target); lost = basins over 5% of p's mass with
-q under 10% of it; T = (q width / p width)^2 within basins; massE = mean |q - p| basin mass; small = q/p mass on basins
-under 5% of p (1 = right; '-' where no such basin); haze = share of q's draws with log q - log p > 20; lvl = level
-minus log Z in the hold (nats); calls = q draws scored (millions); min = wall minutes."""
+Columns. KL = KL(p||q) in nats (one condition, 16384 draws per eval). end = mean of the last 4 TB evals (inside the
+cosine LR decay); hold = mean of the evals at the held TB LR, 500+ steps past the ramp. gap = KL end minus --floor (the
+fresh-draw MLE KL of the same flow on the same target; one floor per command: pass one target's batteries at a time).
+Mcalls>bar = q draws scored (millions) until KL stays at or below floor + --bar (default 0.1) for good, judged on a
+3-eval running median over the evals before the LR decay starts ('never' = not by then); head-prefit draws are not
+in it. lost = basins over 5% of p's mass with q under 10% of it; T = (q width / p width)^2 within basins; massE = mean
+|q - p| basin mass; haze = % of q's draws with log q - log p > 20; lvl = level minus log Z (hold); pos = where the level
+sits between J_f (0, mean log w of fresh draws) and J_b (1, of stored rows); satf = share of fresh rows past their knee;
+strat = worst |ln q_m/p_m| over basins from exact draws inside each basin (needs strat_samples; '*' = ESS < 0.1, biased
+low); min = wall minutes. Read hold differences under ~0.04 nat between TB LRs as noise (u0: KL swings 0.04-0.08 at a
+held LR of 1e-3)."""
 import json
 import math
 import os
+import statistics
 import sys
 from collections import defaultdict
 
 R = 'D:/crystal_datasets/local_runs/toy_ladder'
 
 
-def rows(bat):
+def jl(f):
+    return [json.loads(x) for x in open(f)] if os.path.exists(f) else []
+
+
+def calls_to_bar(d, s, bar):
+    """Calls at the first eval after which the 3-eval running median of KL stays <= bar, over the evals before the
+    LR decay; None = never within them."""
+    c = s['config']
+    R_ = jl(f'{d}/metrics.jsonl')
+    me = [r for r in R_ if str(r.get('event', '')).startswith('mle_end')]
+    if not me:
+        return None
+    t0 = me[0]['step']
+    stop = c['tb_steps'] - c.get('tb_decay_steps', 0)
+    ev = [(0, me[0]['train']['kl_med'])] + [(r['step'] - t0, r['train']['kl_med']) for r in R_
+                                           if r['phase'] == 'tb' and 'train' in r and r['step'] - t0 <= stop]
+    if len(ev) < 3:
+        return None
+    med = [(ev[i][0], statistics.median(k for _, k in ev[max(0, i - 2):i + 1])) for i in range(len(ev))]
+    above = [i for i, (_, k) in enumerate(med) if k > bar]
+    if not above:
+        return 0.0
+    i = above[-1] + 1
+    return med[i][0] * c['conds_per_step'] * c['fwd_per_cond'] / 1e6 if i < len(med) else float('inf')
+
+
+def rows(bat, bar):
     out = []
     d = f'{R}/{bat}'
     if not os.path.isdir(d):
@@ -30,40 +63,54 @@ def rows(bat):
         if s.get('stopped') != 'done':
             continue
         w, h = s.get('window4', {}), s.get('hold', {})
-        fam = n.rsplit('_s', 1)[0]
-        out.append(dict(fam=f'{bat}:{fam}', kl=w.get('train_kl_med'), klh=h.get('train_kl_med'),
+        tb = [r for r in jl(f'{d}/{n}/metrics.jsonl') if r['phase'] == 'tb'][-4:]
+        m = lambda k: (sum(r[k] for r in tb if r.get(k) is not None) / max(1, sum(r.get(k) is not None for r in tb))
+                       if any(r.get(k) is not None for r in tb) else None)
+        st = [r['train'].get('strat_max_lr') for r in tb if r['train'].get('strat_max_lr') is not None]
+        ess = [r['train'].get('strat_ess_min') for r in tb if r['train'].get('strat_ess_min') is not None]
+        out.append(dict(fam=f'{bat}:{n.rsplit("_s", 1)[0]}', kl=w.get('train_kl_med'), klh=h.get('train_kl_med'),
+                        calls=None if bar is None else calls_to_bar(f'{d}/{n}', s, bar),
                         lost=w.get('train_lost_modes'), T=(w.get('train_width_t_med') or float('nan')) ** 2,
-                        massE=w.get('train_mass_err_cov'), small=w.get('train_small5_ratio'),
-                        haze=w.get('train_ghost_frac'), lvl=h.get('lvl_err', w.get('lvl_err')),
-                        calls=(s.get('end', {}).get('calls') or 0) / 1e6, mins=s.get('wall_s', 0) / 60))
+                        massE=w.get('train_mass_err_cov'), haze=w.get('train_ghost_frac'),
+                        lvl=h.get('lvl_err', w.get('lvl_err')), pos=m('lvl_pos'), satf=w.get('sat_f'),
+                        strat=(sum(st) / len(st)) if st else None, ess=min(ess) if ess else None,
+                        mins=s.get('wall_s', 0) / 60))
     return out
 
 
 def main(argv):
-    floor = float(argv[argv.index('--floor') + 1]) if '--floor' in argv else None
-    key = argv[argv.index('--sort') + 1] if '--sort' in argv else 'kl'
-    bats = [a for i, a in enumerate(argv) if not a.startswith('--') and (i == 0 or argv[i - 1] not in ('--floor', '--sort'))]
+    opt = lambda k, d: argv[argv.index(k) + 1] if k in argv else d
+    floor = float(opt('--floor', 'nan'))
+    bar = None if math.isnan(floor) else floor + float(opt('--bar', 0.1))
+    key = opt('--sort', 'calls')
+    bats = [a for i, a in enumerate(argv) if not a.startswith('--') and (i == 0 or not argv[i - 1].startswith('--'))]
     fams = defaultdict(list)
     for b in bats:
-        for r in rows(b):
+        for r in rows(b, bar):
             fams[r['fam']].append(r)
-    cols = ['kl', 'klh', 'lost', 'T', 'massE', 'small', 'haze', 'lvl', 'calls', 'mins']
+    cols = ['kl', 'klh', 'calls', 'lost', 'T', 'massE', 'haze', 'lvl', 'pos', 'satf', 'strat', 'ess', 'mins']
 
     def mean(rs, k):
         v = [r[k] for r in rs if r[k] is not None and not (isinstance(r[k], float) and math.isnan(r[k]))]
+        if k == 'calls' and len(v) < len(rs):
+            return None
         return sum(v) / len(v) if v else None
 
     table = [(f, len(rs), {k: mean(rs, k) for k in cols}, [r['kl'] for r in rs]) for f, rs in fams.items()]
-    table.sort(key=lambda t: (t[2][key] is None, t[2][key] if t[2][key] is not None else 0))
-    print(f"{'arm family':42s} n  {'KL end':>7s} {'(seeds)':>15s} {'gap':>6s} {'KL hold':>7s} {'lost':>5s} {'T':>5s} "
-          f"{'massE':>6s} {'small':>5s} {'haze%':>6s} {'lvl':>6s} {'Mcalls':>6s} {'min':>5s}")
-    f2 = lambda v, fmt: (fmt.format(v) if v is not None else '-')
+    sk = lambda t: (t[2][key] is None, t[2][key] if t[2][key] is not None else 0, t[2]['kl'] or 0)
+    table.sort(key=sk)
+    print(f"bar = floor {floor:.3f} + {float(opt('--bar', 0.1)):.2f} = {bar if bar is None else round(bar, 3)} nats")
+    print(f"{'arm family':40s} n {'KL end':>6s} {'(seeds)':>11s} {'gap':>6s} {'KLhold':>6s} {'Mcalls>bar':>10s} "
+          f"{'lost':>4s} {'T':>4s} {'massE':>5s} {'haze%':>5s} {'lvl':>5s} {'pos':>5s} {'satf':>4s} {'strat':>6s} {'min':>4s}")
+    f2 = lambda v, fmt: (fmt.format(v) if v is not None and not (isinstance(v, float) and math.isnan(v)) else '-')
     for f, n, m, kls in table:
-        gap = m['kl'] - floor if (floor is not None and m['kl'] is not None) else None
-        print(f"{f:42s} {n}  {f2(m['kl'], '{:7.3f}')} {('/'.join(f'{k:.2f}' for k in kls if k is not None)):>15s} "
-              f"{f2(gap, '{:+6.3f}')} {f2(m['klh'], '{:7.3f}')} {f2(m['lost'], '{:5.1f}')} {f2(m['T'], '{:5.2f}')} "
-              f"{f2(m['massE'], '{:6.3f}')} {f2(m['small'], '{:5.2f}')} {f2(None if m['haze'] is None else 100 * m['haze'], '{:6.2f}')} "
-              f"{f2(m['lvl'], '{:6.1f}')} {f2(m['calls'], '{:6.2f}')} {f2(m['mins'], '{:5.1f}')}")
+        gap = m['kl'] - floor if (m['kl'] is not None and not math.isnan(floor)) else None
+        calls = 'never' if m['calls'] == float('inf') else f2(m['calls'], '{:10.2f}')
+        strat = f2(m['strat'], '{:5.2f}') + ('*' if (m['ess'] is not None and m['ess'] < 0.1) else ' ')
+        print(f"{f:40s} {n} {f2(m['kl'], '{:6.3f}')} {('/'.join(f'{k:.2f}' for k in kls if k is not None)):>11s} "
+              f"{f2(gap, '{:+6.3f}')} {f2(m['klh'], '{:6.3f}')} {calls:>10s} {f2(m['lost'], '{:4.1f}')} {f2(m['T'], '{:4.2f}')} "
+              f"{f2(m['massE'], '{:5.3f}')} {f2(None if m['haze'] is None else 100 * m['haze'], '{:5.2f}')} "
+              f"{f2(m['lvl'], '{:5.1f}')} {f2(m['pos'], '{:5.2f}')} {f2(m['satf'], '{:4.2f}')} {strat:>6s} {f2(m['mins'], '{:4.1f}')}")
 
 
 if __name__ == '__main__':
