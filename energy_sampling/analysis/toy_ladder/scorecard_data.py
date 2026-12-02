@@ -31,32 +31,32 @@ SETTINGS = {
     'live': "Your live runs' settings: MLE and TB on small-kick children; 2 fresh + 2 stored per condition; level = mean of all rows; no clipping",
 }
 PROBLEMS = [
-    dict(id='P1', name='Sharp round basins, equal weights', base=True,
+    dict(id='P1', short='Base', name='Sharp round basins, equal weights', base=True,
          runs={'exact': ['b1/S_B_ex_k10_b4_fk_s0', 'b1/S_B_ex_k10_b4_fk_s1'],
                'minima': ['b1/S_c_cw1.0_k10_b4_fk_s0', 'b1/S_c_cw1.0_k10_b4_fk_s1'],
                'live': ['b1/S_c_cf_cs_mean_s0', 'b1/S_c_cf_cs_mean_s1']}),
-    dict(id='P2', name='Same kind, another random layout',
+    dict(id='P2', short='Relaid', name='Same kind, another random layout',
          runs={'exact': ['dx8/S_B_t1_fwdknee2_exact_s0']}),
-    dict(id='P3', name='Broader basins (2.5x wider)',
+    dict(id='P3', short='Broad', name='Broader basins (2.5x wider)',
          runs={'exact': ['dx8/S_s05_fwdknee2_exact_s0']}),
-    dict(id='P4', name='Unequal basin weights',
+    dict(id='P4', short='Unequal', name='Unequal basin weights',
          runs={'exact': ['dx8/S_w_fwdknee2_exact_s0']}),
-    dict(id='P5', name='Half the basins have no examples',
+    dict(id='P5', short='Half-anchored', name='Half the basins have no examples',
          runs={'exact': ['dx7/S_sub_exact_tail20_s0']},
          note={'exact': 'bound on fresh draws = drop draws more than 20 nats below the median (no clip run on exact draws)'}),
 ]
 # not run: descriptors as planned (docs/design/toy_ladder_mastery_map.md section 3); none measured
 PLANNED = [
-    dict(id='N1', name='More dimensions', N='8 or 12', M='4', weights='equal', shape='round', cond='1 variable, smooth',
+    dict(id='N1', short='Dim-8/12', name='More dimensions', N='8 or 12', M='4', weights='equal', shape='round', cond='1 variable, smooth',
          conds='64 / 32', examples='every basin', differs=['N']),
-    dict(id='N2', name='Stretched basins', N='4', M='4', weights='equal', shape='stretched, stiff/soft width ratio 10',
+    dict(id='N2', short='Stretched', name='Stretched basins', N='4', M='4', weights='equal', shape='stretched, stiff/soft width ratio 10',
          cond='1 variable, smooth', conds='64 / 32', examples='every basin', differs=['shape']),
-    dict(id='N3', name='Many basins, most of them small', N='4', M='16', weights='most basins under 1% of the mass',
+    dict(id='N3', short='Many-small', name='Many basins, most of them small', N='4', M='16', weights='most basins under 1% of the mass',
          shape='round', cond='1 variable, smooth', conds='64 / 32', examples='every basin', differs=['M', 'weights']),
-    dict(id='N4', name='Rough, sparse conditions', N='4', M='4', weights='equal', shape='round',
+    dict(id='N4', short='Rough-cond', name='Rough, sparse conditions', N='4', M='4', weights='equal', shape='round',
          cond='4 variables, rough', conds='16-256 / 32', examples='1-4 basins found per condition; some none',
          differs=['cond', 'conds', 'examples']),
-    dict(id='X', name='Real crystal problem (top rung)', N='~12 per molecule (orientation, position, cell)',
+    dict(id='X', short='Crystal', name='Real crystal problem (top rung)', N='~12 per molecule (orientation, position, cell)',
          M='many', weights='a few dominant, many small', shape='stretched', cond='molecule x space group, rough',
          conds='sparse', examples='minima with small-kick children; some conditions none',
          differs=['N', 'M', 'weights', 'shape', 'cond', 'conds', 'examples']),
@@ -82,6 +82,15 @@ def haze(run, w):
             k += (lq - lp) > 20
     return k / n
 
+
+MLE_DIMS = {  # the same readouts at the MLE hand-over (summary['mle_end']); None where that run did not record one
+    'kl': lambda e: e['train'].get('kl_med'),
+    'lost': lambda e: e['train'].get('lost_modes'),
+    'temp': lambda e: None if e['train'].get('width_t_med') is None else e['train']['width_t_med'] ** 2,
+    'weights': lambda e: e['train'].get('mass_err_cov'),
+    'heldout': lambda e: e['held']['kl_med'] - e['train']['kl_med'],
+    'haze': lambda e: e['train'].get('ghost_frac'),
+}
 
 DIMS = [  # key, how it is read from a run
     ('kl', lambda run, w: w['train_kl_med']),
@@ -121,9 +130,34 @@ def describe(c):
         barrier.append(best)
     fill, barrier = torch.tensor(fill), torch.tensor(barrier)
     small = mass.min(-1).values
+    # how far basin centres move with the condition, in basin widths: path length over the whole condition range
+    # (c from -1 to 1, d_c 1) and the shift between neighbouring training conditions (sorted)
+    grid = torch.linspace(-1, 1, 801, dtype=torch.float64)[:, None]
+
+    def step(m):   # [k, M, N] consecutive centre differences, wrapped on circular rows -> [k-1, M] lengths in sigma
+        dm = m[1:] - m[:-1]
+        return torch.where(t.circ, _wrap(dm), dm).norm(dim=-1) / c['sigma']
+    travel = step(t.mu(grid)).sum(0)                                          # [M]
+    Cs = C[C[:, 0].argsort()]
+    neigh = step(t.mu(Cs))                                                    # [n-1, M]
     return dict(fill_1_in=float(torch.exp(-fill.median())), barrier_med_kT=float(barrier.median()),
                 barrier_p10_kT=float(barrier.quantile(0.1)), smallest_share_med=float(small.median()),
-                smallest_share_min=float(small.min()))
+                smallest_share_min=float(small.min()), travel_med_sigma=float(travel.median()),
+                neighbour_shift_med_sigma=float(neigh.median()))
+
+
+def examples(c):
+    """Exact-draw examples per basin in the training conditions, from the saved MLE start's anchor counts."""
+    st = torch.load(c['init_from'], map_location='cpu', weights_only=False)
+    n = st['ancnt'].flatten()
+    txt = (f"{c['m_s']} exact draws per condition, picked by basin mass" if c['anchor_mode'] == 'p' else
+           f"{c['m_s']} exact draws per condition, split evenly over {c['anchor_modes']} of its {c['M']} basins")
+    txt += f"; per basin {int(n.min())}-{int(n.max())} (median {int(n.median())})"
+    z, few = int((n == 0).sum()), int(((n > 0) & (n < 3)).sum())
+    txt += f"; {z} of {n.numel()} basins have none" if z else '; every basin has some'
+    if few:
+        txt += f", {few} have 1-2"
+    return txt, z
 
 
 def main(out):
@@ -133,7 +167,6 @@ def main(out):
         first = next(iter(p['runs'].values()))[0]
         c = load(first)[2]
         d = describe(c)
-        sub = c['anchor_mode'] == 'subset'
         probs.append(dict(
             id=p['id'], name=p['name'], run=True, base=p.get('base', False), N=str(c['N']), M=str(c['M']),
             weights='equal' if c['weight_spread'] == 0 else
@@ -141,8 +174,10 @@ def main(out):
             shape='round', sigma=c['sigma'],
             sharp=f"basins fill 1/{d['fill_1_in']:,.0f} of the space",
             barrier=f"{d['barrier_med_kT']:,.0f} kT (lowest pair, median; 10% of conditions under {d['barrier_p10_kT']:,.0f})",
-            cond=f"{c['d_c']} variable, smooth", conds=f"{c['n_cond']} / {c['n_held']}",
-            examples=(f"{c['anchor_modes']} of {c['M']} basins per condition" if sub else 'every basin') + f", {c['m_s']} per condition",
+            conds=f"{c['n_cond']} / {c['n_held']}",
+            examples=examples(c)[0], unexampled=examples(c)[1], short=p['short'],
+            cond=f"{c['d_c']} variable, smooth: basin centres travel ~{d['travel_med_sigma']:,.0f} basin widths over its range; "
+                 f"neighbouring training conditions ~{d['neighbour_shift_med_sigma']:.1f} apart",
             target_seed=c['target_seed'], **{k: v for k, v in d.items()}))
         for st, runs in p['runs'].items():
             for key, f in DIMS:
@@ -151,19 +186,32 @@ def main(out):
                     v = f(run, load(run)[1])
                     if v is not None:
                         vals.append(float(v))
+                mvals = []
+                for run in runs:
+                    e = load(run)[0].get('mle_end') or {}
+                    try:
+                        v = MLE_DIMS[key](e) if e else None
+                    except (KeyError, TypeError):
+                        v = None
+                    if v is not None:
+                        mvals.append(float(v))
                 scores.append(dict(problem=p['id'], setting=st, dim=key,
+                                   mle_value=round(sum(mvals) / len(mvals), 5) if mvals else None,
                                    value=round(sum(vals) / len(vals), 5) if vals else None,
                                    seeds=len(vals), runs=', '.join(r.split('/')[-1] for r in runs),
                                    note=p.get('note', {}).get(st, '')))
     for q in PLANNED:
-        probs.append(dict(q, run=False, base=False, sharp='not set' if q['id'] != 'X' else 'not measured',
+        probs.append(dict(q, run=False, unexampled=None, base=False, sharp='not set' if q['id'] != 'X' else 'not measured',
                           barrier='not set' if q['id'] != 'X' else 'not measured'))
     # P1 descriptors that differ from P1, for highlighting
     base = probs[0]
     for q in probs[1:]:
         if q['run']:
-            q['differs'] = [k for k in ('N', 'M', 'weights', 'shape', 'sharp', 'cond', 'conds', 'examples')
-                            if q[k] != base[k] and not (k == 'sharp' and q['sigma'] == base['sigma'])]
+            q['differs'] = [k for k in ('N', 'M', 'weights', 'shape', 'conds') if q[k] != base[k]]
+            if q['sigma'] != base['sigma']:
+                q['differs'] += ['sharp']
+            if q['unexampled'] != base['unexampled'] or 'evenly' in q['examples']:
+                q['differs'] += ['examples']
             if q['target_seed'] != base['target_seed']:
                 q['differs'].append('layout')
     base['differs'] = []
@@ -175,9 +223,9 @@ def main(out):
     json.dump({'rows': probs, 'meta': meta}, open(f'{out}/problems.json', 'w'), indent=0)
     json.dump({'rows': scores, 'meta': meta}, open(f'{out}/scores.json', 'w'), indent=0)
     for q in probs:
-        print(q['id'], q['name'], '|', q.get('sharp'), '|', q.get('barrier'), '|', q.get('weights'), '|', q.get('differs'))
+        print(q['id'], q['short'], '|', q.get('cond'), '|', q.get('examples'), '|', q.get('sharp'), '|', q.get('barrier'), '|', q.get('weights'), '|', q.get('differs'))
     for s in scores:
-        print(s['problem'], s['setting'], s['dim'], s['value'], s['seeds'])
+        print(s['problem'], s['setting'], s['dim'], s['value'], 'mle', s['mle_value'], s['seeds'])
 
 
 if __name__ == '__main__':
