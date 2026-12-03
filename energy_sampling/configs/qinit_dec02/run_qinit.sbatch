@@ -6,14 +6,14 @@
 #SBATCH --tasks-per-node=1
 #SBATCH --account=torch_pr_226_chemistry
 #SBATCH --job-name=qinit
-#SBATCH --output=/scratch/mk8347/projects/gfn_cond/gfn-diffusion/energy_sampling/configs/qinit_dec02/joblogs/%x_%j.out
+#SBATCH --output=/scratch/mk8347/projects/gfn_cond/gfn-diffusion/energy_sampling/configs/qinit_dec02/%x_%j.out
 
 # qinit_dec02 (owner, 2026-12-02): does the data-quantile spline start (analysis/toy_ladder/run.py spline_init) beat the
 # even start? The zoo's level 4 (ZOO_LEVEL=4), a designed battery: start (even / quantile) x bins (16 / 32) on five toy
 # problems (U-Base, U-Many, U-Dim8, U-Rot, U-Many64), 2 seeds, MLE on fresh exact draws, 10k steps; 40 runs, WORKERS at a
 # time on one A100 under NVIDIA MPS. No launch after ZOO_HOURS; each run stops itself at 30 min. Outputs:
 # ${TOY_ROOT}/zoo4/. Resubmitting resumes.
-#   mkdir -p energy_sampling/configs/qinit_dec02/joblogs && sbatch energy_sampling/configs/qinit_dec02/run_qinit.sbatch
+#   sbatch energy_sampling/configs/qinit_dec02/run_qinit.sbatch
 module purge 2>/dev/null
 
 IMAGE=/share/apps/images/cuda12.6.3-cudnn9.5.1-ubuntu22.04.5.sif

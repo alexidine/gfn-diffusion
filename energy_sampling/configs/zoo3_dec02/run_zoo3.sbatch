@@ -6,7 +6,7 @@
 #SBATCH --tasks-per-node=1
 #SBATCH --account=torch_pr_226_chemistry
 #SBATCH --job-name=zoo3
-#SBATCH --output=/scratch/mk8347/projects/gfn_cond/gfn-diffusion/energy_sampling/configs/zoo3_dec02/joblogs/%x_%j.out
+#SBATCH --output=/scratch/mk8347/projects/gfn_cond/gfn-diffusion/energy_sampling/configs/zoo3_dec02/%x_%j.out
 
 # zoo3_dec02 (owner, 2026-12-02): the toy run zoo's level 3 (analysis/toy_ladder/zoo.py, ZOO_LEVEL=3) on one A100 for
 # 4 hours, as a first test of stacking many small runs on one card under NVIDIA MPS. MLE on fresh exact target draws;
