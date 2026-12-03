@@ -182,10 +182,13 @@ class Run:
         return torch.cat(Ds), torch.cat(Us)
 
     # ------------------------------------------------------------------ helper refit
-    def fit_helper(self, helper, opt, xs, steps, m):
+    def fit_helper(self, helper, opt, xs, steps, m, curve=None, probe=None, probe_every=200):
+        """curve: list that receives every step's loss; probe(it): called every probe_every steps."""
         n, N, dt = xs.shape[0], self.N, self.dt
         last = []
         for it in range(steps):
+            if probe is not None and it % probe_every == 0:
+                probe(it)
             p = torch.randint(n, (m,))
             k = torch.randint(1, N, (m,))
             xk1, xk = xs[p, k + 1], xs[p, k]
@@ -196,8 +199,12 @@ class Run:
             opt.zero_grad()
             loss.backward()
             opt.step()
+            if curve is not None:
+                curve.append(loss.item())
             if it >= steps - 50:
                 last.append(loss.item())
+        if probe is not None:
+            probe(steps)
         return float(np.mean(last))
 
     @torch.no_grad()
@@ -297,6 +304,13 @@ def main():
     off_x = torch.empty(0, N + 1)
     off_b = torch.empty(0, N)
 
+    # curves: every forward step (loss, residual std on each half of the batch), every helper-fit step,
+    # and probes of the readouts on the paths the run draws anyway (no extra force calls)
+    curves = dict(fwd_loss=[], fwd_std_on=[], fwd_std_off=[], fwd_round=[], helper_loss=[], helper_round=[],
+                  probes=[], helper_probes=[])
+    log["curves"] = curves
+    gstep = 0
+
     for r in range(1, args.rounds + 1):
         a = 1.0 if r == args.rounds else args.c / (1 + args.c)
         nx, nb = R.sample_bridge(args.n_off, helper if args.noise == "helper" else None)
@@ -311,6 +325,9 @@ def main():
                 on_x = torch.cat([on_x[args.n_refresh:], fx])
                 on_b = torch.cat([on_b[args.n_refresh:], fb])
                 K_on = torch.cat([K_on[args.n_refresh:], R.K(helper, fx, fb)])
+                pr = R.readouts(fwd_tab, fx, fb, a)
+                curves["probes"].append(dict(step=gstep, round=r, a=a, calls_train=R.calls_train,
+                                             **{k: pr[k] for k in ("B_frac", "bias_cost", "KL_to_target")}))
             i_on = torch.randint(on_x.shape[0], (args.mb_on,))
             i_off = torch.randint(off_x.shape[0], (args.mb_off,))
             X = torch.cat([on_x[i_on], off_x[i_off]])
@@ -323,14 +340,30 @@ def main():
             loss.backward()
             opt_f.step()
             losses.append(loss.item())
+            with torch.no_grad():
+                curves["fwd_loss"].append(loss.item())
+                curves["fwd_std_on"].append(float(delta[:args.mb_on].std()))
+                curves["fwd_std_off"].append(float(delta[args.mb_on:].std()))
+                curves["fwd_round"].append(r)
+            gstep += 1
         xs, bs = R.sample_forward(fwd_step_drift, args.n_fit)
         R.calls_train += args.n_fit * N
         rec = dict(round=r, c=("inf" if a == 1.0 else args.c), a=a,
                    logvar_loss_last50=float(np.mean(losses[-50:])),
                    **R.readouts(fwd_tab, xs, bs, a))
+        curves["probes"].append(dict(step=gstep, round=r, a=a, calls_train=R.calls_train,
+                                     **{k: rec[k] for k in ("B_frac", "bias_cost", "KL_to_target")}))
         rec["helper_err_before"], rec["helper_masked_frac"] = R.helper_err(helper, xs)
         if r < args.rounds:
-            rec["helper_fit_loss"] = R.fit_helper(helper, opt_h, xs, args.helper_steps, args.pairs)
+            hstart = len(curves["helper_loss"])
+
+            def hprobe(it, r=r, hstart=hstart):
+                curves["helper_probes"].append(dict(step=hstart + it, round=r,
+                                                    helper_err=R.helper_err(helper, xs[:512])[0]))
+
+            rec["helper_fit_loss"] = R.fit_helper(helper, opt_h, xs, args.helper_steps, args.pairs,
+                                                  curve=curves["helper_loss"], probe=hprobe)
+            curves["helper_round"] += [r] * args.helper_steps
             rec["helper_err_after"], _ = R.helper_err(helper, xs)
         on_x, on_b = xs, bs
         rec["calls_train"] = R.calls_train
