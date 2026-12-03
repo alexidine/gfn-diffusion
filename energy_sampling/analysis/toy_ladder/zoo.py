@@ -288,10 +288,8 @@ TITLE = {
     'tb_lr_end': lambda v: 'TB LR decays to 0' if v == 0 else f'TB LR decays to {_g(v)} x peak',
     'tb_ema': lambda v: ('no TB weight averaging' if not v else
                          f'TB evaluated on a running average of the weights over ~{round(1 / (1 - v))} steps'),
-    'center': lambda v: {'mest': 'level: robust average of log R - log q over fresh and stored rows',
-                         'head': 'level: learned head',
-                         'fwd_lme': 'level: log-mean-exp of the fresh draws (implicit)',
-                         'mean': 'level: mean of all rows (plain VarGrad)',
+    'center': lambda v: {'mest': 'level: Huber J_fb (per step)', 'head': 'level: learned head',
+                         'fwd_lme': 'level: lme J_f (per step)', 'mean': 'level: mean J_fb (VarGrad)',
                          'exact': 'level: exact log Z (oracle)'}.get(v, f'level {v}'),
     'bwd_per_cond': lambda v: f'{v} stored rows per step',
     'fwd_per_cond': lambda v: f'{v} fresh draws (energy calls) per step',
@@ -363,6 +361,8 @@ def run_cfg(diff, prob, seed):
         c['mem_frac'] = min(0.45, max(c['mem_frac'], 0.2 * est ** 0.5))
         if GPU_GB > 0:   # a cap in GB (3.2 GB at the baseline, the local card's 0.2), as a fraction of this card
             c['mem_frac'] = min(0.5, 3.2 * max(1.0, est) ** 0.5 / GPU_GB)
+    if LEVEL == 9 and GPU_GB > 0:    # cluster, 16 runs per card: slower per run, so a longer per-run bound
+        c['max_minutes'] = 120.0
     if LEVEL == 9 and GPU_GB <= 0:   # local card: small runs, 4 at a time inside the 40% share (U-Dim8's 16k-draw
         c['mem_frac'] = 0.09 if c['N'] <= 4 else 0.14   # eval did not fit 0.09); 1024 fresh draws a step: more
         if c.get('fwd_per_cond', 256) > 256:

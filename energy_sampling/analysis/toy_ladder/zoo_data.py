@@ -177,10 +177,10 @@ def _kick(law, noise, sigma, lo, hi):
     return f'kicks in a random direction at radius log-uniform {lo:g}-{hi:g} basin widths'
 
 
-LEVEL_NAMES = {'mest': 'a robust (Huber) average of log R - log q over the fresh draws and stored rows of each step',
-               'head': 'a learned head', 'fwd_lme': 'log-mean-exp over the fresh draws (implicit)',
-               'mean': 'the plain mean over all rows (VarGrad)', 'exact': 'the exact log Z (oracle)',
-               'fwd_mean': 'the mean over the fresh draws'}
+# level abbreviations (owner, 2026-12-03): J_f / J_b = log R - log q averaged over the fresh draws / the stored rows;
+# 'per step' = recomputed from each step's rows, detached (not learned)
+LEVEL_NAMES = {'mest': 'Huber J_fb (per step)', 'head': 'learned head', 'fwd_lme': 'lme J_f (per step)',
+               'mean': 'mean J_fb (VarGrad)', 'exact': 'exact log Z (oracle)', 'fwd_mean': 'mean J_f (per step)'}
 
 
 def store_desc(c):
@@ -199,7 +199,7 @@ def store_desc(c):
     else:
         st = 'the MLE rows'
     tb = (f"per step {c['fwd_per_cond']} fresh draws of q (energy calls) + {c['bwd_per_cond']} stored rows from {st}; "
-          f"level (the log Z estimate each row's residual is measured from) = {LEVEL_NAMES.get(c['center'], c['center'])}; "
+          f"level {LEVEL_NAMES.get(c['center'], c['center'])}; "
           f"per-row gradient knees {c['beta_fwd']:g} nats (fresh) / {c['beta']:g} (stored); "
           f"{c['tb_steps']:,} steps at LR {c['tb_lr']:g}" + (f", MLE term {c['mle_mix']:g}" if c['mle_mix'] else '')
           + (f", weight average {c['tb_ema']:g}" if c['tb_ema'] else '')
