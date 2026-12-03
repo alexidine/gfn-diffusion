@@ -43,7 +43,7 @@ def main():
             stem = os.path.join(folder, f"{arm['name']}_s{seed}")
             if os.path.exists(stem + ".json"):
                 continue
-            cmd = [PY, os.path.join(HERE, "half_bridge_1d.py")] + shlex.split(B.get("common", "")) + \
+            cmd = [PY, os.path.join(HERE, B.get("script", "half_bridge_1d.py"))] + shlex.split(B.get("common", "")) + \
                 shlex.split(arm.get("flags", "")) + ["--seed", str(seed), "--out", stem + ".json"]
             jobs.append((stem, cmd))
     print(f"{B['name']}: {len(jobs)} runs to do, {args.parallel} at a time", flush=True)

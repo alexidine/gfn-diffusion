@@ -102,7 +102,7 @@ def main():
     axs[2].set_ylabel("fraction of forward\npaths ending in B")
     axs[3].set_yscale("log")
     axs[3].set_ylabel("KL to this round's\nexact drift u*_c (nats)")
-    axs[3].set_xlabel("forward training step (400 per round; probes on the 512 paths drawn every 100 steps)")
+    axs[3].set_xlabel(f"forward training step ({S} per round; probes on the paths drawn at each pool refresh and at round end)")
     for ax in axs:
         style(ax)
         round_marks(ax, nR, S)

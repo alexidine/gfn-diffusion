@@ -1,0 +1,10 @@
+{"name": "w7_2d_dec02",
+ "script": "half_bridge_2d.py",
+ "note": "Wave 7 (2D): rotated separable well (1D asymmetric well along e at 30 degrees, OU kappa 4 across), beta 5, T 2, dt 2e-3. Does the learned bias point along the reaction direction e? R** recipe (certificate + OU pin + helper noising, 2k steps x 7 rounds); the same at 8k steps; the finite-c J recipe with the OU pin.",
+ "common": "--device cuda --threads 2 --noise helper --max_off 2048 --pin ou --fwd_steps 2000 --refresh_every 500",
+ "seeds": [0, 1],
+ "arms": [
+  {"name": "R2d", "flags": "--c_sched inf,inf,inf,inf,inf,inf,inf --cert 1.0"},
+  {"name": "R2d_8k", "flags": "--c_sched inf,inf,inf,inf,inf,inf,inf --cert 1.0 --fwd_steps 8000 --refresh_every 2000"},
+  {"name": "J2d_ou", "flags": ""}
+ ]}

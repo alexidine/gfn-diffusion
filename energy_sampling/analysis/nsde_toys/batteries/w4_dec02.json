@@ -1,0 +1,14 @@
+{"name": "w4_dec02",
+ "note": "Wave 4: robustness and efficiency of the passing recipe R* = certificate (c inf x7, cert 1) + 8k forward steps per round + helper noising, Brownian pin. Seeds 2-3 of R*; two-dt check (dt 1e-3); rollout length T = 1 and T = 5 (each scored against its own grid); force-call budget halved / quartered (pool sizes) and 4 rounds; a bigger network with time features at 2k steps.",
+ "common": "--device cuda --threads 2 --noise helper --max_off 2048 --c_sched inf,inf,inf,inf,inf,inf,inf --cert 1.0 --fwd_steps 8000 --refresh_every 2000",
+ "seeds": [2, 3],
+ "arms": [
+  {"name": "Rstar", "flags": ""},
+  {"name": "Rstar_dt1e-3", "flags": "--gt C:/Users/mikem/Projects/mxt_gfn/gfn_diffusion/energy_sampling/SCRATCH/nsde_toys/out/gt_adw_b5_T2_dt1e-3.npz"},
+  {"name": "Rstar_T1", "flags": "--gt C:/Users/mikem/Projects/mxt_gfn/gfn_diffusion/energy_sampling/SCRATCH/nsde_toys/out/gt_adw_b5_T1.npz"},
+  {"name": "Rstar_T5", "flags": "--gt C:/Users/mikem/Projects/mxt_gfn/gfn_diffusion/energy_sampling/SCRATCH/nsde_toys/out/gt_adw_b5_T5.npz"},
+  {"name": "Rstar_half", "flags": "--n_fit 2048 --n_off 1024 --max_off 1024 --n_refresh 256"},
+  {"name": "Rstar_quarter", "flags": "--n_fit 1024 --n_off 512 --max_off 512 --n_refresh 128"},
+  {"name": "Rstar_r4", "flags": "--c_sched inf,inf,inf,inf"},
+  {"name": "R2k_w128_tf4", "flags": "--fwd_steps 2000 --refresh_every 500 --width 128 --tfeat 4"}
+ ]}
