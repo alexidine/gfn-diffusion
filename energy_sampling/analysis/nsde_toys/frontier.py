@@ -3,8 +3,8 @@
 Usage: python frontier.py <out_root> --out <png>
 One point per run: x = training force calls; left y = KL of the final forward to the exact minimum-bias drift
 (reverse, nats); right y = |log(B fraction / pi(B))|. Runs are grouped by recipe, read from their args:
-  TB only, Brownian pin     cert 0, pin bb, learned helper
-  TB only, OU pin           cert 0, pin ou, learned helper
+  finite c then c = inf, Brownian pin   cert 0, pin bb, learned helper (c = 1, or 3 in one w1 arm, rounds 1-6; inf round 7)
+  finite c then c = inf, OU pin         cert 0, pin ou, learned helper
   certificate, Brownian pin cert > 0, pin bb, learned helper
   certificate, OU pin       cert > 0, pin ou, learned helper
   exact helper              helper_exact 1 (either loss)
@@ -22,7 +22,7 @@ import matplotlib.pyplot as plt
 
 SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#6a4ce2"]
 INK, INK2, GRID = "#191919", "#666666", "#e7e7e7"
-FAMILIES = ["TB only, Brownian pin", "TB only, OU pin", "certificate, Brownian pin", "certificate, OU pin",
+FAMILIES = ["finite c then c = ∞, Brownian pin", "finite c then c = ∞, OU pin", "certificate, Brownian pin", "certificate, OU pin",
             "exact helper"]
 
 
@@ -31,7 +31,7 @@ def family(a):
         return "exact helper"
     cert = a.get("cert", 0.0) > 0
     pin = a.get("pin", "bb")
-    return f"{'certificate' if cert else 'TB only'}, {'OU pin' if pin == 'ou' else 'Brownian pin'}"
+    return f"{'certificate' if cert else 'finite c then c = ∞'}, {'OU pin' if pin == 'ou' else 'Brownian pin'}"
 
 
 def main():
@@ -62,7 +62,7 @@ def main():
                   label=f"{fam} ({len(x)} runs)")
         axs[0].scatter(x, k, **kw)
         axs[1].scatter(x, [max(v, 1e-3) for v in b], **kw)
-    axs[0].axhline(0.05, color=INK, ls="--", lw=1, label="O1 drift criterion 0.05 nats")
+    axs[0].axhline(0.05, color=INK, ls="--", lw=1, label="KL threshold 0.05 nats (scorecard.py)")
     axs[1].axhline(math.log(1 + 2 * 0.0020 / 0.0852), color=INK2, ls=":", lw=1,
                    label="2 SE of the B fraction (2e4 eval paths)")
     for ax in axs:
