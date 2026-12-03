@@ -31,7 +31,7 @@ from plot_run import AXIS, DIVERGING, INK, INK2, SERIES, roll, round_marks, styl
 def load_net(run, path, T):
     ra = run["args"]
     net = hb.Net(ra["width"], ra["depth"], T, ra.get("tfeat", 0), ra.get("act", "silu"))
-    net.load_state_dict(torch.load(path.replace(".json", ".pt"))["fwd"])
+    net.load_state_dict(torch.load(path.replace(".json", ".pt"), map_location="cpu")["fwd"])
     return net.eval()
 
 

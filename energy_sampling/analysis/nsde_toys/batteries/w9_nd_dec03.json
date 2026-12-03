@@ -1,0 +1,16 @@
+{"name": "w9_nd_dec03",
+ "script": "half_bridge_nd.py",
+ "note": "Wave 9 (d dims): does accuracy degrade as non-reactive dimensions are added? Rotated separable well with the 1D asymmetric well along e (30 degrees in the x1-x2 plane) and d-1 independent OU directions (kappa 4) across; beta 5, T 2, dt 2e-3. R** recipe (certificate + helper noising, 2k steps x 7 rounds) at d = 2, 8, 32 with the OU pin (exact on the complement) and the Brownian pin (the helper must learn every complement reversal), plus the exact physical reversal as helper at d = 8, 32 (separates forward learning from helper learning).",
+ "common": "--device cuda --threads 2 --noise helper --max_off 2048 --c_sched inf,inf,inf,inf,inf,inf,inf --cert 1.0 --fwd_steps 2000 --refresh_every 500",
+ "seeds": [0, 1],
+ "order": "seed",
+ "arms": [
+  {"name": "d2_ou", "flags": "--dim 2 --pin ou"},
+  {"name": "d8_ou", "flags": "--dim 8 --pin ou"},
+  {"name": "d32_ou", "flags": "--dim 32 --pin ou"},
+  {"name": "d2_bb", "flags": "--dim 2 --pin bb"},
+  {"name": "d8_bb", "flags": "--dim 8 --pin bb"},
+  {"name": "d32_bb", "flags": "--dim 32 --pin bb"},
+  {"name": "d8_exact", "flags": "--dim 8 --helper_exact 1"},
+  {"name": "d32_exact", "flags": "--dim 32 --helper_exact 1"}
+ ]}

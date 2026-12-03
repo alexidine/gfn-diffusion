@@ -97,6 +97,28 @@ def main():
     for arm in order:
         s = summary[arm]
         lines.append(f"| {arm} | {s['B']:.4f} | {s['KL']:.3f} | {s['SPR']:.3f} | {s['n_pass']}/{s['n']} |")
+    if any("orth_frac" in d["final"] for r in runs.values() for d in r.values()):
+        nan = float("nan")
+        lines.append("")
+        lines.append("Direction readouts (2D and d-dim runs), on the near-barrier points |s - s_saddle| < 0.5 of the final "
+                     "forward's paths; the exact column applies the same readout to the exact u* on the same points. Angle "
+                     "of the in-plane principal axis (exact = --angle); |cos| between the d-dim principal axis and e; RMS "
+                     "of u per extra component x3..xd (n/a at d = 2); helper error split into the part along e and the "
+                     "part on the d - 1 complement directions (n/a where not logged).")
+        lines.append("")
+        lines.append("| arm | seed | d | share of \\|u\\|² off e, learned / exact | in-plane axis angle (deg), learned / exact | "
+                     "\\|cos\\| of axis with e | RMS of u per extra component, learned / exact | helper error along e / on complement (nats) |")
+        lines.append("|---|---|---|---|---|---|---|---|")
+        for arm in order:
+            for seed in sorted(runs[arm]):
+                d = runs[arm][seed]
+                f = d["final"]
+                if "orth_frac" not in f:
+                    continue
+                lines.append(f"| {arm} | {seed} | {d['args'].get('dim', 2)} | {f['orth_frac']:.4f} / {f.get('orth_frac_exact', nan):.4f} | "
+                             f"{f['angle_deg']:.2f} / {f.get('angle_deg_exact', nan):.2f} | {f.get('axis_cos', nan):.4f} | "
+                             f"{f.get('u_extra_rms', nan):.3f} / {f.get('u_extra_rms_exact', nan):.3f} | "
+                             f"{f.get('helper_err_e', nan):.3f} / {f.get('helper_err_perp', nan):.3f} |")
     txt = "\n".join(lines)
     open(os.path.join(folder, "scorecard.md"), "w", encoding="utf-8").write(txt)
     json.dump(summary, open(os.path.join(folder, "scorecard.json"), "w"), indent=1)

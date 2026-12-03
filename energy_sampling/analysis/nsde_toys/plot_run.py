@@ -149,7 +149,7 @@ def main():
     for run, lab, path in zip(runs, labels, args.runs):
         ra = run["args"]
         net = hb.Net(ra["width"], ra["depth"], float(d["T"]), ra.get("tfeat", 0), ra.get("act", "silu"))
-        net.load_state_dict(torch.load(path.replace(".json", ".pt"))["fwd"])
+        net.load_state_dict(torch.load(path.replace(".json", ".pt"), map_location="cpu")["fwd"])
         X = torch.tensor(xx)[None, :].expand(len(tg), -1)
         Tt = torch.tensor(tg)[:, None].expand(-1, len(xx))
         with torch.no_grad():
