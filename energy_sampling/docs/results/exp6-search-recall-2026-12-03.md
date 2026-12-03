@@ -1,7 +1,7 @@
 # Exp-6 (tuned_v2) search recall of Day landscape basins (2026-12-03)
 
-*Battery record. Closed 2026-12-03. Code: GFN `eval/exp6_calibration/recall_day.py` at `43a4d94a`, launch file at
-`6d9340cc`; MXtalTools as checked out on Torch at run time (not recorded). Parameters
+*Battery record. Closed 2026-12-03. Code: GFN `eval/exp6_calibration/recall_day.py` at `43a4d94a` (search, cluster readout) and
+`3feb2d76` (mirror merge), launch file at `6d9340cc`; MXtalTools as checked out on Torch at run time (not recorded). Parameters
 `energies/exp6_params/tuned_v2.json`. Not a finding.*
 
 ## Design
