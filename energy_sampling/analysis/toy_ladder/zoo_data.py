@@ -150,7 +150,7 @@ def build():
             'level': LEVEL,
             'title': 'MLE run zoo' + ('' if LEVEL == 1 else f', level {LEVEL}') + ': time series by problem',
             'budget_note': f'{BUDGET // 1000}k MLE steps per run; peak LR held, then cosine decay to 0.1x over the '
-                           f'shaded window (default the last {int(BASEVAL["decay_frac"] * BUDGET)} steps)',
+                           f'shaded window (default the last {int(run_cfg({}, next(iter(PROBLEMS)), 0)["mle_decay_steps"])} steps)',
             'solved_rule': {'pop_kt': POP_KT, 't_lo': T_LO, 't_hi': T_HI, 'hot': HOT, 'p_min': 1e-3, 'q_count': 1000},
             'problems': [{'name': p, 'desc': PROBLEM_DESC[p], 'H': rnd(H[p], 5)} for p in PROBLEMS],
             'knobs': [{'name': k, 'label': l, 'base': BASEVAL[k], 'values': v} for k, (l, v) in QUIVER.items()],
