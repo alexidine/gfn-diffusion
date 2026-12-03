@@ -73,24 +73,28 @@ def one_run(c, prob, seed, H):
     d = f'{OUT}/{name}'
     cfg = run_cfg(c['diff'], prob, seed)
     decay_from, budget = BUDGET - int(cfg['mle_decay_steps']), BUDGET
-    # level 9 (TB): the x axis is energy calls (q's fresh draws) over the TB phase, 0 at MLE's end
+    # level 9 (TB): steps run over MLE then TB (hand-off at mle_max); each eval also carries its phase (0 MLE, 1 TB)
+    # and its energy calls (q's fresh draws in TB; 0 at the hand-off, none in MLE) for the energy-calls axis
     m0, fw = int(cfg['mle_max']), int(cfg['fwd_per_cond']) * int(cfg['conds_per_step'])
-    tbx = (lambda st: (st - m0) * fw) if LEVEL == 9 else (lambda st: st)
+    extra = {}
     if LEVEL == 9:
-        budget = int(cfg['tb_steps']) * fw
-        decay_from = (int(cfg['tb_steps']) - int(cfg['tb_decay_steps'])) * fw
-    r = {'name': name, 'cid': c['cid'], 'problem': prob, 'seed': seed, 'budget': budget, 'decay_from': decay_from,
+        budget = m0 + int(cfg['tb_steps'])
+        decay_from = budget - int(cfg['tb_decay_steps'])
+        extra = {'handoff': m0, 'budget_calls': int(cfg['tb_steps']) * fw,
+                 'decay_calls': (int(cfg['tb_steps']) - int(cfg['tb_decay_steps'])) * fw}
+    r = {'name': name, 'cid': c['cid'], 'problem': prob, 'seed': seed, 'budget': budget, 'decay_from': decay_from, **extra,
          'line': {'step': [], 'wall': [], 'kl': []}, 'evals': {'step': [], 'wall': [], 'kl': []},
          'kl_end': None, 'kl_at_decay': None, 'solved_step': None, 'solved_end': None, 'has_temp': False, 'steps_done': 0, 'minutes': None, 'error': None}
     if not os.path.isdir(d) and not os.path.exists(f'{OUT}/{name}.log'):
         r['status'] = 'queued'
         return r
     ev = [e for e in jl(f'{d}/metrics.jsonl') if isinstance(e.get('train'), dict) and e['train'].get('kl_mean') is not None]
-    if LEVEL == 9:
-        ev = [e for e in ev if e['step'] >= m0]
-    es = [tbx(e['step']) for e in ev]
+    es = [e['step'] for e in ev]
     ew = [e.get('wall_s', 0.0) / 60 for e in ev]
     r['evals'] = {'step': es, 'wall': [rnd(w) for w in ew], 'kl': [rnd(e['train']['kl_mean']) for e in ev]}
+    if LEVEL == 9:
+        r['evals']['ph'] = [0 if e.get('phase') == 'mle' else 1 for e in ev]
+        r['evals']['calls'] = [(e['step'] - m0) * fw if e['step'] >= m0 else None for e in ev]
     # populations and coverage: from the run's eval record, or (runs started before the readouts) from per_mode.jsonl
     pm = {e['step']: e for e in jl(f'{d}/per_mode.jsonl')}
     pop, lost, tlo, thi, hot, ok = [], [], [], [], [], []
@@ -121,7 +125,7 @@ def one_run(c, prob, seed, H):
     # level 9: no training line (the TB loss is not an NLL, so loss - entropy is not a KL); evaluations only
     tr = [] if LEVEL == 9 else [e for e in jl(f'{d}/trace.jsonl') if 'loss' in e]
     if len(tr) >= K:
-        st = np.array([tbx(e['step']) for e in tr], float)
+        st = np.array([e['step'] for e in tr], float)
         lo = np.array([e['loss'] for e in tr], float) - H[prob]
         n = len(lo) // K
         sm, ss = lo[:n * K].reshape(n, K).mean(1), st[:n * K].reshape(n, K)[:, -1]
@@ -164,10 +168,12 @@ def build():
             'level': LEVEL,
             'title': ('TB run zoo, level 9: TB phase by energy calls' if LEVEL == 9 else
                       'MLE run zoo' + ('' if LEVEL == 1 else f', level {LEVEL}') + ': time series by problem'),
-            'x_label': 'energy calls (TB phase)' if LEVEL == 9 else 'step',
-            'budget_note': (f'3k MLE steps (not plotted; no energy calls) on kicked copies of the basin minima, then '
-                            f"6k TB steps; the x axis counts the sampler's fresh draws in TB (256 per step at the baseline); "
-                            f'TB LR ramps over 500 steps, holds, then cosine to 0.1x over the shaded window'
+            'x_label': 'step',
+            'has_calls': LEVEL == 9,
+            'budget_note': (f'3k MLE steps (no energy calls) on kicked copies of the basin minima, then '
+                            f"6k TB steps (hand-off rule; MLE evaluations dotted, TB solid). The 'energy calls' axis counts the "
+                            f"sampler's fresh draws in TB (256 per step at the baseline). TB LR ramps over 500 steps, holds, then "
+                            f'cosine to 0.1x over the shaded window'
                             if LEVEL == 9 else
                             f'{BUDGET // 1000}k MLE steps per run; peak LR held, then cosine decay to 0.1x over the '
                             f'shaded window (default the last {int(run_cfg({}, next(iter(PROBLEMS)), 0)["mle_decay_steps"])} steps)'),
