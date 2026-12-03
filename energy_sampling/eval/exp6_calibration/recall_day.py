@@ -14,7 +14,8 @@ each structure relaxed under the exp-6 set. Per molecule (Day stem):
   reference  every kept structure relaxed and polished under exp-6 (a seeds run per group, tag 'dayref')
   search     --n random starts per group present in the reference, polished (tag 'recall'); same molecule file
   readout    per group, the reference and search minima together grouped into basins (basins.basins: symmetry-aware
-             FD < 0.05 A, energy within 0.1 kT). Energies are exp-6 kJ/mol per molecule above the lowest minimum
+             FD < 0.05 A, energy within 0.1 kT); in MIRROR_IN_GROUP a crystal and its mirror image are one basin
+             (mirror_labels). Energies are exp-6 kJ/mol per molecule above the lowest minimum
              either side found in any group of the stem. A reference basin within --window is FOUND at budget n when
              a search minimum in it came from one of the group's first n starts. Also: in-window search basins with
              no reference member (minima Day's FIT+DMA landscape does not lead to under exp-6).
@@ -45,6 +46,10 @@ STEMS = ('debfoi', 'keqsoq', 'vanlax', 'ocydeo', 'tifxov', 'magxav', 'txctdd', '
 EXP6_Z = {1, 6, 7, 8, 9}  # exp-6 FIT typing covers H, C, N, O, F
 MAX_DMAX = 0.1  # A: a seed whose search build moves an intermolecular distance of its CIF by more is dropped
 BUDGETS = (10, 30, 100, 300, 1000, 2000)
+# Day groups whose mirror image is in the same group and setting: the Sohncke groups whose operations are unchanged by
+# (W, w) -> (W, -w) (every translation 0 or 1/2). The other Sohncke groups (76, 96, 145, 154, 169) send a crystal's
+# mirror image to their enantiomorph; in the non-Sohncke groups the mirror image is the same crystal.
+MIRROR_IN_GROUP = (1, 4, 5, 18, 19, 20)
 
 
 def names_of(out, stem):
@@ -133,49 +138,97 @@ def run(out, name, params, mode, n=0):
     return m, s
 
 
-def readout(out, stem, window):
+def mirror_labels(sg, mol, rows):
+    """Basin label [n] of each row (RT.labels' grouping) with a crystal and its mirror image one structure, and
+    whether plain FD was used. In MIRROR_IN_GROUP the mirror image (every atom inverted through the origin,
+    mirror_test.mirrored) is a crystal of the same group in the same setting with the same energy, but FD tells the
+    two apart: rows and their mirrors are labelled together, and a basin joins the basin of its members' mirrors.
+    Elsewhere the labels are RT.labels' own."""
     from eval.exp6_calibration.evaluate import symmetric_or_plain
     from eval.exp6_calibration import roundtrip as RT
+    from eval.exp6_recall.mirror_test import mirrored
+    if int(sg) not in MIRROR_IN_GROUP:
+        (lab, _), plain = symmetric_or_plain(RT.labels, sg, mol, rows)
+        return np.asarray(lab), plain
+    n = len(rows)
+    (lab, _), plain = symmetric_or_plain(RT.labels, sg, mol, list(rows) + mirrored(rows, int(sg)))
+    lab = np.asarray(lab)
+    parent = {int(b): int(b) for b in lab}
+
+    def find(b):
+        while parent[b] != b:
+            parent[b] = parent[parent[b]]
+            b = parent[b]
+        return b
+
+    for i in range(n):
+        parent[find(int(lab[i]))] = find(int(lab[n + i]))
+    roots = np.array([find(int(b)) for b in lab])
+    return roots[:n], plain
+
+
+def group_basins(out, mol, sg, ref, srch, e0, window, fold=True):
+    """In-window basins of one group: reference rows ``ref`` and search rows ``srch`` [(row, first start)] grouped
+    together; energies in kJ/mol above ``e0``."""
+    from eval.exp6_calibration.evaluate import symmetric_or_plain
+    from eval.exp6_calibration import roundtrip as RT
+    from eval.exp6_recall.mlip_basins import E
+    rows = ref + [x for x, _ in srch]
+    if fold:
+        lab, plain = mirror_labels(sg, os.path.join(out, mol), rows)
+    else:
+        (lab, _), plain = symmetric_or_plain(RT.labels, sg, os.path.join(out, mol), rows)
+        lab = np.asarray(lab)
+    e = np.array([E(x, 'exp6') for x in rows]) - e0
+    nr = len(ref)
+    basins = []
+    for b in sorted(set(lab.tolist()), key=lambda b: float(e[lab == b].min())):
+        idx = np.flatnonzero(lab == b)
+        if float(e[idx].min()) > window:
+            continue
+        in_ref = bool((idx < nr).any())
+        starts = [srch[i - nr][1] for i in idx if i >= nr]
+        basins.append(dict(e_kJ=float(e[idx].min()), reference=in_ref,
+                           first_start=int(min(starts)) if starts else None))
+    return basins, plain
+
+
+def load_group(out, name, n_day):
+    """(reference minima, [(search minimum, earliest start reaching it)], starts) of one group; None if not run."""
     from eval.exp6_recall.mirror_test import paired_minima
+    base = os.path.join(out, f'{name}_exp6_')
+    if not (os.path.exists(base + 'seeds_dayref_minima.pt') and os.path.exists(base + 'search_recall_minima.pt')):
+        return None
+    rm = list(torch.load(base + 'seeds_dayref_minima.pt', weights_only=False))
+    rs = list(torch.load(base + 'seeds_dayref.pt', weights_only=False))
+    ref = [x for x in paired_minima(rm, rs, n_day) if x is not None]
+    sm = list(torch.load(base + 'search_recall_minima.pt', weights_only=False))
+    ss = list(torch.load(base + 'search_recall.pt', weights_only=False))
+    first = {}  # minimum id -> earliest start index reaching it
+    for s in ss:
+        if 'minimum_id' in s.keys() and int(s.minimum_id) >= 0 and int(s.start_index) >= 0:
+            k = int(s.minimum_id)
+            first[k] = min(first.get(k, 10 ** 9), int(s.start_index))
+    srch = [(x, first.get(int(x.minimum_id), 10 ** 9)) for x in sm]
+    n_starts = len({int(s.start_index) for s in ss if int(s.start_index) >= 0})
+    return ref, srch, n_starts
+
+
+def readout(out, stem, window, fold=True):
     from eval.exp6_recall.mlip_basins import E
     panel = json.load(open(os.path.join(out, 'panel.json')))
     groups = {}
     for name in names_of(out, stem):
-        base = os.path.join(out, f'{name}_exp6_')
-        if not (os.path.exists(base + 'seeds_dayref_minima.pt') and os.path.exists(base + 'search_recall_minima.pt')):
+        g = load_group(out, name, len(panel[name]['day']))
+        if g is None:
             return None
-        rm = list(torch.load(base + 'seeds_dayref_minima.pt', weights_only=False))
-        rs = list(torch.load(base + 'seeds_dayref.pt', weights_only=False))
-        ref = [x for x in paired_minima(rm, rs, len(panel[name]['day'])) if x is not None]
-        sm = list(torch.load(base + 'search_recall_minima.pt', weights_only=False))
-        ss = list(torch.load(base + 'search_recall.pt', weights_only=False))
-        first = {}  # minimum id -> earliest start index reaching it
-        for s in ss:
-            if 'minimum_id' in s.keys() and int(s.minimum_id) >= 0 and int(s.start_index) >= 0:
-                k = int(s.minimum_id)
-                first[k] = min(first.get(k, 10 ** 9), int(s.start_index))
-        srch = [(x, first.get(int(x.minimum_id), 10 ** 9)) for x in sm]
-        n_starts = len({int(s.start_index) for s in ss if int(s.start_index) >= 0})
-        groups[name] = (ref, srch, n_starts, len(panel[name]['day']))
+        groups[name] = g + (len(panel[name]['day']),)
     e_all = [E(x, 'exp6') for ref, srch, _, _ in groups.values() for x in ref + [x for x, _ in srch]]
     e0 = min(e_all)
-    res = dict(stem=stem, groups={})
+    res = dict(stem=stem, mirror_fold=fold, groups={})
     for name, (ref, srch, n_starts, n_day) in groups.items():
-        rows = ref + [x for x, _ in srch]
-        (lab, _), plain = symmetric_or_plain(RT.labels, panel[name]['sg'], os.path.join(out, panel[name]['mol']), rows)
-        lab = np.asarray(lab)
-        e = np.array([E(x, 'exp6') for x in rows]) - e0
-        nr = len(ref)
-        basins = []
-        for b in sorted(set(lab.tolist()), key=lambda b: float(e[lab == b].min())):
-            idx = np.flatnonzero(lab == b)
-            if float(e[idx].min()) > window:
-                continue
-            in_ref = bool((idx < nr).any())
-            starts = [srch[i - nr][1] for i in idx if i >= nr]
-            basins.append(dict(e_kJ=float(e[idx].min()), reference=in_ref,
-                               first_start=int(min(starts)) if starts else None))
-        res['groups'][name] = dict(sg=panel[name]['sg'], day_structures=n_day, reference_minima=nr,
+        basins, plain = group_basins(out, panel[name]['mol'], panel[name]['sg'], ref, srch, e0, window, fold)
+        res['groups'][name] = dict(sg=panel[name]['sg'], day_structures=n_day, reference_minima=len(ref),
                                    search_minima=len(srch), starts=n_starts, plain_fd=plain, basins=basins)
     json.dump(res, open(os.path.join(out, f'{stem}_recall.json'), 'w'), indent=1)
     return res
