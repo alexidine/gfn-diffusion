@@ -161,6 +161,13 @@ DEFAULTS = dict(
     # mle_live=1 (mle_rows 'centres'): every MLE step draws fresh kicks of the basin minima (the same law as the stored
     # MLE rows, equal draws per found basin) instead of sampling the fixed store: unlimited rows, nothing to memorise
     mle_live=0,
+    # force (score) matching (owner 2026-12-03): + w x F on the flow's score against the target's, F = mean over
+    # force_n rows of e(r), r = sigma x (grad_x log q - grad_x log R) (in basin widths; one extra backward per step).
+    # force_w_mle / force_w_tb: the weight in MLE (on the MLE batch rows) / in TB (on force_rows: 'fresh' draws of q,
+    # 'stored' rows, 'both'); force_norm: 'none' e = |r|^2 / N, 'rel' e = |r|^2 / (|sigma grad log R|^2 + N) (error
+    # relative to the force), 'huber' e = Huber(|r| / sqrt N, knee 1) (each row's pull clipped); force_anneal: the
+    # weight over its phase, 'const', 'down' (linear 1 -> 0) or 'up' (0 -> 1)
+    force_w_mle=0.0, force_w_tb=0.0, force_norm='none', force_anneal='const', force_rows='fresh', force_n=64,
     # TB
     loss='pooled', center='mean', beta=10.0, tb_steps=3000, tb_lr=3e-4, tb_ramp=500, tb_decay_steps=0,
     tb_lr_end=0.1, conds_per_step=16, fwd_per_cond=16, bwd_per_cond=4, head_lr=3e-3, switch='fresh', tween_steps=500,
@@ -402,6 +409,76 @@ class Arm:
             d = d[torch.isfinite(d)]
             out[key] = float(d.median()) if d.numel() >= 16 else None
         return out
+
+    def _force_loss(self, x, cidx, n):
+        """The force (score) matching term on up to n rows x [m, N] of conditions cidx: grad_x log q (in the graph,
+        create_graph, so training moves it) against the exact grad_x log R, per force_norm. Also returns the rows'
+        mean |r| (basin widths) for the trace."""
+        c, t = self.cfg, self.t
+        k = min(int(n), x.shape[0])
+        xs = x[:k].detach().float().clone().requires_grad_(True)
+        cc = self.C[cidx[:k]]
+        # the plain-math attention path: the fused (flash / memory-efficient) kernels have no second derivative
+        # and no layer recomputation (a checkpointed layer would be recomputed in backward outside this context)
+        from torch.nn.attention import sdpa_kernel, SDPBackend
+        mades = [b.made for b in self.flow.flow.blocks if hasattr(getattr(b, 'made', None), 'checkpoint_layers')]
+        was = [m.checkpoint_layers for m in mades]
+        try:
+            for m in mades:
+                m.checkpoint_layers = False
+            with sdpa_kernel(SDPBackend.MATH):
+                lq = self.flow.log_prob(xs, cc.float())
+                gq = torch.autograd.grad(lq.sum(), xs, create_graph=True)[0]
+        finally:
+            for m, w in zip(mades, was):
+                m.checkpoint_layers = w
+        xd = x[:k].detach().double().clone().requires_grad_(True)
+        with torch.enable_grad():
+            gp = torch.autograd.grad(t.log_r(xd, cc).sum(), xd)[0].float()
+        ok = torch.isfinite(gq).all(1) & torch.isfinite(gp).all(1)
+        if not bool(ok.any()):
+            return gq.sum() * 0.0, float('nan')
+        sg, N = float(t.sigma), x.shape[1]
+        r = (gq[ok] - gp[ok]) * sg
+        r2 = (r ** 2).sum(1)
+        if c['force_norm'] == 'none':
+            e = r2 / N
+        elif c['force_norm'] == 'rel':
+            e = r2 / (((gp[ok] * sg) ** 2).sum(1) + N)
+        elif c['force_norm'] == 'huber':
+            a = (r2 / N).clamp_min(1e-12).sqrt()
+            e = torch.where(a < 1.0, 0.5 * a ** 2, a - 0.5)
+        else:
+            raise ValueError(f"force_norm {c['force_norm']!r}: none, rel or huber")
+        return e.mean(), float((r2.detach() / N).sqrt().mean())
+
+    def score_err(self, n=1024):
+        """Score error on exact draws of p: mean over n draws of sqrt(|sigma (grad log q - grad log p)|^2 / N), in basin
+        widths per row (0 = q's forces equal the target's where p's mass is); a readout on every run, force term or not."""
+        t, C = self.t, self.C
+        ci = torch.randint(0, C.shape[0], (n,), device=self.dev, generator=torch.Generator(device=self.dev).manual_seed(7))
+        x, _ = t.sample(C[ci], gen=torch.Generator(device=self.dev).manual_seed(8))
+        with torch.enable_grad():
+            from torch.nn.attention import sdpa_kernel, SDPBackend
+            xs = x.float().clone().requires_grad_(True)
+            with sdpa_kernel(SDPBackend.MATH):
+                gq = torch.autograd.grad(self.flow.log_prob(xs, C[ci].float()).sum(), xs)[0]
+            xd = x.double().clone().requires_grad_(True)
+            gp = torch.autograd.grad(t.log_r(xd, C[ci]).sum(), xd)[0].float()
+        r2 = (((gq - gp) * float(t.sigma)) ** 2).sum(1) / x.shape[1]
+        r2 = r2[torch.isfinite(r2)]
+        return float(r2.sqrt().mean()) if r2.numel() else None
+
+    @staticmethod
+    def _anneal(kind, s, n):
+        if kind == 'const':
+            return 1.0
+        f = min(max(s / max(n - 1, 1), 0.0), 1.0)
+        if kind == 'down':
+            return 1.0 - f
+        if kind == 'up':
+            return f
+        raise ValueError(f'force_anneal {kind!r}: const, down or up')
 
     def kick_rows(self, x, law, noise, lo, hi, gen, modes=None):
         """Rows x [n, N] (float64) kicked by `law`: 'gauss' N(0, noise^2) per row (none at noise 0); 'loguni' a uniform
@@ -806,6 +883,7 @@ class Arm:
         if getattr(self, 'Xtb', None) is not None:
             rec['train'].update(self.stored_stats())
         rec['train'].update(self.overfit_stats())
+        rec['train']['score_err'] = self.score_err()
         if self._parity is not None:     # parity.jsonl: one line per eval (training conditions)
             self.parity.write(json.dumps({'phase': self.phase, 'step': self.step, **{
                 k: [round(v, 3) for v in vs] if 'cond' not in k else vs for k, vs in self._parity.items()}}) + '\n')
@@ -931,14 +1009,20 @@ class Arm:
                 x, mx = self.t.sample(self.C[ci], gen=self.gen)
                 x = self.kick_rows(x, c['kick_law'], c['noise'], c['kick_lo'], c['kick_hi'], self.gen, modes=mx)
                 loss = -self.flow.log_prob(x.float(), Cf[ci]).mean()
+                fx, fc = x, ci
             elif c['mle_live']:   # fresh kicks of the minima every step (no fixed store)
                 j = torch.randint(0, live_c.shape[0], (c['mle_batch'],), device=self.dev, generator=self.gen)
                 x = self.kick_rows(live_x[j], c['kick_law'], c['noise'], c['kick_lo'], c['kick_hi'], self.gen,
                                    modes=live_m[j])
                 loss = -self.flow.log_prob(x.float(), Cf[live_c[j]]).mean()
+                fx, fc = x, live_c[j]
             else:
                 i = torch.randint(0, self.X.shape[0], (c['mle_batch'],), device=self.dev, generator=self.gen)
                 loss = -self.flow.log_prob(self.X[i], Cf[self.cid[i]]).mean()
+                fx, fc = self.X[i], self.cid[i]
+            if c['force_w_mle'] > 0:
+                fl, self._force_r = self._force_loss(fx, fc, c['force_n'])
+                loss = loss + c['force_w_mle'] * self._anneal(c['force_anneal'], s, c['mle_max']) * fl
             opt.zero_grad(set_to_none=True)
             loss.backward()
             if c['grad_clip'] > 0:
@@ -958,7 +1042,8 @@ class Arm:
                 else:
                     since += 1
             if self.step % c['eval_every'] == 0:
-                swapped(lambda: self.record({'loss': loss.item(), 'held_nll': nll, 'lr': c['mle_lr'] * mult}))
+                swapped(lambda: self.record({'loss': loss.item(), 'held_nll': nll, 'lr': c['mle_lr'] * mult,
+                                             **({'force_r': self._force_r} if c['force_w_mle'] > 0 else {})}))
             if (not dec and self.step >= c['mle_min'] and since >= c['mle_patience']) or self.out_of_time():
                 break
         self.mle_steps = self.step
@@ -1217,6 +1302,20 @@ class Arm:
                 a = (s + 1) / c['tween_steps']
                 i = torch.randint(0, self.X.shape[0], (c['mle_batch'],), device=self.dev, generator=self.gen)
                 loss = a * loss - (1 - a) * self.flow.log_prob(self.X[i], Cf[self.cid[i]]).mean()
+            if c['force_w_tb'] > 0:   # force (score) matching on q's fresh draws and/or the stored rows
+                fr = c['force_rows']
+                if fr == 'fresh':
+                    fx, fc = xf, cf
+                elif fr == 'stored':
+                    fx, fc = xb, cb
+                elif fr == 'both':
+                    h = max(int(c['force_n']) // 2, 1)
+                    fx, fc = torch.cat([xf[:h], xb[:h]]), torch.cat([cf[:h], cb[:h]])
+                else:
+                    raise ValueError(f"force_rows {fr!r}: fresh, stored or both")
+                fl, self._force_r = self._force_loss(fx, fc, c['force_n'])
+                loss = loss + c['force_w_tb'] * self._anneal(c['force_anneal'], s, c['tb_steps']) * fl
+                acc.setdefault('force_r', []).append(self._force_r)
             if c['mle_mix'] > 0:   # an MLE share on TB's stored rows
                 i = torch.randint(0, Xtb.shape[0], (c['mle_batch'],), device=self.dev, generator=self.gen)
                 loss = loss - c['mle_mix'] * self.flow.log_prob(Xtb[i], Cf[cidtb[i]]).mean()

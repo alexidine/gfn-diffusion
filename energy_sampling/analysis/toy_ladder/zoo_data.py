@@ -124,7 +124,7 @@ def one_run(c, prob, seed, H):
     r['has_temp'] = any(v is not None for v in hot)   # runs with the full readout (median temperature + hot mass)
     if LEVEL == 9:   # the extra readouts (runs launched before they existed have none)
         g = lambda k, f=lambda v: v: [None if e['train'].get(k) is None else rnd(f(e['train'][k])) for e in ev]
-        r['evals'].update({'jf': g('rkl_med'), 'uncov': g('cover', lambda v: 1.0 - v),
+        r['evals'].update({'score': g('score_err'), 'jf': g('rkl_med'), 'uncov': g('cover', lambda v: 1.0 - v),
                            'uncov_b': g('cover_basin', lambda v: 1.0 - v), 'ovf_tb': g('ovf_tb'), 'ovf_mle': g('ovf_mle')})
     tr = [e for e in jl(f'{d}/trace.jsonl') if 'loss' in e]
     if len(tr) >= K:
@@ -201,7 +201,9 @@ def store_desc(c):
                     ['kick', _kick(c['kick_law'], c['noise'], c['sigma'], c['kick_lo'], c['kick_hi'])]],
            'train': [['steps', f"{c['mle_max']:,} steps x {c['mle_batch']} rows"],
                      ['lr', f"LR {c['mle_lr']:g}, warm-up {c['mle_ramp']}, decays to {_end(c['mle_lr_end'])}"],
-                     ['ema', f"weight avg {c['mle_ema']:g}" if c['mle_ema'] else 'no weight avg']]}
+                     ['ema', f"weight avg {c['mle_ema']:g}" if c['mle_ema'] else 'no weight avg'],
+                     ['force', (f"force x{c['force_w_mle']:g}, {c['force_norm']}, {c['force_anneal']}"
+                                if c.get('force_w_mle') else 'no force term')]]}
     if c['tb_rows'] == 'centres_kicked':
         store = [['store', f"store {c['tb_copies'] * c['M']:,} ({c['tb_copies']} per minimum, new copies)"],
                  ['law', _kick(c['tb_kick_law'], c['tb_noise'], c['sigma'], c['tb_kick_lo'], c['tb_kick_hi'])]]
@@ -217,7 +219,9 @@ def store_desc(c):
                      + (', blended switch' if c['switch'] == 'tween' else '')],
                     ['mix', f"MLE term {c['mle_mix']:g}" if c['mle_mix'] else 'no MLE term'],
                     ['ema', f"weight avg {c['tb_ema']:g}" if c['tb_ema'] else 'no weight avg'],
-                    ['clip', f"grad clip {c['tb_clip_rel']:g}x" if c.get('tb_clip_rel') else 'no grad clip']]}
+                    ['clip', f"grad clip {c['tb_clip_rel']:g}x" if c.get('tb_clip_rel') else 'no grad clip'],
+                    ['force', (f"force x{c['force_w_tb']:g} on {c['force_rows']} rows, {c['force_norm']}, {c['force_anneal']}"
+                               if c.get('force_w_tb') else 'no force term')]]}
     return {'mle': mle, 'tb': tb}
 
 
@@ -232,7 +236,7 @@ def build():
                       'MLE run zoo' + ('' if LEVEL == 1 else f', level {LEVEL}') + ': time series by problem'),
             'x_label': 'step',
             'has_calls': LEVEL == 9,
-            'extra_metrics': ['jf', 'uncov', 'uncov_b', 'ovf_tb', 'ovf_mle', 'tbloss', 'gn'] if LEVEL == 9 else [],
+            'extra_metrics': ['score', 'jf', 'uncov', 'uncov_b', 'ovf_tb', 'ovf_mle', 'tbloss', 'gn'] if LEVEL == 9 else [],
             'stores': {c['cid']: store_desc(run_cfg(c['diff'], next(iter(PROBLEMS)), 0)) for c in configs}
                       if LEVEL == 9 else {},
             'budget_note': (f'3k MLE steps (no energy calls) on kicked copies of the basin minima, then '

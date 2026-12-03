@@ -267,7 +267,16 @@ if LEVEL == 9:   # owner, 2026-12-03: back to the simple problems, tricks for a 
         'tb_from_ema': ('TB starts from MLE averaged weights', [0, 1]),
         'tb_clip_rel': ('adaptive TB grad clip, x running grad norm (0 = off)', [0.0, 2.0, 5.0]),
         'mle_live': ('MLE on fresh kicks every step (no fixed store)', [0, 1]),
+        # force (score) matching (owner 2026-12-03, "include score matching in the mix"): weight per phase, and how
+        # the term is normed, scheduled and where it is applied (these three only act with a weight > 0)
+        'force_w_mle': ('force term weight in MLE', [0.0, 0.01, 0.1, 1.0]),
+        'force_w_tb': ('force term weight in TB', [0.0, 0.01, 0.1, 1.0]),
+        'force_norm': ('force term norm', ['huber', 'rel', 'none']),
+        'force_anneal': ('force term schedule over its phase', ['const', 'down', 'up']),
+        'force_rows': ('TB force term rows', ['fresh', 'stored', 'both']),
     }
+    BASE = dict(BASE, force_norm='huber')
+    FORCE_SHAPE = ('force_norm', 'force_anneal', 'force_rows')
 BASE_SEEDS = globals().get('BASE_SEEDS', [0, 1])
 _SPECIAL = {'lr_width': 0, 'tb_decay_frac': 0.25, 'start_heat': 1.0}
 BASEVAL = {k: (_SPECIAL[k] if k in _SPECIAL else DECAY / BUDGET if k == 'decay_frac' else BASE.get(k, DEFAULTS[k]))
@@ -304,6 +313,14 @@ TITLE = {
     'beta': lambda v: f'stored-row knee {_g(v)} nats',
     'beta_fwd': lambda v: f'fresh-draw knee {_g(v)} nats',
     'tb_from_ema': lambda v: 'TB starts from MLE averaged weights' if v else 'TB starts from MLE raw weights',
+    'force_w_mle': lambda v: f'force term x{_g(v)} in MLE' if v else 'no force term in MLE',
+    'force_w_tb': lambda v: f'force term x{_g(v)} in TB' if v else 'no force term in TB',
+    'force_norm': lambda v: {'huber': 'force error Huber-clipped per row', 'rel': 'force error relative to the force',
+                             'none': 'force error squared, unclipped'}.get(v, v),
+    'force_anneal': lambda v: {'const': 'force weight constant', 'down': 'force weight annealed 1 -> 0',
+                               'up': 'force weight ramped 0 -> 1'}.get(v, v),
+    'force_rows': lambda v: {'fresh': 'TB forces on fresh draws', 'stored': 'TB forces on stored rows',
+                             'both': 'TB forces on fresh draws and stored rows'}.get(v, v),
     'mle_live': lambda v: 'MLE on fresh kicks of the minima every step' if v else 'MLE on a fixed store of kicked rows',
     'tb_clip_rel': lambda v: (f'TB grad norm clipped at {_g(v)}x its running average (spike filter)' if v else
                               'no TB grad clip'),
@@ -400,6 +417,11 @@ def sample(rng, ctl, seen):
         diff = {k: rng.choice([v for v in QUIVER[k][1] if v != BASEVAL[k]]) for k in sorted(ks)}
         if diff.get('lr_width') and 'tf_width' not in diff:   # scaling by 256 / width is a no-op at the base width
             continue
+        if LEVEL == 9 and any(k in diff for k in FORCE_SHAPE):   # a force-term shape needs a force weight to act:
+            if not (diff.get('force_w_mle') or diff.get('force_w_tb')):   # add one (TB weight, a nonzero value)
+                diff['force_w_tb'] = rng.choice([0.01, 0.1, 1.0])
+            if 'force_rows' in diff and not diff.get('force_w_tb'):
+                continue
         key = json.dumps(diff, sort_keys=True)
         if key not in seen and allowed(diff, ctl):
             seen.add(key)
@@ -429,7 +451,7 @@ def main(jobs):
             for c in configs:
                 f.write(json.dumps(c) + '\n')
     queue = [(c, p, s) for c in configs for s in c['seeds'] for p in PROBLEMS]
-    t0, launched, running = time.time(), 0, []
+    t0, launched, running, ext = time.time(), 0, [], []
     th = os.environ.get('ZOO_OMP', '2')   # CPU threads per run
     env = dict(os.environ, OMP_NUM_THREADS=th, MKL_NUM_THREADS=th)
     while True:
@@ -439,7 +461,10 @@ def main(jobs):
             running.remove((name, p, log))
             print(f'finished {name}: exit {p.returncode}', flush=True)
         stopping = ctl.get('stop') or time.time() - t0 > MAX_HOURS * 3600 or launched >= MAX_RUNS
-        while not stopping and len(running) < jobs:
+        # runs an earlier sampler launched and that still write their log count against jobs (adopted)
+        ext = [n for n in ext if os.path.exists(f'{OUT}/{n}.log') and time.time() - os.path.getmtime(f'{OUT}/{n}.log') < 300
+               and not os.path.exists(f'{OUT}/{n}/summary.json')]
+        while not stopping and len(running) + len(ext) < jobs:
             queue = [q for q in queue if allowed(q[0]['diff'], ctl)]
             if not queue and (ctl.get('sample', True) is False or FIXED is not None):
                 stopping = True
@@ -461,7 +486,8 @@ def main(jobs):
                 continue
             lf = f'{OUT}/{name}.log'   # launched by an earlier sampler and still writing (a restarted sampler): skip
             if os.path.exists(lf) and time.time() - os.path.getmtime(lf) < 300 and not os.path.exists(f'{OUT}/{name}/summary.json'):
-                print(f'skipped {name}: its log is live (an earlier sampler runs it)', flush=True)
+                print(f'adopted {name}: its log is live (an earlier sampler runs it); counted against jobs', flush=True)
+                ext.append(name)
                 continue
             kv = [f'{k}={v}' for k, v in run_cfg(c['diff'], prob, seed).items()]
             log = open(f'{OUT}/{name}.log', 'w')
@@ -470,7 +496,7 @@ def main(jobs):
             running.append((name, p, log))
             launched += 1
             print(f'started {name} (pid {p.pid})', flush=True)
-        if stopping and not running:
+        if stopping and not running and not ext:
             print(f'zoo stopped: {launched} runs launched, {len(configs)} configs', flush=True)
             return
         time.sleep(5)
