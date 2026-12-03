@@ -22,67 +22,86 @@ reached a minimum per group). Torch cluster job 25461840 and resubmits after out
 reused; `configs/exp6recall_dec02/recall.sbatch`).
 
 **Readout.** Reference relaxations and search minima of a group are labelled into basins by symmetry-aware FD (no group
-fell back to plain FD). A reference basin is one at least one Day structure relaxed into, within 10 kJ/mol of the
-molecule's lowest exp-6 minimum; it is found within n starts if a search start with index < n reached it.
+fell back to plain FD). In the Sohncke groups whose operations are unchanged by inversion (1, 4, 5, 18, 19, 20) a
+crystal and its mirror image (every atom inverted through the origin; same group and setting, same energy) are one
+basin (`recall_day.mirror_labels`). In the other Sohncke groups of the set (76, 96, 145, 154, 169) the mirror image lies
+in the enantiomorphic group, which is not searched; in the non-Sohncke groups it is the same crystal. A reference basin
+is one at least one Day structure relaxed into, within 10 kJ/mol of the molecule's lowest exp-6 minimum; it is found
+within n starts if a search start with index < n reached it.
+
+The cluster readouts did not merge mirror images. The 78 merged groups were relabelled locally at `3feb2d76`; for each
+of the 73 with in-window basins the unmerged labels reproduced the cluster readout exactly (energies to 1e-4 kJ/mol,
+reference flags and first starts) before the merged labels were written.
 
 ## Data
 
-`D:/crystal_datasets/exp6_recall_day_dec02/recall_out/` (`<stem>_recall.json` per molecule, `summary_20.txt`). Inputs
-and all minima on Torch under `/scratch/mk8347/data/crystal_datasets/exp6_recall_day_dec02/`.
+- Merged readouts: `D:/crystal_datasets/exp6_recall_day_dec02/recall_mirror/` (`<stem>_recall.json`,
+  `summary_20_mirror.txt`; per-group relabels in `parts/`).
+- Cluster readouts without the merge: `D:/crystal_datasets/exp6_recall_day_dec02/recall_out/`.
+- Minima of the merged groups: `D:/crystal_datasets/exp6_recall_day_dec02/sohncke_pull/`. All inputs and minima on
+  Torch under `/scratch/mk8347/data/crystal_datasets/exp6_recall_day_dec02/`.
 
 ## Measurements
 
 *Table 1. Share of reference basins found within n random starts per space group, by exp-6 energy above the molecule's
-lowest minimum. 20 molecules, 358 space groups, one search per group.*
+lowest minimum, mirror images merged. 20 molecules, 358 space groups, one search per group.*
 
 | band (kJ/mol) | reference basins | 10 | 30 | 100 | 300 | 1,000 | 2,000 |
 |---|---|---|---|---|---|---|---|
-| 0–2 | 154 | 10% | 19% | 36% | 58% | 75% | 77% |
-| 2–5 | 877 | 9% | 16% | 35% | 54% | 70% | 77% |
-| 5–10 | 1,674 | 5% | 13% | 27% | 47% | 65% | 74% |
-| all | 2,705 | 6% | 14% | 30% | 50% | 67% | 75% |
+| 0–2 | 154 | 14% | 24% | 42% | 63% | 80% | 82% |
+| 2–5 | 877 | 10% | 18% | 38% | 57% | 73% | 80% |
+| 5–10 | 1,672 | 6% | 15% | 30% | 51% | 70% | 79% |
+| all | 2,703 | 8% | 16% | 33% | 54% | 71% | 79% |
 
-*Table 2. Recall at 2,000 starts in the most populated space groups (reference basins within 10 kJ/mol, 20 molecules).*
+Without the merge, the same readouts give 75% overall at 2,000 starts (77%, 77%, 74% by band; 2,705 reference basins).
 
-| space group | reference basins | found |
-|---|---|---|
-| P2_1/c (14) | 1,058 | 66% |
-| C2/c (15) | 379 | 81% |
-| Pbca (61) | 207 | 86% |
-| P2_12_12_1 (19) | 159 | 52% |
-| P-1 (2) | 152 | 91% |
-| Pna2_1 (33) | 140 | 93% |
-| P2_1 (4) | 92 | 49% |
+*Table 2. Recall at 2,000 starts by space group, mirror images merged (reference basins within 10 kJ/mol, 20 molecules;
+groups with at least 40 reference basins). The unmerged column is the cluster readout.*
 
-*Table 3. Missed reference basins that have a search-only basin in the same group within 0.01 kJ/mol, against a null
-with the search energies offset by 0.05 kJ/mol. Sohncke groups: 1, 4, 5, 18, 19, 20, 76, 96, 145, 154, 169.*
+| space group | reference basins | found | found, unmerged |
+|---|---|---|---|
+| P2_1/c (14) | 1,058 | 66% | 66% |
+| C2/c (15) | 379 | 81% | 81% |
+| Pbca (61) | 207 | 86% | 86% |
+| P2_12_12_1 (19) | 159 | 92% | 52% |
+| P-1 (2) | 152 | 91% | 91% |
+| Pna2_1 (33) | 140 | 93% | 93% |
+| P2_1 (4) | 91 | 95% | 49% |
+| Pca2_1 (29) | 69 | 94% | 94% |
+| Pc (7) | 63 | 87% | 87% |
+| Fdd2 (43), P2/c (13), C2 (5), Cc (9), Pbcn (60) | 44–61 each | 84–92% | 73–92% |
 
-| groups | reference basins | missed | with a twin | with a twin, offset null | recall | recall adding twins above null |
-|---|---|---|---|---|---|---|
-| Sohncke | 352 | 148 | 108 | 12 | 58% | ≈ 85% |
-| other | 2,353 | 528 | 191 | 134 | 78% | ≈ 80% |
+*Table 3. Missed reference basins with a search-only basin in the same group within 0.01 kJ/mol, against a null with the
+search energies offset by 0.05 kJ/mol (mirror images merged).*
 
-Lowest reference basin of the molecule found: 17 of 20. The three misses: ocydeo (P2_1) and izalom (P2_12_12_1) each
-have a search-only basin within 0.001 kJ/mol of the missed one in the same group; hermib's missed P2_1/c lowest is
-0.19 kJ/mol below the lowest basin the search reached.
+| groups | reference basins | missed | with a twin | with a twin, offset null |
+|---|---|---|---|---|
+| Sohncke | 350 | 30 | 9 | 3 |
+| other | 2,353 | 528 | 191 | 134 |
 
-In-window basins the search reached that no Day structure relaxed into: 11,870.
+Before the merge the Sohncke row was 352 / 148 / 108 / 12.
+
+Lowest reference basin of the molecule found: 19 of 20. The miss is hermib: its P2_1/c lowest is 0.19 kJ/mol below the
+lowest basin the search reached.
+
+In-window basins the search reached that no Day structure relaxed into: 11,082 (11,870 without the merge).
 
 ## Trends
 
 - Recall rises with starts across the whole range; between 1,000 and 2,000 starts it gains 2 points in 0–2 kJ/mol and
   7–9 points in 2–10 kJ/mol.
-- The lowest recall is in P2_1/c, the group with the most reference basins, and in the Sohncke groups P2_1 and
-  P2_12_12_1.
-- In Sohncke groups, missed basins have a same-energy search-only basin about nine times as often as the offset null;
-  in other groups about 1.4 times.
+- With mirror images merged, recall in P2_1 and P2_12_12_1 (92–95%) is at or above the non-Sohncke groups; P2_1/c, the
+  group with the most reference basins, is the lowest (66%) and holds 364 of the 558 missed basins.
+- In ocydeo's P2_1 group the search reached all 15 in-window reference basins only as their mirror images.
+- After the merge, missed basins in non-Sohncke groups still have a same-energy search-only basin 1.4 times as often as
+  the offset null (191 against 134).
 
 ## Not covered
 
-- The basin labels do not merge enantiomorphic (mirror) structures, so a structure and its mirror image count as
-  separate basins in Sohncke groups. Table 3's twin count is an energy-coincidence proxy, not a structural check.
-- The search-only basin count is inflated by the 200-structure cap on the reference and by mirror twins; whether those
-  basins are minima under MACE-CSP is not measured.
+- The search-only basin count is inflated by the 200-structure cap on the reference; whether those basins are minima
+  under MACE-CSP is not measured.
+- Table 3's other-groups excess (about 57 basins) is an energy-coincidence proxy; whether those pairs are one structure
+  split by the FD cut is not checked.
 - Recall is measured under exp-6 only. Under MACE-CSP it would be bounded by the round-trip keep rate (94.9% of MACE-CSP
   minima within 10 kJ/mol, `exp6-calibration-2026-12-02.md`); not measured here.
 - One search per group; no repeat seeds. Rigid molecules, Z' = 1.
