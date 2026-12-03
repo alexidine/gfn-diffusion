@@ -171,10 +171,10 @@ def one_run(c, prob, seed, H):
 
 def _kick(law, noise, sigma, lo, hi):
     if law == 'gauss':
-        return f'Gaussian kicks of {noise / sigma:g} basin widths'
+        return f'Gaussian kicks {noise / sigma:g} widths'
     if law == 'hess':
-        return f'Gaussian kicks shaped by each basin (Hessian), {noise / sigma:g} basin widths'
-    return f'kicks in a random direction at radius log-uniform {lo:g}-{hi:g} basin widths'
+        return f'Hessian-shaped kicks {noise / sigma:g} widths'
+    return f'kicks at log-uniform radius {lo:g}-{hi:g} widths'
 
 
 # level names (owner, 2026-12-03): source . estimator . target. Source: 'step' = recomputed from each step's rows,
@@ -185,27 +185,38 @@ LEVEL_NAMES = {'mest': 'step Huber J_fb', 'head': 'learned lme J_f', 'fwd_lme': 
                'fwd_median': 'step median J_f'}
 
 
+def _end(v):
+    return '0' if v == 0 else f'{v:g}x peak'
+
+
 def store_desc(c):
-    """Plain-language description of a config's row stores (MLE phase, TB phase), from its run config; the counts
-    are U-Base's (2,048 rows on every problem: copies x basins)."""
+    """A config's row stores and training, per phase, as short keyed items split into data and training (the
+    dashboard joins them and marks the items that differ from the baseline's); counts are U-Base's (2,048 rows on
+    every problem: copies x basins)."""
     from run import DEFAULTS
     c = {**DEFAULTS, **c}
     n_mle = c['mle_copies'] * c['M'] if c['mle_rows'] == 'centres' else c['m_s'] * c['kicks']
-    mle = (f"{n_mle:,} rows = {c['mle_copies']} copies of each basin minimum, {_kick(c['kick_law'], c['noise'], c['sigma'], c['kick_lo'], c['kick_hi'])}; "
-           f"{c['mle_max']:,} steps of {c['mle_batch']} rows")
+    mle = {'data': [['rows', f"{n_mle:,} rows ({c['mle_copies']} per basin minimum)"],
+                    ['kick', _kick(c['kick_law'], c['noise'], c['sigma'], c['kick_lo'], c['kick_hi'])]],
+           'train': [['steps', f"{c['mle_max']:,} steps x {c['mle_batch']} rows"],
+                     ['lr', f"LR {c['mle_lr']:g}, warm-up {c['mle_ramp']}, decays to {_end(c['mle_lr_end'])}"],
+                     ['ema', f"weight avg {c['mle_ema']:g}" if c['mle_ema'] else 'no weight avg']]}
     if c['tb_rows'] == 'centres_kicked':
-        st = (f"a store of {c['tb_copies'] * c['M']:,} = {c['tb_copies']} other copies of each minimum, "
-              f"{_kick(c['tb_kick_law'], c['tb_noise'], c['sigma'], c['tb_kick_lo'], c['tb_kick_hi'])}")
-    elif c['tb_rows'] == 'centres':
-        st = 'the basin minima themselves'
+        store = [['store', f"store {c['tb_copies'] * c['M']:,} ({c['tb_copies']} per minimum, new copies)"],
+                 ['law', _kick(c['tb_kick_law'], c['tb_noise'], c['sigma'], c['tb_kick_lo'], c['tb_kick_hi'])]]
     else:
-        st = 'the MLE rows'
-    tb = (f"per step {c['fwd_per_cond']} fresh draws of q (energy calls) + {c['bwd_per_cond']} stored rows from {st}; "
-          f"level {LEVEL_NAMES.get(c['center'], c['center'])}; "
-          f"per-row gradient knees {c['beta_fwd']:g} nats (fresh) / {c['beta']:g} (stored); "
-          f"{c['tb_steps']:,} steps at LR {c['tb_lr']:g}" + (f", MLE term {c['mle_mix']:g}" if c['mle_mix'] else '')
-          + (f", weight average {c['tb_ema']:g}" if c['tb_ema'] else '')
-          + (f", grad norm clipped at {c['tb_clip_rel']:g}x its running average" if c.get('tb_clip_rel') else ''))
+        store = [['store', 'store = the basin minima' if c['tb_rows'] == 'centres' else 'store = the MLE rows']]
+    dec = int(c['tb_decay_steps'])
+    tb = {'data': [['fresh', f"{c['fwd_per_cond']} fresh draws/step"], ['stored', f"{c['bwd_per_cond']} stored rows/step"]]
+                  + store,
+          'train': [['level', f"level {LEVEL_NAMES.get(c['center'], c['center'])}"],
+                    ['knees', f"knees {c['beta_fwd']:g} fresh / {c['beta']:g} stored"],
+                    ['lr', f"LR {c['tb_lr']:g}, warm-up {c['tb_ramp']}, decay last {round(100 * dec / c['tb_steps'])}% to {_end(c['tb_lr_end'])}"],
+                    ['start', ('from MLE avg weights' if c['tb_from_ema'] else 'from MLE raw weights')
+                     + (', blended switch' if c['switch'] == 'tween' else '')],
+                    ['mix', f"MLE term {c['mle_mix']:g}" if c['mle_mix'] else 'no MLE term'],
+                    ['ema', f"weight avg {c['tb_ema']:g}" if c['tb_ema'] else 'no weight avg'],
+                    ['clip', f"grad clip {c['tb_clip_rel']:g}x" if c.get('tb_clip_rel') else 'no grad clip']]}
     return {'mle': mle, 'tb': tb}
 
 
