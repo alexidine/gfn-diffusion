@@ -316,3 +316,51 @@ At Δt = 1e-3 (10 × 2e4 paths each, own grid), the B fraction was:
 | w5 `R2_dt1e-3` seed 3 | 0.0901 ± 0.0006 |
 | w4 `Rstar_dt1e-3` seed 3 | 0.0865 ± 0.0006 |
 | exact control | 0.0853 ± 0.0007 |
+
+## Addendum, 2026-12-03 (evening): all four O1 criteria, and endpoint reweighting by the loss residual
+
+**All four O1 criteria on the trainer's evaluation.** Scored with the criteria of `analysis/nsde_toys/scorecard.py` (`judge`). Nothing above is changed.
+
+| recipe family (1D, waves 1–6 and 8) | runs | 1. B fraction within 2 SE | 2. IS within 2 SE | 3. log-w spread ≤ 2× floor | 4. KL ≤ 0.05 nats | all four |
+|---|---|---|---|---|---|---|
+| default c schedule, Brownian pin (incl. one c = 3 arm) | 14 | 3 | 14 | 0 | 0 | 0 |
+| default c schedule, OU pin | 4 | 2 | 4 | 4 | 4 | 2 |
+| certificate, Brownian pin | 32 | 9 | 32 | 28 | 26 | 9 |
+| certificate, OU pin | 62 | 36 | 60 | 62 | 62 | 35 |
+| exact helper (either loss) | 12 | 10 | 12 | 12 | 12 | 10 |
+| certificate, no helper refits | 4 | 0 | 3 | 2 | 0 | 0 |
+| certificate, Brownian-bridge noising | 2 | 0 | 1 | 1 | 0 | 0 |
+
+Runs passing each criterion, from each run's `final` and `floor_a1` (2e4 paths). The certificate, Brownian pin family counts one 2-seed arm three times (waves 1–3). In the certificate, OU pin family, 23 of the 26 criterion-1 failures are low; the 3 high ones are both `R2_dt1e-3` runs and `R2_r4_s3`. Of the 10 certificate, OU pin runs with training force calls under O1's cap (w5 `R2_half`, `R2_quarter`, `R2_eighth`, `R2_r4`, `R2_T1`), 6 pass all four. In wave 9, OU-pin learned-helper runs pass all four in 0 of 2 at d = 8 and 1 of 2 at d = 32. The 2D runs of wave 7 pass in 3 of 4 (both `R2d_8k`, `R2d_s1`).
+
+**Endpoint reweighting.** `analysis/nsde_toys/reweight_endpoints.py` loads each run's saved final forward and helper. It draws 2e4 fresh forward paths per run with distinct seeds, and weights each path by w ∝ exp(−δ). Here δ = log P_F − log π̃(x_N) − log P_B(τ | x_N) is the a = 1 residual of the loss with the run's final helper. The script reports the plain and the self-normalised weighted B fraction, the weighted SE (delta method), the effective sample size as a fraction of n, and Var δ. Outputs are in `SCRATCH/nsde_toys/out/reweight/` (one json per wave). All 130 1D runs and 13 wave-9 runs gave finite δ.
+
+| recipe family (1D, waves 1–6 and 8) | runs | criterion 1 passes, plain | criterion 1 passes, reweighted | mean log(B/π), plain | mean log(B/π), reweighted | SD of log(B/π) over runs, plain | SD, reweighted | ESS fraction, median (min) |
+|---|---|---|---|---|---|---|---|---|
+| certificate, OU pin | 62 | 35 | 59 | −0.025 | −0.000 | 0.048 | 0.022 | 0.975 (0.942) |
+| exact helper (either loss) | 12 | 7 | 10 | +0.008 | +0.007 | 0.043 | 0.032 | 0.986 (0.985) |
+| default c schedule, OU pin | 4 | 4 | 4 | −0.016 | −0.014 | 0.029 | 0.016 | 0.979 (0.970) |
+| certificate, Brownian pin | 32 | 11 | 26 | +0.061 | −0.013 | 0.249 | 0.059 | 0.895 (0.303) |
+| default c schedule, Brownian pin (incl. one c = 3 arm) | 14 | 2 | 14 | −0.389 | +0.022 | 0.629 | 0.041 | 0.866 (0.098) |
+| certificate, no helper refits | 4 | 0 | 1 | −1.729 | −1.732 | 3.642 | 1.627 | 0.026 (0.002) |
+| certificate, Brownian-bridge noising | 2 | 0 | 2 | −4.916 | −0.292 | 1.610 | 0.488 | 0.056 (0.039) |
+
+Criterion 1 here is judged on the fresh 2e4-path draw, against each estimate's own SE. The plain columns are that same draw unweighted, so they differ from the trainer's evaluation above. In the certificate, OU pin family, the reweighted z = (B − π(B))/SE has mean −0.00 and SD 0.90 over the 62 runs. The 3 reweighted failures are w3 `cert_ou_s1`, w5 `R2_eighth_s3` and w5 `R2_s2` (z −2.22, −2.38, −2.07). The median weighted SE is 2.5% of B, and Var δ is 0.017–0.051 nats² (median 0.027).
+
+| run (wave 9) | d | helper | B fraction, plain ± SE | B fraction, reweighted ± SE | ESS fraction | Var δ (nats²) |
+|---|---|---|---|---|---|---|
+| `d2_bb_s0` | 2 | learned, Brownian pin | 0.0994 ± 0.0021 | 0.0809 ± 0.0022 | 0.902 | 0.130 |
+| `d2_bb_s1` | 2 | learned, Brownian pin | 0.0945 ± 0.0021 | 0.0852 ± 0.0028 | 0.827 | 0.221 |
+| `d2_ou_s0` | 2 | learned, OU pin | 0.0891 ± 0.0020 | 0.0850 ± 0.0020 | 0.971 | 0.032 |
+| `d2_ou_s1` | 2 | learned, OU pin | 0.0825 ± 0.0019 | 0.0820 ± 0.0020 | 0.968 | 0.036 |
+| `d8_exact_s0` | 8 | exact | 0.0828 ± 0.0019 | 0.0856 ± 0.0021 | 0.945 | 0.057 |
+| `d8_exact_s1` | 8 | exact | 0.0838 ± 0.0020 | 0.0858 ± 0.0021 | 0.945 | 0.057 |
+| `d8_bb_s1` | 8 | learned, Brownian pin | 0.0619 ± 0.0017 | 0.0239 ± 0.0169 | 0.000 | 17.248 |
+| `d8_ou_s0` | 8 | learned, OU pin | 0.0919 ± 0.0020 | 0.0869 ± 0.0022 | 0.924 | 0.092 |
+| `d8_ou_s1` | 8 | learned, OU pin | 0.0844 ± 0.0020 | 0.0847 ± 0.0022 | 0.913 | 0.093 |
+| `d32_exact_s0` | 32 | exact | 0.0796 ± 0.0019 | 0.0874 ± 0.0027 | 0.781 | 0.234 |
+| `d32_exact_s1` | 32 | exact | 0.0867 ± 0.0020 | 0.0879 ± 0.0025 | 0.796 | 0.226 |
+| `d32_ou_s0` | 32 | learned, OU pin | 0.0819 ± 0.0019 | 0.0893 ± 0.0031 | 0.680 | 0.372 |
+| `d32_ou_s1` | 32 | learned, OU pin | 0.0967 ± 0.0021 | 0.0852 ± 0.0030 | 0.649 | 0.436 |
+
+Wave-9 runs, one fresh 2e4-path draw each, against π(B) = 0.0852 (B is s > 0.0627 along e). Compare Var δ and the ESS fraction down each helper column as d grows. Var δ rises by about 0.012 nats² per added dimension with the learned OU-pin helper, and by about 0.006 with the exact helper.
