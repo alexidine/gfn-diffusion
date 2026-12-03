@@ -133,6 +133,12 @@ DEFAULTS = dict(
     # exponential moving average of the flow's weights (decay min(mle_ema, (1 + t) / (10 + t)) at step t); the
     # training loss in trace.jsonl stays the raw weights'. The raw weights carry on into TB.
     fourier_k=0, mle_ema=0.0,
+    # tb_ema in (0, 1): the same weight averaging through TB (restarted from the weights TB starts from, same warm-up
+    # rule): every TB evaluation reads the averaged flow; q's training draws stay on the raw weights (on-policy)
+    tb_ema=0.0,
+    # tb_from_ema 1 (with mle_ema > 0): TB starts from MLE's averaged weights (what MLE's evaluations read) instead of
+    # its raw weights
+    tb_from_ema=0,
     # spline_init 'quantile' (transformer conditioner): the first block's splines start with knots at the quantiles
     # of each row's flattened marginal p^(1/8) + 5% uniform, read from 50,000 exact draws (the toy's stand-in for a
     # covering prior) and set as a per-row output bias (CausalTransformerConditioner.set_row_bias). 'even': the
@@ -218,6 +224,22 @@ def schedule(lr, ramp, lr_from, hold_steps=None, decay_steps=0, lr_end=1.0):
     else:
         seg += [{'to': 1.0, 'steps': None, 'kind': 'hold'}]
     return seg
+
+
+def _swapped(params, ema, fn):
+    """fn() with the averaged weights ema in place of params (None: plain fn()), then the raw weights back."""
+    if ema is None:
+        return fn()
+    raw = [p.detach().clone() for p in params]
+    with torch.no_grad():
+        for p, e in zip(params, ema):
+            p.copy_(e)
+    try:
+        return fn()
+    finally:
+        with torch.no_grad():
+            for p, r in zip(params, raw):
+                p.copy_(r)
 
 
 class Arm:
@@ -825,6 +847,7 @@ class Arm:
         best, since, nll = math.inf, 0, None
         ema_b = float(c['mle_ema'])
         ema = [p.detach().clone() for p in self.flow_params] if ema_b > 0 else None
+        self.mle_ema = ema
 
         def swapped(fn):   # run fn with the averaged weights in place, then put the raw ones back
             if ema is None:
@@ -969,6 +992,9 @@ class Arm:
             self.stored_stats()
             self.flow.train()
         acc, calls = {}, 0   # per-step loss statistics averaged over each eval interval; energy calls on q's draws
+        tb_ema = float(c['tb_ema'])
+        ema = [p.detach().clone() for p in self.flow_params] if tb_ema > 0 else None
+        s_tb = 0
         n_stored = int(torch.unique(Xtb, dim=0).shape[0])   # distinct stored rows (each one scored once)
         # stored rows grouped by condition, for the aligned draw
         order = torch.argsort(cidtb)
@@ -1135,6 +1161,12 @@ class Arm:
             loss.backward()
             opt.step()
             hopt.step()
+            if ema is not None:
+                bt = min(tb_ema, (1.0 + s_tb) / (10.0 + s_tb))
+                with torch.no_grad():
+                    for e, p in zip(ema, self.flow_params):
+                        e.mul_(bt).add_(p.detach(), alpha=1.0 - bt)
+            s_tb += 1
             self.step += 1
             calls += B * nf
             self.trace_line(loss, c['tb_lr'] * mult)
@@ -1146,7 +1178,7 @@ class Arm:
                         extra[k] = float(stats[k])
                 extra.update({k: round(sum(v) / len(v), 4) for k, v in acc.items()})   # interval means
                 acc = {}
-                self.record(extra)
+                _swapped(self.flow_params, ema, lambda: self.record(extra))
             if self.out_of_time():
                 break
 
@@ -1179,6 +1211,10 @@ class Arm:
                 self._save_start(self.cfg['save_mle'])
         mle_end = self.records[-1]
         if self.cfg['tb_steps'] > 0 and not self.out_of_time():
+            if self.cfg['tb_from_ema'] and getattr(self, 'mle_ema', None) is not None:
+                with torch.no_grad():
+                    for p_, e in zip(self.flow_params, self.mle_ema):
+                        p_.copy_(e)
             self.run_tb()
         end = self.records[-1]
         tb = [r for r in self.records if r['phase'] == 'tb']

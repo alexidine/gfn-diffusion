@@ -72,15 +72,23 @@ def one_run(c, prob, seed, H):
     name = f'{c["cid"]}_{prob}_s{seed}'
     d = f'{OUT}/{name}'
     cfg = run_cfg(c['diff'], prob, seed)
-    decay_from = BUDGET - int(cfg['mle_decay_steps'])
-    r = {'name': name, 'cid': c['cid'], 'problem': prob, 'seed': seed, 'budget': BUDGET, 'decay_from': decay_from,
+    decay_from, budget = BUDGET - int(cfg['mle_decay_steps']), BUDGET
+    # level 9 (TB): the x axis is energy calls (q's fresh draws) over the TB phase, 0 at MLE's end
+    m0, fw = int(cfg['mle_max']), int(cfg['fwd_per_cond']) * int(cfg['conds_per_step'])
+    tbx = (lambda st: (st - m0) * fw) if LEVEL == 9 else (lambda st: st)
+    if LEVEL == 9:
+        budget = int(cfg['tb_steps']) * fw
+        decay_from = (int(cfg['tb_steps']) - int(cfg['tb_decay_steps'])) * fw
+    r = {'name': name, 'cid': c['cid'], 'problem': prob, 'seed': seed, 'budget': budget, 'decay_from': decay_from,
          'line': {'step': [], 'wall': [], 'kl': []}, 'evals': {'step': [], 'wall': [], 'kl': []},
          'kl_end': None, 'kl_at_decay': None, 'solved_step': None, 'solved_end': None, 'has_temp': False, 'steps_done': 0, 'minutes': None, 'error': None}
     if not os.path.isdir(d) and not os.path.exists(f'{OUT}/{name}.log'):
         r['status'] = 'queued'
         return r
     ev = [e for e in jl(f'{d}/metrics.jsonl') if isinstance(e.get('train'), dict) and e['train'].get('kl_mean') is not None]
-    es = [e['step'] for e in ev]
+    if LEVEL == 9:
+        ev = [e for e in ev if e['step'] >= m0]
+    es = [tbx(e['step']) for e in ev]
     ew = [e.get('wall_s', 0.0) / 60 for e in ev]
     r['evals'] = {'step': es, 'wall': [rnd(w) for w in ew], 'kl': [rnd(e['train']['kl_mean']) for e in ev]}
     # populations and coverage: from the run's eval record, or (runs started before the readouts) from per_mode.jsonl
@@ -110,9 +118,10 @@ def one_run(c, prob, seed, H):
     r['solved_step'] = hit[0] if hit else None
     r['solved_end'] = ok[-1] if ok else None
     r['has_temp'] = any(v is not None for v in hot)   # runs with the full readout (median temperature + hot mass)
-    tr = [e for e in jl(f'{d}/trace.jsonl') if 'loss' in e]
+    # level 9: no training line (the TB loss is not an NLL, so loss - entropy is not a KL); evaluations only
+    tr = [] if LEVEL == 9 else [e for e in jl(f'{d}/trace.jsonl') if 'loss' in e]
     if len(tr) >= K:
-        st = np.array([e['step'] for e in tr], float)
+        st = np.array([tbx(e['step']) for e in tr], float)
         lo = np.array([e['loss'] for e in tr], float) - H[prob]
         n = len(lo) // K
         sm, ss = lo[:n * K].reshape(n, K).mean(1), st[:n * K].reshape(n, K)[:, -1]
@@ -122,6 +131,8 @@ def one_run(c, prob, seed, H):
         r['steps_done'] = int(st[-1])
     if ev:
         r['minutes'] = rnd(ew[-1], 3)
+        if LEVEL == 9:
+            r['steps_done'] = int(es[-1])
         at = [e for e in ev if e['step'] == decay_from]
         r['kl_at_decay'] = rnd(at[0]['train']['kl_mean']) if at else None
     summ = f'{d}/summary.json'
@@ -131,7 +142,7 @@ def one_run(c, prob, seed, H):
         return r
     if os.path.exists(summ) and json.load(open(summ)).get('stopped') == 'time':   # hit max_minutes before the budget
         r['status'] = 'failed'
-        r['error'] = f"stopped at the run's wall-time bound at step {r['steps_done']} of {BUDGET} (LR decay unfinished)"
+        r['error'] = f"stopped at the run's wall-time bound at {r['steps_done']} of {budget} (LR decay unfinished)"
         return r
     log = f'{OUT}/{name}.log'
     txt = open(log, errors='replace').read() if os.path.exists(log) else ''
@@ -151,9 +162,15 @@ def build():
     runs = [one_run(c, p, s, H) for c in configs for s in c['seeds'] for p in PROBLEMS]
     return {'updated': time.strftime('%Y-%m-%d %H:%M'),
             'level': LEVEL,
-            'title': 'MLE run zoo' + ('' if LEVEL == 1 else f', level {LEVEL}') + ': time series by problem',
-            'budget_note': f'{BUDGET // 1000}k MLE steps per run; peak LR held, then cosine decay to 0.1x over the '
-                           f'shaded window (default the last {int(run_cfg({}, next(iter(PROBLEMS)), 0)["mle_decay_steps"])} steps)',
+            'title': ('TB run zoo, level 9: TB phase by energy calls' if LEVEL == 9 else
+                      'MLE run zoo' + ('' if LEVEL == 1 else f', level {LEVEL}') + ': time series by problem'),
+            'x_label': 'energy calls (TB phase)' if LEVEL == 9 else 'step',
+            'budget_note': (f'3k MLE steps (not plotted; no energy calls) on kicked copies of the basin minima, then '
+                            f"6k TB steps; the x axis counts the sampler's fresh draws in TB (256 per step at the baseline); "
+                            f'TB LR ramps over 500 steps, holds, then cosine to 0.1x over the shaded window'
+                            if LEVEL == 9 else
+                            f'{BUDGET // 1000}k MLE steps per run; peak LR held, then cosine decay to 0.1x over the '
+                            f'shaded window (default the last {int(run_cfg({}, next(iter(PROBLEMS)), 0)["mle_decay_steps"])} steps)'),
             'solved_rule': {'pop_kt': POP_KT, 't_lo': T_LO, 't_hi': T_HI, 'hot': HOT, 'p_min': 1e-3, 'q_count': 1000},
             'problems': [{'name': p, 'desc': PROBLEM_DESC[p], 'H': rnd(H[p], 5)} for p in PROBLEMS],
             'knobs': [{'name': k, 'label': l, 'base': BASEVAL[k], 'values': v} for k, (l, v) in QUIVER.items()],

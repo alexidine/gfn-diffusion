@@ -40,7 +40,7 @@ CONFIG_SEED += 1000 * (ARRAY or 0)
 SAMPLE_SEEDS = [0]   # seeds per sampled config
 REF = []             # reference configs run next to the baseline (2 seeds), never sampled
 GPU_GB = float(os.environ.get('ZOO_GPU_GB', '0'))   # > 0 (cluster): per-run memory caps sized from the card
-N_KNOBS = {6: ([1], [1.0]), 7: ([1], [1.0]), 8: ([1], [1.0]), 1: ([1, 2, 3], [0.4, 0.35, 0.25]), 2: ([2, 3, 4], [0.4, 0.35, 0.25]),
+N_KNOBS = {9: ([1, 2], [0.6, 0.4]), 6: ([1], [1.0]), 7: ([1], [1.0]), 8: ([1], [1.0]), 1: ([1, 2, 3], [0.4, 0.35, 0.25]), 2: ([2, 3, 4], [0.4, 0.35, 0.25]),
            3: ([2, 3, 4, 5], [0.3, 0.3, 0.25, 0.15]), 4: ([1], [1.0]),
            5: ([1, 2, 3, 4], [0.2, 0.35, 0.3, 0.15])}[LEVEL]
 FIXED = None   # a designed level: every config listed up front, none sampled
@@ -221,8 +221,54 @@ if LEVEL in (6, 7, 8):   # owner, 2026-12-03: an unconditional ladder toward the
         FIXED = [{'bins': 48}, {'bins': 64}, {'mle_lr': 2e-4}, {'mle_lr': 5e-4}, {'mle_batch': 1024},
                  {'mle_ema': 0.9995}, {'tf_width': 384}]
         BASE_SEEDS = [0, 1]
+if LEVEL == 9:   # owner, 2026-12-03: back to the simple problems, tricks for a FAST TB phase. A start like the crystal's:
+    # anchors = basin minima (a search finds every basin, anchor_mode equal); MLE (the zoo recipe, 3000 steps, weight
+    # averaging) on kicked copies of them ("children", Gaussian kicks 2.5 sigma: mode-covering and hot); TB from its
+    # averaged weights, stored rows = other kicked copies of the minima (crystal kick law: uniform direction, radius
+    # log-uniform 0.05-2.15 sigma). Baseline TB = the dec02 unconditional winner (pooled loss, M-estimate level, knees
+    # 2 fresh / 10 stored, 256 fresh + 64 stored rows per step, LR 3e-4, 500-step ramp, cosine to 0.1x over the last
+    # 1500 of 6000 steps). Read on energy calls (q's draws), not steps.
+    from ladder import _UP2 as _P2
+    _T = dict(n_cond=1, n_held=1, d_c=0, anchor_mode='equal', m_s=64, mle_fresh=0, mle_rows='centres',
+              kick_law='gauss', noise=0.05, mle_max=3000, mle_ramp=300, mle_decay_steps=2700, mle_lr_end=0.0,
+              mle_ema=0.999, adam_b2=0.99, tb_from_ema=1,
+              loss='pooled', center='mest', beta=10.0, beta_fwd=2.0, conds_per_step=1, fwd_per_cond=256,
+              bwd_per_cond=64, tb_rows='centres_kicked', tb_kick_law='loguni', tb_kick_lo=0.05, tb_kick_hi=2.15,
+              tb_noise=0.02, tb_steps=6000, tb_lr=3e-4, tb_ramp=500, tb_decay_steps=1500, tb_lr_end=0.1,
+              eval_every=250, eval_conds=1, eval_samples=16384, max_minutes=60.0)
+    PROBLEMS = {'U-Base': dict(_U, **_T, mle_copies=512, tb_copies=512),
+                'U-Many': dict(_P2['UM'], **_T, mle_copies=128, tb_copies=128),
+                'U-Str': dict(_P2['US'], **dict(_T, kick_law='hess'), mle_copies=512, tb_copies=512),
+                'U-Dim8': dict(_P2['U8'], **_T, mle_copies=512, tb_copies=512)}
+    PROBLEM_DESC = {'U-Base': '4-D, 4 equal round basins', 'U-Many': '4-D, 16 basins of unequal weight',
+                    'U-Str': '4-D, 4 stretched basins (ratio 10), axis-aligned', 'U-Dim8': '8-D, 4 equal round basins'}
+    BASE = dict(BASE, **_T)   # (also inside each problem, which run_cfg applies after BASE)
+    BUDGET = 3000 + 6000   # MLE + TB steps (the dashboard reads TB on energy calls)
+    DECAY = 2700
+    REF = []
+    FIXED = None
+    BASE_SEEDS = [0, 1]
+    SAMPLE_SEEDS = [0]
+    QUIVER = {
+        'tb_lr': ('TB peak learning rate', [1e-4, 3e-4, 1e-3]),
+        'tb_ramp': ('TB LR warm-up steps', [100, 500, 2000]),
+        'tb_decay_frac': ('TB LR decay window, share of TB steps', [0.25, 1.0]),
+        'tb_lr_end': ('TB LR at the end, x peak', [0.0, 0.1]),
+        'tb_ema': ('TB weight averaging (evaluations read it)', [0.0, 0.99, 0.999]),
+        'center': ('TB level', ['mest', 'head', 'fwd_lme', 'mean', 'exact']),
+        'bwd_per_cond': ('stored rows per step', [16, 64, 256]),
+        'fwd_per_cond': ('fresh draws (energy calls) per step', [64, 256, 1024]),
+        'tb_kick_law': ('stored-row kick law', ['loguni', 'gauss']),
+        'start_heat': ('MLE start kick, x 2.5 basin widths', [0.4, 1.0, 2.0]),
+        'mle_mix': ('MLE term on the stored rows during TB', [0.0, 0.1]),
+        'switch': ('MLE -> TB switch', ['fresh', 'tween']),
+        'beta': ('stored-row knee (nats)', [3.0, 10.0, 30.0]),
+        'beta_fwd': ('fresh-draw knee (nats)', [1.0, 2.0, 5.0]),
+        'tb_from_ema': ('TB starts from MLE averaged weights', [0, 1]),
+    }
 BASE_SEEDS = globals().get('BASE_SEEDS', [0, 1])
-BASEVAL = {k: (0 if k == 'lr_width' else DECAY / BUDGET if k == 'decay_frac' else BASE.get(k, DEFAULTS[k]))
+_SPECIAL = {'lr_width': 0, 'tb_decay_frac': 0.25, 'start_heat': 1.0}
+BASEVAL = {k: (_SPECIAL[k] if k in _SPECIAL else DECAY / BUDGET if k == 'decay_frac' else BASE.get(k, DEFAULTS[k]))
            for k in QUIVER}
 for _k, (_l, _v) in QUIVER.items():
     assert BASEVAL[_k] in _v, (_k, BASEVAL[_k])
@@ -234,6 +280,27 @@ def _g(v):
 
 # one phrase per knob value, saying what the run does differently from the baseline
 TITLE = {
+    'tb_lr': lambda v: f'TB peak LR {_g(v)}',
+    'tb_ramp': lambda v: f'TB warm-up over {v} steps',
+    'tb_decay_frac': lambda v: ('TB LR decays over the whole run' if v >= 1 else
+                                f'TB LR decays over the last {round(100 * v)}% of steps'),
+    'tb_lr_end': lambda v: 'TB LR decays to 0' if v == 0 else f'TB LR decays to {_g(v)} x peak',
+    'tb_ema': lambda v: ('no TB weight averaging' if not v else
+                         f'TB evaluated on a running average of the weights over ~{round(1 / (1 - v))} steps'),
+    'center': lambda v: {'mest': 'level: M-estimate over both row sets', 'head': 'level: learned head',
+                         'fwd_lme': 'level: log-mean-exp of the fresh draws (implicit)',
+                         'mean': 'level: mean of all rows (plain VarGrad)',
+                         'exact': 'level: exact log Z (oracle)'}.get(v, f'level {v}'),
+    'bwd_per_cond': lambda v: f'{v} stored rows per step',
+    'fwd_per_cond': lambda v: f'{v} fresh draws (energy calls) per step',
+    'tb_kick_law': lambda v: ('stored rows kicked by the crystal law (log-uniform radius)' if v == 'loguni' else
+                              'stored rows kicked as a thermal Gaussian (1 basin width)'),
+    'start_heat': lambda v: f'MLE start kicks x{_g(v)} ({_g(2.5 * v)} basin widths)',
+    'mle_mix': lambda v: f'MLE term {_g(v)} on stored rows during TB' if v else 'no MLE term during TB',
+    'switch': lambda v: 'MLE blends into TB (tween)' if v == 'tween' else 'TB starts afresh after MLE',
+    'beta': lambda v: f'stored-row knee {_g(v)} nats',
+    'beta_fwd': lambda v: f'fresh-draw knee {_g(v)} nats',
+    'tb_from_ema': lambda v: 'TB starts from MLE averaged weights' if v else 'TB starts from MLE raw weights',
     'mle_lr': lambda v: f'peak LR {_g(v)}',
     'lr_width': lambda v: 'peak LR scaled by 256 / width' if v else 'peak LR not scaled by width',
     'mle_ramp': lambda v: f'LR warm-up over {v} steps',
@@ -273,9 +340,15 @@ def run_cfg(diff, prob, seed):
     for k, v in diff.items():
         if k == 'decay_frac':
             c['mle_decay_steps'] = int(round(v * BUDGET))
+        elif k == 'tb_decay_frac':   # level 9: the TB decay window as a share of TB steps (at most what the ramp leaves)
+            c['tb_decay_steps'] = min(int(round(v * c['tb_steps'])), int(c['tb_steps']) - int(c['tb_ramp']))
+        elif k == 'start_heat':      # level 9: the MLE start's kick scaled
+            c['noise'] = c['noise'] * v
         elif k != 'lr_width':
             c[k] = v
-    if LEVEL >= 5:   # a decay window never longer than what the warm-up leaves, so every run ends at its end LR
+    if LEVEL == 9:   # the TB decay window never longer than what the TB warm-up leaves
+        c['tb_decay_steps'] = min(int(c['tb_decay_steps']), int(c['tb_steps']) - int(c['tb_ramp']))
+    if 5 <= LEVEL <= 8:   # a decay window never longer than what the warm-up leaves, so every run ends at its end LR
         c['mle_decay_steps'] = min(int(c['mle_decay_steps']), BUDGET - int(c.get('mle_ramp', 200)))
     if diff.get('lr_width'):   # applied after the other knobs, so it scales whatever peak LR the config has
         c['mle_lr'] = c['mle_lr'] * 256.0 / c.get('tf_width', 256)
@@ -286,6 +359,10 @@ def run_cfg(diff, prob, seed):
         c['mem_frac'] = min(0.45, max(c['mem_frac'], 0.2 * est ** 0.5))
         if GPU_GB > 0:   # a cap in GB (3.2 GB at the baseline, the local card's 0.2), as a fraction of this card
             c['mem_frac'] = min(0.5, 3.2 * max(1.0, est) ** 0.5 / GPU_GB)
+    if LEVEL == 9 and GPU_GB <= 0:   # local card: small runs, 4 at a time inside the 40% share (U-Dim8's 16k-draw
+        c['mem_frac'] = 0.09 if c['N'] <= 4 else 0.14   # eval did not fit 0.09); 1024 fresh draws a step: more
+        if c.get('fwd_per_cond', 256) > 256:
+            c['mem_frac'] = 0.14
     if LEVEL in (6, 7, 8) and GPU_GB <= 0:   # local card: two runs at 0.2 each (the 40% share); a 16k-draw eval peaks ~2.2 GB
         c['mem_frac'] = 0.2
     return c
