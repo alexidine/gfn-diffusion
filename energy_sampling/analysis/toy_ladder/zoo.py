@@ -40,7 +40,7 @@ CONFIG_SEED += 1000 * (ARRAY or 0)
 SAMPLE_SEEDS = [0]   # seeds per sampled config
 REF = []             # reference configs run next to the baseline (2 seeds), never sampled
 GPU_GB = float(os.environ.get('ZOO_GPU_GB', '0'))   # > 0 (cluster): per-run memory caps sized from the card
-N_KNOBS = {6: ([1], [1.0]), 1: ([1, 2, 3], [0.4, 0.35, 0.25]), 2: ([2, 3, 4], [0.4, 0.35, 0.25]),
+N_KNOBS = {6: ([1], [1.0]), 7: ([1], [1.0]), 8: ([1], [1.0]), 1: ([1, 2, 3], [0.4, 0.35, 0.25]), 2: ([2, 3, 4], [0.4, 0.35, 0.25]),
            3: ([2, 3, 4, 5], [0.3, 0.3, 0.25, 0.15]), 4: ([1], [1.0]),
            5: ([1, 2, 3, 4], [0.2, 0.35, 0.3, 0.15])}[LEVEL]
 FIXED = None   # a designed level: every config listed up front, none sampled
@@ -176,7 +176,7 @@ if LEVEL == 5:   # owner, 2026-12-02: optimise around the stabilised recipe, on 
         'bins': ('spline bins', [24, 32, 48, 64]),
         'spline_init': ('spline start', ['even', 'quantile']),
     }
-if LEVEL == 6:   # owner, 2026-12-03: an unconditional ladder toward the crystal landscape (target.hier_layout): 12-D, all
+if LEVEL in (6, 7, 8):   # owner, 2026-12-03: an unconditional ladder toward the crystal landscape (target.hier_layout): 12-D, all
     # rows circular (the FD chart, no symmetry images), crystal-matched basin shapes (MIPCAS Hessians: stiffest width
     # ~0.006, stiff/soft ratio 8-30, in-basin coupling via rotation dial 0.14), each rung adds one level of ruggedness.
     # A first local look (owner away, 2026-12-03): the level-5 recipe, 1 and 2 flow blocks, one seed; the eval reads
@@ -191,6 +191,11 @@ if LEVEL == 6:   # owner, 2026-12-03: an unconditional ladder toward the crystal
                     'H2-Meta': '12-D, 6 major basins x 4 metastable basins (barriers 2-5 kT)',
                     'H3-Nest': '12-D, 6 x 4 basins, each with 3 nested minima (barriers 0.5-1 kT)',
                     'H4-Spread': 'H3 with masses spread over ~10 kT instead of ~5'}
+    # crystal scale (MIPCAS: 5-6 major basins after symmetry, ~hundreds of distinct structures within the 10 kT window)
+    PROBLEMS['H5-Crystal'] = dict(_H, hier=_hj(majors=6, metas=12, nests=4))
+    PROBLEM_DESC['H5-Crystal'] = '12-D, 6 x 12 metastable basins x 4 nested minima (288 components)'
+    if LEVEL == 6:
+        del PROBLEMS['H5-Crystal'], PROBLEM_DESC['H5-Crystal']
     BASE = dict(BASE, max_minutes=75.0, mle_ema=0.999, mle_ramp=1000, mle_decay_steps=BUDGET, mle_lr_end=0.0,
                 adam_b2=0.99)
     DECAY = BUDGET
@@ -199,6 +204,23 @@ if LEVEL == 6:   # owner, 2026-12-03: an unconditional ladder toward the crystal
     BASE_SEEDS = [0]
     N_KNOBS = ([1], [1.0])
     QUIVER = {'blocks': ('flow blocks', [1, 2, 3])}
+    if LEVEL == 7:   # owner, 2026-12-03 (option A): does the hot mass keep falling to thermal, or level off? Every rung
+        # at 4x the steps (40k, LR decayed to 0 over the run after the warm-up), 1 / 2 / 3 blocks, 2 seeds, cluster
+        BUDGET = DECAY = 40000
+        BASE = dict(BASE, mle_max=BUDGET, mle_decay_steps=BUDGET, eval_every=2000, max_minutes=480.0)
+        FIXED = [{'blocks': 2}, {'blocks': 3}]
+        BASE_SEEDS = [0, 1]
+    if LEVEL == 8:   # owner, 2026-12-03 (option B, "a few promising knobs only"): one-knob changes from the recipe
+        # that the pooled effects map (levels 1-5) favoured, on the rugged rungs, 10k steps, 2 seeds, cluster
+        del PROBLEMS['H1-Major'], PROBLEM_DESC['H1-Major']
+        BASE = dict(BASE, max_minutes=120.0)
+        QUIVER = {'bins': ('spline bins', [32, 48, 64]), 'mle_lr': ('peak learning rate', [2e-4, 3e-4, 5e-4]),
+                  'mle_batch': ('batch (draws/step)', [512, 1024]),
+                  'mle_ema': ('weight averaging, EMA decay', [0.999, 0.9995]),
+                  'tf_width': ('transformer width', [256, 384])}
+        FIXED = [{'bins': 48}, {'bins': 64}, {'mle_lr': 2e-4}, {'mle_lr': 5e-4}, {'mle_batch': 1024},
+                 {'mle_ema': 0.9995}, {'tf_width': 384}]
+        BASE_SEEDS = [0, 1]
 BASE_SEEDS = globals().get('BASE_SEEDS', [0, 1])
 BASEVAL = {k: (0 if k == 'lr_width' else DECAY / BUDGET if k == 'decay_frac' else BASE.get(k, DEFAULTS[k]))
            for k in QUIVER}
@@ -264,7 +286,7 @@ def run_cfg(diff, prob, seed):
         c['mem_frac'] = min(0.45, max(c['mem_frac'], 0.2 * est ** 0.5))
         if GPU_GB > 0:   # a cap in GB (3.2 GB at the baseline, the local card's 0.2), as a fraction of this card
             c['mem_frac'] = min(0.5, 3.2 * max(1.0, est) ** 0.5 / GPU_GB)
-    if LEVEL == 6 and GPU_GB <= 0:   # local card: two runs at 0.2 each (the 40% share); a 16k-draw eval peaks ~2.2 GB
+    if LEVEL in (6, 7, 8) and GPU_GB <= 0:   # local card: two runs at 0.2 each (the 40% share); a 16k-draw eval peaks ~2.2 GB
         c['mem_frac'] = 0.2
     return c
 

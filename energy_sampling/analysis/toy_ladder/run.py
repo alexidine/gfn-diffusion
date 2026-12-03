@@ -545,6 +545,7 @@ class Arm:
     # between basins and inside each. Basins counted: p mass >= 1e-3 (within ~7 kT of the free energy).
     # the core temperature is a median: its sampling noise is ~ sqrt(5.4 / n) relative, ~7% at the 1000 draws asked
     THERMAL_P_MIN, THERMAL_Q_COUNT = 1e-3, 1000
+    HIER_POP_MIN = 1e-2   # hierarchical targets: smallest group mass whose population error is judged (_thermal)
 
     @torch.no_grad()
     def _thermal(self, xq, rep, mass_q, mass_p, lp_q=None, lp_p=None):
@@ -558,7 +559,9 @@ class Arm:
         hot_mass (with lp_q, lp_p [n, S]: log p of q's and of p's eval draws): the share of q's draws above p's 99.9th
         energy percentile, i.e. log p below the 0.1% quantile of p's own draws (0.001 for a thermal q).
         Hierarchical target (target.hier): the same coverage and population readouts per major basin ('_major') and
-        per metastable basin ('_meta') from the summed component masses; and each draw's basin for the temperature is
+        per metastable basin ('_meta') from the summed component masses (coverage over basins of mass >= THERMAL_P_MIN,
+        population error over those >= HIER_POP_MIN: a basin of mass 1e-3 gets ~16 of 16k eval draws, so its ratio
+        would be noise, ~0.25 kT per basin); and each draw's basin for the temperature is
         DRAWN from its responsibilities p(m | x) instead of taken as the most responsible one: nested components
         overlap, and the hardest assignment then cuts every basin's tails (exact draws would read cold), while a drawn
         label makes (x, m) an exact joint draw when x ~ p, so k_d is exactly standard normal and T reads 1. With many
@@ -576,9 +579,10 @@ class Arm:
                 oh = torch.nn.functional.one_hot(gid, int(gid.max()) + 1).to(mass_p.dtype)   # [M, G]
                 gq, gp = mass_q @ oh, mass_p @ oh
                 bg = gp >= self.THERMAL_P_MIN
+                bp = gp >= self.HIER_POP_MIN   # population judged where the eval draws can resolve it
                 gl = (gq.clamp_min(1e-6).log() - gp.clamp_min(1e-12).log()).abs()
                 out.update({f'cov_lost_{lvl}': int((bg & (gq < 0.1 * gp)).sum()), f'cov_of_{lvl}': int(bg.sum()),
-                            f'pop_err_kt_{lvl}': float(gl[bg].max()) if bool(bg.any()) else None})
+                            f'pop_err_kt_{lvl}': float(gl[bp].max()) if bool(bp.any()) else None})
         S = xq.shape[0] // n
         cond = torch.arange(n, device=xq.device).repeat_interleave(S)
 
