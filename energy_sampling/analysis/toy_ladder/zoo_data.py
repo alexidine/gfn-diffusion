@@ -139,6 +139,9 @@ def one_run(c, prob, seed, H):
                      'kl': [] if LEVEL == 9 else [rnd(v) if v > 0 else None for v in sm]}
         if LEVEL == 9:
             r['line']['tbloss'] = [rnd(v) for v in raw[:n * K].reshape(n, K).mean(1)]
+            gnv = np.array([e.get('gn', np.nan) for e in tr], float)[:n * K].reshape(n, K)
+            with np.errstate(all='ignore'):   # the largest grad norm in each 200-step window (MLE: none traced)
+                r['line']['gn'] = [None if not np.isfinite(v) else rnd(v) for v in np.nanmax(np.where(np.isfinite(gnv), gnv, -np.inf), 1)]
         r['steps_done'] = int(st[-1])
     if ev:
         r['minutes'] = rnd(ew[-1], 3)
@@ -174,6 +177,12 @@ def _kick(law, noise, sigma, lo, hi):
     return f'kicks in a random direction at radius log-uniform {lo:g}-{hi:g} basin widths'
 
 
+LEVEL_NAMES = {'mest': 'a robust (Huber) average of log R - log q over the fresh draws and stored rows of each step',
+               'head': 'a learned head', 'fwd_lme': 'log-mean-exp over the fresh draws (implicit)',
+               'mean': 'the plain mean over all rows (VarGrad)', 'exact': 'the exact log Z (oracle)',
+               'fwd_mean': 'the mean over the fresh draws'}
+
+
 def store_desc(c):
     """Plain-language description of a config's row stores (MLE phase, TB phase), from its run config; the counts
     are U-Base's (2,048 rows on every problem: copies x basins)."""
@@ -190,9 +199,11 @@ def store_desc(c):
     else:
         st = 'the MLE rows'
     tb = (f"per step {c['fwd_per_cond']} fresh draws of q (energy calls) + {c['bwd_per_cond']} stored rows from {st}; "
-          f"level {c['center']}, knees {c['beta_fwd']:g} (fresh) / {c['beta']:g} (stored) nats; "
+          f"level (the log Z estimate each row's residual is measured from) = {LEVEL_NAMES.get(c['center'], c['center'])}; "
+          f"per-row gradient knees {c['beta_fwd']:g} nats (fresh) / {c['beta']:g} (stored); "
           f"{c['tb_steps']:,} steps at LR {c['tb_lr']:g}" + (f", MLE term {c['mle_mix']:g}" if c['mle_mix'] else '')
-          + (f", weight average {c['tb_ema']:g}" if c['tb_ema'] else ''))
+          + (f", weight average {c['tb_ema']:g}" if c['tb_ema'] else '')
+          + (f", grad norm clipped at {c['tb_clip_rel']:g}x its running average" if c.get('tb_clip_rel') else ''))
     return {'mle': mle, 'tb': tb}
 
 
@@ -207,7 +218,7 @@ def build():
                       'MLE run zoo' + ('' if LEVEL == 1 else f', level {LEVEL}') + ': time series by problem'),
             'x_label': 'step',
             'has_calls': LEVEL == 9,
-            'extra_metrics': ['jf', 'uncov', 'uncov_b', 'ovf_tb', 'ovf_mle', 'tbloss'] if LEVEL == 9 else [],
+            'extra_metrics': ['jf', 'uncov', 'uncov_b', 'ovf_tb', 'ovf_mle', 'tbloss', 'gn'] if LEVEL == 9 else [],
             'stores': {c['cid']: store_desc(run_cfg(c['diff'], next(iter(PROBLEMS)), 0)) for c in configs}
                       if LEVEL == 9 else {},
             'budget_note': (f'3k MLE steps (no energy calls) on kicked copies of the basin minima, then '

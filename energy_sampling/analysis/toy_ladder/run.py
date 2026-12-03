@@ -139,6 +139,9 @@ DEFAULTS = dict(
     # tb_from_ema 1 (with mle_ema > 0): TB starts from MLE's averaged weights (what MLE's evaluations read) instead of
     # its raw weights
     tb_from_ema=0,
+    # tb_clip_rel > 0: adaptive TB grad-norm clip (a spike filter): the flow's grad norm is clipped to tb_clip_rel x a
+    # running reference, the EMA (decay 0.99) of the clipped norms, after a 50-step warm-up; the norm is traced ('gn')
+    tb_clip_rel=0.0,
     # spline_init 'quantile' (transformer conditioner): the first block's splines start with knots at the quantiles
     # of each row's flattened marginal p^(1/8) + 5% uniform, read from 50,000 exact draws (the toy's stand-in for a
     # covering prior) and set as a per-row output bias (CausalTransformerConditioner.set_row_bias). 'even': the
@@ -1045,6 +1048,7 @@ class Arm:
             self.stored_stats()
             self.flow.train()
         acc, calls = {}, 0   # per-step loss statistics averaged over each eval interval; energy calls on q's draws
+        gn_ref, n_clip = None, 0   # adaptive grad clip (tb_clip_rel): reference norm, steps clipped
         tb_ema = float(c['tb_ema'])
         ema = [p.detach().clone() for p in self.flow_params] if tb_ema > 0 else None
         s_tb = 0
@@ -1212,6 +1216,17 @@ class Arm:
             opt.zero_grad(set_to_none=True)
             hopt.zero_grad(set_to_none=True)
             loss.backward()
+            gn = float(torch.nn.utils.clip_grad_norm_(self.flow_params, float('inf')))   # the norm, unclipped
+            gn_used = gn
+            if c['tb_clip_rel'] > 0 and math.isfinite(gn):
+                if gn_ref is not None and s_tb >= 50 and gn > c['tb_clip_rel'] * gn_ref:
+                    gn_used = c['tb_clip_rel'] * gn_ref
+                    with torch.no_grad():
+                        for p_ in self.flow_params:
+                            if p_.grad is not None:
+                                p_.grad.mul_(gn_used / gn)
+                    n_clip += 1
+                gn_ref = gn_used if gn_ref is None else 0.99 * gn_ref + 0.01 * gn_used
             opt.step()
             hopt.step()
             if ema is not None:
@@ -1222,9 +1237,10 @@ class Arm:
             s_tb += 1
             self.step += 1
             calls += B * nf
-            self.trace_line(loss, c['tb_lr'] * mult)
+            self.trace_line(loss, c['tb_lr'] * mult, gn=gn)
             if self.step % c['eval_every'] == 0 or s == c['tb_steps'] - 1:
-                extra = {'loss': loss.item(), 'lr': c['tb_lr'] * mult, 'calls': calls, 'stored_rows': n_stored}
+                extra = {'loss': loss.item(), 'lr': c['tb_lr'] * mult, 'calls': calls, 'stored_rows': n_stored,
+                         'clipped_steps': n_clip}
                 for k in ('pooled_lambda_b', 'pooled_knee_frac', 'tail_dropped', 'pooled_mixed_frac', 'knee_f', 'knee_b',
                           'lvl_pos'):
                     if k in stats:
@@ -1235,10 +1251,14 @@ class Arm:
             if self.out_of_time():
                 break
 
-    def trace_line(self, loss, lr, every=10):
-        """trace.jsonl: phase, step, LR and training loss every `every` steps (the evals are every eval_every)."""
+    def trace_line(self, loss, lr, every=10, gn=None):
+        """trace.jsonl: phase, step, LR and training loss every `every` steps (the evals are every eval_every); in TB
+        also the flow's grad norm before any clip ('gn')."""
         if self.step % every == 0:
-            self.trace.write(json.dumps({'phase': self.phase, 'step': self.step, 'lr': lr, 'loss': loss.item()}) + '\n')
+            rec = {'phase': self.phase, 'step': self.step, 'lr': lr, 'loss': loss.item()}
+            if gn is not None:
+                rec['gn'] = gn
+            self.trace.write(json.dumps(rec) + '\n')
 
     def run(self, out):
         self.out = out

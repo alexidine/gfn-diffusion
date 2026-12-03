@@ -265,6 +265,7 @@ if LEVEL == 9:   # owner, 2026-12-03: back to the simple problems, tricks for a 
         'beta': ('stored-row knee (nats)', [3.0, 10.0, 30.0]),
         'beta_fwd': ('fresh-draw knee (nats)', [1.0, 2.0, 5.0]),
         'tb_from_ema': ('TB starts from MLE averaged weights', [0, 1]),
+        'tb_clip_rel': ('adaptive TB grad clip, x running grad norm (0 = off)', [0.0, 2.0, 5.0]),
     }
 BASE_SEEDS = globals().get('BASE_SEEDS', [0, 1])
 _SPECIAL = {'lr_width': 0, 'tb_decay_frac': 0.25, 'start_heat': 1.0}
@@ -287,7 +288,8 @@ TITLE = {
     'tb_lr_end': lambda v: 'TB LR decays to 0' if v == 0 else f'TB LR decays to {_g(v)} x peak',
     'tb_ema': lambda v: ('no TB weight averaging' if not v else
                          f'TB evaluated on a running average of the weights over ~{round(1 / (1 - v))} steps'),
-    'center': lambda v: {'mest': 'level: M-estimate over both row sets', 'head': 'level: learned head',
+    'center': lambda v: {'mest': 'level: robust average of log R - log q over fresh and stored rows',
+                         'head': 'level: learned head',
                          'fwd_lme': 'level: log-mean-exp of the fresh draws (implicit)',
                          'mean': 'level: mean of all rows (plain VarGrad)',
                          'exact': 'level: exact log Z (oracle)'}.get(v, f'level {v}'),
@@ -301,6 +303,8 @@ TITLE = {
     'beta': lambda v: f'stored-row knee {_g(v)} nats',
     'beta_fwd': lambda v: f'fresh-draw knee {_g(v)} nats',
     'tb_from_ema': lambda v: 'TB starts from MLE averaged weights' if v else 'TB starts from MLE raw weights',
+    'tb_clip_rel': lambda v: (f'TB grad norm clipped at {_g(v)}x its running average (spike filter)' if v else
+                              'no TB grad clip'),
     'mle_lr': lambda v: f'peak LR {_g(v)}',
     'lr_width': lambda v: 'peak LR scaled by 256 / width' if v else 'peak LR not scaled by width',
     'mle_ramp': lambda v: f'LR warm-up over {v} steps',
@@ -450,6 +454,10 @@ def main(jobs):
             c, prob, seed = queue.pop(0)
             name = f'{c["cid"]}_{prob}_s{seed}'
             if done(name):
+                continue
+            lf = f'{OUT}/{name}.log'   # launched by an earlier sampler and still writing (a restarted sampler): skip
+            if os.path.exists(lf) and time.time() - os.path.getmtime(lf) < 300 and not os.path.exists(f'{OUT}/{name}/summary.json'):
+                print(f'skipped {name}: its log is live (an earlier sampler runs it)', flush=True)
                 continue
             kv = [f'{k}={v}' for k, v in run_cfg(c['diff'], prob, seed).items()]
             log = open(f'{OUT}/{name}.log', 'w')
