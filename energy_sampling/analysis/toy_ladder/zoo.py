@@ -288,9 +288,11 @@ TITLE = {
     'tb_lr_end': lambda v: 'TB LR decays to 0' if v == 0 else f'TB LR decays to {_g(v)} x peak',
     'tb_ema': lambda v: ('no TB weight averaging' if not v else
                          f'TB evaluated on a running average of the weights over ~{round(1 / (1 - v))} steps'),
-    'center': lambda v: {'mest': 'level: Huber J_fb (per step)', 'head': 'level: learned head',
-                         'fwd_lme': 'level: lme J_f (per step)', 'mean': 'level: mean J_fb (VarGrad)',
-                         'exact': 'level: exact log Z (oracle)'}.get(v, f'level {v}'),
+    # level names (owner, 2026-12-03): source (step = recomputed from each step's rows, detached: VarGrad-style;
+    # learned; exact) . estimator (mean / Huber / lme) . target (J_f fresh draws, J_b stored rows, J_fb both, by count)
+    'center': lambda v: {'mest': 'level: step Huber J_fb', 'head': 'level: learned lme J_f',
+                         'fwd_lme': 'level: step lme J_f', 'mean': 'level: step mean J_fb',
+                         'fwd_mean': 'level: step mean J_f', 'exact': 'level: exact log Z'}.get(v, f'level {v}'),
     'bwd_per_cond': lambda v: f'{v} stored rows per step',
     'fwd_per_cond': lambda v: f'{v} fresh draws (energy calls) per step',
     'tb_kick_law': lambda v: ('stored rows kicked by the crystal law (log-uniform radius)' if v == 'loguni' else

@@ -177,10 +177,12 @@ def _kick(law, noise, sigma, lo, hi):
     return f'kicks in a random direction at radius log-uniform {lo:g}-{hi:g} basin widths'
 
 
-# level abbreviations (owner, 2026-12-03): J_f / J_b = log R - log q averaged over the fresh draws / the stored rows;
-# 'per step' = recomputed from each step's rows, detached (not learned)
-LEVEL_NAMES = {'mest': 'Huber J_fb (per step)', 'head': 'learned head', 'fwd_lme': 'lme J_f (per step)',
-               'mean': 'mean J_fb (VarGrad)', 'exact': 'exact log Z (oracle)', 'fwd_mean': 'mean J_f (per step)'}
+# level names (owner, 2026-12-03): source . estimator . target. Source: 'step' = recomputed from each step's rows,
+# detached (VarGrad-style), 'learned' = a trained head, 'exact' = the true log Z. Target: J_f / J_b = log R - log q
+# over the fresh draws / the stored rows, J_fb = both, weighted by their counts
+LEVEL_NAMES = {'mest': 'step Huber J_fb', 'head': 'learned lme J_f', 'fwd_lme': 'step lme J_f',
+               'mean': 'step mean J_fb', 'exact': 'exact log Z', 'fwd_mean': 'step mean J_f',
+               'fwd_median': 'step median J_f'}
 
 
 def store_desc(c):
