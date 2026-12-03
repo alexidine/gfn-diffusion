@@ -122,16 +122,23 @@ def one_run(c, prob, seed, H):
     r['solved_step'] = hit[0] if hit else None
     r['solved_end'] = ok[-1] if ok else None
     r['has_temp'] = any(v is not None for v in hot)   # runs with the full readout (median temperature + hot mass)
-    # level 9: no training line (the TB loss is not an NLL, so loss - entropy is not a KL); evaluations only
-    tr = [] if LEVEL == 9 else [e for e in jl(f'{d}/trace.jsonl') if 'loss' in e]
+    if LEVEL == 9:   # the extra readouts (runs launched before they existed have none)
+        g = lambda k, f=lambda v: v: [None if e['train'].get(k) is None else rnd(f(e['train'][k])) for e in ev]
+        r['evals'].update({'jf': g('rkl_med'), 'uncov': g('cover', lambda v: 1.0 - v),
+                           'uncov_b': g('cover_basin', lambda v: 1.0 - v), 'ovf_tb': g('ovf_tb'), 'ovf_mle': g('ovf_mle')})
+    tr = [e for e in jl(f'{d}/trace.jsonl') if 'loss' in e]
     if len(tr) >= K:
         st = np.array([e['step'] for e in tr], float)
-        lo = np.array([e['loss'] for e in tr], float) - H[prob]
+        raw = np.array([e['loss'] for e in tr], float)
+        lo = raw - H[prob]
         n = len(lo) // K
         sm, ss = lo[:n * K].reshape(n, K).mean(1), st[:n * K].reshape(n, K)[:, -1]
         wall = np.interp(ss, es, ew) if len(es) > 1 else np.full_like(ss, np.nan)
+        # level 9: no KL line (the TB loss is not an NLL, so loss - entropy is not a KL); the raw loss instead
         r['line'] = {'step': [int(s) for s in ss], 'wall': [rnd(w) for w in wall],
-                     'kl': [rnd(v) if v > 0 else None for v in sm]}
+                     'kl': [] if LEVEL == 9 else [rnd(v) if v > 0 else None for v in sm]}
+        if LEVEL == 9:
+            r['line']['tbloss'] = [rnd(v) for v in raw[:n * K].reshape(n, K).mean(1)]
         r['steps_done'] = int(st[-1])
     if ev:
         r['minutes'] = rnd(ew[-1], 3)
@@ -159,6 +166,36 @@ def one_run(c, prob, seed, H):
     return r
 
 
+def _kick(law, noise, sigma, lo, hi):
+    if law == 'gauss':
+        return f'Gaussian kicks of {noise / sigma:g} basin widths'
+    if law == 'hess':
+        return f'Gaussian kicks shaped by each basin (Hessian), {noise / sigma:g} basin widths'
+    return f'kicks in a random direction at radius log-uniform {lo:g}-{hi:g} basin widths'
+
+
+def store_desc(c):
+    """Plain-language description of a config's row stores (MLE phase, TB phase), from its run config; the counts
+    are U-Base's (2,048 rows on every problem: copies x basins)."""
+    from run import DEFAULTS
+    c = {**DEFAULTS, **c}
+    n_mle = c['mle_copies'] * c['M'] if c['mle_rows'] == 'centres' else c['m_s'] * c['kicks']
+    mle = (f"{n_mle:,} rows = {c['mle_copies']} copies of each basin minimum, {_kick(c['kick_law'], c['noise'], c['sigma'], c['kick_lo'], c['kick_hi'])}; "
+           f"{c['mle_max']:,} steps of {c['mle_batch']} rows")
+    if c['tb_rows'] == 'centres_kicked':
+        st = (f"a store of {c['tb_copies'] * c['M']:,} = {c['tb_copies']} other copies of each minimum, "
+              f"{_kick(c['tb_kick_law'], c['tb_noise'], c['sigma'], c['tb_kick_lo'], c['tb_kick_hi'])}")
+    elif c['tb_rows'] == 'centres':
+        st = 'the basin minima themselves'
+    else:
+        st = 'the MLE rows'
+    tb = (f"per step {c['fwd_per_cond']} fresh draws of q (energy calls) + {c['bwd_per_cond']} stored rows from {st}; "
+          f"level {c['center']}, knees {c['beta_fwd']:g} (fresh) / {c['beta']:g} (stored) nats; "
+          f"{c['tb_steps']:,} steps at LR {c['tb_lr']:g}" + (f", MLE term {c['mle_mix']:g}" if c['mle_mix'] else '')
+          + (f", weight average {c['tb_ema']:g}" if c['tb_ema'] else ''))
+    return {'mle': mle, 'tb': tb}
+
+
 def build():
     H = entropies()
     import glob   # one index per sampler: index.jsonl, or index_a<k>.jsonl on a multi-GPU level
@@ -170,6 +207,9 @@ def build():
                       'MLE run zoo' + ('' if LEVEL == 1 else f', level {LEVEL}') + ': time series by problem'),
             'x_label': 'step',
             'has_calls': LEVEL == 9,
+            'extra_metrics': ['jf', 'uncov', 'uncov_b', 'ovf_tb', 'ovf_mle', 'tbloss'] if LEVEL == 9 else [],
+            'stores': {c['cid']: store_desc(run_cfg(c['diff'], next(iter(PROBLEMS)), 0)) for c in configs}
+                      if LEVEL == 9 else {},
             'budget_note': (f'3k MLE steps (no energy calls) on kicked copies of the basin minima, then '
                             f"6k TB steps (hand-off rule; MLE evaluations dotted, TB solid). The 'energy calls' axis counts the "
                             f"sampler's fresh draws in TB (256 per step at the baseline). TB LR ramps over 500 steps, holds, then "

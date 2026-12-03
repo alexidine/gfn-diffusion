@@ -259,6 +259,8 @@ class Arm:
         self.C = self.t.sample_conditions(c['n_cond'], seed=1000 + c['target_seed'])
         self.Ch = self.t.sample_conditions(c['n_held'], seed=2000 + c['target_seed'])
         self.X, self.cid, self.cov, self.X0, self.cid0, self.ancnt = self._anchors(self.C)
+        self.Xho_mle, self.cidho_mle = self._heldout_mle_rows()
+        self.Xho_tb = self.cidho_tb = None
         self.Xh, self.cidh, self.covh, _, _, self.ancnth = self._anchors(self.Ch)
         kinds = self.t.kinds
         if c['conditioner'] not in ('made', 'transformer'):
@@ -352,6 +354,48 @@ class Arm:
             raise ValueError(f"mle_rows {c['mle_rows']!r}: draws or centres")
         x = self.kick_rows(x, c['kick_law'], c['noise'], c['kick_lo'], c['kick_hi'], self.gen, modes=mrow)
         return x.float(), idx, cov, x0, idx0, cnt
+
+    def _mirror(self, x, centre):
+        """Each row x reflected through its basin centre (wrapped offset on circular rows, folded back onto the chart):
+        for a Gaussian basin the mirror has the same target density, so it is a held-out row matched to x."""
+        d = x.double() - centre.double()
+        d = torch.where(self.t.circ, d - 2.0 * torch.round(d / 2.0), d)
+        return self.t.fold(centre.double() - d).float()
+
+    def _heldout_mle_rows(self):
+        """Held-out MLE rows for the overfit sensor: each training row mirrored through its basin's centre (same
+        target density by symmetry; a row the flow never trains on)."""
+        c = self.cfg
+        if c['mle_rows'] == 'centres':
+            cond, mode = self.cov.nonzero(as_tuple=True)
+            ctr = self.t.mu(self.C)[cond, mode].repeat_interleave(c['mle_copies'], 0)
+            idx = cond.repeat_interleave(c['mle_copies'], 0)
+        else:
+            idx = self.cid
+            m = self.t.resp(self.X.double(), self.C[idx]).argmax(-1)
+            ctr = self.t.mu(self.C)[idx, m]
+        return self._mirror(self.X, ctr), idx
+
+    @torch.no_grad()
+    def overfit_stats(self):
+        """Overfit sensors: residual u = log q - log p on each row of a store minus u on the row's mirror through its
+        basin centre (held out, same target density), median over rows (ovf_mle: MLE's rows; ovf_tb: TB's stored rows). 0 = the flow treats its rows like any other
+        draw of their law; > 0 = it holds extra mass exactly on the rows it trained on (memorisation; nats)."""
+        t, C, out = self.t, self.C, {}
+        log_z = t.log_z(C)
+
+        def res(x, cs):
+            lp = t.log_r(x.double(), C[cs]) - log_z[cs]
+            return self._log_q(x, C[cs].float()).double() - lp
+        for key, xs, cs, xh in (('ovf_mle', self.X, self.cid, self.Xho_mle),
+                                ('ovf_tb', getattr(self, 'Xtb', None), getattr(self, 'cidtb', None), self.Xho_tb)):
+            if xs is None or xh is None:
+                continue
+            k = min(xs.shape[0], 4096)
+            d = res(xs[:k], cs[:k]) - res(xh[:k], cs[:k])   # row i and its own mirror
+            d = d[torch.isfinite(d)]
+            out[key] = float(d.median()) if d.numel() >= 16 else None
+        return out
 
     def kick_rows(self, x, law, noise, lo, hi, gen, modes=None):
         """Rows x [n, N] (float64) kicked by `law`: 'gauss' N(0, noise^2) per row (none at noise 0); 'loguni' a uniform
@@ -447,7 +491,11 @@ class Arm:
                'mass_err_unc': float(err[unc].mean()) if bool(unc.any()) else None,
                'p_mass_unc': float(mass_p[unc].sum() / n), 'q_mass_unc': float(mass_q[unc].sum() / n),
                'lost_modes': int(lost.sum()), 'big_modes': int(big.sum()),
-               'nonfinite_q': float(1 - fin.float().mean()), **width}
+               'nonfinite_q': float(1 - fin.float().mean()), **width,
+               # coverage: the share of p that q covers, E_p[min(1, q/p)] = 1 - TV(p, q) on exact draws of p (1 =
+               # q everywhere p is, at least as dense), and the same on basin masses, sum_m min(p_m, q_m)
+               'cover': float(torch.exp((lq_p - log_p).clamp(max=0.0)).mean()),
+               'cover_basin': float(torch.minimum(mass_p, mass_q).sum(1).mean())}
         out.update(self._thermal(xq, rep, mass_q, mass_p, lr - log_z[:, None], log_p))
         if c['strat_samples'] > 0:   # per-basin q_m / p_m, defensive-mixture estimate (no energy calls)
             # q_m = int q(x) resp_m(x) dx, estimated from K of q's eval draws plus K exact draws of p(.|m) as a 50/50
@@ -751,6 +799,7 @@ class Arm:
         rec['train'] = self.evaluate(self.C, self.cov, self.X, self.cid)
         if getattr(self, 'Xtb', None) is not None:
             rec['train'].update(self.stored_stats())
+        rec['train'].update(self.overfit_stats())
         if self._parity is not None:     # parity.jsonl: one line per eval (training conditions)
             self.parity.write(json.dumps({'phase': self.phase, 'step': self.step, **{
                 k: [round(v, 3) for v in vs] if 'cond' not in k else vs for k, vs in self._parity.items()}}) + '\n')
@@ -979,9 +1028,13 @@ class Arm:
             Xtb = self.kick_rows(Xc, c['tb_kick_law'], c['tb_noise'], c['tb_kick_lo'], c['tb_kick_hi'], g,
                                  modes=mode.repeat_interleave(reps, 0)).float()
             cidtb = cond.repeat_interleave(reps, 0)
+            self.Xho_tb = self._mirror(Xtb, Xc)   # overfit sensor: each stored row's mirror through its minimum
+            self.cidho_tb = cidtb
         elif c['tb_rows'] != 'anchors':
             raise ValueError(f"tb_rows {c['tb_rows']!r}: anchors, centres or centres_kicked")
         self.Xtb, self.cidtb = Xtb, cidtb
+        if self.Xho_tb is None and c['tb_rows'] == 'anchors' and c['tb_noise'] < 0:   # TB reuses MLE's rows
+            self.Xho_tb, self.cidho_tb = self.Xho_mle, self.cidho_mle
         own = c['center'] in OWN_CENTERS
         if own and (c['loss'] != 'pooled' or c['tail_drop'] > 0):
             raise SystemExit(f"center {c['center']!r} (computed here) needs loss pooled and no tail_drop")
