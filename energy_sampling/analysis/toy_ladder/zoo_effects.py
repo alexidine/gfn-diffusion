@@ -94,10 +94,15 @@ def fit(rows, resp, n_boot=400, seed=0):
     for _ in range(n_boot):
         pick = rng.choice(len(cids), len(cids))
         idx = [i for j in pick for i in by[cids[j]]]
-        boots.append(ridge(X[idx], y[idx]))
+        b = ridge(X[idx], y[idx])
+        b[X[idx].sum(0) == 0] = np.nan   # a resample without the knob value says nothing about it
+        boots.append(b)
     boots = np.array(boots)
-    lo, hi = np.percentile(boots, 5, axis=0), np.percentile(boots, 95, axis=0)
+    lo, hi = np.nanpercentile(boots, 5, axis=0), np.nanpercentile(boots, 95, axis=0)
     ncfg = [len({rs[i]['cid'] for i in np.nonzero(X[:, j])[0]}) for j in range(len(keys))]
+    for j in range(len(keys)):   # one config: no spread to resample, no interval
+        if ncfg[j] < 2:
+            lo[j] = hi[j] = np.nan
     return {keys[j]: (beta[j], lo[j], hi[j], ncfg[j], int(X[:, j].sum())) for j in range(len(keys))}
 
 
@@ -123,18 +128,21 @@ def main():
         sp = E['spike'].get(k)
         flag = ' (few)' if nc < 3 else ''
         cell = lambda t, f: '–' if t is None else f(t)
-        lines.append(f"| {lab}{flag} | {nc} ({nr}) | x{math.exp(b):.2f} ({math.exp(lo):.2f}-{math.exp(hi):.2f}) | "
-                     + cell(m, lambda t: f"x{math.exp(t[0]):.2f} ({math.exp(t[1]):.2f}-{math.exp(t[2]):.2f})") + ' | '
-                     + cell(sp, lambda t: f"{t[0]:+.2f} ({t[1]:+.2f} to {t[2]:+.2f})") + ' |')
+        ci = lambda l, h, f: 'no interval' if (l is None or np.isnan(l)) else f(l, h)
+        lines.append(f"| {lab}{flag} | {nc} ({nr}) | x{math.exp(b):.2f} (" + ci(lo, hi, lambda l, h: f'{math.exp(l):.2f}-{math.exp(h):.2f}') + ") | "
+                     + cell(m, lambda t: f"x{math.exp(t[0]):.2f} (" + ci(t[1], t[2], lambda l, h: f'{math.exp(l):.2f}-{math.exp(h):.2f}') + ")") + ' | '
+                     + cell(sp, lambda t: f"{t[0]:+.2f} (" + ci(t[1], t[2], lambda l, h: f'{l:+.2f} to {h:+.2f}') + ")") + ' |')
     n_runs = len([r for r in rows if r['cid'][-4:] != 'z000'])
     cap = (f"*One-body effects of each knob value, from {n_runs} finished non-baseline runs in "
            f"{len({r['cid'] for r in rows}) - len(a.data)} configs across zoo levels {', '.join(str(i + 1) for i in range(len(a.data)))}"
            " (one seed per config; every run still falling at its 10k-step end). Ridge regression on one-hot knob "
-           "values, baseline values as reference; 90% intervals by resampling configs. x1 = no change; below 1 is "
+           "values, baseline values as reference; 90% intervals by resampling configs (resamples without the value skipped; none for a value in one config). x1 = no change; below 1 is "
            "better. The baseline's own seed spread is about x0.5-2 mid-run, so an interval that spans 1 is no "
            "effect.*")
     open(os.path.join(a.out, 'effects.md'), 'w', encoding='utf-8').write(cap + '\n\n' + '\n'.join(lines) + '\n')
-    json.dump({resp: {f'{k[0]}={k[1]}': v for k, v in E[resp].items()} for resp in E},
+    clean = lambda v: [None if (isinstance(x, float) and np.isnan(x)) else float(x) if isinstance(x, (float, np.floating)) else x
+                       for x in v]
+    json.dump({resp: {f'{k[0]}={k[1]}': clean(v) for k, v in E[resp].items()} for resp in E},
               open(os.path.join(a.out, 'effects.json'), 'w'), indent=1)
     print(cap)
     print('\n'.join(lines))

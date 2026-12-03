@@ -34,9 +34,15 @@ LEVEL = int(os.environ.get('ZOO_LEVEL', '1'))
 OUT = f'{ROOT}/zoo' if LEVEL == 1 else f'{ROOT}/zoo{LEVEL}'
 MAX_HOURS = float(os.environ.get('ZOO_HOURS', '6.0'))   # no launch after this; each run then stops itself
 MAX_RUNS, CONFIG_SEED = int(os.environ.get('ZOO_MAX_RUNS', '200')), 20261202 + (LEVEL - 1)
+ARRAY = os.environ.get('ZOO_ARRAY')   # multi-GPU: this sampler's array index (own index file, cid prefix, seed)
+ARRAY = None if ARRAY in (None, '') else int(ARRAY)
+CONFIG_SEED += 1000 * (ARRAY or 0)
+SAMPLE_SEEDS = [0]   # seeds per sampled config
+REF = []             # reference configs run next to the baseline (2 seeds), never sampled
 GPU_GB = float(os.environ.get('ZOO_GPU_GB', '0'))   # > 0 (cluster): per-run memory caps sized from the card
 N_KNOBS = {1: ([1, 2, 3], [0.4, 0.35, 0.25]), 2: ([2, 3, 4], [0.4, 0.35, 0.25]),
-           3: ([2, 3, 4, 5], [0.3, 0.3, 0.25, 0.15]), 4: ([1], [1.0])}[LEVEL]
+           3: ([2, 3, 4, 5], [0.3, 0.3, 0.25, 0.15]), 4: ([1], [1.0]),
+           5: ([1, 2, 3, 4], [0.2, 0.35, 0.3, 0.15])}[LEVEL]
 FIXED = None   # a designed level: every config listed up front, none sampled
 BUDGET, DECAY = 10000, 2500
 PROBLEMS = {'U-Base': _U, 'U-Many': _UP2['UM'], 'U-Str': _UP2['US'], 'U-Dim8': _UP2['U8']}
@@ -130,6 +136,46 @@ if LEVEL == 4:   # owner, 2026-12-02: does a data-quantile spline start (run.py 
     BASE = dict(BASE, max_minutes=30.0)
     QUIVER = {'spline_init': ('spline start', ['even', 'quantile']), 'bins': ('spline bins', [16, 32])}
     FIXED = [{'spline_init': 'quantile'}, {'bins': 16}, {'bins': 16, 'spline_init': 'quantile'}]
+if LEVEL == 5:   # owner, 2026-12-02: optimise around the stabilised recipe, on harder problems, overnight on GPUs
+    # the hard problems of levels 2-3 plus: narrow basins (width 0.005: spline resolution), 16 rotated stretched basins
+    # in 8-D (the conditioner must shift every conditional), and 16-D (past the crystal's 12 rows)
+    PROBLEMS = {'U-Str': _UP2['US'], 'U-Rot': dict(_U, kinds='cccc', aniso=10.0, rot=1),
+                'U-Many64': dict(_U, M=64, weight_spread=1.0, anchor_mode='equal'),
+                'U-Dim12': dict(_U, N=12, kinds='bc' * 6),
+                'U-Narrow': dict(_U, sigma=0.005),
+                'U-RotMany': dict(_U, N=8, kinds='c' * 8, M=16, weight_spread=1.0, anchor_mode='equal', aniso=10.0,
+                                  rot=1),
+                'U-Dim16': dict(_U, N=16, kinds='bc' * 8)}
+    PROBLEM_DESC = {'U-Str': '4-D, 4 stretched basins (ratio 10), axis-aligned',
+                    'U-Rot': '4-D, 4 stretched basins (ratio 10) at random angles to the rows',
+                    'U-Many64': '4-D, 64 basins of unequal weight', 'U-Dim12': '12-D, 4 equal round basins',
+                    'U-Narrow': '4-D, 4 basins of width 0.005 (a quarter of the usual)',
+                    'U-RotMany': '8-D, 16 stretched basins at random angles',
+                    'U-Dim16': '16-D, 4 equal round basins'}
+    # the recipe the levels 1-3 point to: weight averaging, a 1000-step warm-up, Adam beta2 0.99, the LR decayed over
+    # the rest of the run to 0 (run_cfg caps the decay at budget - warm-up)
+    DECAY = BUDGET
+    BASE = dict(BASE, max_minutes=90.0, mle_ema=0.999, mle_ramp=1000, mle_decay_steps=BUDGET, mle_lr_end=0.0,
+                adam_b2=0.99)
+    REF = [{'mle_ema': 0.0, 'mle_ramp': 200, 'decay_frac': 0.25, 'mle_lr_end': 0.1, 'adam_b2': 0.999}]   # old baseline
+    SAMPLE_SEEDS = [0, 1]
+    QUIVER = {
+        'mle_lr': ('peak learning rate', [1e-4, 2e-4, 3e-4, 5e-4]),
+        'lr_width': ('learning rate scaled by 256 / width', [0, 1]),
+        'mle_ramp': ('LR warm-up steps', [500, 1000, 2000]),
+        'mle_lr_end': ('LR at the end, x peak', [0.0, 0.01, 0.1]),
+        'decay_frac': ('LR decay window, share of steps', [0.5, 1.0]),
+        'mle_ema': ('weight averaging, EMA decay (0.999 = last ~1000 steps)', [0.99, 0.999, 0.9995]),
+        'adam_b2': ('Adam beta2', [0.99, 0.999]),
+        'grad_clip': ('grad-norm clip', [0.0, 1.0]),
+        'mle_batch': ('batch (draws/step)', [512, 1024, 2048]),
+        'tf_width': ('transformer width', [128, 256, 384, 512]),
+        'tf_layers': ('transformer layers', [2, 4, 6, 8]),
+        'blocks': ('flow blocks', [1, 2, 3]),
+        'fourier_k': ('sin/cos input features, k (up to 2^k pi x)', [0, 2, 4]),
+        'bins': ('spline bins', [24, 32, 48, 64]),
+        'spline_init': ('spline start', ['even', 'quantile']),
+    }
 BASEVAL = {k: (0 if k == 'lr_width' else DECAY / BUDGET if k == 'decay_frac' else BASE.get(k, DEFAULTS[k]))
            for k in QUIVER}
 for _k, (_l, _v) in QUIVER.items():
@@ -183,6 +229,8 @@ def run_cfg(diff, prob, seed):
             c['mle_decay_steps'] = int(round(v * BUDGET))
         elif k != 'lr_width':
             c[k] = v
+    if LEVEL >= 5:   # a decay window never longer than what the warm-up leaves, so every run ends at its end LR
+        c['mle_decay_steps'] = min(int(c['mle_decay_steps']), BUDGET - int(c.get('mle_ramp', 200)))
     if diff.get('lr_width'):   # applied after the other knobs, so it scales whatever peak LR the config has
         c['mle_lr'] = c['mle_lr'] * 256.0 / c.get('tf_width', 256)
     if c.get('mle_batch', 512) * c.get('tf_width', 256) >= 2048 * 512:   # z008 U-Dim8 ran out of memory at 0.2
@@ -234,12 +282,13 @@ def done(name):
 def main(jobs):
     os.makedirs(OUT, exist_ok=True)
     rng = random.Random(CONFIG_SEED)
-    idx_f = f'{OUT}/index.jsonl'
+    idx_f = f'{OUT}/index.jsonl' if ARRAY is None else f'{OUT}/index_a{ARRAY}.jsonl'
+    pfx = '' if ARRAY is None else f'a{ARRAY}'
     configs = [json.loads(l) for l in open(idx_f)] if os.path.exists(idx_f) else []
     seen = {json.dumps(c['diff'], sort_keys=True) for c in configs}
-    if not configs:
+    if not configs and ARRAY in (None, 0):   # the baseline and the fixed configs: once, on the first sampler
         configs.append({'cid': 'z000', 'diff': {}, 'label': 'baseline', 'seeds': [0, 1]})
-        for diff in FIXED or []:   # a designed level lists every config up front, 2 seeds each
+        for diff in REF + (FIXED or []):   # reference / designed configs listed up front, 2 seeds each
             configs.append({'cid': f'z{len(configs):03d}', 'diff': diff, 'label': label(diff), 'seeds': [0, 1]})
             seen.add(json.dumps(diff, sort_keys=True))
         with open(idx_f, 'a') as f:
@@ -266,11 +315,11 @@ def main(jobs):
                 if diff is None:
                     stopping = True
                     break
-                c = {'cid': f'z{len(configs):03d}', 'diff': diff, 'label': label(diff), 'seeds': [0]}
+                c = {'cid': f'{pfx}z{len(configs):03d}', 'diff': diff, 'label': label(diff), 'seeds': SAMPLE_SEEDS}
                 configs.append(c)
                 with open(idx_f, 'a') as f:
                     f.write(json.dumps(c) + '\n')
-                queue = [(c, p, 0) for p in PROBLEMS]
+                queue = [(c, p, s) for s in SAMPLE_SEEDS for p in PROBLEMS]
                 print(f'sampled {c["cid"]}: {c["label"]}', flush=True)
             c, prob, seed = queue.pop(0)
             name = f'{c["cid"]}_{prob}_s{seed}'

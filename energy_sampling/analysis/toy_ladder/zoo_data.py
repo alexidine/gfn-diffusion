@@ -143,7 +143,8 @@ def one_run(c, prob, seed, H):
 
 def build():
     H = entropies()
-    configs = jl(f'{OUT}/index.jsonl')
+    import glob   # one index per sampler: index.jsonl, or index_a<k>.jsonl on a multi-GPU level
+    configs = [c for f in sorted(glob.glob(f'{OUT}/index*.jsonl')) for c in jl(f)]
     runs = [one_run(c, p, s, H) for c in configs for s in c['seeds'] for p in PROBLEMS]
     return {'updated': time.strftime('%Y-%m-%d %H:%M'),
             'level': LEVEL,
