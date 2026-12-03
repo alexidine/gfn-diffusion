@@ -1,0 +1,369 @@
+"""Smallest trained version of the start-conditioned half-bridge (design note section 3.19, rung O1).
+
+1D asymmetric double well (ground_truth.py), one fixed start A, horizon T, Euler-Maruyama step dt.
+
+Processes (t_k = k dt, x_0 = A):
+  forward   x_{k+1} = x_k + [b(x_k) + u_theta(x_k, t_k)] dt + sigma sqrt(dt) xi
+  physics   the same step with u = 0                      (reference, never learned)
+  helper    x_k = x_{k+1} + [-(x_{k+1} - A) / t_{k+1} + r_phi(x_{k+1}, t_{k+1})] dt
+                  + sqrt(k / (k+1) sigma^2 dt) xi,  k = N-1 .. 1;  x_0 = A
+            (r_phi = 0 is the Brownian bridge pinned at A)
+  noising   from x_T ~ pi back to A, by the Brownian bridge (--noise bb) or the current helper
+            (--noise helper): off-policy data paths only, never in the loss
+
+Forward loss, helper frozen, a = c / (1 + c) (a = 1 for c = infinity):
+  delta = log P_F - a (log pi~(x_T) + log P_B) - (1 - a) log P_phys
+        = D_theta + a K,   D_theta = log P_F - log P_phys = sum_k [e_k u_k - u_k^2 dt / 2] / sigma^2,
+                           K = log P_phys - log pi~(x_T) - log P_B,  e_k = x_{k+1} - x_k - b_k dt
+  loss  = batch variance of delta (log-variance), on a mix of on-policy and noised data paths.
+Helper refit: maximum likelihood of the helper's backward step on fresh forward paths (a weighted
+least-squares regression), never by the residual.  Rounds: c fixed for rounds 1..R-1, c = infinity
+in round R (routes first, then the endpoint).
+
+Readouts are scored against the grid ground truth at the same dt: the exact control u*_a run through
+the same evaluator gives the floor.
+"""
+import argparse
+import json
+import math
+import os
+import time
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+torch.set_default_dtype(torch.float64)
+
+BETA = 5.0
+TILT = 0.25
+SIG2 = 2.0 / BETA
+SIG = math.sqrt(SIG2)
+
+
+def U(x):
+    return (x ** 2 - 1) ** 2 + TILT * x
+
+
+def bfun(x):
+    return -(4 * x * (x ** 2 - 1) + TILT)
+
+
+class Net(nn.Module):
+    """MLP f(x, t), float32 inside, zero output at initialisation."""
+
+    def __init__(self, width, depth, T):
+        super().__init__()
+        layers, d = [], 2
+        for _ in range(depth):
+            layers += [nn.Linear(d, width), nn.SiLU()]
+            d = width
+        last = nn.Linear(d, 1)
+        nn.init.zeros_(last.weight)
+        nn.init.zeros_(last.bias)
+        self.net = nn.Sequential(*layers, last).float()
+        self.T = T
+
+    def forward(self, x, t):
+        z = torch.stack([x, t / self.T], -1).float()
+        return self.net(z).squeeze(-1).double()
+
+
+class GT:
+    def __init__(self, path):
+        d = np.load(path)
+        self.x = torch.tensor(d["x"])
+        self.x0, self.hx, self.M = float(d["x"][0]), float(d["x"][1] - d["x"][0]), d["x"].size
+        self.pi = torch.tensor(d["pi"])
+        self.A, self.xs = float(d["A"]), float(d["x_saddle"])
+        self.T, self.dt = float(d["T"]), float(d["dt"])
+        self.tabs = {k: torch.tensor(d[k]) for k in d.files if k.startswith(("ustar_", "rev_star"))}
+
+    def interp(self, name, xs, ks):
+        """Linear interpolation in x of table[name][k, :]; xs and ks broadcast to the same shape."""
+        tab = self.tabs[name]
+        s = ((xs - self.x0) / self.hx).clamp(0, self.M - 1 - 1e-9)
+        i = s.floor().long()
+        w = s - i
+        flat = tab.reshape(-1)
+        base = ks.expand_as(i) * self.M
+        return flat[base + i] * (1 - w) + flat[base + i + 1] * w
+
+
+class Run:
+    def __init__(self, gt, args):
+        self.gt, self.a = gt, args
+        self.A, self.T, self.dt = gt.A, gt.T, gt.dt
+        self.N = int(round(self.T / self.dt))
+        self.tk = self.dt * torch.arange(self.N + 1, dtype=torch.float64)
+        self.calls_train = 0
+
+    # ------------------------------------------------------------------ sampling
+    @torch.no_grad()
+    def sample_forward(self, drift, n, chunk=4096):
+        """drift(x, k) -> learned part of the drift at step k; returns paths (n, N+1) and b (n, N)."""
+        N, dt = self.N, self.dt
+        XS, BS = [], []
+        for s in range(0, n, chunk):
+            m = min(chunk, n - s)
+            xs = torch.empty(m, N + 1)
+            bs = torch.empty(m, N)
+            x = torch.full((m,), self.A)
+            xs[:, 0] = x
+            for k in range(N):
+                bk = bfun(x)
+                bs[:, k] = bk
+                x = x + (bk + drift(x, k)) * dt + SIG * math.sqrt(dt) * torch.randn(m)
+                xs[:, k + 1] = x
+            XS.append(xs)
+            BS.append(bs)
+        return torch.cat(XS), torch.cat(BS)
+
+    @torch.no_grad()
+    def sample_bridge(self, n, helper=None):
+        """Backward from x_T ~ pi (grid inverse CDF + jitter within a cell) to A: the Brownian bridge
+        pinned at A, plus the helper's correction r_phi when a helper is given."""
+        N, dt, gt = self.N, self.dt, self.gt
+        idx = torch.multinomial(gt.pi, n, replacement=True)
+        x = gt.x[idx] + gt.hx * (torch.rand(n) - 0.5)
+        xs = torch.empty(n, N + 1)
+        xs[:, N] = x
+        for k in range(N - 1, 0, -1):
+            t1 = (k + 1) * dt
+            drift = -(x - self.A) / t1
+            if helper is not None:
+                drift = drift + helper(x, torch.full_like(x, t1))
+            x = x + drift * dt + math.sqrt(k / (k + 1) * SIG2 * dt) * torch.randn(n)
+            xs[:, k] = x
+        xs[:, 0] = self.A
+        return xs, bfun(xs[:, :N])
+
+    # ------------------------------------------------------------------ path log-densities
+    def log_phys(self, xs, bs):
+        e = xs[:, 1:] - xs[:, :-1] - bs * self.dt
+        v = SIG2 * self.dt
+        return (-(e ** 2) / (2 * v) - 0.5 * math.log(2 * math.pi * v)).sum(1)
+
+    @torch.no_grad()
+    def log_PB(self, helper, xs, chunk=256):
+        N, dt = self.N, self.dt
+        k = torch.arange(1, N, dtype=torch.float64)
+        t1 = (k + 1) * dt
+        var = (k / (k + 1)) * SIG2 * dt
+        out = torch.empty(xs.shape[0])
+        for s in range(0, xs.shape[0], chunk):
+            X = xs[s:s + chunk]
+            xk1, xk = X[:, 2:], X[:, 1:N]
+            tt = t1.expand_as(xk1)
+            mean = xk1 + (-(xk1 - self.A) / tt + helper(xk1, tt)) * dt
+            out[s:s + chunk] = (-(xk - mean) ** 2 / (2 * var) - 0.5 * torch.log(2 * math.pi * var)).sum(1)
+        return out
+
+    def K(self, helper, xs, bs):
+        with torch.no_grad():
+            return self.log_phys(xs, bs) + BETA * U(xs[:, -1]) - self.log_PB(helper, xs)
+
+    def D(self, fwd, xs, bs):
+        """log P_F - log P_phys per path (differentiable in theta; paths detached)."""
+        N = self.N
+        u = fwd(xs[:, :N], self.tk[:N].expand(xs.shape[0], N))
+        e = xs[:, 1:] - xs[:, :-1] - bs * self.dt
+        return ((e * u - 0.5 * u * u * self.dt) / SIG2).sum(1), u
+
+    @torch.no_grad()
+    def D_nograd(self, drift_tab, xs, bs, chunk=512):
+        Ds, Us = [], []
+        for s in range(0, xs.shape[0], chunk):
+            X, B = xs[s:s + chunk], bs[s:s + chunk]
+            u = drift_tab(X[:, :self.N])
+            e = X[:, 1:] - X[:, :-1] - B * self.dt
+            Ds.append(((e * u - 0.5 * u * u * self.dt) / SIG2).sum(1))
+            Us.append(u)
+        return torch.cat(Ds), torch.cat(Us)
+
+    # ------------------------------------------------------------------ helper refit
+    def fit_helper(self, helper, opt, xs, steps, m):
+        n, N, dt = xs.shape[0], self.N, self.dt
+        last = []
+        for it in range(steps):
+            p = torch.randint(n, (m,))
+            k = torch.randint(1, N, (m,))
+            xk1, xk = xs[p, k + 1], xs[p, k]
+            t1 = (k + 1).double() * dt
+            y = (xk - xk1) / dt + (xk1 - self.A) / t1
+            w = (k + 1).double() / k.double()
+            loss = (w * (y - helper(xk1, t1)) ** 2).mean() * dt / SIG2
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            if it >= steps - 50:
+                last.append(loss.item())
+        return float(np.mean(last))
+
+    @torch.no_grad()
+    def helper_err(self, helper, xs, chunk=256):
+        """(beta/4) E sum_k |rev_phi - rev*|^2 dt on the given paths, at (x_{k+1}, t_{k+1}), k = 1..N-1."""
+        N, dt = self.N, self.dt
+        kk = torch.arange(2, N + 1)
+        tt = kk.double() * dt
+        tot, nmask, ntot = [], 0, 0
+        for s in range(0, xs.shape[0], chunk):
+            X = xs[s:s + chunk, 2:]
+            T2 = tt.expand_as(X)
+            rev_phi = -(X - self.A) / T2 + helper(X, T2)
+            rev_st = self.gt.interp("rev_star", X, kk)
+            ok = torch.isfinite(rev_st)
+            d2 = torch.where(ok, (rev_phi - rev_st) ** 2, torch.zeros_like(X))
+            tot.append(d2.sum(1) * dt * BETA / 4)
+            nmask += int((~ok).sum())
+            ntot += ok.numel()
+        return float(torch.cat(tot).mean()), nmask / ntot
+
+    # ------------------------------------------------------------------ readouts
+    @torch.no_grad()
+    def readouts(self, drift_tab, xs, bs, a_target):
+        """drift_tab(X) -> u on X[:, :N] (no grad).  a_target picks the exact control to compare to."""
+        gt, N, dt = self.gt, self.N, self.dt
+        D, u = self.D_nograd(drift_tab, xs, bs)
+        logw = -D
+        kk = torch.arange(N)
+        ustar = torch.cat([gt.interp(f"ustar_a{a_target:g}", xs[s:s + 512, :N], kk)
+                           for s in range(0, xs.shape[0], 512)])
+        n = xs.shape[0]
+        inB = (xs[:, -1] > gt.xs).double()
+        isw = inB * torch.exp(logw)
+        # endpoint-regressed spread of log w: residual after per-bin means on 40 quantile bins of x_T
+        q = torch.quantile(xs[:, -1], torch.linspace(0, 1, 41))
+        bins = torch.bucketize(xs[:, -1], q[1:-1])
+        means = torch.zeros(40).index_add_(0, bins, logw) / torch.bincount(bins, minlength=40).clamp(min=1)
+        resid = logw - means[bins]
+        return dict(
+            n=n,
+            B_frac=float(inB.mean()), B_frac_se=float(inB.std() / math.sqrt(n)),
+            IS_pTB=float(isw.mean()), IS_pTB_se=float(isw.std() / math.sqrt(n)),
+            bias_cost=float((BETA / 4) * (u ** 2).sum(1).mean() * dt),
+            KL_to_target=float((BETA / 4) * ((u - ustar) ** 2).sum(1).mean() * dt),
+            logw_spread=float(resid.std()),
+            mean_logw=float(logw.mean()),
+        )
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--gt", default="C:/Users/mikem/Projects/mxt_gfn/gfn_diffusion/energy_sampling/SCRATCH/nsde_toys/out/gt_adw_b5_T2.npz")
+    ap.add_argument("--out", default="C:/Users/mikem/Projects/mxt_gfn/gfn_diffusion/energy_sampling/SCRATCH/nsde_toys/out/run_o1.json")
+    ap.add_argument("--rounds", type=int, default=7)
+    ap.add_argument("--c", type=float, default=1.0)
+    ap.add_argument("--fwd_steps", type=int, default=400)
+    ap.add_argument("--mb_on", type=int, default=64)
+    ap.add_argument("--mb_off", type=int, default=64)
+    ap.add_argument("--refresh_every", type=int, default=100)
+    ap.add_argument("--n_refresh", type=int, default=512)
+    ap.add_argument("--n_off", type=int, default=2048)
+    ap.add_argument("--max_off", type=int, default=8192)
+    ap.add_argument("--noise", choices=["bb", "helper"], default="bb")
+    ap.add_argument("--n_fit", type=int, default=4096)
+    ap.add_argument("--helper_steps", type=int, default=2000)
+    ap.add_argument("--pairs", type=int, default=16384)
+    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--width", type=int, default=64)
+    ap.add_argument("--depth", type=int, default=3)
+    ap.add_argument("--n_eval", type=int, default=20000)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--threads", type=int, default=4)
+    args = ap.parse_args()
+    torch.set_num_threads(args.threads)
+    torch.manual_seed(args.seed)
+    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+
+    gt = GT(args.gt)
+    R = Run(gt, args)
+    N = R.N
+    fwd = Net(args.width, args.depth, R.T)
+    helper = Net(args.width, args.depth, R.T)
+    opt_f = torch.optim.Adam(fwd.parameters(), lr=args.lr)
+    opt_h = torch.optim.Adam(helper.parameters(), lr=args.lr)
+    log = dict(args=vars(args), rounds=[])
+
+    def fwd_step_drift(x, k):
+        return fwd(x, torch.full_like(x, k * R.dt))
+
+    def fwd_tab(X):
+        return fwd(X, R.tk[:N].expand(X.shape[0], N))
+
+    t0 = time.time()
+    on_x, on_b = R.sample_forward(fwd_step_drift, args.n_fit)
+    R.calls_train += args.n_fit * N
+    off_x = torch.empty(0, N + 1)
+    off_b = torch.empty(0, N)
+
+    for r in range(1, args.rounds + 1):
+        a = 1.0 if r == args.rounds else args.c / (1 + args.c)
+        nx, nb = R.sample_bridge(args.n_off, helper if args.noise == "helper" else None)
+        R.calls_train += args.n_off * N
+        off_x, off_b = torch.cat([off_x, nx])[-args.max_off:], torch.cat([off_b, nb])[-args.max_off:]
+        K_on, K_off = R.K(helper, on_x, on_b), R.K(helper, off_x, off_b)
+        losses = []
+        for s in range(args.fwd_steps):
+            if s > 0 and s % args.refresh_every == 0:
+                fx, fb = R.sample_forward(fwd_step_drift, args.n_refresh)
+                R.calls_train += args.n_refresh * N
+                on_x = torch.cat([on_x[args.n_refresh:], fx])
+                on_b = torch.cat([on_b[args.n_refresh:], fb])
+                K_on = torch.cat([K_on[args.n_refresh:], R.K(helper, fx, fb)])
+            i_on = torch.randint(on_x.shape[0], (args.mb_on,))
+            i_off = torch.randint(off_x.shape[0], (args.mb_off,))
+            X = torch.cat([on_x[i_on], off_x[i_off]])
+            Bv = torch.cat([on_b[i_on], off_b[i_off]])
+            Kv = torch.cat([K_on[i_on], K_off[i_off]])
+            Dv, _ = R.D(fwd, X, Bv)
+            delta = Dv + a * Kv
+            loss = ((delta - delta.mean()) ** 2).mean()
+            opt_f.zero_grad()
+            loss.backward()
+            opt_f.step()
+            losses.append(loss.item())
+        xs, bs = R.sample_forward(fwd_step_drift, args.n_fit)
+        R.calls_train += args.n_fit * N
+        rec = dict(round=r, c=("inf" if a == 1.0 else args.c), a=a,
+                   logvar_loss_last50=float(np.mean(losses[-50:])),
+                   **R.readouts(fwd_tab, xs, bs, a))
+        rec["helper_err_before"], rec["helper_masked_frac"] = R.helper_err(helper, xs)
+        if r < args.rounds:
+            rec["helper_fit_loss"] = R.fit_helper(helper, opt_h, xs, args.helper_steps, args.pairs)
+            rec["helper_err_after"], _ = R.helper_err(helper, xs)
+        on_x, on_b = xs, bs
+        rec["calls_train"] = R.calls_train
+        rec["wall_s"] = time.time() - t0
+        log["rounds"].append(rec)
+        print(json.dumps(rec), flush=True)
+
+    # final evaluation and floors (exact controls through the same evaluator); eval calls not counted
+    xs, bs = R.sample_forward(fwd_step_drift, args.n_eval)
+    log["final"] = R.readouts(fwd_tab, xs, bs, 1.0)
+    log["final"]["helper_err"], _ = R.helper_err(helper, xs[:4096])
+    for a in (1.0, 0.5):
+        name = f"ustar_a{a:g}"
+
+        def exact_step(x, k, name=name):
+            return gt.interp(name, x, torch.tensor(k))
+
+        def exact_tab(X, name=name):
+            return gt.interp(name, X, torch.arange(N))
+
+        ex, eb = R.sample_forward(exact_step, args.n_eval)
+        log[f"floor_a{a:g}"] = R.readouts(exact_tab, ex, eb, a)
+        if a == 1.0:
+            log["floor_a1"]["helper_err_of_exact_rev"] = 0.0
+    with open(os.path.join(os.path.dirname(args.gt), os.path.basename(args.gt).replace(".npz", ".json"))) as f:
+        log["grid"] = json.load(f)
+    log["calls_train"] = R.calls_train
+    log["wall_s"] = time.time() - t0
+    with open(args.out, "w") as f:
+        json.dump(log, f, indent=1)
+    torch.save(dict(fwd=fwd.state_dict(), helper=helper.state_dict()), args.out.replace(".json", ".pt"))
+    print(json.dumps({k: log[k] for k in ("final", "floor_a1", "floor_a0.5", "calls_train", "wall_s")}, indent=1))
+
+
+if __name__ == "__main__":
+    main()
