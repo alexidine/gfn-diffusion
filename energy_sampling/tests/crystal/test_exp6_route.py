@@ -8,7 +8,13 @@ What each test would catch:
   * the elj route moved by the change (its mol_energy is still analyze's eLJ divided by z_prime);
   * a misspelt exp6_kwargs key, exp6 options in analyze_kwargs, or a non-unit lj_coeff accepted silently;
   * the parameter set missing from the checkpoint problem definition or the stored-row identity, an absent key and
-    its default naming different problems, or exp6_kwargs renaming an elj run's checkpoints.
+    its default naming different problems, or exp6_kwargs renaming an elj run's checkpoints;
+  * MMFF charges of a formally charged molecule (an azide, [N-]=[N+]=Nc1ccon1) taken from bond orders perceived from
+    the geometry instead of its SMILES (energy_config.exp6_smiles), whether the scored rows carry an identifier or
+    only the mol_id buffer and store rows keep, or the SMILES left on the scored batch;
+  * a condition molecule without a SMILES, or whose SMILES does not match its geometry, reaching training instead of
+    being refused at init (train.py init_identifiers), or the exp6 route accepted without a SMILES table;
+  * the SMILES table's path renaming checkpoints or prior scan caches.
 
 CPU only. The acridine crystals are MXtalTools' tests/datasets/mini_acridine.pt (skipped when absent).
 
@@ -16,15 +22,19 @@ CPU only. The acridine crystals are MXtalTools' tests/datasets/mini_acridine.pt 
 """
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 import noised_prior as NP
+import prior_scan_cache
 import utils
 from energies.molecular_crystal import EXP6_KWARGS_DEFAULT, MolecularCrystal, exp6_settings
 from mxtaltools.analysis import exp6_ff as ff
+from mxtaltools.dataset_utils.data_classes import MolCrystalData, MolData
 from mxtaltools.dataset_utils.utils import collate_data_list
+from train import Modeller
 
 pytestmark = pytest.mark.fast
 
@@ -33,12 +43,22 @@ ACRIDINE = Path(ff.__file__).resolve().parents[2] / 'tests' / 'datasets' / 'mini
 TUNED = Path(r'D:\crystal_datasets\exp6cal_refit_dec02\tuned_wmin5.json')   # a fitted set; used when present
 COMPUTED = ['mace', 'mace_pot', 'mace_gas_pot', 'elj', 'lj', 'exp6', 'reduction_en', 'rdf', 'fingerprint', 'rdf_bins',
             'mol_energy', 'gfn_energy', 'lj_coeff']
+ACRIDINE_SMILES = 'c1ccc2nc3ccccc3cc2c1'
+AZIDE = '[N-]=[N+]=Nc1ccon1'   # pool8 chunk 0: geometry-perceived MMFF charges differ from its SMILES ones by 1.06 e
 
 
 def _args(capsys):
     a = utils.get_train_args(['--config', str(CANONICAL)])
     capsys.readouterr()
     return a
+
+
+def _smiles_table(tmp_path, entries):
+    """A tab-separated exp6_smiles table (columns key, smiles) of {identifier: SMILES}."""
+    path = tmp_path / 'mols.tsv'
+    rows = ['key\tsmiles\tsplit'] + [f'{k}\t{v}\ttrain' for k, v in entries.items()]
+    path.write_text('\n'.join(rows) + '\n')
+    return str(path)
 
 
 def _energy(args, **over):
@@ -76,9 +96,9 @@ def _tuned_fit(tmp_path):
     return str(path)
 
 
-def _score(args, rows, zp, **over):
+def _score(args, rows, zp, sg=14, **over):
     """The trainer's path for stored rows (train.py _score_prior_rows): latents off the rows, analyze_crystal_batch."""
-    ef = _energy(args, space_groups=[14], z_primes=[zp], **over)
+    ef = _energy(args, space_groups=[sg], z_primes=[zp], **over)
     batch = collate_data_list([c.clone() for c in rows], max_z_prime=zp)
     x = batch.latent_params(gauge_fix_free_axes=True)
     _, scored = ef.analyze_crystal_batch(x, batch, torch.full((len(rows),), 2.5), return_batch=True)
@@ -98,7 +118,9 @@ def test_the_trainer_exp6_energy_is_crystal_exp6_energy(acridine, zp, capsys, tm
     args.energy_function = 'exp6'
     seen = []
     for params in _params_cases(tmp_path):
-        ef, scored = _score(args, acridine[zp], zp, exp6_kwargs={'params': params, 'charges': 'mmff'})
+        table = _smiles_table(tmp_path, {str(c.identifier): ACRIDINE_SMILES for c in acridine[zp]})
+        ef, scored = _score(args, acridine[zp], zp, exp6_kwargs={'params': params, 'charges': 'mmff'},
+                            exp6_smiles=table)
         ref = ff.crystal_exp6_energy(_strip(scored), params, charges='mmff', form='exp6', cutoff=10,
                                      std_orientation=False)
         got = scored.mol_energy.reshape(-1).double()
@@ -157,8 +179,95 @@ def test_the_parameter_set_is_identity_on_the_exp6_route_only(capsys, tmp_path):
     args.energy_config.exp6_kwargs = {'params': path, 'charges': 'mmff'}
     assert utils.problem_hash(utils.get_problem_definition(args)) != utils.problem_hash(absent)
 
-    run = NP.identity(args, _energy(args))
+    table = _smiles_table(tmp_path, {'X': ACRIDINE_SMILES})
+    run = NP.identity(args, _energy(args, exp6_smiles=table))
     assert run['energy_function'] == 'exp6'
     assert run['analyze_kwargs']['exp6_params'] == path and run['analyze_kwargs']['exp6_charges'] == 'mmff'
-    fit = NP.identity(args, _energy(args, exp6_kwargs={'params': 'fit', 'charges': 'mmff'}))
+    fit = NP.identity(args, _energy(args, exp6_kwargs={'params': 'fit', 'charges': 'mmff'}, exp6_smiles=table))
     assert NP.identity_mismatch(fit, run)   # a prior scored under FIT does not load under the tuned set
+
+
+def _azide_crystals(identifier='AZIDE', n=3):
+    """n sg 2 crystals of the azide [N-]=[N+]=Nc1ccon1 (an MMFF-relaxed RDKit conformer), differing in cell and pose."""
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+    m = Chem.AddHs(Chem.MolFromSmiles(AZIDE))
+    AllChem.EmbedMolecule(m, randomSeed=7)
+    AllChem.MMFFOptimizeMolecule(m)
+    pos = torch.tensor(m.GetConformer().GetPositions(), dtype=torch.float32)
+    mol = MolData(z=torch.tensor([a.GetAtomicNum() for a in m.GetAtoms()]), pos=pos - pos.mean(0),
+                  x=torch.zeros((m.GetNumAtoms(), 1)), identifier=identifier,
+                  z_prime=torch.tensor(1, dtype=torch.long), do_mol_analysis=True)
+    return [MolCrystalData(molecule=mol.clone(), sg_ind=2, z_prime=torch.tensor(1),
+                           cell_lengths=torch.tensor([6.5, 7.0, 7.5]) + 0.3 * i,
+                           cell_angles=torch.full((3,), torch.pi / 2), aunit_centroid=torch.full((3,), 0.25),
+                           aunit_orientation=torch.tensor([0.3, 0.5, 1.0 + 0.4 * i]),
+                           aunit_handedness=torch.tensor([1.0]), identifier=identifier, max_z_prime=1)
+            for i in range(n)]
+
+
+def test_a_charged_molecule_is_scored_with_its_smiles_charges(capsys, tmp_path):
+    args = _args(capsys)
+    args.energy_function = 'exp6'
+    over = dict(sg=2, exp6_kwargs={'params': 'fit', 'charges': 'mmff'},
+                exp6_smiles=_smiles_table(tmp_path, {'AZIDE': AZIDE}))
+    rows = _azide_crystals()
+    ef, scored = _score(args, rows, 1, **over)
+    assert 'smiles' not in scored.keys()   # the SMILES ride on the batch for the analyze call only
+    got = scored.mol_energy.reshape(-1).double()
+    cell = _strip(scored)
+    cell.smiles = [AZIDE] * len(rows)
+    ref = ff.crystal_exp6_energy(cell, 'fit', charges='mmff', form='exp6', cutoff=10, std_orientation=False)
+    torch.testing.assert_close(got, ref.double(), rtol=1e-5, atol=1e-3)
+    geometry = ff.crystal_exp6_energy(_strip(scored), 'fit', charges='mmff', form='exp6', cutoff=10,
+                                      std_orientation=False)
+    assert (got - geometry.double()).abs().max() > 1.0   # kJ/mol: the geometry route is a different energy here
+
+    # a buffer or store row keeps mol_id only: scored by the registry init_identifiers installs
+    ef.check_exp6_smiles([collate_data_list(rows, max_z_prime=1)])
+    ef.set_exp6_registry({'AZIDE': 0})
+    batch = collate_data_list([c.clone() for c in rows], max_z_prime=1)
+    delattr(batch, 'identifier')
+    batch.mol_id = torch.zeros(len(rows), dtype=torch.long)
+    _, by_id = ef.analyze_crystal_batch(batch.latent_params(gauge_fix_free_axes=True), batch,
+                                        torch.full((len(rows),), 2.5), return_batch=True)
+    torch.testing.assert_close(by_id.mol_energy.reshape(-1).double(), got)
+
+
+def test_a_condition_without_usable_smiles_is_refused_at_init(capsys, tmp_path):
+    args = _args(capsys)
+    with pytest.raises(ValueError, match='exp6_smiles'):   # an inert key on another route
+        _energy(args, exp6_smiles=_smiles_table(tmp_path, {'AZIDE': AZIDE}))
+    args.energy_function = 'exp6'
+    with pytest.raises(ValueError, match='exp6_smiles is null'):   # no geometry fallback: the table is required
+        _energy(args, exp6_kwargs={'params': 'fit', 'charges': 'mmff'})
+
+    def trainer(table):
+        """init_identifiers over a training file (AZIDE) and a held-out one (ODD) on the exp6 route."""
+        m = Modeller.__new__(Modeller)
+        m.args = args
+        m.energy_function = _energy(args, space_groups=[2], z_primes=[1], exp6_smiles=_smiles_table(tmp_path, table),
+                                    exp6_kwargs={'params': 'fit', 'charges': 'mmff'})
+        m.mol_dataset = m.prior_dataset = SimpleNamespace(batch=collate_data_list(_azide_crystals(), max_z_prime=1))
+        m.test_mol_dataset = SimpleNamespace(batch=collate_data_list(_azide_crystals('ODD', 1), max_z_prime=1))
+        return m
+
+    with pytest.raises(ValueError, match='2 condition molecule') as err:
+        trainer({'AZIDE': ACRIDINE_SMILES}).init_identifiers()   # ODD: no SMILES; AZIDE: not its geometry's graph
+    assert 'ODD: no SMILES in the table' in str(err.value)
+    assert 'AZIDE' in str(err.value) and 'does not match the bond graph' in str(err.value)
+
+    m = trainer({'AZIDE': AZIDE, 'ODD': AZIDE})
+    m.init_identifiers()
+    assert m.energy_function._exp6_smiles_of_mol_id == [AZIDE, AZIDE]
+
+
+def test_the_smiles_table_renames_nothing(capsys, tmp_path):
+    args = _args(capsys)
+    args.energy_function = 'exp6'
+    args.prior_path = str(_smiles_table(tmp_path, {'A': AZIDE}))   # any file: the scan identity reads its bytes
+    before = (utils.problem_hash(utils.get_problem_definition(args)),
+              prior_scan_cache.scan_identity(args, 10, 1.0))
+    args.energy_config.exp6_smiles = 'D:/elsewhere/pool8_mols.tsv'
+    assert (utils.problem_hash(utils.get_problem_definition(args)),
+            prior_scan_cache.scan_identity(args, 10, 1.0)) == before

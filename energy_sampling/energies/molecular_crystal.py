@@ -49,6 +49,40 @@ EXP6_KWARGS_DEFAULT = {'params': EXP6_DEFAULT_PARAMS, 'charges': EXP6_DEFAULT_CH
 EXP6_KWARGS_KEYS = tuple(p[len('exp6_'):] for p in
                          inspect.signature(MolCrystalAnalysis.compute_exp6_energy).parameters
                          if p.startswith('exp6_'))
+#: exp6_kwargs charge models MXtalTools computes with RDKit from bond orders and formal charges (exp6_ff.rdkit_charges):
+#: on the exp6 route these take them from each molecule's SMILES (energy_config.exp6_smiles), never from the geometry
+EXP6_SMILES_CHARGES = ('mmff', 'gasteiger')
+
+
+def read_smiles_table(path) -> dict:
+    """{identifier: SMILES} from a tab-separated file whose header names the columns `key` (the molecule's identifier,
+    as the condition files carry it) and `smiles`, e.g. a pool's <pool>_mols.tsv. Raises on a missing column, an empty
+    SMILES, or one key given two different SMILES."""
+    import csv
+    table = {}
+    with open(path, newline='') as fh:
+        reader = csv.DictReader(fh, delimiter='\t')
+        missing = [c for c in ('key', 'smiles') if c not in (reader.fieldnames or [])]
+        if missing:
+            raise ValueError(f'energy_config.exp6_smiles {path}: no column {missing} in the header '
+                             f'{reader.fieldnames}; the table needs tab-separated columns key and smiles')
+        for row in reader:
+            key, smi = str(row['key']).strip(), str(row['smiles'] or '').strip()
+            if not smi:
+                raise ValueError(f'energy_config.exp6_smiles {path}: key {key!r} has an empty SMILES')
+            if table.get(key, smi) != smi:
+                raise ValueError(f'energy_config.exp6_smiles {path}: key {key!r} has two SMILES, '
+                                 f'{table[key]!r} and {smi!r}')
+            table[key] = smi
+    return table
+
+
+def _identifiers(batch):
+    """batch.identifier as a list of str, one per row, or None when the batch carries none."""
+    ident = getattr(batch, 'identifier', None)
+    if ident is None:
+        return None
+    return [ident] if isinstance(ident, str) else [str(i) for i in ident]
 
 
 def exp6_settings(value):
@@ -311,6 +345,7 @@ class MolecularCrystal(BaseSet):
                  energy_reference: Optional[str] = None,  # 'seed_min': score the physical leg against each condition's lowest seed energy (set_energy_reference); None: no reference
                  crystal_coordinates: str = 'latent',  # 'latent': x is the trainer latent; 'fd': x is crystal_fd's fundamental-domain chart in [-1, 1]^d (energies/fd_coordinates.py), Z' = 1 only, its rows in the slots of energies/fd_coordinates.py::FDSlotLayout over space_groups
                  exp6_kwargs: Optional[dict] = None,  # exp6 route only: the 'exp6' compute's options without the exp6_ prefix (the crystal search's exp6_kwargs), e.g. {'params': <parameter set name or exp6_params/1 JSON path>, 'charges': 'mmff'}; absent keys take EXP6_KWARGS_DEFAULT. Not read on any other route
+                 exp6_smiles: Optional[str] = None,  # exp6 route with RDKit charges (EXP6_SMILES_CHARGES) only, and required there: a table (read_smiles_table) of each molecule's SMILES by identifier, from which MXtalTools takes bond orders and formal charges (exp6_attach_smiles). Raises when set on any other route
                  ):
 
         super(MolecularCrystal, self).__init__()
@@ -442,6 +477,24 @@ class MolecularCrystal(BaseSet):
             parameter_set(self.exp6_kwargs['params'])   # an unknown name or unreadable file raises here, not mid-run
             self.analyze_kwargs.update({f'exp6_{k}': v for k, v in self.exp6_kwargs.items()})
             print(f'exp6 energy: {self.exp6_kwargs}')
+        # RDKit charges on the exp6 route take bond orders and formal charges from each molecule's SMILES: MXtalTools
+        # perceives them from the geometry when a crystal carries none, which raises on some molecules and moves the
+        # charges of others (an azide by 1.06 e, its crystal by up to 28 kJ/mol), and the fitted parameter sets were
+        # fitted with SMILES charges. identifier -> SMILES, and the identifiers whose charges computed (check_exp6_smiles)
+        self.exp6_smiles = None
+        self._exp6_checked = set()
+        self._exp6_smiles_of_mol_id = None   # mol_id -> SMILES, installed by set_exp6_registry
+        if self.exp6_kwargs is not None and self.exp6_kwargs['charges'] in EXP6_SMILES_CHARGES:
+            if exp6_smiles is None:
+                raise ValueError(f"energy_config.exp6_smiles is null, but the exp6 route's "
+                                 f"{self.exp6_kwargs['charges']!r} charges need each molecule's SMILES: name a "
+                                 f"tab-separated table with columns key (the condition identifier) and smiles")
+            self.exp6_smiles = read_smiles_table(exp6_smiles)
+            print(f'exp6 charges: bond orders from the SMILES of {exp6_smiles} ({len(self.exp6_smiles)} molecules)')
+        elif exp6_smiles is not None:
+            raise ValueError(f'energy_config.exp6_smiles is read on the exp6 route with charges in '
+                             f'{EXP6_SMILES_CHARGES} only, not {self.energy_function!r}'
+                             + (f" with charges {self.exp6_kwargs['charges']!r}" if self.exp6_kwargs else ''))
         self.host_gas_phase_reference = bool(host_gas_phase_reference)
         # mol_id -> isolated-molecule MLIP energy, filled lazily on first sight of
         # each molecule. Deliberately NOT checkpointed: it is a pure function of the
@@ -691,6 +744,110 @@ class MolecularCrystal(BaseSet):
             raise ValueError(f"energy reference: {int((~torch.isfinite(table)).sum())} conditions "
                              f"have no finite reference")
         self.energy_reference = table
+
+    def _exp6_parts(self, smiles: str, z_prime: int):
+        """A crystal's per-molecule SMILES: `smiles` split on '|' when it names z_prime molecules, else z_prime copies
+        of it (one molecule, Z' units). Raises on any other count: MXtalTools would perceive that crystal's charges
+        from the geometry (exp6_ff.batch_charges)."""
+        parts = smiles.split('|')
+        if len(parts) == z_prime:
+            return parts
+        if len(parts) == 1:
+            return parts * z_prime
+        raise ValueError(f"exp6: SMILES {smiles!r} names {len(parts)} molecules, the crystal Z' {z_prime}")
+
+    def check_exp6_smiles(self, batches):
+        """Compute the RDKit charges (exp6_ff.rdkit_charges, the run's charge model) of every molecule of one row per
+        identifier not yet checked, over `batches` (crystal batches carrying `identifier`, z, pos and their unit map),
+        with that identifier's SMILES from energy_config.exp6_smiles. Raises ValueError listing every identifier with
+        no SMILES in the table, or whose SMILES does not match its geometry's bond graph or gives no charges (MMFF94
+        parameters missing, charges not summing to the net charge). A no-op off the SMILES route. The charges are
+        cached by MXtalTools by (model, SMILES, atoms, bond graph), so the scoring calls that follow reuse them."""
+        if getattr(self, 'exp6_smiles', None) is None:
+            return
+        from mxtaltools.analysis.exp6_ff import aunit_molecule_index, rdkit_charges
+        model = self.exp6_kwargs['charges']
+        failures, n_checked = {}, 0
+        for batch in batches:
+            ids = _identifiers(batch) if batch is not None else None
+            if not ids:
+                continue
+            first = {}
+            for row, ident in enumerate(ids):
+                if ident not in self._exp6_checked and ident not in failures and ident not in first:
+                    first[ident] = row
+            if not first:
+                continue
+            for ident in [i for i in first if i not in self.exp6_smiles]:
+                failures[ident] = 'no SMILES in the table'
+                del first[ident]
+            if not first:
+                continue
+            sub = batch.subsample_new_batch(torch.tensor(list(first.values()), dtype=torch.long))
+            mol = aunit_molecule_index(sub).cpu()
+            bounds = torch.cat([torch.zeros(1, dtype=torch.long), torch.cumsum(torch.bincount(mol), 0)]).tolist()
+            z, pos = sub.z.cpu(), sub.pos.detach().cpu()
+            zp = sub.z_prime.reshape(-1).long().tolist()
+            starts = np.concatenate([[0], np.cumsum(zp)]).tolist()   # each row's first unit
+            if starts[-1] != len(bounds) - 1:
+                raise RuntimeError(f"check_exp6_smiles: {len(bounds) - 1} molecules in {len(zp)} rows of Z' {zp[:5]}...")
+            for g, ident in enumerate(first):
+                try:
+                    for k, s in enumerate(self._exp6_parts(self.exp6_smiles[ident], zp[g])):
+                        a, b = bounds[starts[g] + k], bounds[starts[g] + k + 1]
+                        rdkit_charges(z[a:b], pos[a:b], model, smiles=s)
+                    self._exp6_checked.add(ident)
+                    n_checked += 1
+                except Exception as e:   # every molecule is tried, and every failure listed below
+                    failures[ident] = f'{self.exp6_smiles[ident]!r}: {e}'
+        if failures:
+            shown = sorted(failures.items())[:50]
+            raise ValueError(
+                f"exp6 route: {len(failures)} condition molecule(s) have no usable SMILES for their "
+                f"{model!r} charges, and the exp6 route does not fall back to charges perceived from the geometry. "
+                f"Remove them from the run's condition files or fix their entries in energy_config.exp6_smiles:\n"
+                + '\n'.join(f'  {k}: {v}' for k, v in shown)
+                + (f'\n  ... and {len(failures) - len(shown)} more' if len(failures) > len(shown) else ''))
+        if n_checked:
+            print(f'exp6 charges: SMILES charges computed for {n_checked} molecule(s) '
+                  f'({len(self._exp6_checked)} checked in all)', flush=True)
+
+    def set_exp6_registry(self, identifier_registry: dict):
+        """Install mol_id -> SMILES from train.py's identifier -> mol_id registry, so a row carrying only mol_id (a
+        buffer or store row) is scored with its molecule's SMILES. Raises unless check_exp6_smiles has passed every
+        identifier of the registry. A no-op off the SMILES route."""
+        if getattr(self, 'exp6_smiles', None) is None:
+            return
+        unchecked = sorted(set(identifier_registry) - self._exp6_checked)
+        if unchecked:
+            raise ValueError(f'exp6 route: {len(unchecked)} registered molecule(s) were never checked for SMILES '
+                             f'charges (check_exp6_smiles), e.g. {unchecked[:5]}')
+        table = [None] * (max(identifier_registry.values(), default=-1) + 1)
+        for ident, mol_id in identifier_registry.items():
+            table[int(mol_id)] = self.exp6_smiles[ident]
+        self._exp6_smiles_of_mol_id = table
+
+    def exp6_row_smiles(self, crystal_batch) -> list:
+        """Each row's SMILES as exp6_ff.batch_charges reads them (one per molecule, joined by '|' when Z' > 1): by
+        mol_id once set_exp6_registry has run and the batch carries one, else by identifier. Raises on a row whose
+        molecule has no SMILES, or a batch carrying neither key."""
+        n = crystal_batch.num_graphs
+        mol_id = getattr(crystal_batch, 'mol_id', None)
+        if mol_id is not None and self._exp6_smiles_of_mol_id is not None:
+            table = self._exp6_smiles_of_mol_id
+            keys = torch.as_tensor(mol_id).reshape(-1).tolist()
+            smiles = [table[k] if 0 <= k < len(table) else None for k in keys]
+        else:
+            keys = _identifiers(crystal_batch)
+            if keys is None or len(keys) != n:
+                raise ValueError('exp6 route: a scored batch carries no mol_id the SMILES registry covers and no '
+                                 'identifier per row, so its molecules\' SMILES cannot be found')
+            smiles = [self.exp6_smiles.get(k) for k in keys]
+        missing = sorted({str(k) for k, s in zip(keys, smiles) if s is None})
+        if missing:
+            raise ValueError(f'exp6 route: no SMILES for molecule(s) {missing[:10]} of a scored batch')
+        zp = crystal_batch.z_prime.reshape(-1).long().tolist()
+        return ['|'.join(self._exp6_parts(s, z)) for s, z in zip(smiles, zp)]
 
     def energy_reference_for(self, condition_id) -> torch.Tensor:
         """E_ref per row, on condition_id's device."""
@@ -1165,8 +1322,21 @@ class MolecularCrystal(BaseSet):
             if hasattr(crystal_batch, 'width'):
                 analyze_kwargs['width'] = crystal_batch.width.to(x.device)
 
-        with torch.set_grad_enabled(keep_grads):
-            out = self.analyze_density_guarded(crystal_batch, analyze_kwargs)
+        # the exp6 route's RDKit charges: each row's SMILES rides on the batch for this analyze call only (MXtalTools
+        # exp6_ff.batch_charges reads crystal_batch.smiles), so no buffer or store row gains a string column
+        smiles_route = getattr(self, 'exp6_smiles', None) is not None
+        had_smiles, own_smiles = 'smiles' in crystal_batch.keys(), getattr(crystal_batch, 'smiles', None)
+        if smiles_route:
+            crystal_batch.smiles = self.exp6_row_smiles(crystal_batch)
+        try:
+            with torch.set_grad_enabled(keep_grads):
+                out = self.analyze_density_guarded(crystal_batch, analyze_kwargs)
+        finally:
+            if smiles_route:
+                if had_smiles:
+                    crystal_batch.smiles = own_smiles
+                else:
+                    delattr(crystal_batch, 'smiles')
 
         for key in out.keys():
             crystal_batch.add_graph_attr(out[key], key)

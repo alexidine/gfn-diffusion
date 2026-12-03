@@ -5098,6 +5098,12 @@ class Modeller:
         prior = prior_data['equalized_prior']
         self._refuse_mirrored_rows(prior, self.args.prior_path, 'prior_path')
         prior = self.subset_training_molecules(prior, 'prior_path')
+        # the exp6 route's SMILES charges, for every condition molecule, before any row is scored: a molecule without
+        # them raises here, all listed (MolecularCrystal.check_exp6_smiles); init_identifiers checks any further source
+        check_exp6 = getattr(self.energy_function, 'check_exp6_smiles', None)
+        if check_exp6 is not None:
+            check_exp6([getattr(getattr(self, name, None), 'batch', None)
+                        for name in ('mol_dataset', 'test_mol_dataset')] + [prior])
         prior['smiles'] = None
         # identifier is NOT wiped (unlike smiles) -- init_identifiers() needs it
         # to build the mol_id registry, and since backward training draws
@@ -5417,6 +5423,9 @@ class Modeller:
                 batch.add_graph_attr(mol_id, 'mol_id')
 
         self.energy_function.set_n_molecules(max(len(self.identifier_registry), 1))
+        if getattr(self.energy_function, 'check_exp6_smiles', None) is not None:   # exp6 route: rows keyed by mol_id
+            self.energy_function.check_exp6_smiles(batches)
+            self.energy_function.set_exp6_registry(self.identifier_registry)
         if load is not None:
             self._store_after_identifiers()
 

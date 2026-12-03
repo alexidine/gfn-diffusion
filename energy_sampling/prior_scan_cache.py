@@ -12,8 +12,8 @@ differ by more than ENERGY_TOL the cache is treated as stale, the whole prior is
 IDENTITY is everything the config can say about the scoring: the prior file (name, size, a hash of its first and last
 MiB), the row count, the energy function, the MLIP checkpoint (name and size), the space groups and Z' values, the
 coefficient the run applies to eLJ, the temperature, and every key of energy_config except those that only choose
-how the pass is chunked (CHUNKING_KEYS) and the implausible-energy screen (SCREEN_KEYS, judged by the trainer
-against the loaded rows). It cannot see a CODE change in the scoring; the row check is what catches
+how the pass is chunked (CHUNKING_KEYS), the implausible-energy screen (SCREEN_KEYS, judged by the trainer
+against the loaded rows) and the paths of molecule facts (SOURCE_KEYS). It cannot see a CODE change in the scoring; the row check is what catches
 that.
 """
 import hashlib
@@ -34,6 +34,9 @@ MAX_BAD_FRACTION = 0.01
 #: implausible_energy_below changes a scanned row only if that row's energy is under it, and
 #: Modeller._prior_scan_from_cache refuses a cache holding such a row.
 SCREEN_KEYS = ('implausible_energy_below',)
+#: energy_config keys left out of the identity because they name where facts about the prior's molecules are read
+#: from, not how they are scored: exp6_smiles, each molecule's SMILES on the exp6 route
+SOURCE_KEYS = ('exp6_smiles',)
 #: energy_config keys that choose how the pass is CHUNKED, not what it returns, entered into the identity at this
 #: fixed value. A phase-2 arm turns internal_oom_recovery on over the same prior and energy settings its MLE seed
 #: scored with it off; without this the two would hash apart and the phase-2 launch would score every row again.
@@ -85,7 +88,7 @@ def scan_identity(args, n_rows, lj_coeff):
         'z_primes': _plain(getattr(args, 'z_primes', None)),
         'lj_coeff': None if lj_coeff is None else float(lj_coeff),
         'energy_config': {k: CHUNKING_KEYS.get(k, v) for k, v in _plain(args.energy_config).items()
-                          if k not in SCREEN_KEYS},
+                          if k not in SCREEN_KEYS + SOURCE_KEYS},
         # the analysis as it runs, code defaults included (an LJ-family energy's cutoff switch, 2026-11-19)
         'analyze_kwargs_effective': _plain(_effective_analyze_kwargs(
             args.energy_function, getattr(args.energy_config, 'analyze_kwargs', None))),

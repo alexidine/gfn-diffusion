@@ -917,7 +917,10 @@ _NON_IDENTITY_ENERGY_CONFIG_KEYS = ('density_coeff', 'bounding_coeff', 'reductio
                                     # its log Z moves -- so, as for reward_range, log Z is
                                     # NOT comparable across settings. A full resume across a
                                     # change is refused separately, by resolve_energy_reference.
-                                    'energy_reference')
+                                    'energy_reference',
+                                    # the exp6 route's table of each molecule's SMILES: a path to facts about the
+                                    # molecules prior_path already names, not a setting of the energy
+                                    'exp6_smiles')
 
 # Explicit version of the problem_def SCHEMA (the set of fields below that
 # constitute a problem's identity). It rides in the dict and therefore in the
