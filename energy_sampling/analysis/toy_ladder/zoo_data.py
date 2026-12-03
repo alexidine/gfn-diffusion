@@ -32,7 +32,7 @@ def entropy(c):
     t = MixtureTarget(N=c['N'], kinds=c['kinds'], d_c=c['d_c'], M=c['M'], sigma=c['sigma'], smooth=c['smooth'],
                       mode_amp=c['mode_amp'], weight_spread=c['weight_spread'], level_amp=c['level_amp'],
                       n_feat=c['n_feat'], seed=c['target_seed'], device='cpu', aniso=c.get('aniso') or 1.0,
-                      rot=c.get('rot', 0))
+                      rot=c.get('rot', 0), hier=json.loads(c['hier']) if c.get('hier') else None)
     C = t.sample_conditions(c['n_cond'], seed=1000 + c['target_seed'])
     g = torch.Generator().manual_seed(0)
     ci = torch.randint(0, C.shape[0], (200000,), generator=g)
