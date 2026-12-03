@@ -1,0 +1,13 @@
+{"name": "w3_dec02",
+ "note": "Wave 3: the diagnosis panel's top mechanisms on both recipes, 2k forward steps per round. J recipe = c 1 x6 then inf; cert recipe = c inf x7 + route certificate. Ceiling = exact helper (grid physical reversal, never fitted). OU pin = helper defaults to physics where it has no data. fix3 = OU pin + fresh Adam per round with a 100-step ramp + helper prefit on the initial physics paths.",
+ "common": "--device cuda --threads 2 --noise helper --max_off 2048 --fwd_steps 2000 --refresh_every 500",
+ "seeds": [0, 1],
+ "arms": [
+  {"name": "J_exact", "flags": "--helper_exact 1"},
+  {"name": "J_ou", "flags": "--pin ou"},
+  {"name": "J_fix3", "flags": "--pin ou --reset_opt 1 --sched warmcos --lr_min 1e-3 --warmup 100 --prefit 1"},
+  {"name": "cert_exact", "flags": "--c_sched inf,inf,inf,inf,inf,inf,inf --cert 1.0 --helper_exact 1"},
+  {"name": "cert_ou", "flags": "--c_sched inf,inf,inf,inf,inf,inf,inf --cert 1.0 --pin ou"},
+  {"name": "cert_fix3", "flags": "--c_sched inf,inf,inf,inf,inf,inf,inf --cert 1.0 --pin ou --reset_opt 1 --sched warmcos --lr_min 1e-3 --warmup 100 --prefit 1"},
+  {"name": "cert_bb_ref", "flags": "--c_sched inf,inf,inf,inf,inf,inf,inf --cert 1.0"}
+ ]}

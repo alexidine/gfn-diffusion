@@ -1,0 +1,14 @@
+{"name": "w1_dec02",
+ "note": "Wave 1: is it under-training? Steps per round at matched path draws (same force calls), then one knob each on 2k steps.",
+ "common": "--device cuda --threads 2 --noise helper --max_off 2048",
+ "seeds": [0, 1],
+ "arms": [
+  {"name": "base400", "flags": "--fwd_steps 400 --refresh_every 100"},
+  {"name": "steps2k", "flags": "--fwd_steps 2000 --refresh_every 500"},
+  {"name": "steps8k", "flags": "--fwd_steps 8000 --refresh_every 2000"},
+  {"name": "steps2k_zoo", "flags": "--fwd_steps 2000 --refresh_every 500 --sched warmcos --warmup 200 --beta2 0.99 --ema 0.999"},
+  {"name": "steps2k_lr3e-4", "flags": "--fwd_steps 2000 --refresh_every 500 --lr 3e-4"},
+  {"name": "steps2k_balB50", "flags": "--fwd_steps 2000 --refresh_every 500 --data_B_share 0.5"},
+  {"name": "steps2k_c3", "flags": "--fwd_steps 2000 --refresh_every 500 --c 3"},
+  {"name": "steps2k_cert", "flags": "--fwd_steps 2000 --refresh_every 500 --c_sched inf,inf,inf,inf,inf,inf,inf --cert 1.0"}
+ ]}
