@@ -78,7 +78,7 @@ def main():
     axs[0].legend(fontsize=7, frameon=False, loc="upper right")
     axs[1].legend(fontsize=7, frameon=False, loc="upper right")
     fig.suptitle(f"1D asymmetric well (β = 5, T = 2, dt = 2e-3): final accuracy against training cost, one point per run "
-                 f"and seed ({skipped} runs on other grids or with no refits left out)", fontsize=9.5, color=INK)
+                 f"and seed ({skipped} runs on other grids, with Brownian-bridge noising or with no refits left out)", fontsize=9.5, color=INK)
     fig.tight_layout()
     fig.savefig(args.out, dpi=130)
     print("wrote", args.out, {f: len(v) for f, v in pts.items()}, "skipped", skipped)

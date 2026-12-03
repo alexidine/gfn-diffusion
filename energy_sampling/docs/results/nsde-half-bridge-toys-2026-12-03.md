@@ -288,3 +288,31 @@ Common: c = ∞ every round, certificate λ = 1, helper noising, 2k steps × 7 r
 - Wall time and network evaluations are not on the cost axis; force calls count path simulation only. No MLIP or crystal energy was used.
 - The B-undershoot source was probed with one control (exact helper) and one dose (`--n_fit 16384`), and that dose also quadruples the forward's on-policy pool, so it is not a helper-only dose; the budget arms shrink both together too. No arm varied certificate weight, helper capacity on B routes or forward optimisation at 8 seeds.
 - The pin and the forward steps per round are confounded between the Brownian-pin 8k and the OU-pin 2k recipes outside w3's matched pair.
+
+## Addendum, 2026-12-03 (afternoon): B fraction re-drawn with 10× the paths
+
+The B fractions in Measurements and Trends are the trainer's final evaluation, 2e4 paths per run. `analysis/nsde_toys/doc_figures.py --only redraw` re-drew the B fraction from each pooled run's saved final forward. It used 10 × 2e4 paths per run with distinct seeds per run, writing `SCRATCH/nsde_toys/out/figs_doc/redraw_B_indep.json`, `redraw_B_dt.json` and `redraw_exact.json`. Nothing above is changed. The trend line that pools the trainer's evaluations (learned −0.038 ± 0.015, exact −0.003 ± 0.009) rests on those 2e4-path evaluations.
+
+| helper (OU-pin certificate recipe, base grid) | runs | trainer's evaluation, mean log(B fraction / π(B)) ± SE | redraw (2e5 paths per run), mean log(B fraction / π(B)) ± SE | redraw, SD of log(B fraction / π(B)) over runs |
+|---|---|---|---|---|
+| learned (w3 `cert_ou`, w5 `R2`, w8 `R2`) | 12 | -0.038 ± 0.015 | -0.019 ± 0.014 | 0.047 |
+| exact physical reversal (w3 `cert_exact`, w8 `R2_exact`) | 10 | -0.003 ± 0.009 | -0.005 ± 0.006 | 0.018 |
+| learned, `--n_fit 16384` (w8 `R2_fit4x`) | 8 | -0.031 ± 0.014 | -0.030 ± 0.008 | 0.023 |
+
+Read the redraw column against the exact-helper row:
+- On the redraw, learned − exact is −0.015 ± 0.015 and `--n_fit 16384` − exact is −0.026 ± 0.010.
+- Mean of (trainer's evaluation − redraw) in B fraction: learned −0.0015 (SE 0.0004 across runs), exact +0.0001, `--n_fit 16384` −0.0000.
+- Each redraw has an evaluation SE of about 0.007 in log per run.
+
+The exact control:
+- Trainer floors repeat across arms that share a seed and RNG history: 56 of the 120 base-grid floors are distinct. Their mean B fraction is 0.08518 ± 0.00024 against π(B) = 0.08519.
+- A 20 × 2e4 redraw through the same code gives log(B/π) = −0.002 ± 0.005.
+
+At Δt = 1e-3 (10 × 2e4 paths each, own grid), the B fraction was:
+
+| run at Δt = 1e-3 | redraw B fraction ± SE |
+|---|---|
+| w5 `R2_dt1e-3` seed 2 | 0.0942 ± 0.0007 |
+| w5 `R2_dt1e-3` seed 3 | 0.0901 ± 0.0006 |
+| w4 `Rstar_dt1e-3` seed 3 | 0.0865 ± 0.0006 |
+| exact control | 0.0853 ± 0.0007 |
