@@ -266,6 +266,7 @@ if LEVEL == 9:   # owner, 2026-12-03: back to the simple problems, tricks for a 
         'beta_fwd': ('fresh-draw knee (nats)', [1.0, 2.0, 5.0]),
         'tb_from_ema': ('TB starts from MLE averaged weights', [0, 1]),
         'tb_clip_rel': ('adaptive TB grad clip, x running grad norm (0 = off)', [0.0, 2.0, 5.0]),
+        'mle_live': ('MLE on fresh kicks every step (no fixed store)', [0, 1]),
     }
 BASE_SEEDS = globals().get('BASE_SEEDS', [0, 1])
 _SPECIAL = {'lr_width': 0, 'tb_decay_frac': 0.25, 'start_heat': 1.0}
@@ -303,6 +304,7 @@ TITLE = {
     'beta': lambda v: f'stored-row knee {_g(v)} nats',
     'beta_fwd': lambda v: f'fresh-draw knee {_g(v)} nats',
     'tb_from_ema': lambda v: 'TB starts from MLE averaged weights' if v else 'TB starts from MLE raw weights',
+    'mle_live': lambda v: 'MLE on fresh kicks of the minima every step' if v else 'MLE on a fixed store of kicked rows',
     'tb_clip_rel': lambda v: (f'TB grad norm clipped at {_g(v)}x its running average (spike filter)' if v else
                               'no TB grad clip'),
     'mle_lr': lambda v: f'peak LR {_g(v)}',

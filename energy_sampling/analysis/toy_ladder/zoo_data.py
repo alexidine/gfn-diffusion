@@ -196,7 +196,8 @@ def store_desc(c):
     from run import DEFAULTS
     c = {**DEFAULTS, **c}
     n_mle = c['mle_copies'] * c['M'] if c['mle_rows'] == 'centres' else c['m_s'] * c['kicks']
-    mle = {'data': [['rows', f"{n_mle:,} rows ({c['mle_copies']} per basin minimum)"],
+    mle = {'data': [['rows', 'fresh kicks of the minima every step' if c.get('mle_live') else
+                     f"{n_mle:,} rows ({c['mle_copies']} per basin minimum)"],
                     ['kick', _kick(c['kick_law'], c['noise'], c['sigma'], c['kick_lo'], c['kick_hi'])]],
            'train': [['steps', f"{c['mle_max']:,} steps x {c['mle_batch']} rows"],
                      ['lr', f"LR {c['mle_lr']:g}, warm-up {c['mle_ramp']}, decays to {_end(c['mle_lr_end'])}"],

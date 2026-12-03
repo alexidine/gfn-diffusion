@@ -158,6 +158,9 @@ DEFAULTS = dict(
     # mle_decay_steps > 0: cosine decay of the MLE LR to mle_lr_end x over the last mle_decay_steps of mle_max, and
     # MLE runs exactly mle_max steps (no patience stop)
     mle_fresh=0, mle_decay_steps=0, mle_lr_end=0.1,
+    # mle_live=1 (mle_rows 'centres'): every MLE step draws fresh kicks of the basin minima (the same law as the stored
+    # MLE rows, equal draws per found basin) instead of sampling the fixed store: unlimited rows, nothing to memorise
+    mle_live=0,
     # TB
     loss='pooled', center='mean', beta=10.0, tb_steps=3000, tb_lr=3e-4, tb_ramp=500, tb_decay_steps=0,
     tb_lr_end=0.1, conds_per_step=16, fwd_per_cond=16, bwd_per_cond=4, head_lr=3e-3, switch='fresh', tween_steps=500,
@@ -914,6 +917,11 @@ class Arm:
                 with torch.no_grad():
                     for p, r in zip(self.flow_params, raw):
                         p.copy_(r)
+        if c['mle_live']:
+            if c['mle_rows'] != 'centres':
+                raise ValueError("mle_live needs mle_rows 'centres' (fresh kicks of the basin minima)")
+            live_c, live_m = self.cov.nonzero(as_tuple=True)   # one entry per found basin: equal draws per basin
+            live_x = self.t.mu(self.C)[live_c, live_m]
         for s in range(c['mle_max']):
             mult = lr_schedule_value(seg, s)[0]
             for g in opt.param_groups:
@@ -923,6 +931,11 @@ class Arm:
                 x, mx = self.t.sample(self.C[ci], gen=self.gen)
                 x = self.kick_rows(x, c['kick_law'], c['noise'], c['kick_lo'], c['kick_hi'], self.gen, modes=mx)
                 loss = -self.flow.log_prob(x.float(), Cf[ci]).mean()
+            elif c['mle_live']:   # fresh kicks of the minima every step (no fixed store)
+                j = torch.randint(0, live_c.shape[0], (c['mle_batch'],), device=self.dev, generator=self.gen)
+                x = self.kick_rows(live_x[j], c['kick_law'], c['noise'], c['kick_lo'], c['kick_hi'], self.gen,
+                                   modes=live_m[j])
+                loss = -self.flow.log_prob(x.float(), Cf[live_c[j]]).mean()
             else:
                 i = torch.randint(0, self.X.shape[0], (c['mle_batch'],), device=self.dev, generator=self.gen)
                 loss = -self.flow.log_prob(self.X[i], Cf[self.cid[i]]).mean()
