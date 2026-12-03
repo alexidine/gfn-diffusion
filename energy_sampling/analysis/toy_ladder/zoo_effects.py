@@ -135,7 +135,7 @@ def main():
     n_runs = len([r for r in rows if r['cid'][-4:] != 'z000'])
     cap = (f"*One-body effects of each knob value, from {n_runs} finished non-baseline runs in "
            f"{len({r['cid'] for r in rows}) - len(a.data)} configs across zoo levels {', '.join(str(i + 1) for i in range(len(a.data)))}"
-           " (one seed per config; every run still falling at its 10k-step end). Ridge regression on one-hot knob "
+           " (one seed per config in levels 1-3, two in levels 4-5; every run still falling at its 10k-step end). Ridge regression on one-hot knob "
            "values, baseline values as reference; 90% intervals by resampling configs (resamples without the value skipped; none for a value in one config). x1 = no change; below 1 is "
            "better. The baseline's own seed spread is about x0.5-2 mid-run, so an interval that spans 1 is no "
            "effect.*")
