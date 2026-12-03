@@ -126,6 +126,10 @@ def one_run(c, prob, seed, H):
         r['status'] = 'done'
         r['kl_end'] = rnd(ev[-1]['train']['kl_mean']) if ev else None
         return r
+    if os.path.exists(summ) and json.load(open(summ)).get('stopped') == 'time':   # hit max_minutes before the budget
+        r['status'] = 'failed'
+        r['error'] = f"stopped at the run's wall-time bound at step {r['steps_done']} of {BUDGET} (LR decay unfinished)"
+        return r
     log = f'{OUT}/{name}.log'
     txt = open(log, errors='replace').read() if os.path.exists(log) else ''
     last = ([l for l in txt.strip().splitlines() if l.strip()] or [''])[-1]
