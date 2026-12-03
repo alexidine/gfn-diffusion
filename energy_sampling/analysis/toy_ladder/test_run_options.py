@@ -210,3 +210,36 @@ def test_quantile_spline_start(tmp_path):
     assert abs(init_kl[('bcbc', 'quantile')] - math.log(64)) < 0.15, init_kl
     for kinds in ('bcbc', 'cccc'):
         assert init_kl[(kinds, 'quantile')] < 0.7 * init_kl[(kinds, 'even')], init_kl
+
+
+def test_hier_readouts_on_exact_draws(tmp_path):
+    """The hierarchical target through run.py (hier): M set by the layout; fed exact draws in place of q's, nothing is
+    lost at any level (component, metastable, major), population errors are sampling noise, and the core temperature
+    (basin labels drawn from the responsibilities) reads 1; draws widened 1.2x about their component centres read
+    hotter."""
+    a, _ = arm(str(tmp_path), 'hier', N=12, kinds='c' * 12, M=1, hier='{}', sigma=0.006, d_c=0, n_cond=1, n_held=1,
+               mle_fresh=1, noise=0.0, mle_max=2, tb_steps=0, eval_samples=256)
+    t, C = a.t, a.C[:1]
+    assert a.cfg['M'] == 72 == t.M
+    S = 60000
+    rep = C.repeat_interleave(S, 0)
+    g = torch.Generator().manual_seed(0)
+    x, m = t.sample(rep, gen=g)
+    xp, _ = t.sample(rep, gen=g)
+    lz = t.log_z(C)
+    lp = lambda y: (t.log_r(y.double(), rep) - lz).view(1, S)
+    mp = t.mode_mass(C)
+    mass = lambda y: t.resp(y.double(), rep).mean(0, keepdim=True)
+    o = a._thermal(x, rep, mass(x), mp, lp(x), lp(xp))
+    for lvl in ('', '_meta', '_major'):
+        assert o['cov_lost' + lvl] == 0, o
+    assert o['cov_of_major'] == 6 and o['cov_of_meta'] == 24, o
+    assert o['pop_err_kt_major'] < 0.1 and o['pop_err_kt_meta'] < 0.25, o
+    assert 0.85 < o['temp_lo'] and o['temp_hi'] < 1.15, o   # the solved band is 0.8-1.25
+    assert o['hot_mass'] < 0.003, o
+    xw = t.fold(t.mu(rep)[torch.arange(S), m] + torch.einsum('nde,ne->nd', t.R[m], 1.2 * t.offsets(x, rep, m)))
+    o2 = a._thermal(xw, rep, mass(xw), mp, lp(xw), lp(xp))
+    assert o2['temp_hi'] > 1.2, o2
+    xn = x.clone()
+    xn[5] = float('nan')   # a diverged draw must not crash the eval (it reads non-finite, as on the argmax path)
+    a._thermal(xn, rep, mass(x), mp, lp(x), lp(xp))

@@ -103,6 +103,8 @@ DEFAULTS = dict(
     # target (target.py)
     N=1, kinds='b', d_c=1, M=1, sigma=0.15, smooth=1.0, mode_amp=0.6, weight_spread=0.0, level_amp=2.0, n_feat=16,
     target_seed=0, aniso=1.0, rot=0,   # rot 1 (all rows circular): basins turned to random angles (target.py)
+    hier='',   # JSON dict of target.hier_layout settings ('{}' = HIER_DEFAULTS): the rugged hierarchical landscape;
+      # sets M itself (majors x metas x nests); needs d_c 0, every row circular; '' = off
       # aniso r > 1: stretched basins (target.py: stiff/soft width ratio r)
     # anchors
     n_cond=64, n_held=32, m_s=32, kicks=4, noise=0.05,
@@ -187,7 +189,7 @@ DEFAULTS = dict(
 )
 # settings a saved MLE start fixes (init_from refuses a mismatch)
 START_KEYS = ('seed', 'N', 'kinds', 'd_c', 'M', 'sigma', 'smooth', 'mode_amp', 'weight_spread', 'level_amp', 'n_feat',
-              'target_seed', 'aniso', 'rot', 'n_cond', 'n_held', 'm_s', 'kicks', 'noise', 'anchor_mode', 'anchor_modes', 'blocks', 'bins', 'hidden', 'depth',
+              'target_seed', 'aniso', 'rot', 'hier', 'n_cond', 'n_held', 'm_s', 'kicks', 'noise', 'anchor_mode', 'anchor_modes', 'blocks', 'bins', 'hidden', 'depth',
               'context_dim', 'context_hidden', 'level_hidden', 'mle_rows', 'mle_copies', 'kick_law', 'kick_lo', 'kick_hi',
               'mle_fresh', 'mle_decay_steps', 'mle_lr_end', 'conditioner', 'tf_width', 'tf_layers', 'tf_heads', 'tf_norm',
               'tf_mlp_ratio', 'min_bin_height', 'tied', 'tf_dropout', 'tf_ckpt', 'fourier_k', 'spline_init')
@@ -229,7 +231,9 @@ class Arm:
         self.t = MixtureTarget(N=c['N'], kinds=c['kinds'], d_c=c['d_c'], M=c['M'], sigma=c['sigma'],
                                smooth=c['smooth'], mode_amp=c['mode_amp'], weight_spread=c['weight_spread'],
                                level_amp=c['level_amp'], n_feat=c['n_feat'], seed=c['target_seed'], device=self.dev,
-                               aniso=c['aniso'], rot=c['rot'])
+                               aniso=c['aniso'], rot=c['rot'], hier=json.loads(c['hier']) if c['hier'] else None)
+        if c['hier']:
+            c['M'] = self.t.M   # the layout sets the component count
         self.C = self.t.sample_conditions(c['n_cond'], seed=1000 + c['target_seed'])
         self.Ch = self.t.sample_conditions(c['n_held'], seed=2000 + c['target_seed'])
         self.X, self.cid, self.cov, self.X0, self.cid0, self.ancnt = self._anchors(self.C)
@@ -552,20 +556,54 @@ class Arm:
         tail of q cannot move it (that tail is hot_mass). Min and max over basins q holds >= 200 draws of and over
         rows (basins with >= 1000 draws; fewer are too noisy to judge); temp_err = max |ln T|.
         hot_mass (with lp_q, lp_p [n, S]: log p of q's and of p's eval draws): the share of q's draws above p's 99.9th
-        energy percentile, i.e. log p below the 0.1% quantile of p's own draws (0.001 for a thermal q)."""
+        energy percentile, i.e. log p below the 0.1% quantile of p's own draws (0.001 for a thermal q).
+        Hierarchical target (target.hier): the same coverage and population readouts per major basin ('_major') and
+        per metastable basin ('_meta') from the summed component masses; and each draw's basin for the temperature is
+        DRAWN from its responsibilities p(m | x) instead of taken as the most responsible one: nested components
+        overlap, and the hardest assignment then cuts every basin's tails (exact draws would read cold), while a drawn
+        label makes (x, m) an exact joint draw when x ~ p, so k_d is exactly standard normal and T reads 1. With many
+        basins x many axes the min / max over every (basin, axis) cell is mostly noise (~7% per cell at 1000 draws), so
+        the hierarchical readout pools: one T per basin (k^2 over all its axes) and one per stiffness rank (axis k is
+        the k-th stiffest in every basin; k^2 over every basin's draws), temp_lo / temp_hi over both sets."""
         t, n = self.t, mass_q.shape[0]
         big = mass_p >= self.THERMAL_P_MIN
         lr = (mass_q.clamp_min(1e-6).log() - mass_p.clamp_min(1e-12).log()).abs()
         out = {'cov_lost': int((big & (mass_q < 0.1 * mass_p)).sum()), 'cov_of': int(big.sum()),
                'pop_err_kt': float(lr[big].max()) if bool(big.any()) else None}
+        hier = getattr(t, 'hier', None) is not None
+        if hier:
+            for lvl, gid in t.groups.items():
+                oh = torch.nn.functional.one_hot(gid, int(gid.max()) + 1).to(mass_p.dtype)   # [M, G]
+                gq, gp = mass_q @ oh, mass_p @ oh
+                bg = gp >= self.THERMAL_P_MIN
+                gl = (gq.clamp_min(1e-6).log() - gp.clamp_min(1e-12).log()).abs()
+                out.update({f'cov_lost_{lvl}': int((bg & (gq < 0.1 * gp)).sum()), f'cov_of_{lvl}': int(bg.sum()),
+                            f'pop_err_kt_{lvl}': float(gl[bg].max()) if bool(bg.any()) else None})
+        S = xq.shape[0] // n
+        cond = torch.arange(n, device=xq.device).repeat_interleave(S)
+
         x = xq.double()
-        S = x.shape[0] // n
-        m = t.resp(x, rep).argmax(-1)                                          # [nS] hardest basin
-        d = t.offsets(x, rep, m)                                               # [nS, N] (wrapped)
-        k2 = (d / t.sig_of(m)) ** 2
-        cond = torch.arange(n, device=x.device).repeat_interleave(S)
+        resp = t.resp(x, rep)
+        if hier:   # drawn label (fixed seed: the readout is a deterministic function of the draws)
+            bad = ~torch.isfinite(resp).all(-1, keepdim=True)                # a non-finite draw: any label (its k^2
+            pr = torch.where(bad, torch.ones_like(resp), resp)                 # is non-finite, as on the argmax path)
+            m = torch.multinomial(pr, 1, generator=torch.Generator(device=resp.device).manual_seed(0)).squeeze(-1)
+        else:
+            m = resp.argmax(-1)                                                # [nS] hardest basin
+        k2 = (t.offsets(x, rep, m) / t.sig_of(m)) ** 2                         # [nS, N] (wrapped)
         Ts = []
-        for ci in range(n):
+        if hier:
+            for ci in range(n):
+                rows = []
+                for mi in range(mass_p.shape[1]):
+                    sel = (cond == ci) & (m == mi)
+                    if bool(big[ci, mi]) and int(sel.sum()) >= self.THERMAL_Q_COUNT:
+                        Ts.append((k2[sel].flatten().median() / 0.454936423119573).view(1))   # per basin
+                        rows.append(sel)
+                if rows:
+                    sel = torch.stack(rows).any(0)
+                    Ts.append(k2[sel].median(0).values / 0.454936423119573)   # per stiffness rank
+        for ci in (range(n) if not hier else ()):
             for mi in range(mass_p.shape[1]):
                 if not bool(big[ci, mi]):
                     continue
@@ -573,7 +611,7 @@ class Arm:
                 if int(sel.sum()) >= self.THERMAL_Q_COUNT:
                     Ts.append(k2[sel].median(0).values / 0.454936423119573)   # median of chi2_1
         if Ts:
-            Tk = torch.stack(Ts)
+            Tk = torch.cat([v.flatten() for v in Ts])
             out.update({'temp_lo': float(Tk.min()), 'temp_hi': float(Tk.max()), 'temp_err': float(Tk.log().abs().max())})
         else:
             out.update({'temp_lo': None, 'temp_hi': None, 'temp_err': None})

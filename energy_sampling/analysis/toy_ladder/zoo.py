@@ -40,7 +40,7 @@ CONFIG_SEED += 1000 * (ARRAY or 0)
 SAMPLE_SEEDS = [0]   # seeds per sampled config
 REF = []             # reference configs run next to the baseline (2 seeds), never sampled
 GPU_GB = float(os.environ.get('ZOO_GPU_GB', '0'))   # > 0 (cluster): per-run memory caps sized from the card
-N_KNOBS = {1: ([1, 2, 3], [0.4, 0.35, 0.25]), 2: ([2, 3, 4], [0.4, 0.35, 0.25]),
+N_KNOBS = {6: ([1], [1.0]), 1: ([1, 2, 3], [0.4, 0.35, 0.25]), 2: ([2, 3, 4], [0.4, 0.35, 0.25]),
            3: ([2, 3, 4, 5], [0.3, 0.3, 0.25, 0.15]), 4: ([1], [1.0]),
            5: ([1, 2, 3, 4], [0.2, 0.35, 0.3, 0.15])}[LEVEL]
 FIXED = None   # a designed level: every config listed up front, none sampled
@@ -176,6 +176,30 @@ if LEVEL == 5:   # owner, 2026-12-02: optimise around the stabilised recipe, on 
         'bins': ('spline bins', [24, 32, 48, 64]),
         'spline_init': ('spline start', ['even', 'quantile']),
     }
+if LEVEL == 6:   # owner, 2026-12-03: an unconditional ladder toward the crystal landscape (target.hier_layout): 12-D, all
+    # rows circular (the FD chart, no symmetry images), crystal-matched basin shapes (MIPCAS Hessians: stiffest width
+    # ~0.006, stiff/soft ratio 8-30, in-basin coupling via rotation dial 0.14), each rung adds one level of ruggedness.
+    # A first local look (owner away, 2026-12-03): the level-5 recipe, 1 and 2 flow blocks, one seed; the eval reads
+    # one condition (d_c 0: every condition is the same target) with many draws, since 72 components need them.
+    _H = dict(N=12, kinds='c' * 12, d_c=0, n_cond=1, n_held=1, M=1, sigma=0.006, eval_conds=1, eval_samples=16384)
+    _hj = lambda **kw: json.dumps(kw, sort_keys=True)
+    PROBLEMS = {'H1-Major': dict(_H, hier=_hj(majors=6, metas=1, nests=1)),
+                'H2-Meta': dict(_H, hier=_hj(majors=6, metas=4, nests=1)),
+                'H3-Nest': dict(_H, hier=_hj(majors=6, metas=4, nests=3)),
+                'H4-Spread': dict(_H, hier=_hj(majors=6, metas=4, nests=3, f_major=4.0, f_meta=4.0, f_nest=2.0))}
+    PROBLEM_DESC = {'H1-Major': '12-D, 6 crystal-shaped basins >= 10 kT apart',
+                    'H2-Meta': '12-D, 6 major basins x 4 metastable basins (barriers 2-5 kT)',
+                    'H3-Nest': '12-D, 6 x 4 basins, each with 3 nested minima (barriers 0.5-1 kT)',
+                    'H4-Spread': 'H3 with masses spread over ~10 kT instead of ~5'}
+    BASE = dict(BASE, max_minutes=75.0, mle_ema=0.999, mle_ramp=1000, mle_decay_steps=BUDGET, mle_lr_end=0.0,
+                adam_b2=0.99)
+    DECAY = BUDGET
+    REF = []
+    FIXED = [{'blocks': 2}]
+    BASE_SEEDS = [0]
+    N_KNOBS = ([1], [1.0])
+    QUIVER = {'blocks': ('flow blocks', [1, 2, 3])}
+BASE_SEEDS = globals().get('BASE_SEEDS', [0, 1])
 BASEVAL = {k: (0 if k == 'lr_width' else DECAY / BUDGET if k == 'decay_frac' else BASE.get(k, DEFAULTS[k]))
            for k in QUIVER}
 for _k, (_l, _v) in QUIVER.items():
@@ -240,6 +264,8 @@ def run_cfg(diff, prob, seed):
         c['mem_frac'] = min(0.45, max(c['mem_frac'], 0.2 * est ** 0.5))
         if GPU_GB > 0:   # a cap in GB (3.2 GB at the baseline, the local card's 0.2), as a fraction of this card
             c['mem_frac'] = min(0.5, 3.2 * max(1.0, est) ** 0.5 / GPU_GB)
+    if LEVEL == 6 and GPU_GB <= 0:   # local card: two runs at 0.2 each (the 40% share); a 16k-draw eval peaks ~2.2 GB
+        c['mem_frac'] = 0.2
     return c
 
 
@@ -287,9 +313,10 @@ def main(jobs):
     configs = [json.loads(l) for l in open(idx_f)] if os.path.exists(idx_f) else []
     seen = {json.dumps(c['diff'], sort_keys=True) for c in configs}
     if not configs and ARRAY in (None, 0):   # the baseline and the fixed configs: once, on the first sampler
-        configs.append({'cid': 'z000', 'diff': {}, 'label': 'baseline', 'seeds': [0, 1]})
+        configs.append({'cid': 'z000', 'diff': {}, 'label': 'baseline', 'seeds': list(BASE_SEEDS)})
         for diff in REF + (FIXED or []):   # reference / designed configs listed up front, 2 seeds each
-            configs.append({'cid': f'z{len(configs):03d}', 'diff': diff, 'label': label(diff), 'seeds': [0, 1]})
+            configs.append({'cid': f'z{len(configs):03d}', 'diff': diff, 'label': label(diff),
+                            'seeds': list(BASE_SEEDS)})
             seen.add(json.dumps(diff, sort_keys=True))
         with open(idx_f, 'a') as f:
             for c in configs:

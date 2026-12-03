@@ -88,7 +88,10 @@ def one_run(c, prob, seed, H):
     pop, lost, tlo, thi, hot, ok = [], [], [], [], [], []
     for e in ev:
         tr_ = e['train']
-        if 'pop_err_kt' in tr_:
+        if 'pop_err_kt_meta' in tr_:   # hierarchical target: populations judged per metastable basin (a nested
+            # component of mass 1e-3 gets ~16 of 16k eval draws, so its own ratio is noise), coverage per component
+            pe, cl = tr_['pop_err_kt_meta'], tr_['cov_lost']
+        elif 'pop_err_kt' in tr_:
             pe, cl = tr_['pop_err_kt'], tr_['cov_lost']
         elif e['step'] in pm:
             q_, p_ = pm[e['step']]['q'][0], pm[e['step']]['p'][0]
