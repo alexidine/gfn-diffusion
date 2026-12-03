@@ -146,6 +146,7 @@ def build():
     configs = jl(f'{OUT}/index.jsonl')
     runs = [one_run(c, p, s, H) for c in configs for s in c['seeds'] for p in PROBLEMS]
     return {'updated': time.strftime('%Y-%m-%d %H:%M'),
+            'level': LEVEL,
             'title': 'MLE run zoo' + ('' if LEVEL == 1 else f', level {LEVEL}') + ': time series by problem',
             'budget_note': f'{BUDGET // 1000}k MLE steps per run; peak LR held, then cosine decay to 0.1x over the '
                            f'shaded window (default the last {int(BASEVAL["decay_frac"] * BUDGET)} steps)',
