@@ -665,12 +665,12 @@ def fig_potential(models, out, d, dev, ts=(0.2, 1.0, 1.8)):
 
     def eff(u):
         V = -np.concatenate([[0.0], np.cumsum(0.5 * (u[1:] + u[:-1]) * h)])  # V = -int u dx
-        W = (Ux + V) * 5.0 / 1.0                                              # in units of kT (beta = 5)
+        W = (Ux + V) * hb.BETA                                                # in units of kT
         return W - W[xx < xs].min()
 
     for ax, tv in zip(axs, ts):
         k = int(round(tv / dt))
-        ax.plot(xx, (Ux - Ux[xx < xs].min()) * 5.0, color="#bbbbbb", lw=2.0, label="physics βU")
+        ax.plot(xx, (Ux - Ux[xx < xs].min()) * hb.BETA, color="#bbbbbb", lw=2.0, label="physics βU")
         We = eff(d["ustar_a1"][k][m])
         ax.plot(xx, We, color=INK, lw=2.2, label="exact β(U + V*)")
         # effective barrier: highest point of the curve between A and x = 0.6, above the A-basin minimum (kT);
@@ -682,7 +682,7 @@ def fig_potential(models, out, d, dev, ts=(0.2, 1.0, 1.8)):
             return dict(barrier_kT=float(Wc[band].max()), x_barrier=float(xx[band][np.argmax(Wc[band])]),
                         B_min_kT=float(Wc[Bside].min()))
 
-        rec = {"physics": summ((Ux - Ux[xx < xs].min()) * 5.0), "exact": summ(We)}
+        rec = {"physics": summ((Ux - Ux[xx < xs].min()) * hb.BETA), "exact": summ(We)}
         for lab, col in (("certificate, OU pin", SERIES[3]), ("default c schedule, Brownian pin", SERIES[0]),
                          ("certificate, Brownian pin", SERIES[2])):
             W = eff(pick[lab].u(X, torch.full_like(X, k * dt)).cpu().numpy())
@@ -709,7 +709,7 @@ def fig_reversal(models, out, d, dev, ts=(0.2, 1.0, 1.9)):
     X = torch.tensor(xx, device=dev)
     pick = {lab: mo for lab, mo in models}
     A = float(d["A"])
-    Hc = 12 * A ** 2 - 4
+    Hc = hb.d2U(A)
     b = hb.bfun(torch.tensor(xx)).numpy()
     fig, axs = plt.subplots(2, len(ts), figsize=(16, 7.6), sharex=True)
     for j, tv in enumerate(ts):

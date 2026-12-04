@@ -10,7 +10,9 @@ normalised backward kernel. So the self-normalised estimate sum(w 1_B) / sum(w) 
 forward with full support and ANY helper; training quality sets only the effective sample size. Unlike the trainer's
 B fraction, it does not carry the forward's endpoint error.
 
-Writes one json per wave under SCRATCH/nsde_toys/out/reweight/ and prints a per-family summary.
+Writes one json per wave under SCRATCH/nsde_toys/out/reweight/ and prints a per-family summary.  Each 1D run is
+scored on its own grid's potential (half_bridge_1d.set_potential from the grid, as the trainer does), so waves on
+other potentials (the barrier-height ladder) reweight correctly; runs of one wave are processed one at a time.
 
 Usage (repo env): python analysis/nsde_toys/reweight_endpoints.py [--n 20000] [--waves w1_dec02,...]
 """
@@ -60,6 +62,8 @@ def load(stem, gts, dev):
     if gpath not in gts:
         gts[gpath] = hb.GT(gpath, dev)
     gt = gts[gpath]
+    if hasattr(hb, "set_potential"):          # the run's grid sets beta and U, as in the trainer; a frozen trainer
+        hb.set_potential(**gt.potential)      # from before the potential family (w10_readout.py) has only the default
     R = hb.Run(gt, SimpleNamespace(**a))
     ck = torch.load(f"{OUT}/{stem}.pt", map_location=dev)
     fwd = hb.Net(a["width"], a["depth"], gt.T, a.get("tfeat", 0), a.get("act", "silu")).to(dev)

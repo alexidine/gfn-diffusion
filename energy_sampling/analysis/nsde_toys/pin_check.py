@@ -31,7 +31,7 @@ HFLOOR = 1e-9
 
 def pins(x, t, A):
     """x (M,), t (K, 1) -> dict name -> (K, M) drift."""
-    H = 12 * A ** 2 - 4
+    H = G.d2U(A)
     Hp = max(abs(H), HFLOOR)
     bA = G.b(A)
     out = dict(bb=-(x - A) / t,
@@ -68,7 +68,7 @@ def main():
         ok = np.isfinite(rev)
         sl = slice(2, N + 1)
         P = pins(x, t[sl], A)
-        res = dict(A=float(A), H=float(12 * A ** 2 - 4), bA=float(G.b(A)), KL_pi_pT=scal["KL_pi_pT"],
+        res = dict(A=float(A), H=float(G.d2U(A)), bA=float(G.b(A)), KL_pi_pT=scal["KL_pi_pT"],
                    q_mass_T=float(q[N].sum()))
         early = t[sl, 0] < 0.1
         for name, p in P.items():

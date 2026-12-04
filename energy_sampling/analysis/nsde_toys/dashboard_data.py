@@ -10,7 +10,9 @@ runs: a config whose finished runs all repeat an earlier config's panel, seed an
 
 Sources (read-only): battery specs analysis/nsde_toys/batteries/<wave>.json; runs SCRATCH/nsde_toys/out/<wave>/
 <arm>_s<seed>.{json,log}; endpoint reweighting SCRATCH/nsde_toys/out/reweight/<wave>.json and w10_readout.json; grids
-SCRATCH/nsde_toys/out/gt_*.npz (T and dt only).  Every definition below is what the trainers compute
+SCRATCH/nsde_toys/out/gt_*.npz (T and dt only).  A battery whose grids set a potential other than the default
+(beta, h, a, eps) = (5, 1, 1, 0.25) of ground_truth.py (the barrier-height ladder, w14) is skipped with a note on
+stderr: every panel describes the default double well.  Every definition below is what the trainers compute
 (half_bridge_1d.py, half_bridge_2d.py, half_bridge_nd.py; the frozen copies under SCRATCH/nsde_toys/frozen/ are
 identical in these parts):
   KL to the exact drift   (beta/4) E sum_k |u_theta - u*|^2 dt on the forward's own paths, u* the grid's exact control
@@ -53,6 +55,7 @@ import render  # noqa: E402
 
 DEEP_A, SHALLOW_A = -1.0298959882870444, 0.9671489346629909
 KL_MARK, KL_MARK_FRAC = 0.05, 0.05          # pass mark: max(0.05 nats, 5% of the run's exact cost)
+DEFAULT_POTENTIAL = dict(beta=5.0, well_h=1.0, well_a=1.0, tilt=0.25)   # grid npz keys (ground_truth.py)
 BLOCK = 200                                  # training-loss block mean (forward steps)
 RUNNING_S = 900                              # a log touched this recently, with no error line, is a running run
 # args that never define a config difference: run identity, machine, evaluation size, and the panel's own system
@@ -183,6 +186,16 @@ def trainer_defaults(script):
 
 
 _GRID = {}
+_POT = {}
+
+
+def grid_potential(path):
+    """(beta, h, a, eps) of a grid npz; a key missing in a grid made before the potential family has its default."""
+    path = path.replace("\\", "/")
+    if path not in _POT:
+        with np.load(path) as d:
+            _POT[path] = {k: float(d[k]) if k in d.files else v for k, v in DEFAULT_POTENTIAL.items()}
+    return _POT[path]
 
 
 def grid_info(path):
@@ -256,14 +269,19 @@ def text(key, v):
 
 
 def parse_flags(flagstr, types):
+    """'--key value' and '--key=value' (the form a value starting with '-' needs, e.g. w13's --heldout=-0.6,...)."""
     toks = shlex.split(flagstr or "")
     out, i = {}, 0
     while i < len(toks):
         k = toks[i].lstrip("-")
-        v = toks[i + 1]
+        if "=" in k:
+            k, v = k.split("=", 1)
+            i += 1
+        else:
+            v = toks[i + 1]
+            i += 2
         t = types.get(k)
         out[k] = int(v) if t == "int" else float(v) if t == "float" else v
-        i += 2
     return out
 
 
@@ -465,6 +483,13 @@ def build():
         kind = kind_of(spath)
         defs, types = defaults_for(spath)
         defs = dict(union, **defs)
+        common = parse_flags(B.get("common", ""), types)
+        other = sorted({g for g in ({**defs, **common, **parse_flags(arm.get("flags", ""), types)}["gt"]
+                                    for arm in B["arms"]) if grid_potential(g) != DEFAULT_POTENTIAL})
+        if other:
+            print(f"skipped battery {w}: its grids set another potential ({len(other)} grids, e.g. {other[0]}: "
+                  f"{grid_potential(other[0])}); no dashboard panel describes it", file=sys.stderr)
+            continue
         for arm in B["arms"]:
             flag_args = {**defs, **parse_flags(B.get("common", ""), types), **parse_flags(arm.get("flags", ""), types)}
             for s in B["seeds"]:

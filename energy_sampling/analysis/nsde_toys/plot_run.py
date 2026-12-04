@@ -3,7 +3,9 @@
 Usage: python plot_run.py <run1.json> [<run2.json> ...] --labels "a,b" --out <folder>
 Writes curves.png (forward loss, residual spread by path source, B fraction, KL to the round's target),
 helper.png (helper error against the grid reversal, helper regression loss) and drift.png (exact
-minimum-bias drift u*(x,t) next to each run's learned u(x,t), same colour scale).
+minimum-bias drift u*(x,t) next to each run's learned u(x,t), same colour scale).  The system line, the drift-map
+window (-1.6 a, 1.5 a) and its colour range (2.5 h / a) come from the first run's grid potential (beta, h, a, eps);
+at the default potential they are the values used before the family existed.
 """
 import argparse
 import json
@@ -69,6 +71,13 @@ def main():
     S = R0["fwd_steps"]
     nR = len(csched) if csched else R0["rounds"]
     grid = runs[0]["grid"]
+    with np.load(R0["gt"]) as d0:
+        pot, T0, dt0 = hb.grid_potential(d0), float(d0["T"]), float(d0["dt"])
+    m_, e_ = f"{dt0:e}".split("e")                 # dt as 2e-3, the form the titles always used
+    dts = f"{m_.rstrip('0').rstrip('.')}e{int(e_)}"
+    sysname = (f"1D asymmetric well (β = {pot['beta']:g}" if pot == hb.DEFAULT_POTENTIAL else
+               f"1D double well h((x/a)² − 1)² + εx (h = {pot['well_h']:.4g}, a = {pot['well_a']:.4g}, "
+               f"ε = {pot['tilt']:.4g}, β = {pot['beta']:.4g}") + f", T = {T0:g}, dt = {dts})"
 
     # ------------------------------------------------------------------ curves.png
     fig, axs = plt.subplots(4, 1, figsize=(10, 11), sharex=True)
@@ -108,7 +117,7 @@ def main():
         round_marks(ax, nR, S)
         ax.legend(fontsize=7, frameon=False, loc="upper right")
     round_marks(axs[0], nR, S, label=True, csched=csched)
-    fig.suptitle("Forward training, 1D asymmetric well (β = 5, T = 2, dt = 2e-3), one seed per run; lines: 25-step means",
+    fig.suptitle(f"Forward training, {sysname}, one seed per run; lines: 25-step means",
                  fontsize=10, color=INK, y=0.995)
     fig.tight_layout()
     fig.savefig(os.path.join(args.out, "curves.png"), dpi=130)
@@ -143,7 +152,7 @@ def main():
     # ------------------------------------------------------------------ drift.png
     d = np.load(R0["gt"])
     xg, tg = d["x"], d["tgrid"][:-1]
-    m = (xg > -1.6) & (xg < 1.5)
+    m = (xg > -1.6 * pot["well_a"]) & (xg < 1.5 * pot["well_a"])
     xx = xg[m]
     panels = [("exact minimum-bias drift u*(x, t)", d["ustar_a1"][:-1, m])]
     for run, lab, path in zip(runs, labels, args.runs):
@@ -154,7 +163,7 @@ def main():
         Tt = torch.tensor(tg)[:, None].expand(-1, len(xx))
         with torch.no_grad():
             panels.append((f"learned u(x, t): {lab}", net(X, Tt).numpy()))
-    vmax = 2.5
+    vmax = 2.5 * pot["well_h"] / pot["well_a"]
     fig, axs = plt.subplots(1, len(panels), figsize=(4.2 * len(panels), 4.2), sharey=True)
     for ax, (title, Z) in zip(axs, panels):
         im = ax.pcolormesh(xx, tg, np.clip(Z, -vmax, vmax), cmap=DIVERGING, vmin=-vmax, vmax=vmax, shading="auto")
@@ -167,7 +176,8 @@ def main():
     axs[0].set_ylabel("time t")
     cb = fig.colorbar(im, ax=axs, shrink=0.85, pad=0.01)
     cb.set_label("bias drift (x units per unit time); red = toward B (+x)", color=INK2, fontsize=8)
-    fig.suptitle("Bias drift over (x, t): exact (grid) against the final c = ∞ forward of each run; colour clipped at ±2.5",
+    fig.suptitle(f"Bias drift over (x, t): exact (grid) against the final c = ∞ forward of each run; colour clipped at "
+                 f"±{vmax:.3g}",
                  fontsize=10, color=INK, y=0.99)
     fig.savefig(os.path.join(args.out, "drift.png"), dpi=130, bbox_inches="tight")
     plt.close(fig)

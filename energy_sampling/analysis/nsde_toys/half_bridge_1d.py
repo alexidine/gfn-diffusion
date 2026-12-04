@@ -1,6 +1,13 @@
 """Smallest trained version of the start-conditioned half-bridge (design note section 3.19, rungs O1 and O2).
 
-1D asymmetric double well (ground_truth.py), one fixed start A, horizon T, Euler-Maruyama step dt.
+1D tilted double well U(x) = h ((x/a)^2 - 1)^2 + eps x at inverse temperature beta (ground_truth.py), one fixed
+start A, horizon T, Euler-Maruyama step dt, sigma^2 = 2 / beta.  The potential (beta, h, a, eps) is read from the --gt
+grid at startup (the grid's single source of truth; there are no trainer flags for it): a grid without these keys,
+which is every grid made before the family, has the defaults (beta, h, a, eps) = (5, 1, 1, 0.25),
+U = (x^2 - 1)^2 + 0.25 x, so every earlier run is reproduced bit for bit.  Every --eval_gts grid must carry the same
+potential, and Run refuses a grid whose potential is not the module's (set_potential(**gt.potential) first, as main()
+does).  The run prints and records (log key 'system') the potential, sigma, the start A, U''(A) and the curvature
+the OU pins use there.  The wall and barrier probes at t = 1 sit at fixed multiples of a, clamped to the grid.
 
 Processes (t_k = k dt, x_0 = A):
   forward   x_{k+1} = x_k + [b(x_k) + u_theta(x_k, t_k)] dt + sigma sqrt(dt) xi
@@ -12,12 +19,13 @@ Processes (t_k = k dt, x_0 = A):
             as t -> 0, and the physical reversal b(x) of equilibrium Langevin for t >> 1/(2H), so the helper defaults
             to physics where it has no data.  At a minimum this is the exact reversal of the harmonic A well with the
             true force b(x) in place of the harmonic one.  |H| replaces the signed curvature, which gives the reversal
-            of an inverted well for |A| < 0.577 (37-106 nats of bare-pin error at A = -0.3, 0, 0.3; pin_check.py);
-            every pre-O2 run started at a minimum, where |H| = H.  The harmonic mean term assumes b(A) = 0; --pin oulin
-            keeps b(A): b(x) - 2 b(A) e^{-Ht} - 2H(x - m_t)/expm1(2Ht), m_t = A + b(A)(1 - e^{-Ht})/H, the exact
-            reversal of dX = [b(A) - H(X - A)] dt + sigma dW with b(x) in place of its linear force (the linearisation
-            at A when U''(A) > 0; equal to 'ou' at a minimum; one extra force call per start, not counted).  --helper_exact 1 uses the grid's physical reversal (a control); --prefit 1 fits the helper on
-            the initial physics paths before round 1
+            of an inverted well for |A| < 0.577 a (37-106 nats of bare-pin error at A = -0.3, 0, 0.3 on the default
+            potential; pin_check.py); every pre-O2 run started at a minimum, where |H| = H.  The harmonic mean term
+            assumes b(A) = 0; --pin oulin keeps b(A): b(x) - 2 b(A) e^{-Ht} - 2H(x - m_t)/expm1(2Ht),
+            m_t = A + b(A)(1 - e^{-Ht})/H, the exact reversal of dX = [b(A) - H(X - A)] dt + sigma dW with b(x) in
+            place of its linear force (the linearisation at A when U''(A) > 0; equal to 'ou' at a minimum; one extra
+            force call per start, not counted).  --helper_exact 1 uses the grid's physical reversal (a control);
+            --prefit 1 fits the helper on the initial physics paths before round 1
   noising   from x_T ~ pi back to A, by the Brownian bridge (--noise bb) or the current helper
             (--noise helper): off-policy data paths only, never in the loss.  --data_B_share s draws a
             share s of the data endpoints from pi restricted to basin B (proposal only: the loss's
@@ -54,6 +62,9 @@ Start law (rung O2; --start_law fixed, the default, is the single start of --gt 
   to it: the readouts above against its own grid, helper error before and after the refit, and endpoint reweighting
   by exp(-delta) at a = 1 with the helper the round trained against (self-normalised B fraction and its SE, ESS
   fraction, Var delta; as reweight_endpoints.py).  Evaluation force calls are not counted in calls_train.
+Saved networks (<out>.pt): the final fwd, helper and gnet state dicts, and 'rounds', one entry per round taken after
+that round's forward training and before its helper refit: {round, fwd, helper, gnet}, the helper being the one the
+round trained against (the refit helper of round r is round r + 1's).  Taking them draws no random numbers.
 """
 import argparse
 import copy
@@ -68,19 +79,45 @@ import torch.nn as nn
 
 torch.set_default_dtype(torch.float64)
 
+DEFAULT_POTENTIAL = dict(beta=5.0, well_h=1.0, well_a=1.0, tilt=0.25)   # grid npz keys and their defaults
 BETA = 5.0
 TILT = 0.25
+WELL_H = 1.0
+WELL_A = 1.0
 SIG2 = 2.0 / BETA
 SIG = math.sqrt(SIG2)
 HFLOOR = 1e-9          # floor of |U''(A)| in the OU pins
 
 
+def set_potential(beta=5.0, well_h=1.0, well_a=1.0, tilt=0.25):
+    """Set U = h ((x/a)^2 - 1)^2 + eps x and beta (with sigma^2 = 2 / beta) for everything in this module."""
+    global BETA, TILT, WELL_H, WELL_A, SIG2, SIG
+    BETA, WELL_H, WELL_A, TILT = float(beta), float(well_h), float(well_a), float(tilt)
+    SIG2 = 2.0 / BETA
+    SIG = math.sqrt(SIG2)
+
+
+def potential():
+    return dict(beta=BETA, well_h=WELL_H, well_a=WELL_A, tilt=TILT)
+
+
+def grid_potential(d):
+    """The potential of a grid (an np.load result); a missing key has its default (grids made before the family)."""
+    return {k: float(d[k]) if k in d.files else v for k, v in DEFAULT_POTENTIAL.items()}
+
+
 def U(x):
-    return (x ** 2 - 1) ** 2 + TILT * x
+    return WELL_H * ((x / WELL_A) ** 2 - 1) ** 2 + TILT * x
 
 
 def bfun(x):
-    return -(4 * x * (x ** 2 - 1) + TILT)
+    """b = -U'."""
+    return -(4 * WELL_H * (x / WELL_A) * ((x / WELL_A) ** 2 - 1) / WELL_A + TILT)
+
+
+def d2U(x):
+    """U''."""
+    return WELL_H * (12 * (x / WELL_A) ** 2 - 4) / WELL_A ** 2
 
 
 class Net(nn.Module):
@@ -139,6 +176,7 @@ class GT:
         self.pT = torch.tensor(d["pT"], device=dev)
         self.A, self.xs = float(d["A"]), float(d["x_saddle"])
         self.T, self.dt = float(d["T"]), float(d["dt"])
+        self.potential = grid_potential(d)
         self.tabs = {k: torch.tensor(d[k], device=dev) for k in d.files if k.startswith(("ustar_", "rev_star"))}
 
     def has(self, name):
@@ -233,6 +271,9 @@ class StartLaw:
 
 class Run:
     def __init__(self, gt, args, cond=None):
+        if gt.potential != potential():
+            raise ValueError(f"grid {gt.path} has potential {gt.potential}, this module {potential()}: "
+                             f"call set_potential(**gt.potential) before building a Run on it")
         self.gt, self.a = gt, args
         self.dev = gt.dev
         self.A, self.T, self.dt = gt.A, gt.T, gt.dt
@@ -240,7 +281,7 @@ class Run:
         self.tk = self.dt * torch.arange(self.N + 1, dtype=torch.float64, device=self.dev)
         self.calls_train = 0
         self.pin_kind = getattr(args, "pin", "bb")
-        self.H = 12 * self.A ** 2 - 4          # U''(A)
+        self.H = d2U(self.A)                   # U''(A)
         self.Hp = max(abs(self.H), HFLOOR)     # the curvature the OU pins use
         # cond: every path carries its own start x_0 and the networks take it as an input
         self.cond = (getattr(args, "start_law", "fixed") != "fixed") if cond is None else cond
@@ -253,7 +294,7 @@ class Run:
         if A is None:
             A, H = self.A, self.Hp
         else:
-            H = (12 * A ** 2 - 4).abs().clamp(min=HFLOOR)
+            H = d2U(A).abs().clamp(min=HFLOOR)
         if self.pin_kind == "bb":
             return -(x - A) / t
         if self.pin_kind == "ou":
@@ -515,7 +556,8 @@ def eval_start(Re, fwd, helper, gnet, n, a_target, final=False, floors=False, ce
     del D, u, xs, bs
     if final:
         k1 = int(round(1.0 / Re.dt))
-        px = torch.tensor([-1.6, -1.3, -0.25, 0.5, 1.3, 1.6], device=dev)
+        px = WELL_A * torch.tensor([-1.6, -1.3, -0.25, 0.5, 1.3, 1.6], device=dev)   # in units of a
+        px = px.clamp(float(gt.x[0]), float(gt.x[-1]))     # inside the walls (high-beta grids end before 1.6 a)
         pk = torch.full_like(px, k1, dtype=torch.long)
         pt = torch.full_like(px, k1 * Re.dt)
         pa = torch.full_like(px, gt.A)
@@ -636,8 +678,13 @@ def main():
     dev = torch.device(args.device)
 
     gt = GT(args.gt, dev)
+    set_potential(**gt.potential)        # the grid is the potential's single source of truth
     R = Run(gt, args)
     N = R.N
+    # the system this run trains on: the grid's potential, sigma, and U''(A) at the --gt start with the curvature the
+    # 'ou'/'oulin' pins use there (a start-conditioned run computes the pin curvature per start)
+    system = dict(potential(), sigma=SIG, A=R.A, x_saddle=gt.xs, U2_A=float(R.H), pin_curvature=float(R.Hp))
+    print(json.dumps({"system": system}), flush=True)
     cond = R.cond
     csched = parse_c_sched(args)
     nR = len(csched)
@@ -662,6 +709,8 @@ def main():
             ge = GT(p, dev)
             if abs(ge.T - gt.T) > 1e-12 or abs(ge.dt - gt.dt) > 1e-15:
                 raise ValueError(f"{p}: T, dt = {ge.T}, {ge.dt} differ from --gt's {gt.T}, {gt.dt}")
+            if ge.potential != gt.potential:
+                raise ValueError(f"{p}: potential {ge.potential} differs from --gt's {gt.potential}")
             with open(p.replace(".npz", ".json")) as f:
                 gj = json.load(f)
             # heldout: never a training start (outside the law's support); in_window: inside a --heldout window
@@ -683,7 +732,7 @@ def main():
     lr_f = make_lr_fn(args.sched, args.lr, args.lr_min, args.warmup)
     lr_h = make_lr_fn(args.helper_sched, hlr, hlr / 20, max(1, args.helper_steps // 10))
     ema = copy.deepcopy(fwd) if args.ema > 0 else None
-    log = dict(args=vars(args), c_sched=[str(c) for c in csched], rounds=[])
+    log = dict(args=vars(args), c_sched=[str(c) for c in csched], system=system, rounds=[])
     if cond:
         log["start_law"] = law.describe()
         log["grids_per_start"] = {key: dict(gj, **held, path=Re.gt.path) for key, Re, gj, held in evals}
@@ -729,6 +778,10 @@ def main():
     curves = dict(fwd_loss=[], fwd_std_on=[], fwd_std_off=[], fwd_round=[], cert_loss=[], helper_loss=[],
                   helper_round=[], probes=[], helper_probes=[])
     log["curves"] = curves
+    snaps = []           # per-round networks for the .pt (no random numbers drawn)
+
+    def snap(net):
+        return {k: v.detach().clone() for k, v in net.state_dict().items()}
     gstep = 0
     t0 = time.time()
     t_eval = 0.0
@@ -803,6 +856,7 @@ def main():
             gstep += 1
         if ema is not None:
             fwd.load_state_dict(ema.state_dict())
+        snaps.append(dict(round=r, fwd=snap(fwd), helper=snap(helper), gnet=snap(gnet)))
         step_f, tab_f = drift_of(fwd)
         xs, bs = R.sample_forward(step_f, args.n_fit, starts=new_starts(args.n_fit))
         R.calls_train += args.n_fit * (N + extra)
@@ -861,7 +915,7 @@ def main():
         log["wall_eval_s"] = t_eval
         with open(args.out, "w") as f:
             json.dump(log, f, indent=1)
-        torch.save(dict(fwd=fwd.state_dict(), helper=helper.state_dict(), gnet=gnet.state_dict()),
+        torch.save(dict(fwd=fwd.state_dict(), helper=helper.state_dict(), gnet=gnet.state_dict(), rounds=snaps),
                    args.out.replace(".json", ".pt"))
         keys = ("heldout", "B_frac", "B_frac_se", "rw_B", "rw_B_se", "piB", "KL_to_target", "logw_spread",
                 "helper_err", "ess_frac")
@@ -879,7 +933,8 @@ def main():
     with torch.no_grad():
         # wall and barrier probes at t = 1: learned drift and helper reversal against the grid
         k1 = int(round(1.0 / R.dt))
-        px = torch.tensor([-1.6, -1.3, -0.25, 0.5, 1.3, 1.6], device=dev)
+        px = WELL_A * torch.tensor([-1.6, -1.3, -0.25, 0.5, 1.3, 1.6], device=dev)   # in units of a
+        px = px.clamp(float(gt.x[0]), float(gt.x[-1]))     # inside the walls (high-beta grids end before 1.6 a)
         pk = torch.full_like(px, k1, dtype=torch.long)
         pt = torch.full_like(px, k1 * R.dt)
         F["probe_x"] = px.tolist()
@@ -900,6 +955,8 @@ def main():
     if args.floors:
         for a in (1.0, 0.5):
             name = f"ustar_a{a:g}"
+            if not gt.has(name):           # a grid made with --a_list 1.0 has no a = 0.5 control
+                continue
 
             def exact_step(x, k, name=name):
                 return gt.interp(name, x, torch.tensor(k, device=dev))
@@ -926,7 +983,7 @@ def main():
     log["wall_s"] = time.time() - t0
     with open(args.out, "w") as f:
         json.dump(log, f, indent=1)
-    torch.save(dict(fwd=fwd.state_dict(), helper=helper.state_dict(), gnet=gnet.state_dict()),
+    torch.save(dict(fwd=fwd.state_dict(), helper=helper.state_dict(), gnet=gnet.state_dict(), rounds=snaps),
                args.out.replace(".json", ".pt"))
     keys = ["final", "calls_train", "wall_s"] + (["floor_a1"] if args.floors else [])
     print(json.dumps({k: log[k] for k in keys}, indent=1))

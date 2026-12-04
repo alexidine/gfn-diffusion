@@ -1,0 +1,29 @@
+{
+ "name": "w14_ladder_dec04",
+ "script": "C:/Users/mikem/Projects/mxt_gfn/gfn_diffusion/energy_sampling/SCRATCH/nsde_toys/frozen/half_bridge_1d_ladder_54c92755.py",
+ "note": "Wave 14, barrier-height ladder, beta axis only (owner decision): four single-start arms on the tilted double well U = h ((x/a)^2 - 1)^2 + eps x with h = a = 1 at beta dU = 6.31 (base, beta 5), 10, 15, 20 kT (beta 8.717, 13.729, 18.734), barrier measured from the deep minimum A; each arm reads its potential from its own grid (analysis/nsde_toys/barrier_ladder.py, SCRATCH/nsde_toys/out/ladder/). Question: how does the final O1 recipe's training difficulty scale with barrier height beta dU, when the exact drift switches from about 0 at the well bottom to about 2U' on the flank (so that b + u* is about the reversed force +U') over a width of about kT / force, a switch that sharpens as beta grows? Held fixed: the well shape (h = a = 1: U'' about 8 at the minima, -4 at the barrier top), pi(B) about 0.08 (eps = 1.25 / beta, so beta eps = 1.25; grid pi(B) = 0.0852, 0.0804, 0.0785, 0.0777), horizon T = 2, Euler-Maruyama dt = 2e-3, grid spacing 2.5e-3 with walls where beta (U - U_min) = 30 (base: the fixed walls -1.9, 1.8 of every earlier grid), the recipe (certificate weight 1, OU pin, helper noising, c = inf for 7 rounds, 2000 forward steps per round) and the training budget (57,913,856 force calls per run, identical across arms). What moves: p_T(B|A) = 2.4e-3, 5.7e-5, 3.6e-7, 2.4e-9 and the exact cost KL(pi||p_T) = 0.246, 0.547, 0.948, 1.344 nats. Readouts per arm and seed, each against its own grid (scorecard.py): B fraction against pi(B) (2 SE); reverse KL to the exact drift against 0.05 nats at every rung (also 0.01 nats), and the difficulty readout, the training force calls to the first readout probe below each mark with the B fraction within 2 SE of pi(B); the final forward KL as a share of the exact cost against 5% (a forward that never crosses scores the whole cost); bias cost against the exact cost, with a sampling SE of about 0.03 nats at beta20 (between-basin SD of the per-path cost 4.35 nats over 2e4 paths), so the exact control's -0.03 nat gap there is noise; log w spread against the median exact-control floor of the arm's seeds (one floor draw at beta20 ranges 0.27 to 0.73 nats, so read SPR there as indicative); reweighted P(B|A) only where the run's own exact control passes it (with 2e4 paths the exact drift reads about 0.6 p_T(B|A) at beta15 and beta20, a sampling floor, so IS shows n/a there); helper error and its masked share (rev* is masked only where r_t <= 1e-12: about 2e-6 of exact B-path points at beta20, against 13% with the 1e-8 floor of earlier grids); g RMS; endpoint reweighting (reweight_endpoints.py: reweighted B fraction and ESS); the per-round curves; and the trend of these against beta dU. Each run's .pt also keeps every round's fwd, helper and gnet (taken after the round's forward training, before its helper refit), so helper error by basin and the forward KL can be scored per round on one fixed set of exact-control paths after the runs (that scorer is not yet written). The base arm's grid is the default potential rebuilt at 3 BLAS threads with --a_list 1.0 and the 1e-12 mask: equal to out/gt_adw_b5_T2.npz to rounding (pT within 7e-16), not bit for bit, and without the c = 1 tables (no floor_a0.5). The climb axis (a = sqrt(h), same physics in coordinates stretched by a) is not run. Not on the nsde dashboard (dashboard_data.py skips batteries on another potential). CPU only; one run took about 45 min on 3 threads at this budget (w10, CPU). Launch with the GPU memory gate off, CPU-only children and a parallel count chosen for the machine's load (8 runs x 3 threads): CUDA_VISIBLE_DEVICES=-1 python analysis/nsde_toys/battery.py analysis/nsde_toys/batteries/w14_ladder_dec04.json --min_free_mb -1 --parallel <n> (battery.py otherwise holds every launch while the GPU has under 2500 MB free, without a time limit).",
+ "common": "--device cpu --threads 3 --noise helper --max_off 2048 --c_sched inf,inf,inf,inf,inf,inf,inf --cert 1.0 --pin ou --fwd_steps 2000 --refresh_every 500",
+ "seeds": [
+  0,
+  1
+ ],
+ "order": "seed",
+ "arms": [
+  {
+   "name": "base",
+   "flags": "--gt C:/Users/mikem/Projects/mxt_gfn/gfn_diffusion/energy_sampling/SCRATCH/nsde_toys/out/ladder/gt_base.npz"
+  },
+  {
+   "name": "beta10",
+   "flags": "--gt C:/Users/mikem/Projects/mxt_gfn/gfn_diffusion/energy_sampling/SCRATCH/nsde_toys/out/ladder/gt_beta10.npz"
+  },
+  {
+   "name": "beta15",
+   "flags": "--gt C:/Users/mikem/Projects/mxt_gfn/gfn_diffusion/energy_sampling/SCRATCH/nsde_toys/out/ladder/gt_beta15.npz"
+  },
+  {
+   "name": "beta20",
+   "flags": "--gt C:/Users/mikem/Projects/mxt_gfn/gfn_diffusion/energy_sampling/SCRATCH/nsde_toys/out/ladder/gt_beta20.npz"
+  }
+ ]
+}
