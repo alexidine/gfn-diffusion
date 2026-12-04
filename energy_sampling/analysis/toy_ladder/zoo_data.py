@@ -213,10 +213,12 @@ def store_desc(c):
     from run import DEFAULTS
     c = {**DEFAULTS, **c}
     n_mle = c['mle_copies'] * c['M'] if c['mle_rows'] == 'centres' else c['m_s'] * c['kicks']
-    mle = {'data': [['rows', 'fresh kicks of the minima every step' if c.get('mle_live') else
+    mle = {'data': [['rows', 'fresh exact draws of the target every step' if c.get('mle_fresh') else
+                     'fresh kicks of the minima every step' if c.get('mle_live') else
                      f"{n_mle:,} rows ({c['mle_copies']} per basin minimum)"],
                     ['kick', _kick(c['kick_law'], c['noise'], c['sigma'], c['kick_lo'], c['kick_hi'])]],
-           'train': [['steps', f"{c['mle_max']:,} steps x {c['mle_batch']} rows"],
+           'train': [['flow', f"{c['blocks']} flow block{'s' if c['blocks'] != 1 else ''}"],
+                     ['steps', f"{c['mle_max']:,} steps x {c['mle_batch']} rows"],
                      ['lr', f"LR {c['mle_lr']:g}, warm-up {c['mle_ramp']}, decays to {_end(c['mle_lr_end'])}"],
                      ['ema', f"weight avg {c['mle_ema']:g}" if c['mle_ema'] else 'no weight avg'],
                      ['force', (f"force x{c['force_w_mle']:g}, {c['force_norm']}, {c['force_anneal']}"
@@ -227,10 +229,13 @@ def store_desc(c):
     else:
         store = [['store', 'store = the basin minima' if c['tb_rows'] == 'centres' else 'store = the MLE rows']]
     dec = int(c['tb_decay_steps'])
+    if int(c['tb_steps']) <= 0:   # MLE only (a floor check): no TB phase
+        return {'mle': mle, 'tb': {'data': [['none', 'no TB phase']], 'train': [['none', 'no TB phase (MLE only)']]}}
     tb = {'data': [['fresh', f"{c['fwd_per_cond']} fresh draws/step"], ['stored', f"{c['bwd_per_cond']} stored rows/step"]]
                   + store,
           'train': [['level', f"level {LEVEL_NAMES.get(c['center'], c['center'])}"],
                     ['knees', f"knees {c['beta_fwd']:g} fresh / {c['beta']:g} stored"],
+                    ['opt', 'optimiser SOAP' if c.get('tb_opt') == 'soap' else 'optimiser Adam'],
                     ['lr', f"LR {c['tb_lr']:g}, warm-up {c['tb_ramp']}, decay last {round(100 * dec / c['tb_steps'])}% to {_end(c['tb_lr_end'])}"],
                     ['start', ('from MLE avg weights' if c['tb_from_ema'] else 'from MLE raw weights')
                      + (', blended switch' if c['switch'] == 'tween' else '')],
