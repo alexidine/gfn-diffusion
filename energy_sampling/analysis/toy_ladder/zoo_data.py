@@ -32,7 +32,8 @@ def entropy(c):
     t = MixtureTarget(N=c['N'], kinds=c['kinds'], d_c=c['d_c'], M=c['M'], sigma=c['sigma'], smooth=c['smooth'],
                       mode_amp=c['mode_amp'], weight_spread=c['weight_spread'], level_amp=c['level_amp'],
                       n_feat=c['n_feat'], seed=c['target_seed'], device='cpu', aniso=c.get('aniso') or 1.0,
-                      rot=c.get('rot', 0), hier=json.loads(c['hier']) if c.get('hier') else None)
+                      rot=c.get('rot', 0), hier=json.loads(c['hier']) if c.get('hier') else None,
+                      width_mult=str(c['width_mult']).split(',') if c.get('width_mult') else None)
     C = t.sample_conditions(c['n_cond'], seed=1000 + c['target_seed'])
     g = torch.Generator().manual_seed(0)
     ci = torch.randint(0, C.shape[0], (200000,), generator=g)
@@ -40,14 +41,29 @@ def entropy(c):
     return float(-(t.log_r(x, C[ci]) - t.log_z(C[ci])).mean())
 
 
-def entropies(probs):
+# the settings that define the target: a config whose diff changes one of them has its own entropy
+TARGET_KEYS = ('N', 'kinds', 'd_c', 'M', 'sigma', 'smooth', 'mode_amp', 'weight_spread', 'level_amp', 'n_feat',
+               'target_seed', 'aniso', 'rot', 'hier', 'width_mult', 'n_cond')
+
+
+def h_key(diff, p):
+    """Entropy cache key: the problem name, or (diff changes the target) the name plus the target settings."""
+    if not any(k in diff for k in TARGET_KEYS):
+        return p
+    c = run_cfg(diff, p, 0)
+    return p + '|' + json.dumps({k: c.get(k) for k in TARGET_KEYS}, sort_keys=True)
+
+
+def entropies(pairs):
+    """H per h_key for (diff, problem) pairs, cached in H.json."""
     f = f'{OUT}/H.json'
     H = json.load(open(f)) if os.path.exists(f) else {}
-    if set(probs) - set(H):
+    todo = {h_key(d, p): (d, p) for d, p in pairs}
+    if set(todo) - set(H):
         from run import DEFAULTS
-        for p in probs:
-            if p not in H:
-                H[p] = entropy({**DEFAULTS, **run_cfg({}, p, 0)})
+        for k, (d, p) in todo.items():
+            if k not in H:
+                H[k] = entropy({**DEFAULTS, **run_cfg(d, p, 0)})
         json.dump(H, open(f, 'w'), indent=1)
     return H
 
@@ -227,13 +243,13 @@ def store_desc(c):
 
 
 def build():
-    # the problems shown: every main one, plus each extra one a config names in its `problems` list
-    _cf = [c for f in sorted(glob.glob(f'{OUT}/index*.jsonl')) for c in jl(f)]
-    probs = list(PROBLEMS) + [p for p in EXTRA_PROBLEMS if any(p in (c.get('problems') or ()) for c in _cf)]
-    H = entropies(probs)
     import glob   # one index per sampler: index.jsonl, or index_a<k>.jsonl on a multi-GPU level
     configs = [c for f in sorted(glob.glob(f'{OUT}/index*.jsonl')) for c in jl(f)]
-    runs = [one_run(c, p, s, H) for c in configs for s in c['seeds'] for p in (c.get('problems') or PROBLEMS)]
+    # the problems shown: every main one, plus each extra one a config names in its `problems` list
+    probs = list(PROBLEMS) + [p for p in EXTRA_PROBLEMS if any(p in (c.get('problems') or ()) for c in configs)]
+    H = entropies([({}, p) for p in probs] + [(c['diff'], p) for c in configs for p in (c.get('problems') or PROBLEMS)])
+    runs = [one_run(c, p, s, {p: H[h_key(c['diff'], p)]}) for c in configs for s in c['seeds']
+            for p in (c.get('problems') or PROBLEMS)]
     return {'updated': time.strftime('%Y-%m-%d %H:%M'),
             'level': LEVEL,
             'title': ('TB run zoo, level 9: TB phase by energy calls' if LEVEL in TB_LEVELS else
