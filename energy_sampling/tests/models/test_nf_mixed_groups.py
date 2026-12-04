@@ -72,9 +72,10 @@ def _context(pol, sgs, seed=0):
     return pol._context(cond, mb, len(sgs)).double()
 
 
+@pytest.mark.parametrize('n_blocks', (1, 2))
 @pytest.mark.parametrize('rows', ['plain', 'typed', 'prefix'])
-def test_pads_are_drawn_as_zero_and_log_q_is_the_live_slots_density(rows):
-    pol, layout = _policy(row_tokens=rows)
+def test_pads_are_drawn_as_zero_and_log_q_is_the_live_slots_density(rows, n_blocks):
+    pol, layout = _policy(row_tokens=rows, n_blocks=n_blocks)
     f = pol.sampler.flow
     c = _context(pol, SGS)
     live = layout.live_mask(SGS)
@@ -100,7 +101,7 @@ def test_pads_are_drawn_as_zero_and_log_q_is_the_live_slots_density(rows):
         base = -math.log(2.0) * int(unit.sum()) - 0.5 * (zr[~unit] ** 2).sum() \
             - 0.5 * math.log(2 * math.pi) * int((~unit).sum())
         want = base + torch.linalg.slogdet(J)[1]
-        assert torch.allclose(lq[r], want, atol=1e-7), (rows, r, float(lq[r]), float(want))
+        assert torch.allclose(lq[r], want, atol=1e-7), (rows, n_blocks, r, float(lq[r]), float(want))
 
 
 def test_a_pads_value_does_not_reach_log_q():

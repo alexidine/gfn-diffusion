@@ -220,7 +220,7 @@ def rows_given_ctx(sampler, x, ctx, extra=None):
     rows. Their sum over rows is sampler.log_prob(x, c) at ctx = context_input(c)[0] (the harness asserts it). With
     one block, row j's term is log q(x_order[j] | x_order[<j], c). extra: a typed-row flow's per-row features of x
     (row_extra; they depend on x and the molecule, not on ctx), as block_context returns them."""
-    from models.spline_flow import _rq_spline, _wrap
+    from models.spline_flow import _rq_spline, _wrap, block_extra
     f = sampler.flow
     if getattr(sampler, '_frame_rows', None) is not None:
         raise NotImplementedError("rows_given_ctx scores rows as given; a canonical-frame flow (nf canonical_frame) "
@@ -232,7 +232,7 @@ def rows_given_ctx(sampler, x, ctx, extra=None):
     if (extra is None) != (f.describer is None):
         raise ValueError("a typed-row flow's row terms need its per-row features (block_context's second output)")
     for blk in f.blocks:
-        shift, sp = blk.spline_params(z, ctx, extra)
+        shift, sp = blk.spline_params(z, ctx, block_extra(blk, extra))   # typed rows: the first block alone
         if blk.has_bounded:
             u = z + torch.where(blk.is_bounded, torch.zeros_like(shift), shift)
             u = torch.where(blk.is_wrap, _wrap(u), u)

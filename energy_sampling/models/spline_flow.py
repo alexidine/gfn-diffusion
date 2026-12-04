@@ -12,7 +12,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from energies.ar_transformer import NORMS, CausalTransformerConditioner
-from energies.prior_flow import _Block, _Flow, _MADE, _rq_spline, _wrap, invert_block, rq_spline_inverse
+from energies.prior_flow import (_Block, _Flow, _MADE, _rq_spline, _wrap, block_extra, invert_block,
+                                  rq_spline_inverse)
 
 
 def quat_to_rotmat(q):
@@ -268,24 +269,26 @@ class LatentFlow(nn.Module):
                  else _Block(o, live_wrap, n_bins, tuple(hidden), bound, live_bnd)) for o in self.flow.orders)
         elif self.mix_k:
             raise NotImplementedError("--mix_k needs --block_orders")
-        # describer: typed rows, as ConditionalLatentFlow's: one block in the chart's own order over unstandardised
-        # rows (models/fd_row_describer.py). The molecule radius is per row (set_row_radius)
+        # describer: typed rows, as ConditionalLatentFlow's (models/fd_row_describer.py). Its features are physical
+        # functions of the DATA rows, so the first block (the one the data rows enter, in the chart's own order, over
+        # unstandardised rows) alone reads them; later blocks are plain (block_extra). The molecule radius is per row
+        # (set_row_radius)
         self.describer = describer
         typed = {}
         if describer is not None:
             from models.fd_row_describer import FD_TYPES
-            if (transformer is None or n_blocks != 1 or self.flow.orders[0] != list(range(len(live)))
+            if (transformer is None or self.flow.orders[0] != list(range(len(live)))
                     or describer.dim != len(live) or self.half_rows or self.mix_k
                     or not all(self.flow.unit_base.tolist())):
-                raise NotImplementedError("typed rows need the transformer conditioner, one block in the identity "
-                                          "order, no folded or mixture rows, and every row bounded or a circle on "
-                                          "the describer's chart")
+                raise NotImplementedError("typed rows need the transformer conditioner, the first block in the "
+                                          "identity order, no folded or mixture rows, and every row bounded or a "
+                                          "circle on the describer's chart")
             typed = dict(row_types=describer.types, n_types=len(FD_TYPES), extra_dim=describer.k)
         self.register_buffer('row_radius', None, persistent=False)
         if transformer is not None:  # (width, layers, heads): each block's MADE replaced by a causal transformer
-            for blk, order in zip(self.flow.blocks, self.flow.orders):
+            for i, (blk, order) in enumerate(zip(self.flow.blocks, self.flow.orders)):
                 blk.made = CausalTransformerConditioner(order, blk.feat_dim.tolist(), n_bins, *transformer,
-                                                        mlp_ratio=mlp_ratio, **typed)
+                                                        mlp_ratio=mlp_ratio, **(typed if i == 0 else {}))
                 if isinstance(blk, _MixBlock):
                     blk.widen_head()
         elif self.mix_k:
@@ -337,9 +340,10 @@ class LatentFlow(nn.Module):
         x = self._fold(x)[:, self.live_idx]
         z = torch.where(f.is_wrap, _wrap(x), (x - f.mu) / f.sd)
         ld = x.new_zeros(x.shape[0]) - torch.log(f.sd[~f.is_wrap]).sum()
-        extra = self.row_extra(z)
+        extra = self.row_extra(z)   # typed rows: of the data rows, read by the first block alone
         for blk in f.blocks:
-            z, l = blk(z) if extra is None else blk(z, extra)
+            e = block_extra(blk, extra)
+            z, l = blk(z) if e is None else blk(z, e)
             ld = ld + l
         return z, ld
 
@@ -360,8 +364,7 @@ class LatentFlow(nn.Module):
             if isinstance(blk, _MixBlock):
                 z = blk.invert(z, f.d)
             elif isinstance(blk.made, CausalTransformerConditioner):
-                z = invert_block_cached(blk, z, None, extra_step=None if self.describer is None
-                                        else self.row_extra_step)
+                z = invert_block_cached(blk, z, None, extra_step=block_extra(blk, self.row_extra_step))
             else:
                 z = invert_block(blk, z, f.d)
         x = torch.zeros(n, self.dim, device=dev, dtype=dtype)
@@ -378,7 +381,7 @@ class LatentFlow(nn.Module):
         f = self.flow
         z = z0
         for blk in reversed(list(f.blocks)):
-            z = invert_differentiable(blk, z, None, None if self.describer is None else self.row_extra)
+            z = invert_differentiable(blk, z, None, block_extra(blk, self.row_extra))
         x = torch.zeros(z0.shape[0], self.dim, device=z0.device, dtype=z0.dtype)
         x[:, self.live_idx] = torch.where(f.is_wrap, _wrap(z), z * f.sd + f.mu)
         return x
@@ -810,23 +813,26 @@ class _ContextFlow(nn.Module):
         self.blocks = nn.ModuleList(
             _ContextBlock(o, wrap_mask, n_bins, hidden, bound, context_dim, bmask) for o in orders)
         # describer: typed rows (models/fd_row_describer.py::FDRowDescriber), whose per-row features are physical
-        # functions of the data rows; legal only in a block that reads the data rows in the chart's own order, so one
-        # block, the identity order, and no standardisation (every row bounded or a circle, as on the FD chart)
+        # functions of the data rows; meaningful only in the block that reads the data rows, in the chart's own
+        # order, unstandardised (every row bounded or a circle, as on the FD chart): the first block (orders[0] is
+        # the identity). Later blocks are plain (block_extra): their input is not a crystal
         self.describer = describer
         typed = {}
         if describer is not None:
             from models.fd_row_describer import FD_TYPES
-            if transformer is None or n_blocks != 1 or describer.dim != d or not all(self.unit_base.tolist()):
-                raise NotImplementedError("typed rows need the transformer conditioner, one block, and every row "
-                                          "bounded or a circle on the describer's chart")
+            if (transformer is None or describer.dim != d or orders[0] != list(range(d))
+                    or not all(self.unit_base.tolist())):
+                raise NotImplementedError("typed rows need the transformer conditioner, the first block in the "
+                                          "identity order, and every row bounded or a circle on the describer's "
+                                          "chart")
             typed = dict(row_types=describer.types, n_types=len(FD_TYPES), extra_dim=describer.k)
         self.register_buffer('row_radius', None, persistent=False)
         self.row_live = None   # [n, d] bool per row of the next call, False on pad slots (set_row_live); None: all live
         if transformer is not None:  # (width, layers, heads): each block's _ContextMADE replaced by a causal transformer
-            for blk, order in zip(self.blocks, orders):
+            for i, (blk, order) in enumerate(zip(self.blocks, orders)):
                 blk.made = CausalTransformerConditioner(order, blk.feat_dim.tolist(), n_bins, *transformer,
                                                         context_dim=context_dim, cross=self.atoms and self.cross,
-                                                        mlp_ratio=mlp_ratio, **typed)
+                                                        mlp_ratio=mlp_ratio, **(typed if i == 0 else {}))
         elif self.atoms:
             raise NotImplementedError("atom tokens need --conditioner transformer (the MADE has no cross-attention)")
         n_in = n_ctx = cond_dim
@@ -1100,18 +1106,19 @@ class ConditionalLatentFlow(nn.Module):
             ld = x.new_zeros(x.shape[0]) - torch.log(f.sd[~f.is_wrap]).sum()
         else:
             ld = -_pin(torch.where(f.is_wrap, torch.zeros_like(f.sd), torch.log(f.sd)).expand_as(z), live).sum(-1)
-        extra = f.row_extra(z, c)   # typed rows: one block, reading the data rows (no standardisation)
+        extra = f.row_extra(z, c)   # typed rows: of the data rows (no standardisation), read by the first block alone
         lr = None
         if per_row:
             lr = -torch.where(f.is_wrap, torch.zeros_like(f.sd), torch.log(f.sd)).expand_as(z)
             lr = lr if live is None else _pin(lr, live)
         for blk in f.blocks:
+            e = block_extra(blk, extra)
             if per_row:
-                z, l = blk(z, ctx, extra, per_row=True) if live is None else blk(z, ctx, extra, live, per_row=True)
+                z, l = blk(z, ctx, e, per_row=True) if live is None else blk(z, ctx, e, live, per_row=True)
                 lr = lr + l
                 l = l.sum(-1)
             else:
-                z, l = blk(z, ctx, extra) if live is None else blk(z, ctx, extra, live)
+                z, l = blk(z, ctx, e) if live is None else blk(z, ctx, e, live)
             ld = ld + l
         if lj_frame is not None:
             ld = ld + lj_frame
@@ -1167,10 +1174,10 @@ class ConditionalLatentFlow(nn.Module):
         extra_step = None if f.describer is None else (lambda: f.row_extra_step(c))
         for blk in reversed(list(f.blocks)):
             if isinstance(blk.made, CausalTransformerConditioner):
-                z = invert_block_cached(blk, z, ctx, extra_step=extra_step, live=live)   # one decode step (one
-                #                                                       row's features) per row, not d full passes
+                z = invert_block_cached(blk, z, ctx, extra_step=block_extra(blk, extra_step), live=live)   # one
+                #                                   decode step (one row's features) per row, not d full passes
             else:
-                z = blk.invert(z, ctx, extra_of, live)
+                z = blk.invert(z, ctx, block_extra(blk, extra_of), live)
         x = torch.zeros(n, self.dim, device=dev, dtype=dtype)
         x[:, self.live_idx] = _pin(torch.where(f.is_wrap, _wrap(z), z * f.sd + f.mu), live)
         if self._frame_rows is not None:   # the draw is a canonical row: back to the presented frame
@@ -1203,7 +1210,7 @@ class ConditionalLatentFlow(nn.Module):
         z = _pin(z0, live)
         extra_of = None if f.describer is None else (lambda x: f.row_extra(x, c))
         for blk in reversed(list(f.blocks)):
-            z = invert_differentiable(blk, z, ctx, extra_of, live)
+            z = invert_differentiable(blk, z, ctx, block_extra(blk, extra_of), live)
         x = torch.zeros(z0.shape[0], self.dim, device=z0.device, dtype=z0.dtype)
         x[:, self.live_idx] = _pin(torch.where(f.is_wrap, _wrap(z), z * f.sd + f.mu), live)
         if self._frame_rows is not None:

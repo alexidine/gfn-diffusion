@@ -61,8 +61,8 @@ NF_DEFAULTS = dict(
     fold_half_rows=None,            # rows '7,8' whose distribution repeats every half period
     mix_k=0,                        # > 0: a mixture-of-logistics block of k components (unconditional)
     row_tokens='plain',             # 'plain' (each row its value only); 'typed' (crystal_fd's chart rows as typed tokens
-                                    # with their physical values and allowed ranges, models/fd_row_describer.py; one
-                                    # block); 'prefix' (typed, and each row also reads the prefix physics of the blocks
+                                    # with their physical values and allowed ranges, models/fd_row_describer.py; read
+                                    # by the first block, the one the data rows enter; later blocks plain); 'prefix' (typed, and each row also reads the prefix physics of the blocks
                                     # completed before it: packing, interplanar spacings, symmetry-image distances)
     mol_scalars=False,              # True (molecule route): the level head and the context also read the molecule's
                                     # log volume, log radius and log principal extents (MOL_SCALARS)

@@ -213,8 +213,6 @@ def test_typed_rows_are_refused_off_the_fd_chart_and_off_the_conditional_route()
                periodic_centroid_axes=None, dead_latent_rows=None, conditions_type='molecule')
     with pytest.raises(ValueError, match='crystal_coordinates fd'):
         NFPolicy(cfg, {**SMALL, **TF}, seed=0)
-    with pytest.raises(NotImplementedError, match='one block'):
-        NFPolicy(cfg, {**SMALL, **TF, 'n_blocks': 2}, seed=0, fd_space_group=14)
     with pytest.raises(ValueError, match="chart has 10 rows"):
         NFPolicy(dict(cfg, dim=12, angular_mask=[False] * 12), {**SMALL, **TF}, seed=0, fd_space_group=14)
     with pytest.raises(ValueError, match='row_tokens'):
@@ -368,3 +366,113 @@ def test_prefix_policy_round_trips_and_does_not_peek():
             assert torch.equal(p2[:, j], sp[:, j]), j
     with pytest.raises(ValueError, match='mol_volume'):
         pol._context(cond, _mols(4, 6), 4)
+
+
+# -- several blocks: the first block (the one the data rows enter) typed, later blocks plain ---------------------------
+
+def _log_q_by_jacobian(to_base, x, unit):
+    """[n] base log-density plus log|det dz/dx| of z = to_base(x), one row at a time by autograd: a check of a flow's
+    log q that does not read its per-block log-derivatives."""
+    out = []
+    for r in range(x.shape[0]):
+        def one(v, r=r):
+            xr = x.clone()
+            xr[r] = v
+            return to_base(xr)[r]
+        J = torch.autograd.functional.jacobian(one, x[r].clone())
+        z = one(x[r])
+        out.append(-math.log(2.0) * int(unit.sum()) - 0.5 * (z[~unit] ** 2).sum()
+                   - 0.5 * math.log(2 * math.pi) * int((~unit).sum()) + torch.linalg.slogdet(J)[1])
+    return torch.stack(out)
+
+
+@pytest.mark.parametrize('rows', ['typed', 'prefix'])
+@pytest.mark.parametrize('n_blocks', (2, 3))
+def test_several_blocks_type_the_first_alone_and_keep_an_exact_density(rows, n_blocks):
+    """The data-row features enter the first block only (identity order); a later block in another order is plain, so
+    log q is still base + log|det|, the draw inverts to_base, rsample makes the draw and the row terms sum to log q."""
+    from eval.nf_fit import block_context, rows_given_ctx
+    pol = _typed_policy(14, scale=0.05, row_tokens=rows, n_blocks=n_blocks)
+    f = pol.sampler.flow
+    assert f.orders[0] == list(range(f.d)) and f.orders[1] == list(range(f.d))[::-1]
+    assert f.blocks[0].made.extra is not None and f.blocks[0].made.row_types is not None
+    assert all(b.made.extra is None and b.made.row_types is None for b in f.blocks[1:])
+    mb = _mols(4, 6)
+    mb.mol_volume = torch.rand(4, generator=torch.Generator().manual_seed(1)) * 100 + 80
+    cond = torch.randn(4, 4, generator=torch.Generator().manual_seed(2), dtype=torch.float64)
+    c = pol._context(cond, mb, 4).double()
+    with torch.no_grad():
+        x, z0 = pol.sampler.sample(4, c, return_base=True)
+        z, _ = pol.sampler.to_base(x, c)
+        assert torch.allclose(z, z0, atol=1e-8), (z - z0).abs().max()
+        assert torch.allclose(pol.sampler.rsample(z0, c), x, atol=1e-8)
+        lq = pol.sampler.log_prob(x, c)
+        ctx, extra = block_context(pol, cond, mb, 4, x)
+        assert torch.allclose(rows_given_ctx(pol.sampler, x, ctx, extra).sum(-1), lq, atol=1e-8)
+    want = _log_q_by_jacobian(lambda v: pol.sampler.to_base(v, c)[0], x, f.unit_base)
+    assert torch.allclose(lq, want, atol=1e-7), (lq - want).abs().max()
+
+
+def test_several_blocks_first_block_does_not_peek_and_its_features_move_log_q():
+    pol = _typed_policy(14, scale=0.1, row_tokens='prefix', n_blocks=2)
+    f = pol.sampler.flow
+    mb = _mols(4, 6)
+    mb.mol_volume = torch.rand(4, generator=torch.Generator().manual_seed(1)) * 100 + 80
+    c = pol._context(torch.randn(4, 4, dtype=torch.float64), mb, 4).double()
+    blk = f.blocks[0]
+    xs = _rows(f.d, 4, 31) * 0.97
+    with torch.no_grad():
+        ctx = f.context_input(c)[0]
+        _, sp = blk.spline_params(xs, ctx, f.row_extra(xs, c))
+        for j in range(f.d):
+            x2 = xs.clone()
+            x2[:, j:] = _rows(f.d - j, 4, 90 + j) * 0.97
+            _, p2 = blk.spline_params(x2, ctx, f.row_extra(x2, c))
+            assert torch.equal(p2[:, j], sp[:, j]), j
+        a = pol.sampler.log_prob(xs, c)
+        blk.made.extra.weight.zero_()
+        blk.made.extra.bias.zero_()
+        assert not torch.allclose(a, pol.sampler.log_prob(xs, c), atol=1e-6)
+
+
+def _unconditional_typed_blocks(sg, scale=0.3, **flow):
+    desc = FDRowDescriber(sg)
+    cfg = dict(gfn_config(False), dim=desc.dim, angular_mask=list(desc.wrap_mask), periodic_centroid_axes=None,
+               dead_latent_rows=None)
+    flow = {**SMALL, 'conditioner': 'transformer', 'tf_width': 32, 'tf_layers': 2, 'tf_heads': 2, 'tf_fp32': True,
+            'row_tokens': 'typed', **flow}
+    torch.manual_seed(0)
+    pol = NFPolicy(cfg, flow, seed=0, fd_space_group=sg).double()
+    g = torch.Generator().manual_seed(3)
+    with torch.no_grad():
+        for p in pol.parameters():
+            p.add_(scale * torch.randn(p.shape, generator=g, dtype=p.dtype))
+    return pol.eval()
+
+
+@pytest.mark.parametrize('rows', ['typed', 'prefix'])
+def test_unconditional_two_blocks_type_the_first_alone_and_keep_an_exact_density(rows):
+    pol = _unconditional_typed_blocks(14, scale=0.05, row_tokens=rows, n_blocks=2)
+    f = pol.sampler.flow
+    assert f.orders == [list(range(f.d)), list(range(f.d))[::-1]]   # block_orders 'auto': the alternation
+    assert f.blocks[0].made.extra is not None and f.blocks[1].made.extra is None
+    n = 4
+    mb = SimpleNamespace(radius=torch.full((n,), 3.3))
+    if rows == 'prefix':
+        pol.sampler.set_row_radius(torch.full((n,), 3.3, dtype=torch.float64),
+                                   _mol(torch.full((n,), 140.0, dtype=torch.float64)))
+    else:
+        pol._context(None, mb, n)
+    with torch.no_grad():
+        x, z0 = pol.sampler.sample(n, return_base=True)
+        z, _ = pol.sampler.to_base(x)
+        assert torch.allclose(z, z0, atol=1e-8), (z - z0).abs().max()
+        assert torch.allclose(pol.sampler.rsample(z0), x, atol=1e-8)
+        lq = pol.sampler.log_prob(x)
+    want = _log_q_by_jacobian(lambda v: pol.sampler.to_base(v)[0], x, f.unit_base)
+    assert torch.allclose(lq, want, atol=1e-7), (lq - want).abs().max()
+
+
+def test_typed_rows_refuse_a_first_block_out_of_the_charts_order():
+    with pytest.raises(NotImplementedError, match='first block in the identity order'):
+        _unconditional_typed_blocks(14, n_blocks=2, block_orders='rev,id')
