@@ -1,0 +1,845 @@
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Run dashboard</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+/* VOICE work: a live lab monitor read by one owner, dense and quiet
+   IDEA a bench oscilloscope wall: one trace panel per panel id, same axes, same probes
+   PICTURE panels drawn at full width, baseline grey over the configs and under the selection
+   COLOUR white / near-black ground, ink text, ten validated series hues, blue-red diverging table tint
+   TYPE system sans throughout, tabular figures in the table and axes
+   LAYOUT laptop: title row with counts, one control row, 2-column panels, table; phone: title, panels in one column, table scrolls */
+:root{color-scheme:light dark;--bg:#ffffff;--panel:#f5f5f3;--ink:#191919;--ink2:#5e5e5e;--grid:#ececec;--axis:#c2c2c2;--edge:rgba(11,11,11,.12);--base:#4d4d4d;--rest:#c6c6c6;--decay:rgba(25,25,25,.055);--cool:#257de0;--warm:#ec4647;--bad:#c42f30;--c1:#257de0;--c2:#f47230;--c3:#00b894;--c4:#f2a600;--c5:#ee7fac;--c6:#008a17;--c7:#6a4ce2;--c8:#ec4647;--c9:#0b8fa8;--c10:#8f9a00}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#191919;--panel:#202020;--ink:#efefef;--ink2:#a3a3a3;--grid:#2d2d2d;--axis:#4a4a4a;--edge:rgba(255,255,255,.12);--base:#c4c4c4;--rest:#4e4e4e;--decay:rgba(255,255,255,.06);--cool:#338ced;--warm:#eb6263;--bad:#eb6263;--c1:#338ced;--c2:#e76624;--c3:#00a888;--c4:#d28e05;--c5:#e24d8b;--c6:#0aac23;--c7:#9887ef;--c8:#eb6263;--c9:#22a2b6;--c10:#97a114}}
+:root[data-theme=dark]{--bg:#191919;--panel:#202020;--ink:#efefef;--ink2:#a3a3a3;--grid:#2d2d2d;--axis:#4a4a4a;--edge:rgba(255,255,255,.12);--base:#c4c4c4;--rest:#4e4e4e;--decay:rgba(255,255,255,.06);--cool:#338ced;--warm:#eb6263;--bad:#eb6263;--c1:#338ced;--c2:#e76624;--c3:#00a888;--c4:#d28e05;--c5:#e24d8b;--c6:#0aac23;--c7:#9887ef;--c8:#eb6263;--c9:#22a2b6;--c10:#97a114}
+:root[data-theme=light]{color-scheme:light}
+:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+body{background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;overflow-x:clip;margin:0}
+bdi{unicode-bidi:isolate}
+.band{padding-block:18px;padding-left:max(3vw,16px,env(safe-area-inset-left,0px));padding-right:max(3vw,16px,env(safe-area-inset-right,0px))}
+header.band{padding-bottom:8px;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px 32px;align-items:end}
+h1{font-size:clamp(22px,2.6vw,30px);line-height:1.1;letter-spacing:-.02em;margin:0 0 6px;font-weight:700;overflow-wrap:anywhere}
+.note{color:var(--ink2);margin:0;max-width:96ch}
+.note b{color:var(--ink);font-weight:600}
+.guide{margin-top:4px;max-width:96ch}
+.guide summary{cursor:pointer;color:var(--ink2);font-size:13px}
+.guide p{color:var(--ink2);margin:6px 0 0}
+.guide b{color:var(--ink);font-weight:600}
+.stats{display:flex;flex-wrap:wrap;gap:4px 20px;justify-content:flex-end}
+.stat{display:flex;flex-direction:column;align-items:flex-end}
+.stat b{font-size:24px;line-height:1.1;font-weight:650}
+.stat span{color:var(--ink2);font-size:13px;white-space:nowrap}
+.stat.bad b{color:var(--bad)}
+.ctl{background:var(--panel);border-block:1px solid var(--edge);padding-block:10px;display:flex;flex-direction:column;gap:8px}
+.row{display:flex;flex-wrap:wrap;gap:8px 18px;align-items:center}
+.grp{display:flex;flex-wrap:wrap;gap:4px;align-items:center}
+.grp>label,.grp>.lab{color:var(--ink2);font-size:13px;margin-right:2px;white-space:nowrap}
+button,select{font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--edge);border-radius:6px;padding:4px 9px;cursor:pointer;min-height:30px}
+select{max-width:100%}
+#metric{max-width:min(100%,64ch)}
+button:hover,select:hover{border-color:var(--axis)}
+button:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--cool);outline-offset:1px}
+.seg button[aria-pressed=true],.chip[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.chip{font-size:13px;padding:2px 8px;min-height:26px;white-space:nowrap}
+.chip.off{color:var(--ink2);text-decoration:line-through;background:transparent}
+.chk{display:flex;gap:5px;align-items:center;color:var(--ink);font-size:13px;cursor:pointer}
+.chk input{margin:0;width:15px;height:15px;flex:none}
+details.kf summary{cursor:pointer;color:var(--ink2);font-size:13px}
+.kgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:6px 22px;margin-top:6px}
+.kgrid .kg{display:grid;grid-template-columns:9em minmax(0,1fr);gap:6px;align-items:start}
+.kgrid .kg>.lab{color:var(--ink2);font-size:13px;padding-top:4px;line-height:1.2;overflow-wrap:anywhere}
+.kgrid .kg>div{display:flex;flex-wrap:wrap;gap:4px}
+.kgrid .chip{white-space:normal;text-align:left;max-width:100%;overflow-wrap:anywhere}
+.stick{position:sticky;top:env(safe-area-inset-top,0px);z-index:5;background:var(--bg);border-bottom:1px solid var(--edge);padding-block:8px}
+.stick .row{display:flex;flex-wrap:wrap;gap:8px 18px;align-items:center}
+.legend .lg.on{font-weight:700;outline:2px solid var(--ink);outline-offset:1px;border-radius:4px}
+.levels{display:flex;flex-wrap:wrap;gap:6px 10px;margin:0 0 10px;font-size:13px}
+.levels a{padding:3px 9px;border:1px solid var(--edge);border-radius:999px;color:var(--ink);text-decoration:none}
+.levels a.here{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.legend{display:flex;flex-wrap:wrap;gap:4px 14px;align-items:center;font-size:13px;padding-top:10px;padding-bottom:0}
+.lg{display:flex;align-items:center;gap:6px;cursor:pointer;border:0;background:none;padding:2px 0;min-height:0;color:var(--ink);text-align:left}
+.lg i{width:16px;height:3px;border-radius:2px;display:inline-block;flex:none}
+.lg i.dash{background:repeating-linear-gradient(90deg,var(--ink2) 0 4px,transparent 4px 7px)!important}
+.lg.base i{background:var(--base)}
+.lg.btn{border:1px solid var(--edge);border-radius:6px;padding:1px 8px;color:var(--ink2)}
+.lgnote{color:var(--ink2)}
+.lgmore{flex-basis:100%}
+.lgmore summary{cursor:pointer;color:var(--ink2)}
+.lgitems{display:flex;flex-wrap:wrap;gap:4px 14px;align-items:center;padding-top:4px}
+#charts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 22px;padding-top:10px}
+.panel{margin:0}
+.panel figcaption{display:flex;flex-wrap:wrap;gap:2px 8px;align-items:baseline;font-size:13px;color:var(--ink2);overflow-wrap:anywhere}
+.panel figcaption b{font-size:15px;color:var(--ink)}
+.panel figcaption .pn{margin-left:auto;white-space:nowrap}
+.fig{position:relative;height:clamp(250px,32vh,340px);touch-action:pan-y}
+.fig>svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+svg text{font-size:12px;fill:var(--ink2);paint-order:stroke;stroke:var(--bg);stroke-width:3px;font-variant-numeric:tabular-nums}
+svg .tl{fill:var(--ink);font-weight:600}
+.tip{position:absolute;pointer-events:none;background:var(--bg);border:1px solid var(--edge);border-radius:6px;padding:6px 9px;font-size:12.5px;box-shadow:0 2px 10px rgba(0,0,0,.12);max-width:min(300px,80vw);z-index:3;line-height:1.4;overflow-wrap:anywhere}
+.tip b{font-weight:650}
+.tip .m{color:var(--ink2)}
+.empty{grid-column:1/-1;padding:48px 0;text-align:center;color:var(--ink2);font-size:16px}
+h2{font-size:17px;margin:0 0 4px;font-weight:650}
+.cap{color:var(--ink2);font-size:13px;margin:0 0 8px;max-width:110ch}
+.scroll{overflow:auto;max-height:80vh;border-top:1px solid var(--edge)}
+table{border-collapse:separate;border-spacing:0;width:100%;font-size:13px;font-variant-numeric:tabular-nums}
+th{font-weight:600;text-align:left;color:var(--ink2);padding:7px 8px;border-bottom:1px solid var(--axis);white-space:nowrap;cursor:pointer;user-select:none;position:sticky;top:0;z-index:2;background:var(--bg);vertical-align:bottom}
+th small{display:block;font-weight:400;font-size:11.5px}
+th:hover{color:var(--ink)}
+th.num,td.num{text-align:right}
+th .ar{display:inline-block;width:1em;color:var(--ink)}
+td{padding:5px 8px;border-bottom:1px solid var(--grid);vertical-align:middle;background:var(--bg)}
+th.cid,td.cid{position:sticky;left:0;z-index:1}
+th.cid{z-index:3}
+tbody tr{cursor:pointer}
+tbody tr:hover td{box-shadow:inset 0 0 0 999px rgba(127,127,127,.07)}
+tr.sel td{font-weight:650}
+tr.sel td:first-child{box-shadow:inset 3px 0 0 var(--ink)}
+tr.isbase td{border-bottom:1px solid var(--axis)}
+td.cid{white-space:nowrap}
+td.cid i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px}
+td.lbl{min-width:12em}
+td.lbl .clamp{max-width:22em;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+td.st{white-space:nowrap;color:var(--ink2)}
+td.num{white-space:nowrap}
+td.num small{color:var(--ink2);margin-left:6px;font-size:12px}
+td.num em{font-style:italic}
+td.num .uf{color:var(--ink2);font-size:11px;margin-left:3px}
+td.fail{color:var(--bad);text-align:right;text-decoration:underline dotted;cursor:help}
+@media(max-width:820px){#charts{grid-template-columns:minmax(0,1fr)}header.band{grid-template-columns:minmax(0,1fr)}.stats{justify-content:flex-start}.stat{align-items:flex-start}}
+@media(max-width:600px){.lg .lgnote{display:none}table{font-size:12.5px}th,td{padding:5px 5px}.fig{height:240px}.col-lbl{display:none}}
+.drawer{position:fixed;right:12px;bottom:12px;z-index:40;width:min(480px,calc(100vw - 24px));max-height:34vh;display:flex;flex-direction:column;background:var(--bg);border:1px solid var(--grid);border-radius:8px;box-shadow:0 6px 24px rgba(0,0,0,.18);font-size:12.5px;line-height:1.45}
+.drawer .sthead{display:flex;justify-content:space-between;align-items:center;padding:6px 10px;border-bottom:1px solid var(--grid)}
+.drawer .sthead button{font:inherit;background:none;border:1px solid var(--grid);border-radius:5px;padding:2px 8px;cursor:pointer;color:inherit;min-height:0}
+.drawer .stbody{overflow:auto;padding:6px 10px;display:flex;flex-direction:column;gap:8px}
+.drawer.collapsed .stbody{display:none}
+.drawer .store{border-top:1px solid var(--grid);padding-top:6px}
+.drawer .store:first-child{border-top:0;padding-top:0}
+.drawer .sh{font-weight:600;margin-bottom:2px}
+.drawer .ph{margin-top:3px}
+.drawer .ph div{padding-left:10px}
+.drawer .ph.m{color:var(--ink2)}
+.drawer mark{background:color-mix(in srgb,#f2c94c 45%,transparent);color:inherit;border-radius:3px;padding:0 2px}
+</style>
+
+<header class="band">
+  <div>
+    <nav class="levels" id="nav" aria-label="Related pages" hidden></nav>
+    <h1 id="h1">Run dashboard</h1>
+    <p class="note" id="note"></p>
+    <details class="guide" id="guide" hidden><summary>how to read this page</summary><div id="guideBody"></div></details>
+  </div>
+  <div class="stats" id="stats"></div>
+</header>
+
+<section class="band ctl" aria-label="Controls">
+  <div class="row">
+    <div class="grp"><label for="colorBy">colour by</label><select id="colorBy"></select></div>
+    <div class="grp" id="statusF"><span class="lab">status</span></div>
+    <label class="chk" id="evalsChk"><input type="checkbox" id="showEvals"> <span id="tPts"></span></label>
+    <label class="chk" id="lineChk"><input type="checkbox" id="showLine"> <span id="tLine"></span></label>
+    <button id="reset">Reset</button>
+  </div>
+  <div class="row" id="onlyRow"><div class="grp" id="onlyF"><span class="lab">only configs changing</span></div></div>
+  <details class="kf" id="kfd" open><summary id="kfs">knob value filters</summary><div class="kgrid" id="knobF"></div></details>
+</section>
+
+<div id="main">
+<div class="band stick"><div class="row">
+    <div class="grp"><label for="metric">metric</label><select id="metric"></select></div>
+    <div class="grp seg" id="xmode"><span class="lab">x axis</span></div>
+    <span class="lab" id="missing"></span>
+  </div></div>
+<section class="band" style="padding-top:0">
+  <div id="drawer" class="drawer" hidden></div>
+  <div class="legend" id="legend"></div>
+  <div id="charts"></div>
+</section>
+
+<section class="band">
+  <h2 id="tt"></h2>
+  <p class="cap" id="tcap"></p>
+  <div class="scroll"><table id="tbl"><thead></thead><tbody></tbody></table></div>
+</section>
+</div>
+
+<script id="data" type="application/json">__DATA__</script>
+<script>
+{
+/* Generic run dashboard (schema run_dashboard/1; the contract is analysis/run_dashboard/render.py).  Where the
+   toy-ladder zoo page was silent, the simplest choice:
+   - colour: config.color, else the next index no config claims explicitly (cycling); the baseline is grey.  Colour
+     by knob: the first 10 non-base values get hues, further values are dashed grey ('other values' in the legend).
+   - log axis: from the metric floor (default 1e-3) to the next decade above the largest drawn value or reference
+     line, capped at metric.ceil when given (values above are drawn at it).  Linear axes include 0 and are bounded by
+     floor / ceil when given.  symlog = sign(v) log10(1 + |v|), ticks at 0, ±1, ±10, ...  Reference lines are always
+     inside the y range (within floor / ceil).
+   - the x axis starts at min(0, smallest drawn x).
+   - on a log metric a value <= 0 counts as missing everywhere (drawing, end value).  floor / ceil clip drawing only:
+     the table and tooltip show recorded values.
+   - end value: run.end[metric] for a done run if acceptable, else the last acceptable point value, else line value.
+     A cell with an unfinished run reads every run of the cell at the unfinished runs' earliest latest-x (on the first
+     x axis they record), each run's acceptable value nearest that x within 5% of its extent, and compares with the
+     baseline read the same way.
+   - ratio, geo-mean and the baseline grey need a baseline; a ratio needs both values > 0; tint also needs
+     metric.better (blue = better).  The geo-mean shows how many panels it rests on and sorts by that count first.
+   - a line that is a run's only source for the metric is drawn solid whatever the line toggle says.
+   - pass column: per config, of the panels with a judged run (pass_end not null, not failed), those where every
+     judged run passes; panels with runs but none judged are counted as 'not judged'.  Header = pass.label.
+   - the 'N of M started runs record this metric' note shows only when some started (not queued) run lacks it.
+   - the tooltip on a line point reads the tooltip extras at the point with the same first-axis x.
+   - layers, bottom to top: bands, marks, grid, unselected configs, baseline (with a halo), selection, labels.
+   - legend: past 16 configs the unselected entries fold into a closed list; knob filters start closed past 8 knobs.
+   - run-details drawer: shown once a config is selected (or by 'show baseline details'); the page gains bottom
+     padding while it is open so nothing stays under it.
+   - a single panel spans the full width; a panel with runs but nothing to draw says why; overlapping y tick labels
+     on linear and symlog axes are thinned outward from 0.  end_only metrics: one dot per run, configs side by side. */
+const D = (() => { try { return JSON.parse(document.getElementById('data').textContent) || {}; } catch (e) { return {}; } })();
+const arr = v => Array.isArray(v) ? v : [];
+const obj = v => v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+const XS = arr(D.x_axes).filter(a => a && a.id != null);
+if (!XS.length) XS.push({ id: 'x', label: 'x' });
+const MS = arr(D.metrics).filter(m => m && m.id != null);
+if (!MS.length) MS.push({ id: 'value', label: 'value', short: 'value', scale: 'linear' });
+const PANELS = arr(D.panels).filter(p => p && p.id != null);
+const knobs = arr(D.knobs).filter(k => k && k.name != null);
+const configs = arr(D.configs).filter(c => c && c.cid != null).map(c => Object.assign({}, c, { cid: String(c.cid), diff: obj(c.diff) }));
+const BASE = D.baseline == null ? null : String(D.baseline);
+const TERMS = Object.assign({ points: 'evaluations', line: 'training loss' }, obj(D.terms));
+const TIPS = arr(D.tooltip).filter(t => t && t.key != null);
+const PASS = D.pass && typeof D.pass === 'object' ? D.pass : null;
+const PHASES = arr(D.phases);
+const X0 = XS[0].id, MET = new Map(MS.map(m => [m.id, m])), XAX = new Map(XS.map(a => [a.id, a]));
+const SK = String(D.state_key || ('run-dashboard:' + (D.title || 'untitled')));
+const STATUSES = ['done', 'running', 'queued', 'failed'];
+const BIDI = /[‎‏‪-‮⁦-⁩]/g;   // direction overrides are not displayed
+const plain = s => String(s == null ? '' : s).replace(BIDI, '');
+const esc = s => plain(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const escA = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));   // ids in attributes: kept exact
+const bdi = s => '<bdi>' + esc(s) + '</bdi>';
+const md = s => esc(s).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
+const key = v => JSON.stringify(v === undefined ? null : v);
+const has = (o, k) => !!o && Object.prototype.hasOwnProperty.call(o, k);
+const fin = v => typeof v === 'number' && isFinite(v);
+const pos = v => fin(v) && v > 0;
+const mean = a => a.reduce((s, b) => s + b, 0) / a.length;
+const isLog = M => M.scale !== 'linear' && M.scale !== 'symlog';
+const okv = M => isLog(M) ? pos : fin;
+const floorOf = M => pos(M.floor) ? M.floor : 1e-3;
+const hasRatio = M => BASE != null && M.scale !== 'symlog' && (M.ratio != null ? !!M.ratio : isLog(M));
+// axis-corner / header text: short name and unit ('name (unit)', or 'name (qualifier), unit' when the name has brackets)
+const unitStr = M => { const s = plain(M.short || M.label || M.id), u = plain(M.unit || ''); return s + (u && !s.includes(u) ? (s.includes('(') ? ', ' + u : ' (' + u + ')') : ''); };
+const safeHref = h => { try { const u = new URL(String(h), location.href); return ['http:', 'https:', 'file:'].includes(u.protocol) ? u.href : '#'; } catch (e) { return '#'; } };
+const shorten = (s, n) => { s = plain(s); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
+
+function fmtV(v) {
+  if (v == null) return 'none';
+  if (typeof v !== 'number') return String(v);
+  if (v === 0) return '0';
+  const a = Math.abs(v);
+  if (a < 1e-2 || a >= 1e5) { const [m, e] = v.toExponential(1).split('e'); return (m.endsWith('.0') ? m.slice(0, -2) : m) + 'e' + (+e); }
+  return Number.isInteger(v) ? String(v) : String(+v.toPrecision(4));
+}
+function fmtVal(v) {
+  if (!fin(v)) return typeof v === 'boolean' ? (v ? 'yes' : 'no') : typeof v === 'string' ? v : '–';
+  if (v < 0) return '-' + fmtVal(-v);
+  if (v === 0) return '0';
+  if (v >= 1e5) return v.toExponential(2).replace('+', '');
+  if (v >= 1000) return Math.round(v).toLocaleString('en-US');
+  if (v >= 10) return v.toFixed(1); if (v >= 1) return v.toFixed(2); if (v >= 1e-3) return String(+v.toPrecision(2)); return v.toExponential(1);
+}
+const fmtTip = v => fin(v) && Number.isInteger(v) && Math.abs(v) < 1e5 ? String(v) : fmtVal(v);   // tooltip extras: integers stay integers
+function fmtR(r) { if (!fin(r)) return ''; return '×' + (r >= 10 ? r.toFixed(0) : String(+r.toPrecision(2))); }
+function fmtStep(s) { if (!fin(s)) return ''; if (s < 0) return '-' + fmtStep(-s); return s >= 1e6 ? (+(s / 1e6).toFixed(2)) + 'M' : s >= 1000 ? (+(s / 1000).toFixed(1)) + 'k' : String(Number.isInteger(s) ? s : +s.toPrecision(2)); }
+const fmtX = (a, v) => !fin(v) ? '' : (a && a.fmt === 'num') ? (Math.abs(v) >= 1e-2 && Math.abs(v) < 1e5 ? String(+v.toPrecision(3)) : fmtV(v)) : fmtStep(v);
+
+const cfgById = new Map(configs.map(c => [c.cid, c]));
+const R = arr(D.runs).filter(r => r && typeof r === 'object').map(r => Object.assign({}, r, { cid: String(r.cid), P: obj(r.points), L: obj(r.line) }));
+for (const r of R) { r.phase = arr(r.P.phase); if (!cfgById.has(r.cid)) { const c = { cid: r.cid, diff: {}, label: r.cid }; configs.push(c); cfgById.set(r.cid, c); } }
+const BASEHAS = BASE != null && R.some(r => r.cid === BASE);
+const validCol = c => Number.isInteger(c) && c >= 1 && c <= 10;
+const FIXCOL = (() => {   // explicit colours first; the rest cycle over the indices no config claims (all 10 if every one is claimed)
+  const claimed = new Set(configs.filter(c => c.cid !== BASE && validCol(c.color)).map(c => c.color));
+  let pool = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].filter(i => !claimed.has(i)); if (!pool.length) pool = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+  let n = 0; return new Map(configs.filter(c => c.cid !== BASE).map(c => [c.cid, validCol(c.color) ? c.color : pool[(n++) % pool.length]]));
+})();
+// legend text: config.short, else the label's most distinctive '; '-separated part (the one fewest configs share) + the count of the rest
+const segs = l => plain(l).split(/;\s+/).map(s => s.trim()).filter(Boolean);
+const SEGN = new Map(); for (const c of configs) for (const s of new Set(segs(c.label))) SEGN.set(s, (SEGN.get(s) || 0) + 1);
+function shortLabel(c) {
+  if (typeof c.short === 'string' && c.short) return plain(c.short);
+  const L = plain(c.label || ''); if (L.length <= 34) return L;
+  const ss = segs(L); if (ss.length < 2) return shorten(L, 34);
+  const best = ss.slice().sort((a, b) => (SEGN.get(a) - SEGN.get(b)) || (ss.indexOf(a) - ss.indexOf(b)))[0];
+  return shorten(best, 34) + ' +' + (ss.length - 1) + ' more';
+}
+const knobVal = (c, k) => has(c.diff, k.name) ? c.diff[k.name] : k.base;
+const knobVals = knobs.map(k => {
+  const seen = new Map();
+  for (const v of [...arr(k.values), k.base]) seen.set(key(v), v);
+  for (const c of configs) if (has(c.diff, k.name)) seen.set(key(c.diff[k.name]), c.diff[k.name]);
+  return [...seen.values()];
+});
+const valTxt = (k, v) => key(v) === key(k.base) ? (k.base == null ? 'not recorded' : fmtV(v)) + ' (base)' : fmtV(v);
+// per run, the chosen metric's series and the x arrays (current axis, first axis)
+function applyMetric() {
+  const ok = okv(MET.get(S.metric));
+  for (const r of R) {
+    r.pv = arr(r.P[S.metric]); r.lv = arr(r.L[S.metric]); r.px = arr(r.P[S.x]); r.lx = arr(r.L[S.x]); r.p0 = arr(r.P[X0]); r.l0 = arr(r.L[X0]);
+    r.hasP = r.pv.some(ok); r.hasL = r.lv.some(ok);
+  }
+}
+
+// ---- state (per-viewer convenience only) ----
+const CB0 = knobs.some(k => k.name === D.color_by) ? String(D.color_by) : 'config';
+const DEF = { x: X0, metric: MS[0].id, colorBy: CB0, off: {}, only: [], status: STATUSES.slice(), evals: true, line: true };
+const fresh = () => { const s = JSON.parse(JSON.stringify(DEF)); s.off = Object.create(null); return s; };
+let S = fresh();
+try { const s = JSON.parse(localStorage.getItem(SK) || 'null'); if (s && typeof s === 'object') for (const k of Object.keys(DEF)) if (has(s, k)) S[k] = s[k]; } catch (e) {}
+if (S.colorBy !== 'config' && !knobs.some(k => k.name === S.colorBy)) S.colorBy = 'config';
+if (!XAX.has(S.x)) S.x = X0;
+if (!MET.has(S.metric)) S.metric = DEF.metric;
+if (!Array.isArray(S.status)) S.status = DEF.status.slice();
+S.only = Array.isArray(S.only) ? S.only.filter(n => knobs.some(k => k.name === n)) : [];
+{ const src = obj(S.off), o = Object.create(null); for (const n of Object.keys(src)) if (Array.isArray(src[n])) o[n] = src[n]; S.off = o; }   // no prototype: any knob name is safe
+const offOf = n => has(S.off, n) ? S.off[n] : [];
+S.evals = S.evals !== false; S.line = S.line !== false;
+let SEL = [], sortK = 'geo', sortDir = 1, SHOWBASE = false, LGOPEN = false;   // selected configs, in click order (several at once)
+const save = () => { try { localStorage.setItem(SK, JSON.stringify(S)); } catch (e) {} };
+
+// ---- derived numbers ----
+function lastIdx(vs, ok) { for (let i = vs.length - 1; i >= 0; i--) if (ok(vs[i])) return i; return -1; }
+function endInfo(r) {
+  const ok = okv(MET.get(S.metric));
+  if (r.status === 'done') { const e = has(obj(r.end), S.metric) ? r.end[S.metric] : null; if (ok(e)) return { v: e, fin: true, i: -1 }; }
+  let B = r.P, vs = r.pv, i = lastIdx(r.pv, ok);
+  if (i < 0) { B = r.L; vs = r.lv; i = lastIdx(r.lv, ok); }
+  if (i < 0) return null;
+  if (r.status === 'done') return { v: vs[i], fin: true, i: B === r.P ? i : -1 };
+  const a = XS.find(a => fin(arr(B[a.id])[i]));
+  return { v: vs[i], fin: false, i: B === r.P ? i : -1, ax: a ? a.id : null, x: a ? B[a.id][i] : null };
+}
+// the run's acceptable value nearest x on axis ax (its points if it has them for the metric, else its line), within 5% of its extent
+function valAt(r, ax, x) {
+  const ok = okv(MET.get(S.metric)), [vs, xs] = r.hasP ? [r.pv, arr(r.P[ax])] : [r.lv, arr(r.L[ax])];
+  const ext = fin(obj(r.extent)[ax]) ? Math.abs(r.extent[ax]) : xs.reduce((a, b) => fin(b) && Math.abs(b) > a ? Math.abs(b) : a, 0);
+  let best = -1, bd = Infinity;
+  for (let i = 0; i < vs.length; i++) if (ok(vs[i]) && fin(xs[i])) { const d = Math.abs(xs[i] - x); if (d < bd) { bd = d; best = i; } }
+  return best >= 0 && bd <= 0.05 * ext ? vs[best] : null;
+}
+let BASEEND = new Map();
+const baseRuns = pid => R.filter(r => r.cid === BASE && r.panel === pid);
+function refreshBase() {
+  BASEEND = new Map();
+  for (const p of PANELS) {
+    const ends = baseRuns(p.id).filter(r => r.status === 'done').map(endInfo).filter(i => i && fin(i.v)).map(i => i.v);
+    BASEEND.set(p.id, ends.length ? { v: mean(ends), n: ends.length } : null);
+  }
+}
+function baseAt(pid, ax, x) { const vals = baseRuns(pid).map(r => valAt(r, ax, x)).filter(v => v != null); return vals.length ? { v: mean(vals), n: vals.length } : null; }
+const runPass = r => S.status.includes(r.status);
+function cfgPass(c) {
+  if (c.cid === BASE) return true;
+  for (const k of knobs) { const off = offOf(k.name); if (off.length && off.includes(key(knobVal(c, k)))) return false; }
+  if (S.only.length && !S.only.some(n => has(c.diff, n))) return false;
+  return true;
+}
+const runsTxt = n => n + ' run' + (n === 1 ? '' : 's');
+function cell(c, p) {
+  // the baseline's row follows its drawn lines and ratio references, which ignore the status filter
+  const M = MET.get(S.metric), ok = okv(M), rs = R.filter(r => r.cid === c.cid && r.panel === p.id && (c.cid === BASE || runPass(r)));
+  if (!rs.length) return null;
+  const failed = rs.filter(r => r.status === 'failed'), err = failed.map(r => r.error || 'failed').join('\n');
+  const infos = rs.filter(r => r.status !== 'failed').map(r => ({ r, e: endInfo(r) })).filter(q => q.e);
+  if (!infos.length) return failed.length ? { failed: true, err } : { empty: rs.every(r => r.status === 'queued') ? 'queued' : 'no data' };
+  const allFin = infos.every(q => q.e.fin);
+  let v, n, x = null, ax = null, ref = null, note;
+  if (allFin) {
+    v = mean(infos.map(q => q.e.v)); n = infos.length; ref = hasRatio(M) ? BASEEND.get(p.id) : null;
+    note = 'mean of ' + runsTxt(n) + ' at their end';
+  } else {
+    const uf = infos.filter(q => !q.e.fin && q.e.ax != null);
+    if (uf.length) {   // every run of the cell read at the same x: the earliest latest-x of its unfinished runs
+      ax = XS.find(a => uf.some(q => q.e.ax === a.id)).id;
+      x = Math.min(...uf.filter(q => q.e.ax === ax).map(q => q.e.x));
+      const vals = infos.map(q => valAt(q.r, ax, x)).filter(ok);
+      v = vals.length ? mean(vals) : uf[0].e.v; n = vals.length || 1;
+      ref = hasRatio(M) ? baseAt(p.id, ax, x) : null;
+      note = 'mean of ' + n + ' of ' + runsTxt(infos.length) + ' at ' + plain(XAX.get(ax).label || ax) + ' ' + fmtX(XAX.get(ax), x) + ' (' + infos.filter(q => q.e.fin).length + ' finished)';
+    } else {           // unfinished runs record no x: their latest values only, no ratio
+      const vs = infos.filter(q => !q.e.fin).map(q => q.e.v);
+      v = mean(vs); n = vs.length; note = 'latest value of ' + runsTxt(n) + ' not finished (no x recorded)';
+    }
+  }
+  if (ref) note += '; baseline: mean of ' + runsTxt(ref.n);
+  return { v, fin: allFin, x, ax, n, r: ref && pos(ref.v) && pos(v) ? v / ref.v : null, failed: failed.length > 0, err, note };
+}
+
+let VIS = [], SELV = [], CELLS = new Map(), GEO = new Map(), COL = new Map(), OTHER = new Set(), NOTHER = [];
+function compute() {
+  CELLS = new Map(); GEO = new Map();
+  for (const c of configs) {
+    const cs = PANELS.map(p => cell(c, p)); CELLS.set(c.cid, cs);
+    const lr = cs.filter(x => x && pos(x.r)).map(x => Math.log(x.r));
+    GEO.set(c.cid, lr.length ? { g: Math.exp(mean(lr)), n: lr.length } : null);
+  }
+  VIS = configs.filter(c => cfgPass(c) && R.some(r => r.cid === c.cid && runPass(r)));
+  // the selection outlives filters: a config filtered out and back in is still selected
+  SELV = SEL.filter(id => (id === BASE && BASEHAS) || VIS.some(c => c.cid === id));
+  COL = new Map(); OTHER = new Set(); NOTHER = [];
+  if (S.colorBy === 'config') {
+    // each config keeps one colour for good (fixed index); selecting a config only thickens it and brings it to the front
+    for (const c of VIS) if (c.cid !== BASE) COL.set(c.cid, 'var(--c' + FIXCOL.get(c.cid) + ')');
+  } else {
+    const ki = knobs.findIndex(k => k.name === S.colorBy), k = knobs[ki];
+    const nb = knobVals[ki].filter(v => key(v) !== key(k.base));
+    NOTHER = nb.slice(10);
+    for (const c of VIS) {
+      if (c.cid === BASE) continue;
+      const j = nb.findIndex(v => key(v) === key(knobVal(c, k)));
+      if (j >= 0 && j < 10) COL.set(c.cid, 'var(--c' + (j + 1) + ')'); else if (j >= 10) { COL.set(c.cid, 'var(--ink2)'); OTHER.add(c.cid); }
+    }
+  }
+}
+
+// ---- controls ----
+const $ = id => document.getElementById(id);
+const title = plain(D.title || 'Run dashboard'); document.title = title; $('h1').textContent = title;
+$('note').innerHTML = md(D.note || '');
+if (typeof D.guide === 'string' && D.guide.trim()) { $('guideBody').innerHTML = D.guide.split(/\n\s*\n/).map(p => '<p>' + md(p.trim()) + '</p>').join(''); $('guide').hidden = false;
+  try { $('guide').open = localStorage.getItem(SK + ':guide') === '1'; } catch (e) {}
+  $('guide').addEventListener('toggle', () => { try { if ($('guide').open) localStorage.setItem(SK + ':guide', '1'); else localStorage.removeItem(SK + ':guide'); } catch (e) {} }); }
+{ const nav = arr(D.nav).filter(n => n && n.label != null); if (nav.length) { $('nav').innerHTML = nav.map(n => `<a href="${esc(safeHref(n.href))}"${n.here ? ' class="here" aria-current="page"' : ''}>${esc(n.label)}</a>`).join(''); $('nav').hidden = false; } }
+$('tPts').textContent = plain(TERMS.points) + (PHASES.length ? ' (dots; dotted line in ' + plain(arr(PHASES).map(p => obj(p).name)[0] || 'phase 0') + ', solid after)' : ' (dots joined by solid lines)');
+$('tLine').textContent = plain(TERMS.line) + ' (faint dashed; solid where it is the only source)';
+if (!R.some(r => Object.keys(r.P).some(k => MET.has(k)))) $('evalsChk').hidden = true;
+if (!R.some(r => Object.keys(r.L).some(k => MET.has(k)))) $('lineChk').hidden = true;
+$('metric').innerHTML = MS.map(m => `<option value="${escA(m.id)}">${esc(m.menu || ((m.label || m.id) + (m.unit ? ' (' + m.unit + ')' : '')))}</option>`).join('');
+$('xmode').innerHTML += XS.map(a => `<button data-v="${escA(a.id)}">${esc(a.label || a.id)}</button>`).join('');
+const counts = {}; for (const r of R) counts[r.status] = (counts[r.status] || 0) + 1;
+$('stats').innerHTML = `<div class="stat"><b>${R.length}</b><span>runs</span></div>` + STATUSES.filter(s => counts[s]).map(s => `<div class="stat${s === 'failed' ? ' bad' : ''}"><b>${counts[s]}</b><span>${s}</span></div>`).join('') + `<div class="stat"><b>${esc(configs.length)}</b><span>configs</span></div><div class="stat"><b style="font-size:15px;line-height:1.9">${esc(D.updated || '–')}</b><span>updated</span></div>`;
+$('colorBy').innerHTML = '<option value="config">config</option>' + knobs.map(k => `<option value="${escA(k.name)}">${esc(k.label || k.name)} (${esc(k.name)})</option>`).join('');
+$('statusF').innerHTML += STATUSES.map(s => `<button class="chip" data-s="${s}">${s} ${counts[s] || 0}</button>`).join('');
+$('onlyF').innerHTML += knobs.map(k => `<button class="chip" data-k="${escA(k.name)}" title="${esc(k.label || '')}">${esc(k.name)}</button>`).join('');
+$('knobF').innerHTML = knobs.map((k, ki) => `<div class="kg"><span class="lab" title="${esc(k.name)}">${esc(k.label || k.name)}</span><div>` + knobVals[ki].map(v => `<button class="chip" data-kn="${escA(k.name)}" data-v="${escA(key(v))}">${esc(valTxt(k, v))}</button>`).join('') + '</div></div>').join('');
+if (!knobs.length) { $('onlyRow').hidden = true; $('kfd').hidden = true; }
+// knob filters: open by default only on a wide screen with few knobs; the viewer's own choice is kept
+const KF0 = !(window.innerWidth < 700 || knobs.length > 8);
+try { const st = localStorage.getItem(SK + ':kf'); $('kfd').open = st === '1' ? true : st === '0' ? false : KF0; } catch (e) { $('kfd').open = KF0; }
+
+function syncControls() {
+  document.querySelectorAll('#xmode button').forEach(b => b.setAttribute('aria-pressed', b.dataset.v === S.x));
+  $('colorBy').value = S.colorBy; $('metric').value = S.metric;
+  document.querySelectorAll('#statusF .chip').forEach(b => { const on = S.status.includes(b.dataset.s); b.setAttribute('aria-pressed', on); b.classList.toggle('off', !on); });
+  document.querySelectorAll('#onlyF .chip').forEach(b => b.setAttribute('aria-pressed', S.only.includes(b.dataset.k)));
+  let nOff = 0;
+  document.querySelectorAll('#knobF .chip').forEach(b => { const off = offOf(b.dataset.kn).includes(b.dataset.v); nOff += off; b.classList.toggle('off', off); b.setAttribute('aria-pressed', 'false'); });
+  $('kfs').textContent = 'knob value filters' + (nOff ? ` (${nOff} value${nOff > 1 ? 's' : ''} hidden)` : `: all values shown; click a value to hide configs using it (${knobs.length} knobs)`);
+  $('showEvals').checked = S.evals; $('showLine').checked = S.line;
+}
+$('xmode').addEventListener('click', e => { const b = e.target.closest('button'); if (b) { S.x = b.dataset.v; update(); } });
+$('colorBy').addEventListener('change', e => { S.colorBy = e.target.value; update(); });
+$('metric').addEventListener('change', e => { S.metric = e.target.value; update(); });
+$('statusF').addEventListener('click', e => { const b = e.target.closest('.chip'); if (!b) return; const s = b.dataset.s; S.status = S.status.includes(s) ? S.status.filter(x => x !== s) : [...S.status, s]; update(); });
+$('onlyF').addEventListener('click', e => { const b = e.target.closest('.chip'); if (!b) return; const k = b.dataset.k; S.only = S.only.includes(k) ? S.only.filter(x => x !== k) : [...S.only, k]; update(); });
+$('knobF').addEventListener('click', e => { const b = e.target.closest('.chip'); if (!b) return; const a = offOf(b.dataset.kn); S.off[b.dataset.kn] = a.includes(b.dataset.v) ? a.filter(x => x !== b.dataset.v) : [...a, b.dataset.v]; update(); });
+$('kfd').addEventListener('toggle', () => { try { const o = $('kfd').open; if (o === KF0) localStorage.removeItem(SK + ':kf'); else localStorage.setItem(SK + ':kf', o ? '1' : '0'); } catch (e) {} });
+$('showEvals').addEventListener('change', e => { S.evals = e.target.checked; update(); });
+$('showLine').addEventListener('change', e => { S.line = e.target.checked; update(); });
+$('reset').addEventListener('click', () => { S = fresh(); SEL = []; sortK = 'geo'; sortDir = 1; SHOWBASE = false; update(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && SEL.length) { SEL = []; update(false); } });
+function select(cid) { SEL = SEL.includes(cid) ? SEL.filter(x => x !== cid) : [...SEL, cid]; update(false); }
+
+// ---- legend ----
+function legend() {
+  const el = $('legend');
+  if (!R.length) { el.innerHTML = ''; return; }
+  const DT = obj(D.details), nSelC = SELV.filter(x => x !== BASE).length;
+  let h = BASEHAS ? `<button class="lg base${SEL.includes(BASE) ? ' on' : ''}" aria-pressed="${SEL.includes(BASE)}" data-cid="${escA(BASE)}"><i></i><span>baseline (${bdi(BASE)})</span></button>` : '';
+  let more = '';
+  if (S.colorBy === 'config') {
+    // every visible config, in config order, as a toggle (fixed colour; pressed = selected, drawn thick on top)
+    const items = VIS.filter(c => c.cid !== BASE && COL.has(c.cid)).sort((a, b) => a.cid < b.cid ? -1 : 1);
+    const entry = c => `<button class="lg${SEL.includes(c.cid) ? ' on' : ''}" aria-pressed="${SEL.includes(c.cid)}" data-cid="${escA(c.cid)}" title="${esc(c.label)}"><i style="background:${COL.get(c.cid)}"></i>${bdi(c.cid)} <span class="lgnote">${esc(shortLabel(c))}</span></button>`;
+    const nCol = new Set(items.map(c => FIXCOL.get(c.cid))).size;
+    if (items.length > 16) {   // many configs: the selected ones stay visible, the rest fold away
+      h += items.filter(c => SEL.includes(c.cid)).map(entry).join('');
+      const rest = items.filter(c => !SEL.includes(c.cid));
+      if (rest.length) more = `<details class="lgmore"${LGOPEN ? ' open' : ''}><summary>legend: ${rest.length}${nSelC ? ' more' : ''} config${rest.length === 1 ? '' : 's'} (click to ${LGOPEN ? 'hide' : 'show'})</summary><div class="lgitems">${rest.map(entry).join('')}</div></details>`;
+    } else h += items.map(entry).join('');
+    if (items.length > nCol) h += `<span class="lgnote">colours repeat (${items.length} configs, ${nCol} colours): hover or click a line to identify it</span>`;
+  } else {
+    const ki = knobs.findIndex(k => k.name === S.colorBy), k = knobs[ki], nb = knobVals[ki].filter(v => key(v) !== key(k.base));
+    h += `<span class="lgnote">${esc(k.label || k.name)}:</span>` + `<span class="lg"><i style="background:var(--rest)"></i>${esc(valTxt(k, k.base))}</span>` + nb.slice(0, 10).map((v, j) => `<span class="lg"><i style="background:var(--c${j + 1})"></i>${esc(fmtV(v))}</span>`).join('');
+    if (NOTHER.length) h += `<span class="lg" title="${esc(NOTHER.map(fmtV).join(', '))}"><i class="dash"></i>other values, dashed: ${esc(shorten(NOTHER.map(fmtV).join(', '), 60))}</span>`;
+  }
+  if (SEL.length) h += `<button class="lg clr" id="clrSel">clear selection (${SEL.length})</button>`;
+  if (BASEHAS && Array.isArray(DT[BASE]) && !nSelC && !SEL.includes(BASE)) h += `<button class="lg btn" id="bdet" aria-pressed="${SHOWBASE}">${SHOWBASE ? 'hide' : 'show'} baseline details</button>`;
+  el.innerHTML = h + more;
+  const cb = document.getElementById('clrSel'); if (cb) cb.addEventListener('click', e => { e.stopPropagation(); SEL = []; update(false); });
+  const bd = document.getElementById('bdet'); if (bd) bd.addEventListener('click', e => { e.stopPropagation(); SHOWBASE = !SHOWBASE; update(false); });
+  const dt = el.querySelector('details.lgmore'); if (dt) dt.addEventListener('toggle', () => { LGOPEN = dt.open; const s = dt.querySelector('summary'); s.textContent = s.textContent.replace(/click to \w+/, 'click to ' + (LGOPEN ? 'hide' : 'show')); });
+}
+$('legend').addEventListener('click', e => { const b = e.target.closest('[data-cid]'); if (b) select(b.dataset.cid); });
+
+// ---- run-details drawer: selected configs (latest first) then the baseline; on a config's card, items that differ
+// from the baseline's card or that it lacks are marked (sections with compare: false are not compared) ----
+let STC = (() => { try { return sessionStorage.getItem(SK + ':stc') === '1'; } catch (e) { return false; } })();   // collapsed
+function padForDrawer() { const el = $('drawer'); document.body.style.paddingBottom = el.hidden ? '' : (el.offsetHeight + 24) + 'px'; }
+function drawer() {
+  const el = $('drawer'), DT = obj(D.details), sel = SELV.filter(x => x !== BASE).slice().reverse();
+  const bCard = BASE != null && Array.isArray(DT[BASE]) ? DT[BASE] : null;
+  const showB = !!bCard && (sel.length > 0 || SHOWBASE || SELV.includes(BASE));
+  if (!Object.keys(DT).length || (!sel.length && !showB)) { el.hidden = true; el.innerHTML = ''; padForDrawer(); return; }
+  const card = (id, isB) => {
+    const c = cfgById.get(id) || {}, secs = Array.isArray(DT[id]) && has(DT, id) ? DT[id] : null;
+    let h = `<div class="store"><div class="sh">${isB ? 'baseline (' + bdi(id) + ')' : bdi(id) + ': ' + esc(c.label || '')}</div>`;
+    if (!secs) return h + '<div class="ph m">no details recorded</div></div>';
+    for (const s of secs.filter(s => s && typeof s === 'object')) {
+      const cmp = !isB && !!bCard && s.compare !== false, bs = cmp ? bCard.find(q => q && q.title === s.title) : null;
+      h += `<div class="ph"><b>${esc(s.title)}</b>` + arr(s.lines).filter(l => l && typeof l === 'object').map(l => {
+        const bl = bs ? arr(bs.lines).find(q => q && q.label === l.label) : null, bItems = bl ? arr(bl.items) : [];
+        return `<div>${esc(l.label)}: ` + arr(l.items).map(it => { const [k, t] = arr(it); if (!cmp) return esc(t); const bt = bItems.find(q => arr(q)[0] === k); return bt && bt[1] === t ? esc(t) : `<mark>${esc(t)}</mark>`; }).join(' · ') + '</div>';
+      }).join('') + '</div>';
+    }
+    return h + '</div>';
+  };
+  const h = sel.map(id => card(id, false)).join('') + (showB ? card(BASE, true) : '');
+  el.innerHTML = `<div class="sthead"><span>Run details: ${sel.length ? sel.length + ' selected' + (showB ? ' + baseline' : '') : 'baseline'}${sel.length && bCard ? ' (marked: differs from the baseline)' : ''}</span><button type="button" id="stToggle">${STC ? 'show' : 'hide'}</button></div><div class="stbody">${h}</div>`;
+  el.hidden = false; el.classList.toggle('collapsed', STC);
+  document.getElementById('stToggle').onclick = () => { STC = !STC; try { sessionStorage.setItem(SK + ':stc', STC ? '1' : '0'); } catch (e) {} drawer(); };
+  padForDrawer();
+}
+
+// ---- panels ----
+const grid = $('charts');
+const panels = PANELS.map(p => {
+  const fig = document.createElement('figure'); fig.className = 'panel';
+  fig.innerHTML = `<figcaption><b>${esc(p.name)}</b><span>${esc(p.desc || '')}</span><span class="pn"></span></figcaption><div class="fig"><svg role="img"></svg><div class="tip" hidden></div></div>`;
+  grid.appendChild(fig);
+  const P = { p, fig, box: fig.querySelector('.fig'), svg: fig.querySelector('svg'), tip: fig.querySelector('.tip'), pn: fig.querySelector('.pn'), hp: [], hov: null };
+  P.box.addEventListener('pointermove', e => hover(P, e));
+  P.box.addEventListener('pointerleave', () => unhover(P));
+  P.box.addEventListener('click', e => { hover(P, e); if (P.hov && P.hovD <= 24) select(P.hov.r.cid); });
+  if (window.ResizeObserver) new ResizeObserver(() => drawPanel(P)).observe(P.box);
+  return P;
+});
+if (!PANELS.length || !R.length) grid.innerHTML = '<div class="empty">no runs yet</div>';
+if (PANELS.length === 1) grid.style.gridTemplateColumns = 'minmax(0,1fr)';   // a single panel spans the width
+
+function niceTicks(lo, hi, n) {
+  const span = hi - lo || 1, raw = span / n, mag = 10 ** Math.floor(Math.log10(raw)), f = raw / mag;
+  const st = (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * mag;
+  const t = []; for (let v = Math.ceil(lo / st) * st; v <= hi + 1e-9 * span; v += st) t.push(+v.toPrecision(12)); return t;
+}
+// width (px) of 12px svg text, measured with the page's font; fit cuts a text to a width (… marks the cut)
+const MEAS = (() => { try { const c = document.createElement('canvas').getContext('2d'); c.font = '12px system-ui,-apple-system,"Segoe UI",sans-serif'; return c; } catch (e) { return null; } })();
+const textW = s => (MEAS ? MEAS.measureText(plain(s)).width : 6.6 * plain(s).length) + 4;
+const fit = (s, px) => { s = plain(s); if (textW(s) <= px) return s; let lo = 1, hi = s.length; while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (textW(s.slice(0, mid) + '…') <= px) lo = mid; else hi = mid - 1; } return s.slice(0, lo) + '…'; };
+const sorted = a => a.every((v, i) => !i || v >= a[i - 1]);
+
+function drawPanel(P) {
+  if (!R.length) return;
+  const svg = P.svg, W = P.box.clientWidth, H = P.box.clientHeight;
+  if (W < 50 || H < 50) return;
+  const M = MET.get(S.metric), XA = XAX.get(S.x), ok = okv(M), LOG = isLog(M), SYM = M.scale === 'symlog', F = floorOf(M), END = M.end_only === true;
+  const all = R.filter(r => r.panel === P.p.id), visIds = new Set(VIS.map(c => c.cid));
+  const base = all.filter(r => r.cid === BASE);
+  const vis = all.filter(r => r.cid !== BASE && visIds.has(r.cid) && runPass(r));
+  const drawn = base.concat(vis);
+  const showL = r => r.hasP ? S.line : true;   // a line that is the run's only source for the metric: drawn solid, always
+  const fT = SYM ? (v => Math.sign(v) * Math.log10(1 + Math.abs(v))) : (v => v);   // symmetric log: linear near 0
+  // end_only: one dot per run at its config's slot (baseline first, then configs in legend order), seeds side by side
+  const cats = END ? [...new Set(drawn.map(r => r.cid))].sort((a, b) => a === BASE ? -1 : b === BASE ? 1 : a < b ? -1 : 1) : [];
+  const ends = END ? new Map(drawn.map(r => [r, endInfo(r)]).filter(([, e]) => e && ok(e.v))) : null;
+  let xmin = 0, xmax = 0, ymin = Infinity, ymax = -Infinity;
+  if (END) { xmin = -0.5; xmax = Math.max(cats.length, 1) - 0.5; for (const e of ends.values()) { ymin = Math.min(ymin, e.v); ymax = Math.max(ymax, e.v); } }
+  else for (const r of drawn) {
+    const ex = obj(r.extent)[S.x]; if (fin(ex)) xmax = Math.max(xmax, ex);
+    const scan = (xs, ys) => { for (let i = 0; i < ys.length; i++) if (ok(ys[i]) && fin(xs[i])) { xmin = Math.min(xmin, xs[i]); xmax = Math.max(xmax, xs[i]); ymin = Math.min(ymin, ys[i]); ymax = Math.max(ymax, ys[i]); } };
+    if (showL(r)) scan(r.lx, r.lv);
+    if (S.evals) scan(r.px, r.pv);
+  }
+  // reference lines always lie on the axis (a log axis cannot show one below its floor)
+  const RL = arr(M.lines).concat(arr(obj(P.p.lines)[S.metric])).filter(ln => ln && fin(ln.y));
+  for (const ln of RL) if (ok(ln.y) && (!LOG || ln.y >= F)) { ymin = Math.min(ymin, ln.y); ymax = Math.max(ymax, ln.y); }
+  if (!(xmax > xmin)) xmax = xmin + 1;
+  if (LOG && !fin(ymin)) { ymin = 0.01; ymax = 10; }
+  const C = pos(M.ceil) ? M.ceil : Infinity;
+  let y0 = Math.max(F, 10 ** Math.floor(Math.log10(Math.max(ymin, F)))), y1 = Math.min(C, 10 ** Math.ceil(Math.log10(Math.max(ymax, F))));
+  if (!(y1 / y0 >= 10)) y1 = Math.min(C, y0 * 10);
+  y0 = Math.max(F, Math.min(y0, 10 ** (Math.floor(Math.log10(y1) + 1e-9) - 1)));  // at least two decade ticks
+  const narrow = W < 520;
+  const m = { l: 44, r: narrow ? 40 : 58, t: 26, b: 26 }, iw = W - m.l - m.r, ih = H - m.t - m.b;
+  const ly0 = Math.log10(y0), ly1 = Math.log10(y1);
+  const X = v => m.l + (v - xmin) / (xmax - xmin) * iw;
+  let lo = fin(ymin) ? Math.min(0, ymin) : 0, hi = fin(ymax) ? Math.max(0, ymax) : 0;
+  if (!LOG && fin(M.floor)) lo = Math.max(lo, M.floor);
+  if (!LOG && fin(M.ceil)) hi = Math.min(hi, M.ceil);
+  let yl0 = fT(lo), yl1 = fT(hi); if (!(yl1 > yl0)) { yl0 = -1; yl1 = 1; } const pad = (yl1 - yl0) * 0.06; yl0 -= pad; yl1 += pad;
+  const Y = !LOG ? (v => m.t + (1 - (Math.min(Math.max(fT(v), yl0), yl1) - yl0) / (yl1 - yl0)) * ih)
+                 : (v => { const t = (Math.log10(Math.min(Math.max(v, y0), y1)) - ly0) / (ly1 - ly0); return m.t + (1 - t) * ih; });
+  const inY = v => fin(v) && (LOG ? v >= y0 * (1 - 1e-9) && v <= y1 * (1 + 1e-9) : fT(v) >= yl0 && fT(v) <= yl1);
+  const onAx = (r, k) => arr(r[k]).some(b => b && b.x === S.x);
+  let h = '', lab = '';   // lab: text drawn above the series
+  if (!END) {
+    // shaded bands: from the last selected config's run on the panel, else the baseline's, else any run's
+    { const last = SELV.filter(x => x !== BASE).slice(-1)[0];
+      const src = (last && all.find(r => r.cid === last && onAx(r, 'bands'))) || base.find(r => onAx(r, 'bands')) || all.find(r => onAx(r, 'bands'));
+      if (src) for (const b of arr(src.bands)) { if (!b || b.x !== S.x || !fin(b.from)) continue; const a = X(Math.max(b.from, xmin)), e = X(Math.min(fin(b.to) ? b.to : xmax, xmax)); if (e > a) { h += `<rect x="${a.toFixed(1)}" y="${m.t}" width="${(e - a).toFixed(1)}" height="${ih}" fill="var(--decay)"/>`; if (b.label) lab += `<text x="${(a + 4).toFixed(1)}" y="${m.t + ih - 6}" text-anchor="start">${esc(fit(b.label, m.l + iw - a - 4))}</text>`; } } }
+    // vertical marks: from the baseline's run on the panel, else any run's
+    { const src = base.find(r => onAx(r, 'marks')) || all.find(r => onAx(r, 'marks'));
+      if (src) for (const k of arr(src.marks)) { if (!k || k.x !== S.x || !fin(k.at) || k.at > xmax || k.at < xmin) continue; const xx = X(k.at); h += `<line x1="${xx.toFixed(1)}" x2="${xx.toFixed(1)}" y1="${m.t}" y2="${m.t + ih}" stroke="var(--ink)" stroke-width="1" opacity="0.6"/>`;
+        if (k.label) { const rw = m.l + iw - xx - 4, lw = xx - 4 - m.l, right = textW(k.label) <= rw || rw >= lw; lab += `<text x="${(right ? xx + 4 : xx - 4).toFixed(1)}" y="${m.t + 11}" text-anchor="${right ? 'start' : 'end'}">${esc(fit(k.label, right ? rw : lw))}</text>`; } } }
+  }
+  // grid + axes
+  if (LOG) {
+    const dec = []; for (let e = Math.ceil(ly0 - 1e-9); e <= ly1 + 1e-9; e++) dec.push(e);
+    const expo = dec.some(e => e >= 5 || e < -3);   // one number form per axis
+    for (const e of dec) { const v = 10 ** e, y = Y(v).toFixed(1); h += `<line x1="${m.l}" x2="${m.l + iw}" y1="${y}" y2="${y}" stroke="var(--grid)"/><text x="${m.l - 6}" y="${y}" dy="4" text-anchor="end">${expo ? '1e' + e : v >= 1 ? String(v) : String(+v.toPrecision(1))}</text>`; }
+  } else { const big = Math.max(1, Math.ceil(Math.log10(Math.max(Math.abs(lo), Math.abs(hi), 1)))); const pw = []; for (let e = 0; e <= big; e++) pw.push(10 ** e, -(10 ** e));
+    const tk0 = SYM ? [0].concat(pw).filter(v => fT(v) >= yl0 && fT(v) <= yl1) : niceTicks(yl0, yl1, 5), tk = [];
+    for (const v of tk0.sort((a, b) => Math.abs(a) - Math.abs(b))) if (tk.every(k => Math.abs(Y(v) - Y(k)) >= 12)) tk.push(v);   // outward from 0, no overlapping labels
+    for (const v of tk) { const y = Y(v).toFixed(1); h += `<line x1="${m.l}" x2="${m.l + iw}" y1="${y}" y2="${y}" stroke="var(--grid)"/><text x="${m.l - 6}" y="${y}" dy="4" text-anchor="end">${+v.toPrecision(3)}</text>`; }
+    if (inY(0)) { const y0l = Y(0).toFixed(1); h += `<line x1="${m.l}" x2="${m.l + iw}" y1="${y0l}" y2="${y0l}" stroke="var(--ink)" opacity="0.45"/>`; } }
+  if (END) { const bi = cats.indexOf(BASE); if (bi >= 0) h += `<text x="${X(bi).toFixed(1)}" y="${m.t + ih + 17}" text-anchor="middle">base</text>`; }
+  else for (const v of niceTicks(xmin, xmax, narrow ? 3 : 5)) { const x = X(v).toFixed(1); h += `<line x1="${x}" x2="${x}" y1="${m.t + ih}" y2="${m.t + ih + 4}" stroke="var(--axis)"/><text x="${x}" y="${m.t + ih + 17}" text-anchor="middle">${esc(fmtX(XA, v))}</text>`; }
+  h += `<line x1="${m.l}" x2="${m.l + iw}" y1="${m.t + ih}" y2="${m.t + ih}" stroke="var(--axis)"/>`;
+  // horizontal reference lines: the metric's, then the panel's; labels at the right end, above the series
+  // (a label that would overprint an earlier one goes below its line instead of above)
+  { const placed = [];
+    for (const ln of RL.filter(ln => inY(ln.y)).sort((a, b) => Y(a.y) - Y(b.y))) {
+      const y = Y(ln.y), yt = y.toFixed(1); h += `<line x1="${m.l}" x2="${m.l + iw}" y1="${yt}" y2="${yt}" stroke="var(--ink)" stroke-dasharray="5 4" opacity="0.55"/>`;
+      if (!ln.label) continue;
+      let by = y - 4; if (placed.some(q => Math.abs(q - by) < 13)) by = y + 13; if (placed.some(q => Math.abs(q - by) < 13)) continue;   // no room: the line stays unlabelled
+      placed.push(by); lab += `<text x="${m.l + iw - 4}" y="${by.toFixed(1)}" text-anchor="end">${esc(fit(ln.label, iw - 8))}</text>`;
+    } }
+  // axis titles, each cut to half the plot width (full text on hover)
+  { const yt = unitStr(M) + (SYM ? ' · symmetric log' : ''), xt = END ? 'configs side by side (hover to identify)' : plain(XA.label || XA.id);
+    const xw = Math.min(textW(xt), iw / 2), yw = iw - xw - 12;   // the x label keeps its width up to half the plot; the y title gets the rest
+    h += `<g><title>${esc(yt)}</title><text x="${m.l}" y="${m.t - 12}" text-anchor="start">${esc(fit(yt, yw))}</text></g><g><title>${esc(xt)}</title><text x="${m.l + iw}" y="${m.t - 12}" text-anchor="end">${esc(fit(xt, xw))}</text></g>`; }
+  // series
+  const hp = [];
+  const build = (r, col, w, op, layer) => {
+    let d = '', dd = '', pen = false;
+    const L = { x: [], y: [], i: [] }, E = { x: [], y: [], i: [] };
+    const halo = layer === 'base', sd = layer === 'other' ? ' stroke-dasharray="4 3"' : '';
+    if (END) {   // one dot (r 4, 2px ring) per run at its config's slot
+      const e = ends.get(r); if (!e) { hp.push({ r, col, L, E, d: '', dd: '' }); return ''; }
+      const ci = cats.indexOf(r.cid), sib = drawn.filter(q => q.cid === r.cid && ends.has(q)), j = sib.indexOf(r), n = sib.length;
+      const x = X(ci + (n > 1 ? (j - (n - 1) / 2) * Math.min(0.12, 0.6 / n) : 0)), y = Y(e.v), rr = layer === 'sel' ? 5.5 : 4;
+      E.x.push(x); E.y.push(y); E.i.push(e.i); E.sorted = true;
+      const c = `M${(x - rr).toFixed(1)} ${y.toFixed(1)}a${rr} ${rr} 0 1 0 ${2 * rr} 0a${rr} ${rr} 0 1 0 ${-2 * rr} 0`;
+      hp.push({ r, col, L, E, d: '', dd: c, vals: [e.v], fin: e.fin });
+      return `<path d="${c}" style="fill:${col}" stroke="var(--bg)" stroke-width="2" opacity="${op}"/>`;
+    }
+    // the line is drawn faint and dashed when the run also has points for the metric (it may read other weights)
+    if (showL(r)) for (let i = 0; i < r.lv.length; i++) { const v = r.lv[i], xv = r.lx[i]; if (!ok(v) || !fin(xv)) { pen = false; continue; } const x = X(xv), y = Y(v); d += (pen ? 'L' : 'M') + x.toFixed(1) + ' ' + y.toFixed(1); pen = true; L.x.push(x); L.y.push(y); L.i.push(i); }
+    const rr = layer === 'grey' ? 1.2 : 1.5, ph = r.phase;  // 3px dots
+    // points: each segment is drawn in the style of the point it enters (dotted into phase 0 points, solid otherwise)
+    let ed = '', em = '', prev = null, prevK = null;
+    if (S.evals) for (let i = 0; i < r.pv.length; i++) {
+      const v = r.pv[i], xv = r.px[i]; if (!ok(v) || !fin(xv)) continue;   // skipped: the line joins the finite neighbours
+      const x = X(xv), y = Y(v), pt = x.toFixed(1) + ' ' + y.toFixed(1), kd = ph.length && ph[i] === 0 ? 'm' : 'e';
+      dd += `M${(x - rr).toFixed(1)} ${y.toFixed(1)}a${rr} ${rr} 0 1 0 ${2 * rr} 0a${rr} ${rr} 0 1 0 ${-2 * rr} 0`;
+      const seg = kd === prevK ? 'L' + pt : 'M' + (prev || pt) + (prev ? 'L' + pt : '');
+      if (kd === 'm') em += seg; else ed += seg;
+      prev = pt; prevK = kd; E.x.push(x); E.y.push(y); E.i.push(i);
+    }
+    L.sorted = sorted(L.x); E.sorted = sorted(E.x);
+    hp.push({ r, col, L, E, d: (em + ed) || d, dd });
+    const solidD = d && !r.hasP;
+    let s = '';
+    if (halo) {   // a background-coloured halo under the baseline separates it from the configs drawn below it
+      for (const q of [em, solidD ? d : '', ed]) if (q) s += `<path d="${q}" fill="none" stroke="var(--bg)" stroke-width="${w + 3}" stroke-linejoin="round" stroke-linecap="round" opacity="${op}"/>`;
+    }
+    if (em) s += `<path d="${em}" fill="none" style="stroke:${col}" stroke-width="${w}" stroke-dasharray="1.5 3" stroke-linecap="round" stroke-linejoin="round" opacity="${op}"/>`;
+    if (solidD) s += `<path d="${d}" fill="none" style="stroke:${col}" stroke-width="${w}" stroke-linejoin="round" opacity="${op}"${sd}/>`;
+    else if (d) s += `<path d="${d}" fill="none" style="stroke:${col}" stroke-width="${Math.max(0.8, w * 0.55).toFixed(2)}" stroke-dasharray="3 3" stroke-linejoin="round" opacity="${(op * 0.45).toFixed(3)}"/>`;
+    if (ed) s += `<path d="${ed}" fill="none" style="stroke:${col}" stroke-width="${w}" stroke-linejoin="round" opacity="${op}"${sd}/>`;
+    if (dd) s += `<path d="${dd}" style="fill:${col}" opacity="${op}"/>`;
+    return s;
+  };
+  const any = SELV.length > 0, fade = any ? 0.15 : 1;
+  let gB = '', gR = '', gC = '', gS = '';
+  for (const r of base) { const isSel = SEL.includes(BASE); gB += build(r, isSel ? 'var(--ink)' : 'var(--base)', isSel ? 2.5 : 1.75, any && !isSel ? 0.55 : 0.9, 'base'); }
+  for (const r of vis) {
+    const isSel = SEL.includes(r.cid), c = COL.get(r.cid);
+    // a selected config keeps its own colour (grey-valued ones in knob mode get the ink), drawn thick on top
+    if (isSel) gS += build(r, c && !OTHER.has(r.cid) ? c : 'var(--ink)', 2.75, 1, 'sel');
+    else if (c) gC += build(r, c, 1.5, fade, OTHER.has(r.cid) ? 'other' : 'col');
+    else gR += build(r, 'var(--rest)', 1, any ? 0.15 : 0.8, 'grey');
+  }
+  h += gR + gC + gB + gS + lab;
+  // direct labels at line ends: baseline, selection (kept inside the figure)
+  const labs = [];
+  const endLab = (rs, txt, cls) => {
+    if (END) return '';
+    const ys = []; let xe = 0;
+    for (const r of rs) { const t = hp.find(q => q.r === r); if (!t) continue; const A = t.L.x.length ? t.L : t.E; if (A.x.length) { ys.push(A.y[A.y.length - 1]); xe = Math.max(xe, A.x[A.x.length - 1]); } }
+    if (!ys.length) return '';
+    let y = mean(ys);
+    for (const o of labs) if (Math.abs(o - y) < 14) y = o + (y >= o ? 14 : -14);
+    labs.push(y);
+    const x = Math.max(m.l, Math.min(xe + 5, m.l + iw + 4, W - textW(txt)));
+    return `<text class="${cls}" x="${x.toFixed(1)}" y="${y.toFixed(1)}" dy="4">${esc(fit(txt, W - x))}</text>`;
+  };
+  for (const id of SELV) if (id !== BASE) h += endLab(vis.filter(r => r.cid === id), id, 'tl');
+  h += endLab(base, narrow ? 'base' : 'baseline', '');
+  h += `<path class="hl" fill="none" stroke-width="3" stroke-linejoin="round" style="display:none"/><path class="hd" style="display:none"/><circle class="hc" r="4.5" fill="var(--bg)" stroke-width="2" style="display:none"/>`;
+  const msg = t => `<text x="${m.l + iw / 2}" y="${(m.t + ih * 0.3).toFixed(1)}" text-anchor="middle">${esc(t)}</text>`;
+  if (!all.length) h += msg('no runs on this panel');
+  else if (!drawn.length) h += msg('no runs match the filters');
+  else if (!hp.some(q => q.L.x.length || q.E.x.length)) {
+    const rec = drawn.some(r => r.hasP || r.hasL), onX = drawn.some(r => r.pv.some((v, i) => ok(v) && fin(r.px[i])) || r.lv.some((v, i) => ok(v) && fin(r.lx[i])));
+    h += msg(!rec ? 'these runs record no values of this metric' + (LOG ? ' above 0' : '') : END || !onX ? 'no values of this metric on this x axis' : 'values hidden by the ' + plain(TERMS.points) + ' / ' + plain(TERMS.line) + ' toggles');
+  }
+  svg.innerHTML = h;
+  svg.setAttribute('aria-label', plain(M.label || M.id) + ' on ' + plain(P.p.name));
+  P.hp = hp; P.hov = null; P.tip.hidden = true;
+  const nv = new Set(vis.map(r => r.cid)).size, baseDrawn = hp.some(q => q.r.cid === BASE && (q.L.x.length || q.E.x.length));
+  P.pn.textContent = nv + ' config' + (nv === 1 ? '' : 's') + (baseDrawn ? ' + baseline' : '');
+}
+
+function bs(a, x) { let lo = 0, hi = a.length - 1; while (lo < hi) { const mid = (lo + hi) >> 1; if (a[mid] < x) lo = mid + 1; else hi = mid; } return lo; }
+function hover(P, e) {
+  if (!P.hp.length) return;
+  const rect = P.box.getBoundingClientRect(), px = e.clientX - rect.left, py = e.clientY - rect.top;
+  // nearest drawn point anywhere in the panel: per series sorted by x, walk outward from the x-nearest index while |dx|
+  // can still beat the best; a series whose x is not sorted (a restarted run) is scanned whole
+  let best = null, bd = Infinity;
+  for (const q of P.hp) {
+    for (const [A, kind] of [[q.L, 'line'], [q.E, 'eval']]) {
+      const n = A.x.length; if (!n) continue;
+      const tryK = k => { const dx = A.x[k] - px, dy = A.y[k] - py, d = dx * dx + dy * dy; if (d < bd) { bd = d; best = { q, A, k, kind }; } };
+      if (!A.sorted) { for (let k = 0; k < n; k++) tryK(k); continue; }
+      const j = bs(A.x, px);
+      for (let k = j; k < n; k++) { const dx = A.x[k] - px; if (dx * dx >= bd) break; tryK(k); }
+      for (let k = j - 1; k >= 0; k--) { const dx = A.x[k] - px; if (dx * dx >= bd) break; tryK(k); }
+    }
+  }
+  const hl = P.svg.querySelector('.hl'), hd = P.svg.querySelector('.hd'), hc = P.svg.querySelector('.hc');
+  if (!best || !hl) { unhover(P); return; }
+  best.d = Math.sqrt(bd);
+  const { q, A, k, kind } = best, r = q.r, i = A.i[k];
+  P.hov = q; P.hovD = best.d;
+  const col = q.col === 'var(--rest)' || q.col === 'var(--base)' ? 'var(--ink)' : q.col;
+  hl.setAttribute('d', q.d); hl.style.stroke = col; hl.style.display = q.d ? '' : 'none';
+  hd.setAttribute('d', q.dd); hd.style.fill = col; hd.style.display = q.dd ? '' : 'none';
+  hc.setAttribute('cx', A.x[k]); hc.setAttribute('cy', A.y[k]); hc.style.stroke = col; hc.style.display = '';
+  const c = cfgById.get(r.cid) || {}, B = kind === 'line' ? r.L : r.P, M = MET.get(S.metric), isEnd = !!q.vals;
+  const val = isEnd ? q.vals[k] : (kind === 'line' ? r.lv : r.pv)[i];
+  const xt = i >= 0 ? XS.map(a => { const v = arr(B[a.id])[i]; return fin(v) ? esc(a.label || a.id) + ' ' + esc(fmtX(a, v)) : ''; }).filter(Boolean).join(', ') : '';
+  const pn = kind === 'eval' && i >= 0 && r.phase.length && PHASES[r.phase[i]] ? ', ' + esc(obj(PHASES[r.phase[i]]).name) : '';
+  const src = isEnd ? (q.fin ? 'end of run' : 'latest value, run ' + r.status) : kind === 'line' ? (M.line_label || TERMS.line) : TERMS.points;
+  const j = kind === 'eval' ? i : r.p0.indexOf(r.l0[i]);
+  const ex = j < 0 ? [] : TIPS.map(t => { const v = arr(r.P[t.key])[j]; if (t.flag) return v === true ? `<b>${esc(t.label)}</b>` : ''; if (v == null || v === '') return ''; const v2 = t.key2 ? arr(r.P[t.key2])[j] : null; return esc(t.label) + ' ' + esc(fmtTip(v)) + (v2 != null && v2 !== '' ? '–' + esc(fmtTip(v2)) : '') + (t.unit ? ' ' + esc(t.unit) : ''); }).filter(Boolean);
+  P.tip.innerHTML = `<b>${bdi(r.cid)}</b> ${esc(shorten(c.label || '', 90))}<br><span class="m">${esc(P.p.name)}${r.seed != null ? ', seed ' + esc(r.seed) : ''}, ${esc(r.status)}</span>` + (xt ? '<br>' + xt : '') + `<br>${esc(unitStr(M))} ${esc(fmtVal(val))} <span class="m">(${esc(src)}${pn})</span>` + (ex.length ? '<br>' + ex.join(', ') : '') + (r.error ? `<br><span style="color:var(--bad)">${esc(shorten(r.error, 120))}</span>` : '') + (best.d > 24 ? '' : SEL.includes(r.cid) ? '<br><span class="m">click to unselect</span>' : '<br><span class="m">click to add to selection</span>');
+  P.tip.hidden = false;
+  const W = P.box.clientWidth, H = P.box.clientHeight, tw = P.tip.offsetWidth, th = P.tip.offsetHeight;
+  let tx = A.x[k] + 14; if (tx + tw > W) tx = A.x[k] - tw - 14; if (tx < 0) tx = Math.max(0, Math.min(2, W - tw));
+  let ty = A.y[k] - th - 10; if (ty < 0) ty = A.y[k] + 14; if (ty + th > H) ty = Math.max(0, H - th);   // inside the panel
+  P.tip.style.left = tx + 'px'; P.tip.style.top = ty + 'px';
+}
+function unhover(P) { P.hov = null; P.tip.hidden = true; for (const s of ['.hl', '.hd', '.hc']) { const el = P.svg.querySelector(s); if (el) el.style.display = 'none'; } }
+
+// ---- table ----
+function statusSum(cid, allRuns) {
+  const rs = R.filter(r => r.cid === cid && (allRuns || runPass(r))), n = {};
+  for (const r of rs) n[r.status] = (n[r.status] || 0) + 1;
+  if (n.done === rs.length) return { t: 'done', f: 1 };
+  return { t: STATUSES.filter(s => n[s]).map(s => n[s] + ' ' + s).join(', '), f: (n.done || 0) / (rs.length || 1) - (n.failed ? 1 : 0) };
+}
+// pass: of the panels with a judged run, those where every judged run passes; by = the latest first-pass x over them
+function passSum(cid) {
+  const rs = R.filter(r => r.cid === cid && (cid === BASE || runPass(r)));
+  const pAll = [...new Set(rs.map(r => r.panel))], ax = XAX.get(PASS.x) || XS[0];
+  let n = 0, judged = 0, by = -Infinity, byKnown = true;
+  for (const p of pAll) {
+    const pr = rs.filter(r => r.panel === p && r.pass_end != null && r.status !== 'failed');
+    if (!pr.length) continue;
+    judged++;
+    if (pr.every(r => r.pass_end === true)) { n++; for (const r of pr) { if (fin(r.pass_at)) by = Math.max(by, r.pass_at); else byKnown = false; } }
+  }
+  const nj = pAll.length - judged;
+  if (!judged) return { n: null, t: 'not judged' + (pAll.length ? ` (${pAll.length} panel${pAll.length > 1 ? 's' : ''})` : '') };
+  const byTxt = n ? ' by ' + (byKnown && fin(by) ? fmtX(ax, by) : '?') : '';
+  return { n, by: n && byKnown && fin(by) ? by : Infinity, t: n + '/' + judged + byTxt + (nj ? `, ${nj} not judged` : '') };
+}
+function tint(r, M) {
+  if (!pos(r) || !M.better) return '';
+  const lr = Math.log10(r); if (Math.abs(lr) < 0.04) return '';
+  const a = Math.round(10 + Math.min(1, Math.abs(lr) / 0.7) * 40), good = M.better === 'higher' ? lr > 0 : lr < 0;
+  return `background:color-mix(in srgb,var(${good ? '--cool' : '--warm'}) ${a}%,var(--bg))`;
+}
+function caption(M) {
+  const rat = hasRatio(M), xl = esc(XS[0].label || X0);
+  let t = 'Each cell: the chosen metric at the end of the run, the mean over the config\'s runs on that panel (run count on hover)' + (rat ? ', then its ratio to the baseline\'s mean there (shown only where both values are above 0).' : '.');
+  if (rat && M.better) t += ` Blue = ${M.better} (better) than baseline, red = ${M.better === 'higher' ? 'lower' : 'higher'}; uncoloured within about 10%.`;
+  if (rat) t += ` Geo-mean: the geometric mean of a config's ratios, with (panels it rests on / ${PANELS.length} panels); it sorts by that count first.`;
+  t += ` <em>Italic @x</em>: the cell has an unfinished run; every run of the cell is read at that run's latest x (${xl} unless another axis is named)` + (rat ? ', and so is the baseline.' : '.');
+  t += " Click a header to sort. Click rows or lines to add configs to the selection (drawn thick on top, in the config's fixed colour); click again to remove one, Esc clears all.";
+  if (PASS) t += ' Pass column: passed panels / panels with a judged run, by the latest step at which they first passed.';
+  if (PASS && PASS.rule) t += ' ' + md(PASS.rule);
+  if (D.table_note) t += ' ' + md(D.table_note);
+  return t;
+}
+function table() {
+  const M = MET.get(S.metric), rat = hasRatio(M), th = $('tbl').tHead, tb = $('tbl').tBodies[0], ut = unitStr(M) + (rat ? ' · ×baseline' : '');
+  const cols = [['cid', 'config', 'cid'], ['label', 'knob changes', 'col-lbl'], ['status', 'status', '']];
+  if (rat) cols.push(['geo', 'geo-mean ratio vs baseline', 'num', '(panels with a ratio / all)']);
+  if (PASS) cols.push(['pass', String(PASS.label || 'pass'), 'num']);
+  PANELS.forEach((p, i) => cols.push(['p' + i, p.name, 'num', ut]));
+  th.innerHTML = '<tr>' + cols.map(([k, t, c, sub]) => `<th class="${c}" data-k="${k}" aria-sort="${sortK === k ? (sortDir > 0 ? 'ascending' : 'descending') : 'none'}">${esc(t)}<span class="ar">${sortK === k ? (sortDir > 0 ? '↑' : '↓') : ''}</span>${sub ? '<small>' + esc(sub) + '</small>' : ''}</th>`).join('') + '</tr>';
+  if (!R.length) { tb.innerHTML = `<tr><td colspan="${cols.length}" class="empty">no runs yet</td></tr>`; return; }
+  const sv = (c, k) => {
+    if (k === 'cid') return c.cid; if (k === 'label') return c.label || '';
+    if (k === 'status') return statusSum(c.cid).f;
+    if (k === 'geo') { const g = GEO.get(c.cid); return rat && g ? [-g.n, g.g] : null; }
+    if (k === 'pass') { const q = passSum(c.cid); return q.n == null ? null : [-q.n, q.by]; }
+    const x = (CELLS.get(c.cid) || [])[+k.slice(1)]; return x && fin(x.v) ? x.v : null;
+  };
+  const rows = VIS.filter(c => c.cid !== BASE).sort((a, b) => {
+    const va = sv(a, sortK), vb = sv(b, sortK);
+    if (va == null && vb == null) return a.cid < b.cid ? -1 : 1;
+    if (va == null) return 1; if (vb == null) return -1;
+    const A = [].concat(va), B = [].concat(vb);
+    for (let i = 0; i < A.length; i++) { const d = A[i] < B[i] ? -1 : A[i] > B[i] ? 1 : 0; if (d) return d * (sortK === 'geo' && i === 0 ? 1 : sortDir); }   // geo: panel count first, always most first
+    return a.cid < b.cid ? -1 : 1;
+  });
+  const b0 = cfgById.get(BASE); if (b0 && BASEHAS) rows.unshift(b0);   // the baseline row stays while its lines are drawn
+  tb.innerHTML = rows.map(c => {
+    const isB = c.cid === BASE, cs = CELLS.get(c.cid) || [], g = GEO.get(c.cid), col = COL.get(c.cid) || (isB ? 'var(--base)' : 'var(--rest)');
+    const tds = cs.map(x => {
+      if (!x) return '<td class="num">–</td>';
+      if (x.failed && !fin(x.v)) return `<td class="fail" title="${esc(x.err)}">failed</td>`;
+      if (x.empty) return `<td class="num" style="color:var(--ink2)">${esc(x.empty)}</td>`;
+      const xa = x.ax ? XAX.get(x.ax) : null;
+      const v = x.fin ? esc(fmtVal(x.v)) : `<em>${esc(fmtVal(x.v))}</em><span class="uf">${xa ? '@' + esc(fmtX(xa, x.x)) + (x.ax !== X0 ? ' ' + esc(xa.label || x.ax) : '') : 'latest'}</span>`;
+      const fl = x.failed ? ` <span style="color:var(--bad)" title="${esc(x.err)}">+failed</span>` : '';
+      return `<td class="num" title="${esc(x.note)}" style="${isB || !rat ? '' : tint(x.r, M)}">${v}${rat ? `<small>${isB ? '' : esc(fmtR(x.r))}</small>` : ''}${fl}</td>`;
+    }).join('');
+    const geo = rat ? `<td class="num" style="${isB || !g ? '' : tint(g.g, M)}">${isB ? '1' : g == null ? '–' : esc(fmtR(g.g)) + `<small>(${g.n}/${PANELS.length})</small>`}</td>` : '';
+    const lbl = isB ? 'baseline (mean of seeds)' : c.label || '';
+    return `<tr data-cid="${escA(c.cid)}" class="${SEL.includes(c.cid) ? 'sel' : ''}${isB ? ' isbase' : ''}"><td class="cid"><i style="background:${col}"></i>${bdi(c.cid)}</td><td class="lbl col-lbl"><div class="clamp" title="${esc(lbl)}">${esc(lbl)}</div></td><td class="st">${esc(statusSum(c.cid, isB).t)}</td>${geo}` + (PASS ? `<td class="num">${esc(passSum(c.cid).t)}</td>` : '') + tds + '</tr>';
+  }).join('') || `<tr><td colspan="${cols.length}" class="empty">no configs match the filters</td></tr>`;
+}
+$('tbl').tHead.addEventListener('click', e => { const t = e.target.closest('th'); if (!t) return; const k = t.dataset.k; if (sortK === k) sortDir = -sortDir; else { sortK = k; sortDir = 1; } table(); });
+$('tbl').tBodies[0].addEventListener('click', e => { const t = e.target.closest('tr[data-cid]'); if (t) select(t.dataset.cid); });
+
+function update(persist = true) {
+  if (persist) save();
+  applyMetric(); refreshBase(); syncControls(); compute(); legend(); drawer();
+  const M = MET.get(S.metric);
+  const started = R.filter(r => r.status !== 'queued').length, nHas = R.filter(r => r.status !== 'queued' && (r.hasP || r.hasL)).length;
+  $('missing').textContent = nHas < started ? nHas + ' of ' + started + ' started runs record this metric' : '';
+  $('tt').textContent = 'End ' + plain(M.label || M.id) + (M.unit ? ' (' + plain(M.unit) + ')' : '') + ' by config';
+  $('tcap').innerHTML = caption(M);
+  for (const P of panels) drawPanel(P);
+  table();
+}
+update(false);
+}
+</script>
