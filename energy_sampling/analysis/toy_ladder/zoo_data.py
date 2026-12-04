@@ -244,7 +244,17 @@ def store_desc(c):
 
 def build():
     import glob   # one index per sampler: index.jsonl, or index_a<k>.jsonl on a multi-GPU level
-    configs = [c for f in sorted(glob.glob(f'{OUT}/index*.jsonl')) for c in jl(f)]
+    configs = []   # lines with the same cid (a config's runs queued in parts, to order them) merged into one config
+    for c in (c for f in sorted(glob.glob(f'{OUT}/index*.jsonl')) for c in jl(f)):
+        m = next((q for q in configs if q['cid'] == c['cid']), None)
+        if m is None:
+            configs.append(dict(c, seeds=list(c['seeds'])))
+            continue
+        m['seeds'] += [s_ for s_ in c['seeds'] if s_ not in m['seeds']]
+        if m.get('problems') and c.get('problems'):
+            m['problems'] = list(m['problems']) + [p_ for p_ in c['problems'] if p_ not in m['problems']]
+        else:
+            m.pop('problems', None)
     # the problems shown: every main one, plus each extra one a config names in its `problems` list
     probs = list(PROBLEMS) + [p for p in EXTRA_PROBLEMS if any(p in (c.get('problems') or ()) for c in configs)]
     H = entropies([({}, p) for p in probs] + [(c['diff'], p) for c in configs for p in (c.get('problems') or PROBLEMS)])
