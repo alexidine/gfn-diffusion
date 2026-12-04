@@ -19,6 +19,14 @@ factorise across the d - 1 directions):
   so the helper has only the e part to learn.
 --pin bb:  the Brownian bridge to A in all d dims; the helper must learn the OU reversal in every complement
   direction.
+--helper_var bb:  the helper's backward step x_k | x_{k+1} has the Brownian-bridge variance k/(k+1) sigma^2 dt in
+  every dimension (the 1D script's).
+--helper_var ou:  the exact step variance of the Euler-Maruyama harmonic chain started at the pin,
+  sigma^2 dt v_k / v_{k+1} with v_k = sum_{j<k} (1 - c dt)^(2j), c = U1''(s_A) along e (the OU pin's curvature) and
+  c = kappa on every complement direction (axis-aligned in the (e, complement) frame).  Used by the helper sampler
+  (noised data paths), log_PB and the refit's regression weights, with either pin; the Brownian-bridge noising
+  (--noise bb) keeps k/(k+1).  The bb width adds about 0.70 kappa dt to Var delta per harmonic direction, which no
+  drift can cancel (var_floor_check.py).  The exact helper's mean stays the continuous-time reversal for both.
 Data endpoints: s from the 1D grid pi, y ~ N(0, v_inf I_(d-1)).  Networks take and return d-vectors.
 
 Readouts (every KL and helper-error readout uses the exact quantities in all d dims):
@@ -42,7 +50,11 @@ Readouts (every KL and helper-error readout uses the exact quantities in all d d
 Memory: a path tensor is n x (N + 1) x d float64, 8 kB per path per dimension at N = 1000.  The final evaluation
 and the floors stream their n_eval paths in chunks of 8192 * 2 / d paths (8192 at d = 2, as in the 2D script)
 and keep per-path scalars only.  Training holds n_fit + max_off paths (plus n_fit at a round end) with their
-b(x): about 10240 x 1001 x d x 16 bytes at the production recipe (0.3 GB at d = 2, 5.2 GB at d = 32).
+b(x): about 10240 x 1001 x d x 16 bytes at the production recipe (0.3 GB at d = 2, 5.2 GB at d = 32; 3.1 GB at
+d = 32 with wave 9's --max_off 2048).  log_phys works in chunks of 128 paths, the bridge sampler's b(x) in sampling
+chunks, and the data-path set drops its evicted paths before each draw.  On CPU, this repo env's torch (2.8, Windows)
+did not reuse freed ~1 GB tensors under multi-threaded ops, so each refresh's rebuilt on-policy pool adds about
+its size to the process: the wave-9 recipe at d = 32 passed 6 GB within round 1 on CPU (2026-12-03).
 """
 import argparse
 import copy
@@ -282,6 +294,7 @@ class Run:
         self.tk = self.dt * torch.arange(self.N + 1, dtype=torch.float64, device=self.dev)
         self.calls_train = 0
         self.pin_kind = getattr(args, "pin", "bb")
+        self.hvar = getattr(args, "helper_var", "bb")
         self.H = 12 * self.A ** 2 - 4          # U1''(s_A)
         self.Avec = from_sy(torch.tensor(self.A, device=self.dev), torch.zeros(self.d - 1, device=self.dev))
         # paths per sampling chunk: 8192 at d = 2 (the 2D script's), the same memory per chunk at larger d
@@ -297,6 +310,23 @@ class Run:
         kap = GEO["kappa"]
         return bfun(x) - from_sy(2 * self.H * (s - self.A) / torch.expm1(2 * self.H * t),
                                  2 * kap * y / torch.expm1(2 * kap * t)[..., None])
+
+    def hfac(self, k):
+        """Helper step variance of x_k | x_{k+1} over sigma^2 dt, (e part, complement part), for float tensor k:
+        k / (k + 1) ('bb'), or v_k / v_{k+1} of the harmonic Euler chain from the pin ('ou')."""
+        if self.hvar == "bb":
+            return k / (k + 1), k / (k + 1)
+
+        def f(c):
+            l2 = 2 * math.log1p(-c * self.dt)
+            return torch.expm1(k * l2) / torch.expm1((k + 1) * l2)
+        return f(self.H), f(GEO["kappa"])
+
+    def hnoise(self, z, k):
+        """The helper's step noise at step k from standard normals z (..., d), per (e, complement) component."""
+        ce, cy = self.hfac(torch.tensor(float(k), device=self.dev))
+        zs, zy = to_sy(z)
+        return from_sy(torch.sqrt(ce * SIG2 * self.dt) * zs, torch.sqrt(cy * SIG2 * self.dt) * zy)
 
     # ------------------------------------------------------------------ sampling
     @torch.no_grad()
@@ -365,16 +395,25 @@ class Run:
             drift = self.pin(x, t1) if helper is not None else -(x - self.Avec) / t1[:, None]
             if helper is not None:
                 drift = drift + helper(x, t1)
-            x = x + drift * dt + math.sqrt(k / (k + 1) * SIG2 * dt) * torch.randn(n, self.d, device=self.dev)
+            if helper is None or self.hvar == "bb":
+                x = x + drift * dt + math.sqrt(k / (k + 1) * SIG2 * dt) * torch.randn(n, self.d, device=self.dev)
+            else:
+                x = x + drift * dt + self.hnoise(torch.randn(n, self.d, device=self.dev), k)
             xs[:, k] = x
         xs[:, 0] = self.Avec
-        return xs, bfun(xs[:, :N])
+        bs = torch.empty(n, N, self.d, device=self.dev)
+        for s in range(0, n, self.chunk):      # chunked: b(x) makes several path-sized temporaries
+            bs[s:s + self.chunk] = bfun(xs[s:s + self.chunk, :N])
+        return xs, bs
 
     # ------------------------------------------------------------------ path log-densities
-    def log_phys(self, xs, bs):
-        e = xs[:, 1:] - xs[:, :-1] - bs * self.dt
+    def log_phys(self, xs, bs, chunk=128):
         v = SIG2 * self.dt
-        return (-(e ** 2) / (2 * v) - 0.5 * math.log(2 * math.pi * v)).sum((1, 2))
+        out = torch.empty(xs.shape[0], device=self.dev)
+        for s in range(0, xs.shape[0], chunk):
+            e = xs[s:s + chunk, 1:] - xs[s:s + chunk, :-1] - bs[s:s + chunk] * self.dt
+            out[s:s + chunk] = (-(e ** 2) / (2 * v) - 0.5 * math.log(2 * math.pi * v)).sum((1, 2))
+        return out
 
     @torch.no_grad()
     def log_PB(self, helper, xs, chunk=128):
@@ -382,13 +421,19 @@ class Run:
         k = torch.arange(1, N, dtype=torch.float64, device=self.dev)
         t1 = (k + 1) * dt
         var = ((k / (k + 1)) * SIG2 * dt)[:, None]
+        ve, vy = (c * SIG2 * dt for c in self.hfac(k))
         out = torch.empty(xs.shape[0], device=self.dev)
         for s in range(0, xs.shape[0], chunk):
             X = xs[s:s + chunk]
             xk1, xk = X[:, 2:], X[:, 1:N]
             tt = t1.expand(X.shape[0], N - 1)
             mean = xk1 + (self.pin(xk1, tt) + helper(xk1, tt)) * dt
-            out[s:s + chunk] = (-(xk - mean) ** 2 / (2 * var) - 0.5 * torch.log(2 * math.pi * var)).sum((1, 2))
+            if self.hvar == "bb":
+                out[s:s + chunk] = (-(xk - mean) ** 2 / (2 * var) - 0.5 * torch.log(2 * math.pi * var)).sum((1, 2))
+            else:
+                rs, ry = to_sy(xk - mean)
+                out[s:s + chunk] = (-rs ** 2 / (2 * ve) - 0.5 * torch.log(2 * math.pi * ve)).sum(1) + \
+                    (-ry ** 2 / (2 * vy[:, None]) - 0.5 * torch.log(2 * math.pi * vy[:, None])).sum((1, 2))
         return out
 
     def K(self, helper, xs, bs):
@@ -433,8 +478,13 @@ class Run:
             xk1, xk = xs[p, k + 1], xs[p, k]
             t1 = (k + 1).double() * dt
             y = (xk - xk1) / dt - self.pin(xk1, t1)
-            w = (k + 1).double() / k.double()
-            loss = (w * ((y - helper(xk1, t1)) ** 2).mean(-1)).mean() * dt / SIG2
+            if self.hvar == "bb":
+                w = (k + 1).double() / k.double()
+                loss = (w * ((y - helper(xk1, t1)) ** 2).mean(-1)).mean() * dt / SIG2
+            else:   # Gaussian likelihood with the per-component step variance: weights 1 / hfac
+                ce, cy = self.hfac(k.double())
+                rs, ry = to_sy(y - helper(xk1, t1))
+                loss = ((rs ** 2 / ce + (ry ** 2).sum(-1) / cy) / self.d).mean() * dt / SIG2
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -624,17 +674,23 @@ def main():
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--floors", type=int, default=1)
     ap.add_argument("--pin", choices=["bb", "ou"], default="bb", help="helper's default backward drift")
+    ap.add_argument("--helper_var", choices=["bb", "ou"], default="bb",
+                    help="helper's step variance: Brownian bridge k/(k+1), or the harmonic Euler chain's exact one")
     ap.add_argument("--helper_exact", type=int, default=0, help="1: helper = the physical reversal, never fitted")
     ap.add_argument("--prefit", type=int, default=0, help="1: fit the helper on the initial physics paths before round 1")
     ap.add_argument("--helper_beta2", type=float, default=-1.0, help="helper Adam beta2; -1 = --beta2")
     ap.add_argument("--angle", type=float, default=30.0, help="rotation of the well's slow axis e in the (x1, x2) plane, degrees")
     ap.add_argument("--kappa", type=float, default=4.0, help="curvature of every complement (y) direction")
+    ap.add_argument("--vram_frac", type=float, default=0.0,
+                    help="> 0: cap this process's CUDA caching allocator at this fraction of the card (shared GPU)")
     args = ap.parse_args()
     set_geometry(args.angle, args.kappa)
     torch.set_num_threads(args.threads)
     torch.manual_seed(args.seed)
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     dev = torch.device(args.device)
+    if args.vram_frac > 0 and dev.type == "cuda":
+        torch.cuda.set_per_process_memory_fraction(args.vram_frac, dev.index if dev.index is not None else torch.cuda.current_device())
 
     gt = GT(args.gt, dev)
     R = Run(gt, args)
@@ -686,6 +742,9 @@ def main():
         a = a_of(c)
         if args.reset_opt and r > 1:
             opt_f = torch.optim.Adam(fparams, lr=args.lr, betas=(0.9, args.beta2))
+        # drop the data paths the cap will evict before drawing new ones (clone: a slice would hold the old buffer)
+        keep = max(0, min(off_x.shape[0], args.max_off - args.n_off))
+        off_x, off_b = off_x[off_x.shape[0] - keep:].clone(), off_b[off_b.shape[0] - keep:].clone()
         nx, nb = R.sample_bridge(args.n_off, helper if args.noise == "helper" else None, args.data_B_share)
         R.calls_train += args.n_off * (N + extra)
         off_x, off_b = torch.cat([off_x, nx])[-args.max_off:], torch.cat([off_b, nb])[-args.max_off:]
