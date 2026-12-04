@@ -410,7 +410,7 @@ class Arm:
             out[key] = float(d.median()) if d.numel() >= 16 else None
         return out
 
-    def _force_loss(self, x, cidx, n):
+    def _force_loss(self, x, cidx, n, iw=False):
         """The force (score) matching term on up to n rows x [m, N] of conditions cidx: grad_x log q (in the graph,
         create_graph, so training moves it) against the exact grad_x log R, per force_norm. Also returns the rows'
         mean |r| (basin widths) for the trace."""
@@ -438,6 +438,13 @@ class Arm:
         ok = torch.isfinite(gq).all(1) & torch.isfinite(gp).all(1)
         if not bool(ok.any()):
             return gq.sum() * 0.0, float('nan')
+        wts = None
+        if iw:   # self-normalised importance weights R / q (detached, per condition pooled): the term then estimates
+            # the Fisher divergence under p, E_p |grad log q - grad log p|^2, from q's draws, instead of under q (whose
+            # weight sits in q's tails, where a hot q's forces are largest)
+            with torch.no_grad():
+                lw = (t.log_r(x[:k][ok].double(), cc[ok]) - lq[ok].detach().double())
+                wts = torch.softmax(lw, 0).float()
         sg, N = float(t.sigma), x.shape[1]
         r = (gq[ok] - gp[ok]) * sg
         r2 = (r ** 2).sum(1)
@@ -460,7 +467,8 @@ class Arm:
             e = torch.where(a < 1.0, 0.5 * a ** 2, a - 0.5)
         else:
             raise ValueError(f"force_norm {c['force_norm']!r}: none, rel, huber or metric")
-        return e.mean(), float((r2.detach() / N).sqrt().mean())
+        el = (e * wts).sum() if wts is not None else e.mean()
+        return el, float((r2.detach() / N).sqrt().mean())
 
     def score_err(self, n=1024):
         """Score error on exact draws of p: mean over n draws of sqrt(|sigma (grad log q - grad log p)|^2 / N), in basin
@@ -1314,7 +1322,7 @@ class Arm:
                 loss = a * loss - (1 - a) * self.flow.log_prob(self.X[i], Cf[self.cid[i]]).mean()
             if c['force_w_tb'] > 0:   # force (score) matching on q's fresh draws and/or the stored rows
                 fr = c['force_rows']
-                if fr == 'fresh':
+                if fr in ('fresh', 'fresh_iw'):
                     fx, fc = xf, cf
                 elif fr == 'stored':
                     fx, fc = xb, cb
@@ -1322,8 +1330,8 @@ class Arm:
                     h = max(int(c['force_n']) // 2, 1)
                     fx, fc = torch.cat([xf[:h], xb[:h]]), torch.cat([cf[:h], cb[:h]])
                 else:
-                    raise ValueError(f"force_rows {fr!r}: fresh, stored or both")
-                fl, self._force_r = self._force_loss(fx, fc, c['force_n'])
+                    raise ValueError(f"force_rows {fr!r}: fresh, fresh_iw, stored or both")
+                fl, self._force_r = self._force_loss(fx, fc, c['force_n'], iw=(fr == 'fresh_iw'))
                 loss = loss + c['force_w_tb'] * self._anneal(c['force_anneal'], s, c['tb_steps']) * fl
                 acc.setdefault('force_r', []).append(self._force_r)
             if c['mle_mix'] > 0:   # an MLE share on TB's stored rows

@@ -273,7 +273,7 @@ if LEVEL == 9:   # owner, 2026-12-03: back to the simple problems, tricks for a 
         'force_w_tb': ('force term weight in TB', [0.0, 0.01, 0.1, 1.0]),
         'force_norm': ('force term norm', ['huber', 'rel', 'none', 'metric']),
         'force_anneal': ('force term schedule over its phase', ['const', 'down', 'up']),
-        'force_rows': ('TB force term rows', ['fresh', 'stored', 'both']),
+        'force_rows': ('TB force term rows', ['fresh', 'stored', 'both', 'fresh_iw']),
     }
     BASE = dict(BASE, force_norm='huber')
     FORCE_SHAPE = ('force_norm', 'force_anneal', 'force_rows')
@@ -321,7 +321,8 @@ TITLE = {
     'force_anneal': lambda v: {'const': 'force weight constant', 'down': 'force weight annealed 1 -> 0',
                                'up': 'force weight ramped 0 -> 1'}.get(v, v),
     'force_rows': lambda v: {'fresh': 'TB forces on fresh draws', 'stored': 'TB forces on stored rows',
-                             'both': 'TB forces on fresh draws and stored rows'}.get(v, v),
+                             'both': 'TB forces on fresh draws and stored rows',
+                             'fresh_iw': 'TB forces on fresh draws, importance-weighted to p'}.get(v, v),
     'mle_live': lambda v: 'MLE on fresh kicks of the minima every step' if v else 'MLE on a fixed store of kicked rows',
     'tb_clip_rel': lambda v: (f'TB grad norm clipped at {_g(v)}x its running average (spike filter)' if v else
                               'no TB grad clip'),
