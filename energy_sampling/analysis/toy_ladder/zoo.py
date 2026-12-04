@@ -31,6 +31,7 @@ from ladder import ROOT, PY, CONTROL, _U, _UP2, _M1B  # noqa: E402
 from run import DEFAULTS  # noqa: E402
 
 LEVEL = int(os.environ.get('ZOO_LEVEL', '1'))
+TB_LEVELS = (9, 10)   # the TB zoos: TB phase read on energy calls
 OUT = f'{ROOT}/zoo' if LEVEL == 1 else f'{ROOT}/zoo{LEVEL}'
 MAX_HOURS = float(os.environ.get('ZOO_HOURS', '6.0'))   # no launch after this; each run then stops itself
 MAX_RUNS, CONFIG_SEED = int(os.environ.get('ZOO_MAX_RUNS', '200')), 20261202 + (LEVEL - 1)
@@ -40,7 +41,7 @@ CONFIG_SEED += 1000 * (ARRAY or 0)
 SAMPLE_SEEDS = [0]   # seeds per sampled config
 REF = []             # reference configs run next to the baseline (2 seeds), never sampled
 GPU_GB = float(os.environ.get('ZOO_GPU_GB', '0'))   # > 0 (cluster): per-run memory caps sized from the card
-N_KNOBS = {9: ([1, 2], [0.6, 0.4]), 6: ([1], [1.0]), 7: ([1], [1.0]), 8: ([1], [1.0]), 1: ([1, 2, 3], [0.4, 0.35, 0.25]), 2: ([2, 3, 4], [0.4, 0.35, 0.25]),
+N_KNOBS = {9: ([1, 2], [0.6, 0.4]), 10: ([1], [1.0]), 6: ([1], [1.0]), 7: ([1], [1.0]), 8: ([1], [1.0]), 1: ([1, 2, 3], [0.4, 0.35, 0.25]), 2: ([2, 3, 4], [0.4, 0.35, 0.25]),
            3: ([2, 3, 4, 5], [0.3, 0.3, 0.25, 0.15]), 4: ([1], [1.0]),
            5: ([1, 2, 3, 4], [0.2, 0.35, 0.3, 0.15])}[LEVEL]
 FIXED = None   # a designed level: every config listed up front, none sampled
@@ -221,7 +222,7 @@ if LEVEL in (6, 7, 8):   # owner, 2026-12-03: an unconditional ladder toward the
         FIXED = [{'bins': 48}, {'bins': 64}, {'mle_lr': 2e-4}, {'mle_lr': 5e-4}, {'mle_batch': 1024},
                  {'mle_ema': 0.9995}, {'tf_width': 384}]
         BASE_SEEDS = [0, 1]
-if LEVEL == 9:   # owner, 2026-12-03: back to the simple problems, tricks for a FAST TB phase. A start like the crystal's:
+if LEVEL in TB_LEVELS:   # owner, 2026-12-03: back to the simple problems, tricks for a FAST TB phase. A start like the crystal's:
     # anchors = basin minima (a search finds every basin, anchor_mode equal); MLE (the zoo recipe, 3000 steps, weight
     # averaging) on kicked copies of them ("children", Gaussian kicks 2.5 sigma: mode-covering and hot); TB from its
     # averaged weights, stored rows = other kicked copies of the minima (crystal kick law: uniform direction, radius
@@ -255,7 +256,8 @@ if LEVEL == 9:   # owner, 2026-12-03: back to the simple problems, tricks for a 
         'tb_decay_frac': ('TB LR decay window, share of TB steps', [0.25, 1.0]),
         'tb_lr_end': ('TB LR at the end, x peak', [0.0, 0.1]),
         'tb_ema': ('TB weight averaging (evaluations read it)', [0.0, 0.99, 0.999]),
-        'center': ('TB level', ['mest', 'head', 'fwd_lme', 'mean', 'exact']),
+        'center': ('TB level', ['mest', 'head', 'fwd_lme', 'mean_detached', 'exact']),   # 'mean' in the graph
+        # refuses the fresh-draw knee (it is plain VarGrad: loss 'vargrad')
         'bwd_per_cond': ('stored rows per step', [16, 64, 256]),
         'fwd_per_cond': ('fresh draws (energy calls) per step', [64, 256, 1024]),
         'tb_kick_law': ('stored-row kick law', ['loguni', 'gauss']),
@@ -277,7 +279,26 @@ if LEVEL == 9:   # owner, 2026-12-03: back to the simple problems, tricks for a 
     }
     BASE = dict(BASE, force_norm='huber')
     FORCE_SHAPE = ('force_norm', 'force_anneal', 'force_rows')
+if LEVEL == 10:   # owner, 2026-12-04: designed battery around the level-9 recipe (TB LR 1e-4 held + adaptive grad
+    # clip 2x + live MLE kicks), on the cluster: (a) start heat x MLE kick law, (b) TB stored-row law, (c) level x loss
+    # form. Each config on the four simple problems; the recipe baseline 2 seeds, the grid 1 seed. No random sampling.
+    REC = {'tb_lr': 1e-4, 'tb_clip_rel': 2.0, 'mle_live': 1, 'kick_lo': 0.05}
+    BASE = dict(BASE, **REC)
+    PROBLEMS = {k: dict(v, **REC) for k, v in PROBLEMS.items()}
+    FIXED = ([{'start_heat': h} for h in (0.2, 0.4, 2.0)]                                 # heat, problem-default law
+             + [{'kick_law': 'loguni', 'start_heat': h} for h in (0.2, 0.4, 1.0, 2.0)]    # heat, crystal law
+             + [{'center': lv} for lv in ('fwd_lme', 'head', 'mean_detached', 'exact')]  # level (pooled loss)
+             + [{'loss': 'tb', 'center': 'head'}, {'loss': 'vargrad', 'center': 'mean'}]  # loss form (own levels
+             # are pooled-loss only)
+             + [{'tb_kick_law': 'gauss'}, {'tb_kick_law': 'hess'}])                       # stored-row law
+    BASE_SEEDS = [0, 1]
+    FIXED_SEEDS = [0]
+    QUIVER = dict(QUIVER, kick_law=('MLE kick law', ['gauss', 'hess', 'loguni']),
+                  loss=('TB loss form', ['pooled', 'tb', 'vargrad']),
+                  start_heat=('MLE start kick, x 2.5 basin widths', [0.2, 0.4, 1.0, 2.0]),
+                  tb_kick_law=('stored-row kick law', ['loguni', 'gauss', 'hess']))
 BASE_SEEDS = globals().get('BASE_SEEDS', [0, 1])
+FIXED_SEEDS = globals().get('FIXED_SEEDS', BASE_SEEDS)
 _SPECIAL = {'lr_width': 0, 'tb_decay_frac': 0.25, 'start_heat': 1.0}
 BASEVAL = {k: (_SPECIAL[k] if k in _SPECIAL else DECAY / BUDGET if k == 'decay_frac' else BASE.get(k, DEFAULTS[k]))
            for k in QUIVER}
@@ -301,12 +322,18 @@ TITLE = {
     # level names (owner, 2026-12-03): source (step = recomputed from each step's rows, detached: VarGrad-style;
     # learned; exact) . estimator (mean / Huber / lme) . target (J_f fresh draws, J_b stored rows, J_fb both, by count)
     'center': lambda v: {'mest': 'level: step Huber J_fb', 'head': 'level: learned lme J_f',
-                         'fwd_lme': 'level: step lme J_f', 'mean': 'level: step mean J_fb',
+                         'fwd_lme': 'level: step lme J_f', 'mean': 'level: step mean J_fb (in the graph)',
+                         'mean_detached': 'level: step mean J_fb',
                          'fwd_mean': 'level: step mean J_f', 'exact': 'level: exact log Z'}.get(v, f'level {v}'),
     'bwd_per_cond': lambda v: f'{v} stored rows per step',
     'fwd_per_cond': lambda v: f'{v} fresh draws (energy calls) per step',
-    'tb_kick_law': lambda v: ('stored rows kicked by the crystal law (log-uniform radius)' if v == 'loguni' else
-                              'stored rows kicked as a thermal Gaussian (1 basin width)'),
+    'tb_kick_law': lambda v: {'loguni': 'stored rows kicked by the crystal law (log-uniform radius)',
+                              'gauss': 'stored rows kicked as an isotropic Gaussian (1 basin width)',
+                              'hess': 'stored rows kicked as a thermal Gaussian shaped by each basin'}.get(v, v),
+    'kick_law': lambda v: {'loguni': 'MLE kicks by the crystal law (log-uniform radius)',
+                           'gauss': 'MLE kicks isotropic Gaussian', 'hess': 'MLE kicks shaped by each basin'}.get(v, v),
+    'loss': lambda v: {'pooled': 'pooled TB loss (fresh + stored)', 'tb': 'per-row TB on a learned head',
+                       'vargrad': 'VarGrad on fresh draws only'}.get(v, v),
     'start_heat': lambda v: f'MLE start kicks x{_g(v)} ({_g(2.5 * v)} basin widths)',
     'mle_mix': lambda v: f'MLE term {_g(v)} on stored rows during TB' if v else 'no MLE term during TB',
     'switch': lambda v: 'MLE blends into TB (tween)' if v == 'tween' else 'TB starts afresh after MLE',
@@ -370,9 +397,10 @@ def run_cfg(diff, prob, seed):
             c['tb_decay_steps'] = min(int(round(v * c['tb_steps'])), int(c['tb_steps']) - int(c['tb_ramp']))
         elif k == 'start_heat':      # level 9: the MLE start's kick scaled
             c['noise'] = c['noise'] * v
+            c['kick_hi'] = 2.15 * v      # the same scale for the log-uniform law (radius 0.05 - 2.15 widths at 1)
         elif k != 'lr_width':
             c[k] = v
-    if LEVEL == 9:   # the TB decay window never longer than what the TB warm-up leaves
+    if LEVEL in TB_LEVELS:   # the TB decay window never longer than what the TB warm-up leaves
         c['tb_decay_steps'] = min(int(c['tb_decay_steps']), int(c['tb_steps']) - int(c['tb_ramp']))
     if 5 <= LEVEL <= 8:   # a decay window never longer than what the warm-up leaves, so every run ends at its end LR
         c['mle_decay_steps'] = min(int(c['mle_decay_steps']), BUDGET - int(c.get('mle_ramp', 200)))
@@ -385,9 +413,11 @@ def run_cfg(diff, prob, seed):
         c['mem_frac'] = min(0.45, max(c['mem_frac'], 0.2 * est ** 0.5))
         if GPU_GB > 0:   # a cap in GB (3.2 GB at the baseline, the local card's 0.2), as a fraction of this card
             c['mem_frac'] = min(0.5, 3.2 * max(1.0, est) ** 0.5 / GPU_GB)
-    if LEVEL == 9 and GPU_GB > 0:    # cluster, 16 runs per card: slower per run, so a longer per-run bound
+    if LEVEL in TB_LEVELS and GPU_GB > 0:    # cluster, 16 runs per card: slower per run, so a longer per-run bound
         c['max_minutes'] = 120.0
-    if LEVEL == 9 and GPU_GB <= 0:   # local card: small runs, 4 at a time inside the 40% share (U-Dim8's 16k-draw
+        if LEVEL == 10:   # a short job: every run must end inside it
+            c['max_minutes'] = 75.0
+    if LEVEL in TB_LEVELS and GPU_GB <= 0:   # local card: small runs, 4 at a time inside the 40% share (U-Dim8's 16k-draw
         c['mem_frac'] = 0.09 if c['N'] <= 4 else 0.14   # eval did not fit 0.09); 1024 fresh draws a step: more
         if c.get('fwd_per_cond', 256) > 256:
             c['mem_frac'] = 0.14
@@ -420,7 +450,7 @@ def sample(rng, ctl, seen):
         diff = {k: rng.choice([v for v in QUIVER[k][1] if v != BASEVAL[k]]) for k in sorted(ks)}
         if diff.get('lr_width') and 'tf_width' not in diff:   # scaling by 256 / width is a no-op at the base width
             continue
-        if LEVEL == 9 and any(k in diff for k in FORCE_SHAPE):   # a force-term shape needs a force weight to act:
+        if LEVEL in TB_LEVELS and any(k in diff for k in FORCE_SHAPE):   # a force-term shape needs a force weight to act:
             if not (diff.get('force_w_mle') or diff.get('force_w_tb')):   # add one (TB weight, a nonzero value)
                 diff['force_w_tb'] = rng.choice([0.01, 0.1, 1.0])
             if 'force_rows' in diff and not diff.get('force_w_tb'):
@@ -448,7 +478,7 @@ def main(jobs):
         configs.append({'cid': 'z000', 'diff': {}, 'label': 'baseline', 'seeds': list(BASE_SEEDS)})
         for diff in REF + (FIXED or []):   # reference / designed configs listed up front, 2 seeds each
             configs.append({'cid': f'z{len(configs):03d}', 'diff': diff, 'label': label(diff),
-                            'seeds': list(BASE_SEEDS)})
+                            'seeds': list(FIXED_SEEDS)})
             seen.add(json.dumps(diff, sort_keys=True))
         with open(idx_f, 'a') as f:
             for c in configs:

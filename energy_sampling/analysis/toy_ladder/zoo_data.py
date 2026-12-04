@@ -77,7 +77,7 @@ def one_run(c, prob, seed, H):
     # and its energy calls (q's fresh draws in TB; 0 at the hand-off, none in MLE) for the energy-calls axis
     m0, fw = int(cfg['mle_max']), int(cfg['fwd_per_cond']) * int(cfg['conds_per_step'])
     extra = {}
-    if LEVEL == 9:
+    if LEVEL in TB_LEVELS:
         budget = m0 + int(cfg['tb_steps'])
         decay_from = budget - int(cfg['tb_decay_steps'])
         extra = {'handoff': m0, 'budget_calls': int(cfg['tb_steps']) * fw,
@@ -92,7 +92,7 @@ def one_run(c, prob, seed, H):
     es = [e['step'] for e in ev]
     ew = [e.get('wall_s', 0.0) / 60 for e in ev]
     r['evals'] = {'step': es, 'wall': [rnd(w) for w in ew], 'kl': [rnd(e['train']['kl_mean']) for e in ev]}
-    if LEVEL == 9:
+    if LEVEL in TB_LEVELS:
         r['evals']['ph'] = [0 if e.get('phase') == 'mle' else 1 for e in ev]
         r['evals']['calls'] = [(e['step'] - m0) * fw if e['step'] >= m0 else None for e in ev]
     # populations and coverage: from the run's eval record, or (runs started before the readouts) from per_mode.jsonl
@@ -122,7 +122,7 @@ def one_run(c, prob, seed, H):
     r['solved_step'] = hit[0] if hit else None
     r['solved_end'] = ok[-1] if ok else None
     r['has_temp'] = any(v is not None for v in hot)   # runs with the full readout (median temperature + hot mass)
-    if LEVEL == 9:   # the extra readouts (runs launched before they existed have none)
+    if LEVEL in TB_LEVELS:   # the extra readouts (runs launched before they existed have none)
         g = lambda k, f=lambda v: v: [None if e['train'].get(k) is None else rnd(f(e['train'][k])) for e in ev]
         r['evals'].update({'score': g('score_err'), 'jf': g('rkl_med'), 'uncov': g('cover', lambda v: 1.0 - v),
                            'uncov_b': g('cover_basin', lambda v: 1.0 - v), 'ovf_tb': g('ovf_tb'), 'ovf_mle': g('ovf_mle')})
@@ -136,8 +136,8 @@ def one_run(c, prob, seed, H):
         wall = np.interp(ss, es, ew) if len(es) > 1 else np.full_like(ss, np.nan)
         # level 9: no KL line (the TB loss is not an NLL, so loss - entropy is not a KL); the raw loss instead
         r['line'] = {'step': [int(s) for s in ss], 'wall': [rnd(w) for w in wall],
-                     'kl': [] if LEVEL == 9 else [rnd(v) if v > 0 else None for v in sm]}
-        if LEVEL == 9:
+                     'kl': [] if LEVEL in TB_LEVELS else [rnd(v) if v > 0 else None for v in sm]}
+        if LEVEL in TB_LEVELS:
             r['line']['tbloss'] = [rnd(v) for v in raw[:n * K].reshape(n, K).mean(1)]
             gnv = np.array([e.get('gn', np.nan) for e in tr], float)[:n * K].reshape(n, K)
             with np.errstate(all='ignore'):   # the largest grad norm in each 200-step window (MLE: none traced)
@@ -145,7 +145,7 @@ def one_run(c, prob, seed, H):
         r['steps_done'] = int(st[-1])
     if ev:
         r['minutes'] = rnd(ew[-1], 3)
-        if LEVEL == 9:
+        if LEVEL in TB_LEVELS:
             r['steps_done'] = int(es[-1])
         at = [e for e in ev if e['step'] == decay_from]
         r['kl_at_decay'] = rnd(at[0]['train']['kl_mean']) if at else None
@@ -181,7 +181,8 @@ def _kick(law, noise, sigma, lo, hi):
 # detached (VarGrad-style), 'learned' = a trained head, 'exact' = the true log Z. Target: J_f / J_b = log R - log q
 # over the fresh draws / the stored rows, J_fb = both, weighted by their counts
 LEVEL_NAMES = {'mest': 'step Huber J_fb', 'head': 'learned lme J_f', 'fwd_lme': 'step lme J_f',
-               'mean': 'step mean J_fb', 'exact': 'exact log Z', 'fwd_mean': 'step mean J_f',
+               'mean': 'step mean J_fb (in the graph)', 'mean_detached': 'step mean J_fb', 'exact': 'exact log Z',
+               'fwd_mean': 'step mean J_f',
                'fwd_median': 'step median J_f'}
 
 
@@ -232,18 +233,18 @@ def build():
     runs = [one_run(c, p, s, H) for c in configs for s in c['seeds'] for p in (c.get('problems') or PROBLEMS)]
     return {'updated': time.strftime('%Y-%m-%d %H:%M'),
             'level': LEVEL,
-            'title': ('TB run zoo, level 9: TB phase by energy calls' if LEVEL == 9 else
+            'title': ('TB run zoo, level 9: TB phase by energy calls' if LEVEL in TB_LEVELS else
                       'MLE run zoo' + ('' if LEVEL == 1 else f', level {LEVEL}') + ': time series by problem'),
             'x_label': 'step',
-            'has_calls': LEVEL == 9,
-            'extra_metrics': ['score', 'jf', 'uncov', 'uncov_b', 'ovf_tb', 'ovf_mle', 'tbloss', 'gn'] if LEVEL == 9 else [],
+            'has_calls': LEVEL in TB_LEVELS,
+            'extra_metrics': ['score', 'jf', 'uncov', 'uncov_b', 'ovf_tb', 'ovf_mle', 'tbloss', 'gn'] if LEVEL in TB_LEVELS else [],
             'stores': {c['cid']: store_desc(run_cfg(c['diff'], next(iter(PROBLEMS)), 0)) for c in configs}
-                      if LEVEL == 9 else {},
+                      if LEVEL in TB_LEVELS else {},
             'budget_note': (f'3k MLE steps (no energy calls) on kicked copies of the basin minima, then '
                             f"6k TB steps (hand-off rule; MLE evaluations dotted, TB solid). The 'energy calls' axis counts the "
                             f"sampler's fresh draws in TB (256 per step at the baseline). TB LR ramps over 500 steps, holds, then "
                             f'cosine to 0.1x over the shaded window'
-                            if LEVEL == 9 else
+                            if LEVEL in TB_LEVELS else
                             f'{BUDGET // 1000}k MLE steps per run; peak LR held, then cosine decay to 0.1x over the '
                             f'shaded window (default the last {int(run_cfg({}, next(iter(PROBLEMS)), 0)["mle_decay_steps"])} steps)'),
             'solved_rule': {'pop_kt': POP_KT, 't_lo': T_LO, 't_hi': T_HI, 'hot': HOT, 'p_min': 1e-3, 'q_count': 1000},
