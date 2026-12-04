@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH --time=06:00:00
-#SBATCH --mem=200G
+#SBATCH --mem=64G
 #SBATCH --cpus-per-task=4
 #SBATCH --tasks-per-node=1
 #SBATCH --mail-user=mjakilgour@gmail.com
