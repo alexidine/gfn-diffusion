@@ -10,15 +10,15 @@
 #SBATCH --output=/scratch/mk8347/logs/%x-%A_%a.out
 #SBATCH --array=0-45%100
 
-# pool8x6_dec03 net files -> store-file shards (data_processing/net_to_store.py shard: 0.3 A ball net over each
-# condition within 10 kT, FD chart points, v1 split routing). Space group from the environment:
+# pool8x6_dec03 net files -> store-file shards (data_processing/net_to_store.py shard: 0.5 A ball net over each
+# condition within 5 kT (owner 2026-12-04), FD chart points, v1 split routing). Space group from the environment:
 #   sbatch --export=ALL,SG=2 shard.sbatch
 # One array job runs 64 tasks on 8 lanes; a task whose two shard files exist is skipped, so resubmitting finishes what is
 # left. Each task logs to store_dec04/logs/<run>.log. Then merge.sbatch.
 module purge
 SG=${SG:?set SG, e.g. sbatch --export=ALL,SG=2 shard.sbatch}
-RADIUS=${RADIUS:-0.3}
-WINDOW_KT=${WINDOW_KT:-10}
+RADIUS=${RADIUS:-0.5}
+WINDOW_KT=${WINDOW_KT:-5}
 TASKS_PER_JOB=64
 LANES=8
 N_TASKS=2899
