@@ -60,6 +60,7 @@ from energy_sampling import prior_scan_cache
 from energy_sampling import noised_prior
 from energy_sampling import physical_kick
 from energy_sampling import crystal_store
+from energy_sampling import store_file
 from energy_sampling.crystal_store import CrystalStore
 from energy_sampling.grad_clip_guard import GradClipGuard
 from energy_sampling.protocol import StageProtocol, TRAIN_MODES, POOLED_SOURCES, \
@@ -3903,9 +3904,15 @@ class Modeller:
             return
         sg = int(self.args.space_groups[0])
         try:
-            n = min(n_probe, crystal_batch.num_graphs)
-            probe_batch = crystal_batch.subsample_new_batch(
-                torch.arange(n, device=crystal_batch.device)).clone()
+            # rows of the probed group only: a batch over several groups (a store file's panel) may lead with another
+            # group's rows, whose own dead rows would be read as this group's
+            own = torch.nonzero(torch.as_tensor(crystal_batch.sg_ind).reshape(-1).cpu() == sg).flatten()
+            if not own.numel():
+                self._dead_rows_verified = False
+                print(f"dead-row probe: no SG{sg} row in the batch; the tabulated rows are UNVERIFIED this run")
+                return
+            n = min(n_probe, own.numel())
+            probe_batch = crystal_batch.subsample_new_batch(own[:n].to(crystal_batch.device)).clone()
             # NO pose_aunit()/build_unit_cell() here. The probe only drives
             # latent_to_cell_params -> latent_params, which needs cell parameters and
             # nothing built from them. Those two calls were dead weight AND they broke
@@ -5094,17 +5101,27 @@ class Modeller:
 
     def init_prior_dataset(self):
 
-        prior_data = torch.load(self.args.prior_path, weights_only=False)
-        prior = prior_data['equalized_prior']
-        self._refuse_mirrored_rows(prior, self.args.prior_path, 'prior_path')
-        prior = self.subset_training_molecules(prior, 'prior_path')
+        # a store file (store_file.py, data_processing/net_to_store.py): rows in the row store's own layout, read with
+        # no per-row crystal build and no full re-score (_load_store_file), memory-mapped so its row columns are read
+        # as they are touched. Any other prior is loaded as before
+        prior_data = store_file.load(self.args.prior_path)
+        store_rows = store_file.is_store_file(prior_data)
+        if not store_rows:
+            prior_data = torch.load(self.args.prior_path, weights_only=False)
+        prior = self._store_file_templates(prior_data) if store_rows else prior_data['equalized_prior']
+        if not store_rows:
+            self._refuse_mirrored_rows(prior, self.args.prior_path, 'prior_path')
+            prior = self.subset_training_molecules(prior, 'prior_path')
         # the exp6 route's SMILES charges, for every condition molecule, before any row is scored: a molecule without
         # them raises here, all listed (MolecularCrystal.check_exp6_smiles); init_identifiers checks any further source
         check_exp6 = getattr(self.energy_function, 'check_exp6_smiles', None)
         if check_exp6 is not None:
             check_exp6([getattr(getattr(self, name, None), 'batch', None)
                         for name in ('mol_dataset', 'test_mol_dataset')] + [prior])
-        prior['smiles'] = None
+        if store_rows:
+            prior = prior_data
+        else:
+            prior['smiles'] = None
         # identifier is NOT wiped (unlike smiles) -- init_identifiers() needs it
         # to build the mol_id registry, and since backward training draws
         # directly from this prior_dataset, an identifier-less prior can never
@@ -5115,7 +5132,8 @@ class Modeller:
         # dataset covering fewer space groups). Strip them so they rebuild fresh
         # and consistent with every other batch in this run. See
         # buffer.strip_lazy_sg_caches for details.
-        strip_lazy_sg_caches(prior)
+        if not store_rows:
+            strip_lazy_sg_caches(prior)
         if 'thermal_scaling_factor' in prior_data:
             # SILENT UNIT CHANGE, be loud about it: the dataset's ELJ->UMA thermal
             # calibration REPLACES the config's lj_coeff for the whole run, so every
@@ -5155,15 +5173,19 @@ class Modeller:
             self.energy_function.lj_coeff = _tsf
         # a pre-noised prior (data_processing/build_noised_prior.py) is read from its stored terms behind a sampled
         # check, and filtered (_load_noised_prior); any other prior is scored here, as always
-        noised_manifest = prior_data.get(noised_prior.MANIFEST_KEY)
-        self.prior_data_record = self._noised_prior_record(noised_manifest)
+        noised_manifest = None if store_rows else prior_data.get(noised_prior.MANIFEST_KEY)
+        self.prior_data_record = ({'data/prior_prenoised': 0, 'data/prior_store_file': 1} if store_rows
+                                  else self._noised_prior_record(noised_manifest))
         if True:  # not hasattr(prior, self.args.energy_function):
             # cfg:prior_scan_cache -- reuse an earlier launch's pass when its identity matches and a
             # sample of rows re-scores to the cached energies (prior_scan_cache.py); otherwise score
             # every row, as always, and write the cache for the next launch.
-            use_scan_cache = bool(getattr(self.args, 'prior_scan_cache', False)) and noised_manifest is None
+            use_scan_cache = (bool(getattr(self.args, 'prior_scan_cache', False)) and noised_manifest is None
+                              and not store_rows)
             cached_scan = self._prior_scan_from_cache(prior) if use_scan_cache else None
-            if noised_manifest is not None:
+            if store_rows:
+                energy, prior = self._load_store_file(prior_data)
+            elif noised_manifest is not None:
                 energy, prior = self._load_noised_prior(prior, noised_manifest)
             elif cached_scan is not None:
                 energy, prior = cached_scan
@@ -9466,6 +9488,189 @@ class Modeller:
                   f"{int(clip_rows.sum())} scored training rows of every molecule", flush=True)
         return (-log_r[clip_rows] * T).float().to(self.device), train_panel.to(self.device)
 
+    #: a store file's load check (_load_store_file): kJ/mol (energy units) on a re-scored row's mol_energy against its
+    #: stored E, plus this share of |E|; the uma route takes noised_prior.UMA_TOL_SCALE times both
+    STORE_FILE_E_TOL, STORE_FILE_E_REL = 1e-2, 1e-5
+    #: the lowest-energy rows the load check re-scores beside its random draw (the reward clip is pinned on the lowest)
+    STORE_FILE_CHECK_LOWEST = 8
+
+    def _store_file_templates(self, data):
+        """The condition templates of a store file (store_file.py) this run reads: the conditions in its space groups
+        and Z' and, under cfg:noised_prior.train_molecules, of the chosen molecules. Held in self._store_file_keys (key
+        indices into the file) and self._store_file_tmpl for _load_store_file; check_exp6_smiles reads the batch
+        before any row is scored."""
+        groups = {int(g) for g in self.args.space_groups}
+        zps = {int(z) for z in self.args.z_primes}
+        chosen = getattr(self, '_train_molecule_set', None)
+        keep = [i for i, k in enumerate(data['keys']) if int(k[1]) in groups and int(k[2]) in zps
+                and (chosen is None or str(k[0]) in chosen)]
+        if not keep:
+            raise ValueError(f"store file {self.args.prior_path}: no condition in this run's space groups "
+                             f"{sorted(groups)} and Z' {sorted(zps)}" + ('' if chosen is None else
+                                                                         ' among the train_molecules molecules'))
+        self._store_file_keys = torch.tensor(keep, dtype=torch.long)
+        self._store_file_tmpl = store_file.condition_templates(data, self._store_file_keys)
+        return self._store_file_tmpl
+
+    def _load_store_file(self, data):
+        """The store route's load of a store file (store_file.py; data_processing/net_to_store.py), returning (-T log R
+        of the seeded rows, the frozen anchor panel), as _store_take_rows does for a pre-noised prior but with no
+        per-row crystal build and no per-row energy call:
+        1. the rows of this run's conditions (_store_file_templates) with finite columns are read straight from the
+           file's arrays; each row's chart point is packed into the run's FD slot layout (store_file.pack), its
+           energy is the stored E (the search's, screened by energy_config.implausible_energy_below as
+           generator_energy screens), and its density, PV, penalty and log reference terms follow from its stored
+           packing, log reference and molecule (store_file.row_terms), so log R is MolecularCrystal.log_r_from_terms;
+        2. the load windows are noised_prior's: packing inside cfg:noised_prior.packing_window and seed energy within
+           window_kT x T of the condition floor (noised_prior.condition_floor over its in-packing rows); every kept
+           row is an anchor (no children: MLE kicks them live, the TB stage's children come from growth kicks);
+        3. cfg:noised_prior.check_rows kept rows (seeded draw) plus the STORE_FILE_CHECK_LOWEST lowest, and the anchor
+           panel, are built and scored through the run's own energy (analyze_crystal_batch on the condition template):
+           a mol_energy further than STORE_FILE_E_TOL + STORE_FILE_E_REL |E| from the stored E, or a log R further than
+           STORE_CURRENCY_TOL nats from the stored-terms rebuild, raises (a file scored under another energy, chart or
+           frame);
+        4. the panel (at most 4 x eval_num_samples in-window anchors, deterministic in the file and seed) is the
+           prior_dataset batch, read as eval_bwd/mle; there are no held-out or anchor panels (held-out molecules are
+           test_molecules_path's).
+        Refuses a run without buffers.store, off the FD chart, or with an energy reference (log_r_from_terms does not
+        hold it). The row tables wait in self._store_load for init_row_store."""
+        ef, T = self.energy_function, float(self.args.energy_config.temperature)
+        path = self.args.prior_path
+        s = noised_prior.settings(self.args)
+        self._noised_prior_settings, self._noised_prior_manifest = s, {}
+        if self.store_settings() is None:
+            raise ValueError(f"prior_path {path} is a store file: it seeds the row store, and buffers.store is off")
+        if getattr(ef, 'crystal_coordinates', 'latent') != 'fd':
+            raise ValueError(f"store file {path}: needs energy_config.crystal_coordinates 'fd'")
+        if getattr(ef, 'energy_reference_mode', None) is not None:
+            raise ValueError(f"store file {path}: energy_config.energy_reference is not supported on this route")
+        rec = (data.get('record') or {}).get('shards') or [data.get('record') or {}]
+        targets = {str((r or {}).get('energy', {}).get('target')) for r in rec if (r or {}).get('energy')}
+        if targets and targets != {str(self.args.energy_function)}:
+            raise ValueError(f"store file {path}: its energies are {sorted(targets)}, this run's energy_function is "
+                             f"{self.args.energy_function!r}")
+        t0 = time()
+        keys = self._store_file_keys
+        n_keys = len(data['keys'])
+        local = torch.full((n_keys,), -1, dtype=torch.long)
+        local[keys] = torch.arange(keys.numel())
+        cond = torch.as_tensor(data['condition']).long()
+        rows = torch.nonzero((local[cond] >= 0) & store_file.finite_rows(data)).flatten()
+        groups = local[cond[rows]]
+        sg = store_file.key_space_groups(data)[keys][groups]
+        E = torch.as_tensor(data['E'])[rows].float()
+        if getattr(ef, 'implausible_energy_below', None) is not None:
+            from energies.molecular_crystal import screen_implausible_energy
+            E, flagged = screen_implausible_energy(E, ef.implausible_energy_below)
+            if bool(flagged.any()):
+                print(f"store file: {int(flagged.sum())} stored energies under energy_config.implausible_energy_below "
+                      f"read at its magnitude", flush=True)
+        packing = torch.as_tensor(data['packing'])[rows].float()
+        terms = store_file.row_terms(ef, E, packing, torch.as_tensor(data['log_ref'])[rows].float(),
+                                     store_file.key_mol_volume(data)[keys][groups])
+        seed_e = store_file.seed_energy(ef, E, terms)
+        log_r = ef.log_r_from_terms(E, terms, math.log10(T)).double()
+        lo, hi = s['packing_window']
+        in_pack = (packing >= lo) & (packing <= hi)
+        finite = torch.isfinite(seed_e) & torch.isfinite(log_r)
+        floor = noised_prior.condition_floor(seed_e, groups, in_pack & finite)
+        in_window = finite if s['window_kT'] is None else finite & (seed_e - floor <= s['window_kT'] * T)
+        keep = self._store_seed_keep(in_pack & in_window & finite)
+        kept = torch.nonzero(keep).flatten()
+        if not kept.numel():
+            raise ValueError(f"store file {path}: no row survives the load windows")
+        x = store_file.pack(ef.fd_layout, torch.as_tensor(data['s'])[rows[kept]], sg[kept])
+        t_read = time() - t0
+
+        # 3. the check and the panel, scored through the run's own energy
+        cap = 4 * int(self.args.eval_num_samples)
+        g = torch.Generator().manual_seed(int(self.args.seed) + self.STORE_PANEL_SEED)
+        panel = torch.randperm(kept.numel(), generator=g)[:cap].sort().values
+        n_chk = min(int(s['check_rows']), kept.numel())
+        chk = torch.randperm(kept.numel(), generator=g)[:n_chk]
+        lowest = torch.topk(-seed_e[kept], min(self.STORE_FILE_CHECK_LOWEST, kept.numel())).indices
+        at, inv = torch.unique(torch.cat([panel, chk, lowest]), return_inverse=True)
+        scored, live_e, live_lr = [], [], []
+        tmpl = self._store_file_tmpl
+        for i in range(0, at.numel(), 1024):
+            a = at[i:i + 1024]
+            mol = tmpl.subsample_new_batch(groups[kept[a]]).to(self.device)
+            en, b = ef.analyze_crystal_batch(x[a].to(self.device), mol,
+                                             T * torch.ones(a.numel(), device=self.device), return_batch=True)
+            scored.append(b)
+            live_e.append(torch.as_tensor(b.mol_energy).double().flatten().cpu())
+            live_lr.append((-en.detach() / T).double().flatten().cpu())
+        live_e, live_lr = torch.cat(live_e), torch.cat(live_lr)
+        uma = getattr(self.args, 'energy_function', None) == 'uma'
+        scale = noised_prior.UMA_TOL_SCALE if uma else 1.0
+        e_ref, lr_ref = E[kept[at]].double(), log_r[kept[at]]
+        e_gap = (live_e - e_ref).abs()
+        e_bar = scale * (self.STORE_FILE_E_TOL + self.STORE_FILE_E_REL * e_ref.abs())
+        lr_gap = (live_lr - lr_ref).abs()
+        lr_bar = self.STORE_CURRENCY_TOL * (self.STORE_CURRENCY_UMA if uma else 1.0)
+        off = ~(e_gap <= e_bar) | ~(lr_gap <= lr_bar)
+        print(f"store file check: {at.numel()} rows re-scored ({n_chk} random, {lowest.numel()} lowest, the panel); "
+              f"worst |mol_energy - stored E| {float(e_gap.max()):.3g} (bar {self.STORE_FILE_E_TOL:g} + "
+              f"{self.STORE_FILE_E_REL:g} |E|), worst |log R - stored-terms log R| {float(lr_gap.max()):.3g} nats "
+              f"(bar {lr_bar:g})", flush=True)
+        if bool(off.any()):
+            w = int(torch.nan_to_num(e_gap / e_bar + lr_gap / lr_bar, nan=math.inf).argmax())
+            raise ValueError(f"store file {path}: {int(off.sum())} of {at.numel()} re-scored rows miss their stored "
+                             f"values (worst: stored E {float(e_ref[w]):.6g}, live {float(live_e[w]):.6g}; stored-terms "
+                             f"log R {float(lr_ref[w]):.6g}, live {float(live_lr[w]):.6g}): the file was scored under "
+                             f"another energy, chart or molecule frame")
+        scored = merge_batches(scored) if len(scored) > 1 else scored[0]
+        pos = torch.searchsorted(at, panel)
+        train_panel = scored.subsample_new_batch(pos.to(scored.ptr.device))
+
+        t_groups = torch.unique(groups[kept])
+        floor_of = torch.full((keys.numel(),), float('inf'), dtype=torch.float64).scatter_reduce(
+            0, groups, torch.where(in_pack & finite, seed_e, torch.full_like(seed_e, float('inf'))), reduce='amin')
+        templates = self._store_template_batch(tmpl.subsample_new_batch(t_groups).clone())
+        self.prior_heldout_batch = None
+        self.prior_anchor_batch = None
+        self.prior_is_prenoised = True
+        self._prior_buffer_rows = None
+        n = kept.numel()
+        self._store_load = dict(route='file', rows=kept, x=x, E=E[kept], terms=terms[kept], groups=groups[kept],
+                                kinds=torch.full((n,), noised_prior.KIND_ANCHOR, dtype=torch.long),
+                                parent=torch.full((n,), -1, dtype=torch.long), undrawn=torch.zeros(n, dtype=torch.bool),
+                                seed_e=seed_e[kept], t_groups=t_groups, templates=templates, floor=floor_of[t_groups])
+        self._physical = dict(kits=physical_kick.group_kits(ef.fd_layout), no_parent=0, rows=0, full_route=0,
+                              redrawn=0, kept=0, mle_kept_dropped=0)
+        rng = self._physical_log_range(s, {})
+        self._physical.update(lo=float(rng[0]), hi=float(rng[1]))
+        window = 'no energy window' if s['window_kT'] is None else f"{s['window_kT']} kT (T {T:g}) of the condition floor"
+        print(f"store file load: {len(data['keys'])} file conditions, {keys.numel()} in this run; {rows.numel()} rows "
+              f"read, {n} stored as anchors over {t_groups.numel()} conditions inside {window} and packing "
+              f"{s['packing_window']}; read in {t_read:.1f} s, checked in {time() - t0 - t_read:.1f} s. MLE trains on "
+              f"fresh kicks of the anchors, 10^U({rng[0]:g}, {rng[1]:g}) A. Panel: {int(train_panel.num_graphs)} "
+              f"anchors", flush=True)
+        return (-log_r[kept] * T).float().to(self.device), train_panel.to(self.device)
+
+    def _store_file_self_children(self, load, log_r, energy, x, cid, terms, room):
+        """A store file's seed rows with each anchor also written as a child of itself (build_noised_prior.py
+        --self_children's rule: the TB stage draws its backward rows from children only, and a search's recorded state
+        is a scored row already), every column copied, no energy call. When anchors and their copies exceed `room`
+        (the row limit less the headroom), a seeded uniform draw of anchors gets a copy, as CrystalStore.seed would
+        thin the children; the load tables in `load` are extended to match (kinds, parent, undrawn, rows). Returns
+        (log_r, energy, x, cid, terms) over anchors then children."""
+        n = int(x.shape[0])
+        k = min(n, int(room) - n)
+        if k < 1:
+            raise ValueError(f"buffers.store: {n} store-file anchors leave no room for a child under the row limit "
+                             f"(room {int(room)}): raise ram_gb")
+        pick = torch.arange(n) if k == n else torch.randperm(
+            n, generator=torch.Generator().manual_seed(int(self.args.seed) + self.STORE_PANEL_SEED))[:k].sort().values
+        load['kinds'] = torch.cat([load['kinds'], torch.full((k,), noised_prior.KIND_CHILD, dtype=torch.long)])
+        load['parent'] = torch.cat([load['parent'], pick])      # an anchor's slot is its position: anchors seed first
+        load['undrawn'] = torch.cat([load['undrawn'], torch.zeros(k, dtype=torch.bool)])
+        load['rows'] = torch.cat([load['rows'], load['rows'][pick]])
+        print(f"store file: {k} of {n} anchors written also as a child of themselves (the TB stage's stored rows until "
+              f"growth kicks add more)", flush=True)
+        cat = lambda v: None if v is None else torch.cat([v, v[pick]])
+        return cat(log_r), cat(energy), cat(x), cat(cid), cat(terms)
+
     def _store_after_identifiers(self):
         """The store load once mol_id exists: each stored row's condition id, and one template per training condition.
         A training condition (a mol_dataset molecule in any of the run's space groups and Z') with no stored row takes
@@ -9568,14 +9773,23 @@ class Modeller:
             raise ValueError(f"buffers.store: {n_anchors} anchors + 2 x headroom {H} exceed the row limit {max_rows} "
                              f"(ram_gb {s['ram_gb']}, ram_frac {s['ram_frac']}): raise ram_gb")
         rows, cid = load['rows'], load['cid']
-        got = self._stored_reward_terms(load['batch'], with_mol_energy=True, rows=rows, cids=cid,
-                                        prior_path=getattr(self.args, 'prior_path', None), with_store_terms=terms_on)
-        _, log_r, energy = got[:3]
-        terms = got[3] if terms_on else None
-        if terms_on:   # the seed rows were scored at the run's temperature
-            self._check_store_terms(log_r, energy, terms, math.log10(float(self.args.energy_config.temperature)),
-                                    'seed')
-        x = torch.as_tensor(load['batch'].fd_state).float().cpu()[rows]
+        if load.get('route') == 'file':   # a store file (_load_store_file): log R from the stored terms, clip armed
+            energy, terms = load['E'], load['terms']
+            log_r = ef.log_r_from_terms(energy, terms, math.log10(float(self.args.energy_config.temperature)))
+            terms = terms if terms_on else None
+            x = load['x']
+            log_r, energy, x, cid, terms = self._store_file_self_children(load, log_r, energy, x, cid, terms,
+                                                                           max_rows - H)
+        else:
+            got = self._stored_reward_terms(load['batch'], with_mol_energy=True, rows=rows, cids=cid,
+                                            prior_path=getattr(self.args, 'prior_path', None),
+                                            with_store_terms=terms_on)
+            _, log_r, energy = got[:3]
+            terms = got[3] if terms_on else None
+            if terms_on:   # the seed rows were scored at the run's temperature
+                self._check_store_terms(log_r, energy, terms, math.log10(float(self.args.energy_config.temperature)),
+                                        'seed')
+            x = torch.as_tensor(load['batch'].fd_state).float().cpu()[rows]
         n_cond = int(ef.condition_library_size)
         floor = torch.full((n_cond,), float('inf'), dtype=torch.float64)
         floor[load['floor_cids']] = load['floor']
