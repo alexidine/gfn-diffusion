@@ -44,6 +44,9 @@ button:focus-visible,select:focus-visible,summary:focus-visible{outline:2px soli
 .seg button[aria-pressed=true],.chip[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
 .chip{font-size:13px;padding:2px 8px;min-height:26px;white-space:nowrap}
 .chip.off{color:var(--ink2);text-decoration:line-through;background:transparent}
+.xr{font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--edge);border-radius:6px;padding:4px 7px;width:76px;min-height:30px;font-variant-numeric:tabular-nums}
+#xfull[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+svg .zsel{fill:var(--ink);opacity:.08;stroke:var(--ink);stroke-opacity:.35}
 .chk{display:flex;gap:5px;align-items:center;color:var(--ink);font-size:13px;cursor:pointer}
 .chk input{margin:0;width:15px;height:15px;flex:none}
 details.kf summary{cursor:pointer;color:var(--ink2);font-size:13px}
@@ -73,7 +76,7 @@ details.kf summary{cursor:pointer;color:var(--ink2);font-size:13px}
 .panel figcaption{display:flex;flex-wrap:wrap;gap:2px 8px;align-items:baseline;font-size:13px;color:var(--ink2);overflow-wrap:anywhere}
 .panel figcaption b{font-size:15px;color:var(--ink)}
 .panel figcaption .pn{margin-left:auto;white-space:nowrap}
-.fig{position:relative;height:clamp(250px,32vh,340px);touch-action:pan-y}
+.fig{position:relative;height:clamp(250px,32vh,340px);touch-action:pan-y;user-select:none;-webkit-user-select:none}
 .fig>svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
 svg text{font-size:12px;fill:var(--ink2);paint-order:stroke;stroke:var(--bg);stroke-width:3px;font-variant-numeric:tabular-nums}
 svg .tl{fill:var(--ink);font-weight:600}
@@ -150,6 +153,7 @@ td.fail{color:var(--bad);text-align:right;text-decoration:underline dotted;curso
 <div class="band stick"><div class="row">
     <div class="grp"><label for="metric">metric</label><select id="metric"></select></div>
     <div class="grp seg" id="xmode"><span class="lab">x axis</span></div>
+    <div class="grp" id="xrange"><span class="lab">x range</span><input id="xlo" class="xr" inputmode="decimal" placeholder="start" aria-label="x range from" title="from (k / M suffixes accepted; empty = the data's start)"><span class="lab">to</span><input id="xhi" class="xr" inputmode="decimal" placeholder="end" aria-label="x range to" title="to (k / M suffixes accepted; empty = the data's end)"><button id="xfull" title="show the whole x range">full</button><span class="lab" id="xhint">drag on a panel to zoom, double-click to reset</span></div>
     <span class="lab" id="missing"></span>
   </div></div>
 <section class="band" style="padding-top:0">
@@ -294,7 +298,7 @@ function applyMetric() {
 
 // ---- state (per-viewer convenience only) ----
 const CB0 = knobs.some(k => k.name === D.color_by) ? String(D.color_by) : 'config';
-const DEF = { x: X0, metric: MS[0].id, colorBy: CB0, off: {}, only: [], status: STATUSES.slice(), evals: true, line: true };
+const DEF = { x: X0, metric: MS[0].id, colorBy: CB0, off: {}, only: [], status: STATUSES.slice(), evals: true, line: true, xr: {} };
 const fresh = () => { const s = JSON.parse(JSON.stringify(DEF)); s.off = Object.create(null); return s; };
 let S = fresh();
 try { const s = JSON.parse(localStorage.getItem(SK) || 'null'); if (s && typeof s === 'object') for (const k of Object.keys(DEF)) if (has(s, k)) S[k] = s[k]; } catch (e) {}
@@ -306,6 +310,10 @@ S.only = Array.isArray(S.only) ? S.only.filter(n => knobs.some(k => k.name === n
 { const src = obj(S.off), o = Object.create(null); for (const n of Object.keys(src)) if (Array.isArray(src[n])) o[n] = src[n]; S.off = o; }   // no prototype: any knob name is safe
 const offOf = n => has(S.off, n) ? S.off[n] : [];
 S.evals = S.evals !== false; S.line = S.line !== false;
+{ const src = obj(S.xr), o = Object.create(null);   // x windows (zoom), one per x axis: [from, to], null = open
+  for (const k of Object.keys(src)) { const w = src[k]; if (XAX.has(k) && Array.isArray(w) && w.length === 2 && w.every(v => v === null || fin(v)) && (w[0] !== null || w[1] !== null) && !(w[0] !== null && w[1] !== null && !(w[1] > w[0]))) o[k] = w; }
+  S.xr = o; }
+const xrOf = x => has(S.xr, x) ? S.xr[x] : null;
 let SEL = [], sortK = 'geo', sortDir = 1, SHOWBASE = false, LGOPEN = false;   // selected configs, in click order (several at once)
 const save = () => { try { localStorage.setItem(SK, JSON.stringify(S)); } catch (e) {} };
 
@@ -438,7 +446,27 @@ function syncControls() {
   document.querySelectorAll('#knobF .chip').forEach(b => { const off = offOf(b.dataset.kn).includes(b.dataset.v); nOff += off; b.classList.toggle('off', off); b.setAttribute('aria-pressed', 'false'); });
   $('kfs').textContent = 'knob value filters' + (nOff ? ` (${nOff} value${nOff > 1 ? 's' : ''} hidden)` : `: all values shown; click a value to hide configs using it (${knobs.length} knobs)`);
   $('showEvals').checked = S.evals; $('showLine').checked = S.line;
+  const w = xrOf(S.x), XA = XAX.get(S.x), fx = v => v === null ? '' : fmtX(XA, v);
+  $('xrange').hidden = (MET.get(S.metric) || {}).end_only === true;   // end values: no x axis to zoom
+  if (document.activeElement !== $('xlo')) $('xlo').value = w ? fx(w[0]) : '';
+  if (document.activeElement !== $('xhi')) $('xhi').value = w ? fx(w[1]) : '';
+  $('xfull').setAttribute('aria-pressed', !w);
 }
+// x window (zoom): one per x axis; typed values accept k / M suffixes (1.5M, 300k), empty = the data's own end
+const parseX = t => { t = String(t).trim().toLowerCase().replace(/,/g, ''); if (!t) return null; const mm = t.match(/^(-?[0-9.]+(?:e-?[0-9]+)?)\s*([km]?)$/); if (!mm) return NaN; const v = +mm[1] * (mm[2] === 'k' ? 1e3 : mm[2] === 'm' ? 1e6 : 1); return fin(v) ? v : NaN; };
+function setXR(lo, hi) {
+  if (lo === null && hi === null) delete S.xr[S.x];
+  else { if (lo !== null && hi !== null && !(hi > lo)) return false; S.xr[S.x] = [lo, hi]; }
+  update(); return true;
+}
+function applyXRInputs() {
+  const lo = parseX($('xlo').value), hi = parseX($('xhi').value);
+  const bad = Number.isNaN(lo) || Number.isNaN(hi) || (lo !== null && hi !== null && !(hi > lo));
+  $('xlo').style.borderColor = $('xhi').style.borderColor = bad ? 'var(--bad)' : '';
+  if (!bad) setXR(lo, hi);
+}
+for (const id of ['xlo', 'xhi']) { $(id).addEventListener('change', applyXRInputs); $(id).addEventListener('keydown', e => { if (e.key === 'Enter') { applyXRInputs(); e.target.blur(); } }); }
+$('xfull').addEventListener('click', () => { $('xlo').style.borderColor = $('xhi').style.borderColor = ''; setXR(null, null); });
 $('xmode').addEventListener('click', e => { const b = e.target.closest('button'); if (b) { S.x = b.dataset.v; update(); } });
 $('colorBy').addEventListener('change', e => { S.colorBy = e.target.value; update(); });
 $('metric').addEventListener('change', e => { S.metric = e.target.value; update(); });
@@ -515,14 +543,42 @@ function drawer() {
 
 // ---- panels ----
 const grid = $('charts');
-const panels = PANELS.map(p => {
+const panels = PANELS.map((p, pi) => {
   const fig = document.createElement('figure'); fig.className = 'panel';
   fig.innerHTML = `<figcaption><b>${esc(p.name)}</b><span>${esc(p.desc || '')}</span><span class="pn"></span></figcaption><div class="fig"><svg role="img"></svg><div class="tip" hidden></div></div>`;
   grid.appendChild(fig);
-  const P = { p, fig, box: fig.querySelector('.fig'), svg: fig.querySelector('svg'), tip: fig.querySelector('.tip'), pn: fig.querySelector('.pn'), hp: [], hov: null };
-  P.box.addEventListener('pointermove', e => hover(P, e));
-  P.box.addEventListener('pointerleave', () => unhover(P));
-  P.box.addEventListener('click', e => { hover(P, e); if (P.hov && P.hovD <= 24) select(P.hov.r.cid); });
+  const P = { p, fig, box: fig.querySelector('.fig'), svg: fig.querySelector('svg'), tip: fig.querySelector('.tip'), pn: fig.querySelector('.pn'), hp: [], hov: null, idx: pi };
+  // drag-zoom: P.m, P.iw, P.xinv (pixel -> x) and P.zoomable come from the panel's last draw
+  const zsel = () => P.svg.querySelector('.zsel');
+  P.box.addEventListener('pointerdown', e => {
+    P.dragged = false;
+    if (e.button !== 0 || !P.zoomable || e.pointerType === 'touch') return;
+    const px = e.clientX - P.box.getBoundingClientRect().left;
+    if (px < P.m.l || px > P.m.l + P.iw) return;
+    P.drag = { x0: px, x1: px, id: e.pointerId };
+  });
+  P.box.addEventListener('pointermove', e => {
+    if (P.drag && e.pointerId === P.drag.id) {
+      const px = Math.min(Math.max(e.clientX - P.box.getBoundingClientRect().left, P.m.l), P.m.l + P.iw);
+      P.drag.x1 = px;
+      if (!P.dragged && Math.abs(px - P.drag.x0) > 6) { P.dragged = true; try { P.box.setPointerCapture(e.pointerId); } catch (_) {} unhover(P); }
+      if (P.dragged) { const z = zsel(); if (z) { const a = Math.min(P.drag.x0, px), b = Math.max(P.drag.x0, px); z.setAttribute('x', a.toFixed(1)); z.setAttribute('width', (b - a).toFixed(1)); z.style.display = ''; } return; }
+    }
+    hover(P, e);
+  });
+  P.box.addEventListener('pointerup', e => {
+    if (!P.drag || e.pointerId !== P.drag.id) return;
+    const d = P.drag; P.drag = null;
+    const z = zsel(); if (z) z.style.display = 'none';
+    if (!P.dragged) return;
+    const r3 = v => +v.toPrecision(3);   // window ends to 3 significant figures
+    const a = r3(P.xinv(Math.min(d.x0, d.x1))), b = r3(P.xinv(Math.max(d.x0, d.x1)));
+    if (b > a) setXR(a, b);
+  });
+  P.box.addEventListener('pointercancel', e => { if (P.drag && e.pointerId === P.drag.id) { P.drag = null; P.dragged = false; const z = zsel(); if (z) z.style.display = 'none'; } });
+  P.box.addEventListener('pointerleave', () => { if (!P.drag) unhover(P); });
+  P.box.addEventListener('click', e => { if (P.dragged) { P.dragged = false; return; } hover(P, e); if (P.hov && P.hovD <= 24) select(P.hov.r.cid); });
+  P.box.addEventListener('dblclick', e => { if (P.zoomable && xrOf(S.x)) { e.preventDefault(); setXR(null, null); } });
   if (window.ResizeObserver) new ResizeObserver(() => drawPanel(P)).observe(P.box);
   return P;
 });
@@ -555,17 +611,20 @@ function drawPanel(P) {
   const cats = END ? [...new Set(drawn.map(r => r.cid))].sort((a, b) => a === BASE ? -1 : b === BASE ? 1 : a < b ? -1 : 1) : [];
   const ends = END ? new Map(drawn.map(r => [r, endInfo(r)]).filter(([, e]) => e && ok(e.v))) : null;
   let xmin = 0, xmax = 0, ymin = Infinity, ymax = -Infinity;
+  const XW = END ? null : xrOf(S.x);   // the x window (zoom), or none
+  const inW = xv => !XW || ((XW[0] === null || xv >= XW[0]) && (XW[1] === null || xv <= XW[1]));
   if (END) { xmin = -0.5; xmax = Math.max(cats.length, 1) - 0.5; for (const e of ends.values()) { ymin = Math.min(ymin, e.v); ymax = Math.max(ymax, e.v); } }
   else for (const r of drawn) {
     const ex = obj(r.extent)[S.x]; if (fin(ex)) xmax = Math.max(xmax, ex);
-    const scan = (xs, ys) => { for (let i = 0; i < ys.length; i++) if (ok(ys[i]) && fin(xs[i])) { xmin = Math.min(xmin, xs[i]); xmax = Math.max(xmax, xs[i]); ymin = Math.min(ymin, ys[i]); ymax = Math.max(ymax, ys[i]); } };
+    const scan = (xs, ys) => { for (let i = 0; i < ys.length; i++) if (ok(ys[i]) && fin(xs[i])) { xmin = Math.min(xmin, xs[i]); xmax = Math.max(xmax, xs[i]); if (inW(xs[i])) { ymin = Math.min(ymin, ys[i]); ymax = Math.max(ymax, ys[i]); } } };
     if (showL(r)) scan(r.lx, r.lv);
     if (S.evals) scan(r.px, r.pv);
   }
   // reference lines always lie on the axis (a log axis cannot show one below its floor)
   const RL = arr(M.lines).concat(arr(obj(P.p.lines)[S.metric])).filter(ln => ln && fin(ln.y));
   for (const ln of RL) if (ok(ln.y) && (!LOG || ln.y >= F)) { ymin = Math.min(ymin, ln.y); ymax = Math.max(ymax, ln.y); }
-  if (!(xmax > xmin)) xmax = xmin + 1;
+  if (XW) { if (XW[0] !== null) xmin = XW[0]; if (XW[1] !== null) xmax = XW[1]; }
+  if (!(xmax > xmin)) xmax = xmin + Math.max(1, Math.abs(xmin) * 0.1);
   if (LOG && !fin(ymin)) { ymin = 0.01; ymax = 10; }
   const C = pos(M.ceil) ? M.ceil : Infinity;
   let y0 = Math.max(F, 10 ** Math.floor(Math.log10(Math.max(ymin, F)))), y1 = Math.min(C, 10 ** Math.ceil(Math.log10(Math.max(ymax, F))));
@@ -575,6 +634,8 @@ function drawPanel(P) {
   const m = { l: 44, r: narrow ? 40 : 58, t: 26, b: 26 }, iw = W - m.l - m.r, ih = H - m.t - m.b;
   const ly0 = Math.log10(y0), ly1 = Math.log10(y1);
   const X = v => m.l + (v - xmin) / (xmax - xmin) * iw;
+  P.m = m; P.iw = iw; P.xinv = px => xmin + (px - m.l) / iw * (xmax - xmin); P.zoomable = !END;
+  const inP = x => END || (x >= m.l - 1 && x <= m.l + iw + 1);   // hover and line-end labels: points inside the window only
   let lo = fin(ymin) ? Math.min(0, ymin) : 0, hi = fin(ymax) ? Math.max(0, ymax) : 0;
   if (!LOG && fin(M.floor)) lo = Math.max(lo, M.floor);
   if (!LOG && fin(M.ceil)) hi = Math.min(hi, M.ceil);
@@ -584,6 +645,7 @@ function drawPanel(P) {
   const inY = v => fin(v) && (LOG ? v >= y0 * (1 - 1e-9) && v <= y1 * (1 + 1e-9) : fT(v) >= yl0 && fT(v) <= yl1);
   const onAx = (r, k) => arr(r[k]).some(b => b && b.x === S.x);
   let h = '', lab = '';   // lab: text drawn above the series
+  const topLabs = [];   // baselines of the mark labels along the plot's top (reference-line labels keep clear of them)
   if (!END) {
     // shaded bands: from the last selected config's run on the panel, else the baseline's, else any run's
     { const last = SELV.filter(x => x !== BASE).slice(-1)[0];
@@ -592,7 +654,7 @@ function drawPanel(P) {
     // vertical marks: from the baseline's run on the panel, else any run's
     { const src = base.find(r => onAx(r, 'marks')) || all.find(r => onAx(r, 'marks'));
       if (src) for (const k of arr(src.marks)) { if (!k || k.x !== S.x || !fin(k.at) || k.at > xmax || k.at < xmin) continue; const xx = X(k.at); h += `<line x1="${xx.toFixed(1)}" x2="${xx.toFixed(1)}" y1="${m.t}" y2="${m.t + ih}" stroke="var(--ink)" stroke-width="1" opacity="0.6"/>`;
-        if (k.label) { const rw = m.l + iw - xx - 4, lw = xx - 4 - m.l, right = textW(k.label) <= rw || rw >= lw; lab += `<text x="${(right ? xx + 4 : xx - 4).toFixed(1)}" y="${m.t + 11}" text-anchor="${right ? 'start' : 'end'}">${esc(fit(k.label, right ? rw : lw))}</text>`; } } }
+        if (k.label) { topLabs.push(m.t + 11); const rw = m.l + iw - xx - 4, lw = xx - 4 - m.l, right = textW(k.label) <= rw || rw >= lw; lab += `<text x="${(right ? xx + 4 : xx - 4).toFixed(1)}" y="${m.t + 11}" text-anchor="${right ? 'start' : 'end'}">${esc(fit(k.label, right ? rw : lw))}</text>`; } } }
   }
   // grid + axes
   if (LOG) {
@@ -609,11 +671,12 @@ function drawPanel(P) {
   h += `<line x1="${m.l}" x2="${m.l + iw}" y1="${m.t + ih}" y2="${m.t + ih}" stroke="var(--axis)"/>`;
   // horizontal reference lines: the metric's, then the panel's; labels at the right end, above the series
   // (a label that would overprint an earlier one goes below its line instead of above)
-  { const placed = [];
+  { const placed = topLabs.slice();
     for (const ln of RL.filter(ln => inY(ln.y)).sort((a, b) => Y(a.y) - Y(b.y))) {
       const y = Y(ln.y), yt = y.toFixed(1); h += `<line x1="${m.l}" x2="${m.l + iw}" y1="${yt}" y2="${yt}" stroke="var(--ink)" stroke-dasharray="5 4" opacity="0.55"/>`;
       if (!ln.label) continue;
-      let by = y - 4; if (placed.some(q => Math.abs(q - by) < 13)) by = y + 13; if (placed.some(q => Math.abs(q - by) < 13)) continue;   // no room: the line stays unlabelled
+      let by = y - 4; if (by < m.t + 9 || placed.some(q => Math.abs(q - by) < 13)) by = y + 13;   // below the line when above would hit the axis titles or a label
+      if (placed.some(q => Math.abs(q - by) < 13)) continue;   // no room: the line stays unlabelled
       placed.push(by); lab += `<text x="${m.l + iw - 4}" y="${by.toFixed(1)}" text-anchor="end">${esc(fit(ln.label, iw - 8))}</text>`;
     } }
   // axis titles, each cut to half the plot width (full text on hover)
@@ -622,8 +685,19 @@ function drawPanel(P) {
     h += `<g><title>${esc(yt)}</title><text x="${m.l}" y="${m.t - 12}" text-anchor="start">${esc(fit(yt, yw))}</text></g><g><title>${esc(xt)}</title><text x="${m.l + iw}" y="${m.t - 12}" text-anchor="end">${esc(fit(xt, xw))}</text></g>`; }
   // series
   const hp = [];
+  // line segments cut at the plot's x edges (a margin outside): a zoomed window would otherwise draw paths millions
+  // of px long, and dashing those stalls the browser
+  const XC0 = m.l - 4, XC1 = m.l + iw + 4, f1 = v => v.toFixed(1);
+  const segTo = (o, x1, y1, x2, y2) => {   // o = {s, last}: appends the cut segment (M only where the pen moved)
+    if ((x1 < XC0 && x2 < XC0) || (x1 > XC1 && x2 > XC1)) return;
+    const cut = (x, y, xo, yo) => { if (x >= XC0 && x <= XC1) return [x, y]; const xe = x < XC0 ? XC0 : XC1; return [xe, y + (xe - x) / (xo - x) * (yo - y)]; };
+    const a = cut(x1, y1, x2, y2), b = cut(x2, y2, x1, y1), as = f1(a[0]) + ' ' + f1(a[1]), bs = f1(b[0]) + ' ' + f1(b[1]);
+    if (o.last !== as) o.s += 'M' + as;
+    o.s += 'L' + bs; o.last = bs;
+  };
+
   const build = (r, col, w, op, layer) => {
-    let d = '', dd = '', pen = false;
+    let d = '', dd = '', pen = false, pl = null; const LD = { s: '', last: null };
     const L = { x: [], y: [], i: [] }, E = { x: [], y: [], i: [] };
     const halo = layer === 'base', sd = layer === 'other' ? ' stroke-dasharray="4 3"' : '';
     if (END) {   // one dot (r 4, 2px ring) per run at its config's slot
@@ -636,18 +710,19 @@ function drawPanel(P) {
       return `<path d="${c}" style="fill:${col}" stroke="var(--bg)" stroke-width="2" opacity="${op}"/>`;
     }
     // the line is drawn faint and dashed when the run also has points for the metric (it may read other weights)
-    if (showL(r)) for (let i = 0; i < r.lv.length; i++) { const v = r.lv[i], xv = r.lx[i]; if (!ok(v) || !fin(xv)) { pen = false; continue; } const x = X(xv), y = Y(v); d += (pen ? 'L' : 'M') + x.toFixed(1) + ' ' + y.toFixed(1); pen = true; L.x.push(x); L.y.push(y); L.i.push(i); }
+    if (showL(r)) for (let i = 0; i < r.lv.length; i++) { const v = r.lv[i], xv = r.lx[i]; if (!ok(v) || !fin(xv)) { pen = false; continue; } const x = X(xv), y = Y(v); if (pen) segTo(LD, pl[0], pl[1], x, y); pl = [x, y]; pen = true; if (inP(x)) { L.x.push(x); L.y.push(y); L.i.push(i); } }
+    d = LD.s;
     const rr = layer === 'grey' ? 1.2 : 1.5, ph = r.phase;  // 3px dots
     // points: each segment is drawn in the style of the point it enters (dotted into phase 0 points, solid otherwise)
-    let ed = '', em = '', prev = null, prevK = null;
+    let prev = null; const EM = { s: '', last: null }, ED = { s: '', last: null };
     if (S.evals) for (let i = 0; i < r.pv.length; i++) {
       const v = r.pv[i], xv = r.px[i]; if (!ok(v) || !fin(xv)) continue;   // skipped: the line joins the finite neighbours
-      const x = X(xv), y = Y(v), pt = x.toFixed(1) + ' ' + y.toFixed(1), kd = ph.length && ph[i] === 0 ? 'm' : 'e';
-      dd += `M${(x - rr).toFixed(1)} ${y.toFixed(1)}a${rr} ${rr} 0 1 0 ${2 * rr} 0a${rr} ${rr} 0 1 0 ${-2 * rr} 0`;
-      const seg = kd === prevK ? 'L' + pt : 'M' + (prev || pt) + (prev ? 'L' + pt : '');
-      if (kd === 'm') em += seg; else ed += seg;
-      prev = pt; prevK = kd; E.x.push(x); E.y.push(y); E.i.push(i);
+      const x = X(xv), y = Y(v), kd = ph.length && ph[i] === 0 ? 'm' : 'e';
+      if (inP(x)) dd += `M${(x - rr).toFixed(1)} ${y.toFixed(1)}a${rr} ${rr} 0 1 0 ${2 * rr} 0a${rr} ${rr} 0 1 0 ${-2 * rr} 0`;
+      if (prev) segTo(kd === 'm' ? EM : ED, prev[0], prev[1], x, y);
+      prev = [x, y]; if (inP(x)) { E.x.push(x); E.y.push(y); E.i.push(i); }
     }
+    const em = EM.s, ed = ED.s;
     L.sorted = sorted(L.x); E.sorted = sorted(E.x);
     hp.push({ r, col, L, E, d: (em + ed) || d, dd });
     const solidD = d && !r.hasP;
@@ -672,7 +747,8 @@ function drawPanel(P) {
     else if (c) gC += build(r, c, 1.5, fade, OTHER.has(r.cid) ? 'other' : 'col');
     else gR += build(r, 'var(--rest)', 1, any ? 0.15 : 0.8, 'grey');
   }
-  h += gR + gC + gB + gS + lab;
+  const cid = 'zc' + P.idx;   // series clipped to the plot area (the svg itself overflows, for labels)
+  h += `<defs><clipPath id="${cid}"><rect x="${m.l - 6}" y="${m.t - 6}" width="${iw + 12}" height="${ih + 12}"/></clipPath></defs><g clip-path="url(#${cid})">` + gR + gC + gB + gS + '</g>' + lab;
   // direct labels at line ends: baseline, selection (kept inside the figure)
   const labs = [];
   const endLab = (rs, txt, cls) => {
@@ -688,19 +764,19 @@ function drawPanel(P) {
   };
   for (const id of SELV) if (id !== BASE) h += endLab(vis.filter(r => r.cid === id), id, 'tl');
   h += endLab(base, narrow ? 'base' : 'baseline', '');
-  h += `<path class="hl" fill="none" stroke-width="3" stroke-linejoin="round" style="display:none"/><path class="hd" style="display:none"/><circle class="hc" r="4.5" fill="var(--bg)" stroke-width="2" style="display:none"/>`;
+  h += `<g clip-path="url(#${cid})"><path class="hl" fill="none" stroke-width="3" stroke-linejoin="round" style="display:none"/><path class="hd" style="display:none"/></g><circle class="hc" r="4.5" fill="var(--bg)" stroke-width="2" style="display:none"/><rect class="zsel" x="0" y="${m.t}" width="0" height="${ih}" style="display:none"/>`;
   const msg = t => `<text x="${m.l + iw / 2}" y="${(m.t + ih * 0.3).toFixed(1)}" text-anchor="middle">${esc(t)}</text>`;
   if (!all.length) h += msg('no runs on this panel');
   else if (!drawn.length) h += msg('no runs match the filters');
   else if (!hp.some(q => q.L.x.length || q.E.x.length)) {
     const rec = drawn.some(r => r.hasP || r.hasL), onX = drawn.some(r => r.pv.some((v, i) => ok(v) && fin(r.px[i])) || r.lv.some((v, i) => ok(v) && fin(r.lx[i])));
-    h += msg(!rec ? 'these runs record no values of this metric' + (LOG ? ' above 0' : '') : END || !onX ? 'no values of this metric on this x axis' : 'values hidden by the ' + plain(TERMS.points) + ' / ' + plain(TERMS.line) + ' toggles');
+    h += msg(!rec ? 'these runs record no values of this metric' + (LOG ? ' above 0' : '') : END || !onX ? 'no values of this metric on this x axis' : XW ? 'no values inside the x range (full shows all)' : 'values hidden by the ' + plain(TERMS.points) + ' / ' + plain(TERMS.line) + ' toggles');
   }
   svg.innerHTML = h;
   svg.setAttribute('aria-label', plain(M.label || M.id) + ' on ' + plain(P.p.name));
   P.hp = hp; P.hov = null; P.tip.hidden = true;
   const nv = new Set(vis.map(r => r.cid)).size, baseDrawn = hp.some(q => q.r.cid === BASE && (q.L.x.length || q.E.x.length));
-  P.pn.textContent = nv + ' config' + (nv === 1 ? '' : 's') + (baseDrawn ? ' + baseline' : '');
+  P.pn.textContent = nv + ' config' + (nv === 1 ? '' : 's') + (baseDrawn ? ' + baseline' : '') + (XW ? ' · x zoomed' : '');
 }
 
 function bs(a, x) { let lo = 0, hi = a.length - 1; while (lo < hi) { const mid = (lo + hi) >> 1; if (a[mid] < x) lo = mid + 1; else hi = mid; } return lo; }

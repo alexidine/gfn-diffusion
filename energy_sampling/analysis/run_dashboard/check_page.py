@@ -8,8 +8,8 @@ one chart per panel, table rows when there are runs), records page errors and co
 that stick out past the right edge of the viewport (outside a scrolling container), and saves two screenshots per view
 (top, charts).  Then, at desk light, drives every control: each metric on each x axis (checking that no two svg texts
 of a panel overprint), colour by each knob, each status chip, one 'only' chip and one knob-filter chip, the
-points/line toggles, every table header (sort), selection via the legend and via a table row, a hover over each panel,
-Esc, the drawer toggle and Reset, and checks the visible effect of the selection, hover, Esc and Reset.  Every action
+points/line toggles, every table header (sort), selection via the legend and via a table row, the x zoom (a drag on the
+first panel, double-click reset, a typed range, the full button), a hover over each panel, Esc, the drawer toggle and Reset, and checks the visible effect of the selection, hover, Esc and Reset.  Every action
 runs inside a labelled step, so a failure is a reported problem, not a traceback.  Prints a labelled report; exit code 1
 on any problem.  Screenshots go to --out (default: <page>_shots next to the page).
 
@@ -199,6 +199,37 @@ def main():
                     problems.append('drawer toggle: collapsed state did not change')
             step('drawer toggle', toggle)
             step('drawer toggle back', toggle)
+        # x zoom: a drag across the first panel sets a window (inputs filled, 'zoomed' in the x title); double-click
+        # clears it; a typed range sets one; the full button clears it
+        if pg.query_selector('#xrange') and pg.is_visible('#xrange') and pg.query_selector('.panel .fig'):
+            xr = lambda: pg.evaluate("() => [document.getElementById('xlo').value, document.getElementById('xhi').value, "
+                                     "[...document.querySelectorAll('.panel .pn')].some(t => t.textContent.includes('x zoomed'))]")
+
+            def drag():
+                f = pg.query_selector('.panel .fig')
+                f.evaluate('e => e.scrollIntoView({block: "center"})')
+                pg.wait_for_timeout(50)
+                bb = f.bounding_box()
+                y = bb['y'] + bb['height'] * 0.5
+                pg.mouse.move(bb['x'] + 44 + (bb['width'] - 102) * 0.2, y)
+                pg.mouse.down()
+                pg.mouse.move(bb['x'] + 44 + (bb['width'] - 102) * 0.5, y, steps=6)
+                pg.mouse.up()
+                pg.wait_for_timeout(60)
+            step('x zoom: drag on panel 1', drag)
+            z = xr()
+            if not (z[0] and z[1] and z[2]):
+                problems.append(f'x zoom: a drag across panel 1 set no window (inputs {z[:2]}, x-zoomed caption {z[2]})')
+            overlaps.extend(f'x zoom: {o}' for o in pg.evaluate(OVERLAP))
+            step('x zoom: double-click resets', lambda: pg.dblclick('.panel .fig'))
+            if any(xr()):
+                problems.append(f'x zoom: double-click left the window {xr()}')
+            step('x zoom: typed range', lambda: (pg.fill('#xlo', '0'), pg.fill('#xhi', '1'), pg.press('#xhi', 'Enter')))
+            if not xr()[2]:
+                problems.append('x zoom: a typed range 0 to 1 did not zoom')
+            step('x zoom: full', lambda: pg.click('#xfull'))
+            if any(xr()):
+                problems.append(f'x zoom: the full button left the window {xr()}')
         shown = 0
         figs = pg.query_selector_all('.panel .fig')
         drawn = pg.eval_on_selector_all('.panel .fig svg', 'es => es.map(s => [...s.querySelectorAll("path")].some(q => !q.classList.contains("hl") && !q.classList.contains("hd") && q.getAttribute("d")))')
