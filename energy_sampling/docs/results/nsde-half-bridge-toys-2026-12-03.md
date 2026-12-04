@@ -364,3 +364,46 @@ Criterion 1 here is judged on the fresh 2e4-path draw, against each estimate's o
 | `d32_ou_s1` | 32 | learned, OU pin | 0.0967 ± 0.0021 | 0.0852 ± 0.0030 | 0.649 | 0.436 |
 
 Wave-9 runs, one fresh 2e4-path draw each, against π(B) = 0.0852 (B is s > 0.0627 along e). Compare Var δ and the ESS fraction down each helper column as d grows. Var δ rises by about 0.012 nats² per added dimension with the learned OU-pin helper, and by about 0.006 with the exact helper.
+
+## Addendum, 2026-12-03 (night): wave 10, start in the shallow well, no route penalty, misweighted data endpoints
+
+**Setup.** Batteries `analysis/nsde_toys/batteries/w10_dec03.json` and `w10b_dec03.json`, run on CPU (3 threads per run) by a copy of `half_bridge_1d.py` at a6d34ffc (`SCRATCH/nsde_toys/frozen/half_bridge_1d_a6d34ffc.py`). Every arm uses the OU-pin certificate recipe (c = ∞ in all 7 rounds, certificate weight 1, helper noising, `--max_off 2048`, 2000 forward steps per round, refresh every 500) and changes one thing:
+- `shallow_ou` and `shallow_bb`: start A in the shallower well, with the OU pin or the Brownian pin.
+- `nopen_ou`: certificate weight 0.
+- `dataB_under` and `dataB_over`: data endpoints drawn with basin B's share set to 0.02 or 0.5, where π gives 0.0852.
+
+`analysis/nsde_toys/w10_readout.py` draws 2e4 fresh forward paths per run with distinct seeds. It reweights them as in the evening addendum, and writes `SCRATCH/nsde_toys/out/reweight/w10_readout.json`. KL and log-w spread are the trainer's final evaluation (2e4 paths). The shallow-well grid comes from `ground_truth.py --start shallow` (6989fc06) and has:
+- A = +0.9671;
+- exact bias cost KL(π ‖ p_T(·|A)) = 3.332 nats;
+- p_T(B|A) = 0.973;
+- π(B) = 0.0852 (B is still x > 0.0627, which is now the start's own basin).
+
+| run (shallow-well start) | pin | KL to exact drift, reverse / forward (nats) | bias cost (nats) | B fraction, plain ± SE | B fraction, reweighted ± SE | z, reweighted | ESS fraction | Var δ (nats²) |
+|---|---|---|---|---|---|---|---|---|
+| `shallow_ou_s0` | OU | 0.013 / 0.012 | 3.251 | 0.0952 ± 0.0021 | 0.0858 ± 0.0019 | +0.31 | 0.950 | 0.061 |
+| `shallow_ou_s1` | OU | 0.013 / 0.013 | 3.344 | 0.0869 ± 0.0020 | 0.0860 ± 0.0020 | +0.41 | 0.942 | 0.061 |
+| `shallow_bb_s0` | Brownian | 0.059 / 0.047 | 3.140 | 0.1141 ± 0.0022 | 0.0852 ± 0.0019 | −0.01 | 0.794 | 0.190 |
+| `shallow_bb_s1` | Brownian | 0.050 / 0.044 | 3.229 | 0.1061 ± 0.0022 | 0.0869 ± 0.0020 | +0.85 | 0.902 | 0.139 |
+
+Shallow-well start, seeds 0 and 1, against π(B) = 0.0852 and an exact bias cost of 3.332 nats. The exact control's bias cost through the same evaluator was 3.340 and 3.371 nats. Compare the KL column with 5% and 2% of the exact cost (0.167 and 0.067 nats). Compare the plain B fraction with π(B): B is the start basin here, so a high plain fraction means too many paths stay. At the base start, the OU-pin recipe's KL is 0.004–0.005 nats against an exact cost of 0.246 nats, which is 1.8% of the cost. At the shallow start it is 0.4%.
+
+| run (base start) | certificate weight | KL to exact drift, reverse / forward (nats) | bias cost (nats) | log-w spread (exact-control floor) (nats) | B fraction, reweighted ± SE | ESS fraction | share of B-landing paths past the saddle at t = 0.5 ± SE (B-landing paths) | learned u at x = −0.25, t = 1 |
+|---|---|---|---|---|---|---|---|---|
+| `nopen_ou_s0` | 0 | 1.894 / 0.890 | 2.194 | 2.868 (0.232) | 0.0879 ± 0.0020 | 0.939 | 0.739 ± 0.010 (2047) | 0.20 |
+| `nopen_ou_s1` | 0 | 2.738 / 1.177 | 2.944 | 3.518 (0.252) | 0.0882 ± 0.0022 | 0.947 | 0.906 ± 0.007 (1633) | 0.05 |
+| w3 `cert_ou_s0` | 1 | 0.004 / 0.004 | 0.253 | 0.228 (0.235) | 0.0868 ± 0.0020 | 0.975 | 0.073 ± 0.006 (1799) | 2.47 |
+| w3 `cert_ou_s1` | 1 | 0.005 / 0.004 | 0.249 | 0.226 (0.233) | 0.0862 ± 0.0021 | 0.975 | 0.074 ± 0.006 (1754) | 2.46 |
+| exact control | — | 0 | 0.246 | — | — | — | 0.069 ± 0.003 (8494 of 1e5 paths) | 2.45 |
+
+Base start, c = ∞ in all 7 rounds, with and without the certificate; w3 `cert_ou` is the same recipe at the same seeds. Compare the ESS and reweighted-B columns, which are nearly the same across certificate weights, with the KL, spread and crossing columns, which differ by one to two orders of magnitude. The crossing share is the fraction of B-landing paths that are already at x > x_saddle at step 250 of 1000. Its exact value was measured on 1e5 paths under the grid drift u*. The learned u at (x = −0.25, t = 1) is read at the barrier's left flank, where the exact drift pushes over the barrier.
+
+| run (base start) | data B share | KL to exact drift (nats) | log-w spread (nats) | B fraction, reweighted ± SE | z, reweighted | ESS fraction | Var δ (nats²) | crossing share at t = 0.5 ± SE |
+|---|---|---|---|---|---|---|---|---|
+| `dataB_under_s2` | 0.02 | 0.003 | 0.130 | 0.0834 ± 0.0021 | −0.84 | 0.979 | 0.022 | 0.055 ± 0.006 |
+| `dataB_under_s3` | 0.02 | 0.004 | 0.194 | 0.0857 ± 0.0021 | +0.26 | 0.971 | 0.029 | 0.063 ± 0.006 |
+| `dataB_over_s2` | 0.5 | 0.003 | 0.221 | 0.0840 ± 0.0020 | −0.57 | 0.973 | 0.029 | 0.057 ± 0.006 |
+| `dataB_over_s3` | 0.5 | 0.006 | 0.192 | 0.0836 ± 0.0021 | −0.76 | 0.975 | 0.026 | 0.065 ± 0.006 |
+| w5 `R2_s2` | π (0.0852) | 0.004 | 0.180 | 0.0852 ± 0.0021 | −0.02 | 0.978 | 0.024 | 0.038 ± 0.005 |
+| w5 `R2_s3` | π (0.0852) | 0.008 | 0.204 | 0.0846 ± 0.0021 | −0.30 | 0.977 | 0.024 | 0.069 ± 0.006 |
+
+Misweighted data endpoints, seeds 2 and 3, against the same recipe with π-weighted data endpoints (w5 `R2`, same seeds). The data share of B is 4.3× under and 5.9× over π(B). Compare each row with the control at the same seed. The exact crossing share is 0.069 ± 0.003. Across the eight certificate runs at the base start in this addendum, the crossing share ranges from 0.038 to 0.074. w5 `R2_s2` is 5.7 combined SE below the exact value, with a KL of 0.004 nats.
