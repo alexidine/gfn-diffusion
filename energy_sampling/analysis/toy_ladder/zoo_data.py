@@ -263,6 +263,13 @@ def extra_knobs(configs):
     return list(out.values())
 
 
+def first_start(c):
+    """When the config's first run started (epoch s: its config.json, written at launch); None while none has."""
+    ts = [os.path.getmtime(f'{OUT}/{c["cid"]}_{p}_s{s_}/config.json') for s_ in c['seeds'] for p in (c.get('problems') or PROBLEMS)
+          if os.path.exists(f'{OUT}/{c["cid"]}_{p}_s{s_}/config.json')]
+    return round(min(ts)) if ts else None
+
+
 def build():
     import glob   # one index per sampler: index.jsonl, or index_a<k>.jsonl on a multi-GPU level
     configs = []   # lines with the same cid (a config's runs queued in parts, to order them) merged into one config
@@ -300,7 +307,7 @@ def build():
             'solved_rule': {'pop_kt': POP_KT, 't_lo': T_LO, 't_hi': T_HI, 'hot': HOT, 'p_min': 1e-3, 'q_count': 1000},
             'problems': [{'name': p, 'desc': {**PROBLEM_DESC, **EXTRA_DESC}[p], 'H': rnd(H[p], 5)} for p in probs],
             'knobs': [{'name': k, 'label': l, 'base': BASEVAL[k], 'values': v} for k, (l, v) in QUIVER.items()] + extra_knobs(configs),
-            'configs': [{'cid': c['cid'], 'diff': c['diff'], 'label': label(c['diff'])} for c in configs],
+            'configs': [{'cid': c['cid'], 'diff': c['diff'], 'label': label(c['diff']), 't0': first_start(c)} for c in configs],
             'runs': runs}
 
 
