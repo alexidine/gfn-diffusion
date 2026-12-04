@@ -407,3 +407,66 @@ Base start, c = ∞ in all 7 rounds, with and without the certificate; w3 `cert_
 | w5 `R2_s3` | π (0.0852) | 0.008 | 0.204 | 0.0846 ± 0.0021 | −0.30 | 0.977 | 0.024 | 0.069 ± 0.006 |
 
 Misweighted data endpoints, seeds 2 and 3, against the same recipe with π-weighted data endpoints (w5 `R2`, same seeds). The data share of B is 4.3× under and 5.9× over π(B). Compare each row with the control at the same seed. The exact crossing share is 0.069 ± 0.003. Across the eight certificate runs at the base start in this addendum, the crossing share ranges from 0.038 to 0.074. w5 `R2_s2` is 5.7 combined SE below the exact value, with a KL of 0.004 nats.
+
+## Addendum, 2026-12-04 (early morning): the helper's step width at d dimensions (check and wave 11), and one start-conditioned run on both minima (wave 12)
+
+**The helper's step width, no training.** The helper's backward step had the Brownian-bridge variance k/(k+1) σ²Δt. `half_bridge_nd.py --helper_var ou` (64bd517f) uses instead the exact backward variance of the harmonic Euler–Maruyama chain started at the pin, σ²Δt v_k/v_{k+1}. The curvature is U1''(s_A) along e and κ across.
+
+`analysis/nsde_toys/var_floor_check.py` scores both widths on the same 2e4 paths per d, with the forward drift set to the grid's exact drift and the helper set to the exact physical reversal. Its output is `SCRATCH/nsde_toys/out/var_floor/var_floor.json`.
+
+| d | Var δ, Brownian-bridge width ± SE (nats²) | Var δ, exact chain width ± SE (nats²) | ESS fraction, Brownian-bridge width | ESS fraction, exact chain width |
+|---|---|---|---|---|
+| 2 | 0.0197 ± 0.0002 | 0.0053 ± 0.0001 | 0.981 | 0.995 |
+| 8 | 0.0536 ± 0.0005 | 0.0052 ± 0.0001 | 0.948 | 0.995 |
+| 32 | 0.1905 ± 0.0019 | 0.0054 ± 0.0001 | 0.826 | 0.995 |
+| 128 | 0.7287 ± 0.0073 | 0.0065 ± 0.0001 | 0.490 | 0.993 |
+
+Exact drift, exact helper mean, 2e4 paths per d (β 5, T 2, Δt 2e-3, κ 4). The table compares the two step widths. Least-squares slope of Var δ in d:
+- Brownian-bridge width: 0.00562 nats² per direction. The closed form (1/2) Σ_k (w_k/w'_k − 1)² gives 0.00561 = 0.70 κΔt.
+- Exact width: 0.00001 per direction.
+
+Adding the discrete chain's mean to the exact width changes Var δ by at most 0.0003.
+
+**Wave 11 (d = 32, trained).** Battery `analysis/nsde_toys/batteries/w11_dec04.json`. It reruns wave 9's d = 32 arms with `--helper_var ou` and is otherwise identical: OU-pin certificate recipe, seeds 0–1. It ran on GPU, one process at a time, with `--vram_frac 0.35`, using `half_bridge_nd.py` as at 5104e10a (frozen copy `SCRATCH/nsde_toys/frozen/half_bridge_nd_hv_dec04.py`). Endpoint reweighting is `reweight_endpoints.py --nd --nd_wave w11_dec04`: 2e4 fresh paths per run, on CPU, in `SCRATCH/nsde_toys/out/reweight/w11_dec04.json`. The wave-9 rows are the evening addendum's draws.
+
+| run (d = 32) | helper | step width | KL to exact drift, reverse / forward (nats) | log-w spread (nats) | B fraction, plain ± SE | B fraction, reweighted ± SE | z, reweighted | ESS fraction | Var δ (nats²) |
+|---|---|---|---|---|---|---|---|---|---|
+| w11 `d32_exact_hvou_s0` | exact | exact chain | 0.006 / 0.007 | 0.149 | 0.0736 ± 0.0018 | 0.0842 ± 0.0022 | −0.44 | 0.981 | 0.015 |
+| w11 `d32_exact_hvou_s1` | exact | exact chain | 0.005 / 0.005 | 0.204 | 0.0827 ± 0.0019 | 0.0864 ± 0.0021 | +0.56 | 0.985 | 0.015 |
+| w9 `d32_exact_s0` | exact | Brownian bridge | 0.021 / 0.021 | 0.243 | 0.0796 ± 0.0019 | 0.0874 ± 0.0027 | +0.80 | 0.781 | 0.234 |
+| w9 `d32_exact_s1` | exact | Brownian bridge | 0.019 / 0.019 | 0.284 | 0.0867 ± 0.0020 | 0.0879 ± 0.0025 | +1.10 | 0.796 | 0.226 |
+| w11 `d32_ou_hvou_s0` | learned, OU pin | exact chain | 0.039 / 0.040 | 0.365 | 0.0822 ± 0.0019 | 0.0829 ± 0.0027 | −0.88 | 0.837 | 0.169 |
+| w11 `d32_ou_hvou_s1` | learned, OU pin | exact chain | 0.045 / 0.042 | 0.339 | 0.0916 ± 0.0020 | 0.0827 ± 0.0027 | −0.92 | 0.775 | 0.236 |
+| w9 `d32_ou_s0` | learned, OU pin | Brownian bridge | 0.042 / 0.044 | 0.351 | 0.0819 ± 0.0019 | 0.0893 ± 0.0031 | +1.33 | 0.680 | 0.372 |
+| w9 `d32_ou_s1` | learned, OU pin | Brownian bridge | 0.056 / 0.052 | 0.369 | 0.0967 ± 0.0021 | 0.0852 ± 0.0030 | −0.01 | 0.649 | 0.436 |
+
+d = 32, seeds 0 and 1. Each w11 row matches the w9 row of the same helper and seed except for the step width. The reference is π(B) = 0.0852. The 1D OU-pin certificate recipe has KL 0.004–0.008 nats and Var δ 0.017–0.051 nats². Compare within each helper:
+- Exact helper: Var δ falls by 0.21–0.22 with the exact width.
+- Learned helper: Var δ falls by 0.20; KL changes by 0.003–0.011.
+
+The learned helper's error on the forward's paths (`final.helper_err`) is 0.16–0.20 nats in both waves.
+
+**Wave 12 (rung O2, arm a).** Battery `analysis/nsde_toys/batteries/w12_o2a_dec04.json`, run on CPU (3 threads per run) by `half_bridge_1d.py` as at 906c59c3 (frozen copy `SCRATCH/nsde_toys/frozen/half_bridge_1d_o2_906c59c3.py`). The setup:
+- One start-conditioned run is trained on a list law of the two minima, A ∈ {−1.0299, +0.9671}, with A as an input to the forward, helper and endpoint networks.
+- It uses the OU pin with |U″(A)| and pooled centring, and otherwise the OU-pin certificate recipe.
+- Groups are 64 paths per start, with 8 groups per pool per step.
+- Training cost was 5.79e7 force calls, the same as one single-start run.
+
+Each start is scored at the end with 2e4 paths, the network's A fixed to it, against its own grid. This includes reweighting by exp(−δ) at a = 1, as in the evening addendum (`final_per_start` in each run's json).
+
+| start A | in training | run | KL to exact drift, reverse (nats) | B fraction, reweighted ± SE | z, reweighted | ESS fraction | Var δ (nats²) | helper error (nats) | exact bias cost (nats) |
+|---|---|---|---|---|---|---|---|---|---|
+| −1.0299 (deep minimum) | yes | w12 `o2a_minima_s0` | 0.011 | 0.0853 ± 0.0021 | +0.05 | 0.962 | 0.041 | 0.030 | 0.246 |
+| −1.0299 | yes | w12 `o2a_minima_s1` | 0.015 | 0.0871 ± 0.0032 | +0.59 | 0.851 | 0.054 | 0.039 | 0.246 |
+| +0.9671 (shallow minimum) | yes | w12 `o2a_minima_s0` | 0.030 | 0.0857 ± 0.0020 | +0.25 | 0.937 | 0.083 | 0.041 | 3.332 |
+| +0.9671 | yes | w12 `o2a_minima_s1` | 0.029 | 0.0844 ± 0.0019 | −0.42 | 0.926 | 0.091 | 0.037 | 3.332 |
+| +0.3 | no | w12 `o2a_minima_s0` | 0.816 | 0.0941 ± 0.0138 | +0.64 | 0.005 | 5.78 | 2.15 | 1.252 |
+| +0.3 | no | w12 `o2a_minima_s1` | 0.882 | 0.0901 ± 0.0102 | +0.48 | 0.018 | 6.00 | 2.08 | 1.252 |
+| −0.6 | no | w12 `o2a_minima_s0` | 1.103 | 0.0824 ± 0.0141 | −0.20 | 0.111 | 16.0 | 1.48 | 0.146 |
+| −0.6 | no | w12 `o2a_minima_s1` | 2.024 | 0.1265 ± 0.0605 | +0.68 | 0.008 | 32.6 | 1.85 | 0.146 |
+
+One start-conditioned run per seed, scored at four starts, against π(B) = 0.0852. Compare the rows at the minima with single-start runs of the same recipe at that start:
+- At −1.0299: w3 `cert_ou` (5.79e7 calls) KL 0.004 and 0.005; w5 `R2_half` (2.9e7 calls, the conditional run's calls per start) KL 0.005 and 0.006.
+- At +0.9671: w10 `shallow_ou` (5.79e7 calls) KL 0.013 on both seeds.
+
+The KL at +0.9671 was still falling in rounds 6–7 (0.059 → 0.029 and 0.062 → 0.028). At −1.0299 it moved 0.012 → 0.011 and 0.020 → 0.015. At +0.3 and −0.6, the exact-control floor (exact drift with the run's learned helper) has ESS 0.011–0.021 and 0.19–0.29. The +0.3 and −0.6 rows are outside the law's support and were never drawn in training.
