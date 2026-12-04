@@ -28,10 +28,21 @@ class SOAP(torch.optim.Optimizer):
     def _as2d(t):
         return t.reshape(t.shape[0], -1) if t.dim() >= 2 else t.reshape(1, -1)
 
-    def _eig(self, m):
-        m = m.float()
-        _, v = torch.linalg.eigh(m + 1e-30 * torch.eye(m.shape[0], device=m.device, dtype=m.dtype))
-        return v
+    @staticmethod
+    def _eig(m, prev):
+        """Eigenvectors of the symmetric PSD statistic m, with a jitter of 1e-6 x its mean diagonal (it is often rank
+        deficient: a batch's gradient spans few directions). eigh can still fail to converge in float32 on such a
+        matrix: retried in float64, and if that fails too the previous basis is kept."""
+        n = m.shape[0]
+        eye = torch.eye(n, device=m.device, dtype=torch.float32)
+        mj = m.float() + (1e-6 * float(m.diagonal().mean().clamp_min(1e-30))) * eye
+        try:
+            return torch.linalg.eigh(mj)[1]
+        except RuntimeError:
+            try:
+                return torch.linalg.eigh(mj.double())[1].float()
+            except RuntimeError:
+                return prev
 
     @staticmethod
     def _rot(st, x):
@@ -82,9 +93,9 @@ class SOAP(torch.optim.Optimizer):
                     st['R'].mul_(sb).add_(grad.T @ grad, alpha=1 - sb)
                 if t == 1 or t % g['precondition_frequency'] == 0:
                     if st['useL']:
-                        st['QL'] = self._eig(st['L'])
+                        st['QL'] = self._eig(st['L'], st['QL'])
                     if st['useR']:
-                        st['QR'] = self._eig(st['R'])
+                        st['QR'] = self._eig(st['R'], st['QR'])
                 st['exp_avg'].mul_(b1).add_(grad, alpha=1 - b1)
                 gp = self._rot(st, grad)
                 st['exp_avg_sq'].mul_(b2).addcmul_(gp, gp, value=1 - b2)
