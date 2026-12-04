@@ -453,7 +453,7 @@ def main(jobs):
         with open(idx_f, 'a') as f:
             for c in configs:
                 f.write(json.dumps(c) + '\n')
-    queue = [(c, p, s) for c in configs for s in c['seeds'] for p in PROBLEMS]
+    queue = [(c, p, s) for c in configs for s in c['seeds'] for p in (c.get('problems') or PROBLEMS)]
     t0, launched, running, ext = time.time(), 0, [], []
     th = os.environ.get('ZOO_OMP', '2')   # CPU threads per run
     env = dict(os.environ, OMP_NUM_THREADS=th, MKL_NUM_THREADS=th)

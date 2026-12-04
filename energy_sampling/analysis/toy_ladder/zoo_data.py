@@ -229,7 +229,7 @@ def build():
     H = entropies()
     import glob   # one index per sampler: index.jsonl, or index_a<k>.jsonl on a multi-GPU level
     configs = [c for f in sorted(glob.glob(f'{OUT}/index*.jsonl')) for c in jl(f)]
-    runs = [one_run(c, p, s, H) for c in configs for s in c['seeds'] for p in PROBLEMS]
+    runs = [one_run(c, p, s, H) for c in configs for s in c['seeds'] for p in (c.get('problems') or PROBLEMS)]
     return {'updated': time.strftime('%Y-%m-%d %H:%M'),
             'level': LEVEL,
             'title': ('TB run zoo, level 9: TB phase by energy calls' if LEVEL == 9 else
