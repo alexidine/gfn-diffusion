@@ -491,6 +491,13 @@ def main(jobs):
                 f.write(json.dumps(c) + '\n')
     queue = [(c, p, s) for c in configs for s in c['seeds'] for p in (c.get('problems') or PROBLEMS)]
     t0, launched, running, ext = time.time(), 0, [], []
+    for c_, p_, s_ in queue:   # adopt, up front, every run an earlier sampler started and that still writes its log
+        n_ = f'{c_["cid"]}_{p_}_s{s_}'
+        lf_ = f'{OUT}/{n_}.log'
+        if (os.path.exists(lf_) and time.time() - os.path.getmtime(lf_) < 300
+                and not os.path.exists(f'{OUT}/{n_}/summary.json')):
+            ext.append(n_)
+            print(f'adopted {n_}: its log is live (an earlier sampler runs it); counted against jobs', flush=True)
     th = os.environ.get('ZOO_OMP', '2')   # CPU threads per run
     env = dict(os.environ, OMP_NUM_THREADS=th, MKL_NUM_THREADS=th)
     while True:
@@ -525,8 +532,9 @@ def main(jobs):
                 continue
             lf = f'{OUT}/{name}.log'   # launched by an earlier sampler and still writing (a restarted sampler): skip
             if os.path.exists(lf) and time.time() - os.path.getmtime(lf) < 300 and not os.path.exists(f'{OUT}/{name}/summary.json'):
-                print(f'adopted {name}: its log is live (an earlier sampler runs it); counted against jobs', flush=True)
-                ext.append(name)
+                if name not in ext:
+                    print(f'adopted {name}: its log is live (an earlier sampler runs it); counted against jobs', flush=True)
+                    ext.append(name)
                 continue
             kv = [f'{k}={v}' for k, v in run_cfg(c['diff'], prob, seed).items()]
             log = open(f'{OUT}/{name}.log', 'w')
