@@ -1,8 +1,8 @@
 """Grid ground truth for the start-conditioned half-bridge toy (design note
 docs/design/neural_sde_enhanced_sampling.md, section 3.19, rung O1).
 
-System: asymmetric double well U = (x^2 - 1)^2 + 0.25 x, beta = 5, start A = the deeper minimum,
-horizon T.  Physics: dX = b dt + sigma dW with b = -U', sigma^2 = 2 / beta.
+System: asymmetric double well U = (x^2 - 1)^2 + 0.25 x, beta = 5, start A = the deeper minimum
+(--start shallow: the shallower one), horizon T.  B is always x > x_saddle (the right basin).  Physics: dX = b dt + sigma dW with b = -U', sigma^2 = 2 / beta.
 
 Discretisation: square-root approximation (SqRA) generator on a node grid that contains A, with
 reflecting walls where beta * (U - U_min) is about 30.  The symmetrised generator is tridiagonal, so
@@ -45,12 +45,15 @@ def main():
     ap.add_argument("--lo", type=float, default=-1.9)
     ap.add_argument("--hi", type=float, default=1.8)
     ap.add_argument("--a_list", type=str, default="0.5,1.0")
+    ap.add_argument("--start", choices=["deep", "shallow"], default="deep",
+                    help="start A at the deeper (left) or the shallower (right) minimum")
     ap.add_argument("--out", type=str,
                     default="C:/Users/mikem/Projects/mxt_gfn/gfn_diffusion/energy_sampling/SCRATCH/nsde_toys/out/gt_adw_b5_T2.npz")
     args = ap.parse_args()
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
 
-    A = so.minimize_scalar(U, bracket=(-1.5, -1.0, -0.5)).x
+    bracket = (-1.5, -1.0, -0.5) if args.start == "deep" else (0.5, 1.0, 1.5)
+    A = so.minimize_scalar(U, bracket=bracket).x
     xs_saddle = so.minimize_scalar(lambda x: -U(x), bracket=(-0.5, 0.0, 0.5)).x
     h = args.h
     n_lo = int(np.floor((A - args.lo) / h))

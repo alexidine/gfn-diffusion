@@ -1,0 +1,11 @@
+{"name": "w10_dec03",
+ "script": "C:/Users/mikem/Projects/mxt_gfn/gfn_diffusion/energy_sampling/SCRATCH/nsde_toys/frozen/half_bridge_1d_a6d34ffc.py",
+ "note": "Wave 10, CPU (GPU reserved for the toy-ladder runs). (1) Shallow-well start A = +0.9671: the final recipe (c inf x7 + route penalty 1 + helper noising + 2k steps x 7) where the exact bias costs 3.332 nats (13.6x the base start), with the OU helper default and the Brownian one. (2) Base start, c inf x7 with NO route penalty, OU default: can the endpoint network g be deleted? Controls: w3 cert_ou s0-1, w5/w8 R2. Trainer frozen at a6d34ffc.",
+ "common": "--device cpu --threads 3 --noise helper --max_off 2048 --fwd_steps 2000 --refresh_every 500 --c_sched inf,inf,inf,inf,inf,inf,inf",
+ "seeds": [0, 1],
+ "order": "seed",
+ "arms": [
+  {"name": "shallow_ou", "flags": "--gt C:/Users/mikem/Projects/mxt_gfn/gfn_diffusion/energy_sampling/SCRATCH/nsde_toys/out/gt_adw_b5_T2_shallow.npz --cert 1.0 --pin ou"},
+  {"name": "shallow_bb", "flags": "--gt C:/Users/mikem/Projects/mxt_gfn/gfn_diffusion/energy_sampling/SCRATCH/nsde_toys/out/gt_adw_b5_T2_shallow.npz --cert 1.0 --pin bb"},
+  {"name": "nopen_ou", "flags": "--cert 0 --pin ou"}
+ ]}
