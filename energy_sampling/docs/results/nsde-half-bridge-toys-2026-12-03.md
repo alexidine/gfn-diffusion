@@ -440,7 +440,7 @@ Adding the discrete chain's mean to the exact width changes Var δ by at most 0.
 | w9 `d32_ou_s0` | learned, OU pin | Brownian bridge | 0.042 / 0.044 | 0.351 | 0.0819 ± 0.0019 | 0.0893 ± 0.0031 | +1.33 | 0.680 | 0.372 |
 | w9 `d32_ou_s1` | learned, OU pin | Brownian bridge | 0.056 / 0.052 | 0.369 | 0.0967 ± 0.0021 | 0.0852 ± 0.0030 | −0.01 | 0.649 | 0.436 |
 
-d = 32, seeds 0 and 1. Each w11 row matches the w9 row of the same helper and seed except for the step width. The reference is π(B) = 0.0852. The 1D OU-pin certificate recipe has KL 0.004–0.008 nats and Var δ 0.017–0.051 nats². Compare within each helper:
+d = 32, seeds 0 and 1. Each w11 row matches the w9 row of the same helper and seed except for the step width. The reference is π(B) = 0.0852. In 1D, the same recipe at full budget (w3 `cert_ou`, w5 `R2`) has KL 0.004–0.008 nats; the 62 OU-pin certificate runs have Var δ 0.017–0.051 nats². Compare within each helper:
 - Exact helper: Var δ falls by 0.21–0.22 with the exact width.
 - Learned helper: Var δ falls by 0.20; KL changes by 0.003–0.011.
 
