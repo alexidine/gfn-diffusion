@@ -196,6 +196,8 @@ td.fail{color:var(--bad);text-align:right;text-decoration:underline dotted;curso
    - the tooltip on a line point reads the tooltip extras at the point with the same first-axis x.
    - layers, bottom to top: bands, marks, grid, unselected configs, baseline (with a halo), selection, labels.
    - legend: past 16 configs the unselected entries fold into a closed list; knob filters start closed past 8 knobs.
+   - config order (legend, table until a header is clicked and after Reset, end_only panels): oldest first by config.t0,
+     not started last, ties in the data's order; no t0 anywhere: the data's order.  The caption says which.
    - run-details drawer: shown once a config is selected (or by 'show baseline details'); the page gains bottom
      padding while it is open so nothing stays under it.
    - a single panel spans the full width; a panel with runs but nothing to draw says why; overlapping y tick labels
@@ -269,6 +271,14 @@ const FIXCOL = (() => {   // explicit colours first; the rest cycle over the ind
   let pool = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].filter(i => !claimed.has(i)); if (!pool.length) pool = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
   let n = 0; return new Map(configs.filter(c => c.cid !== BASE).map(c => [c.cid, validCol(c.color) ? c.color : pool[(n++) % pool.length]]));
 })();
+// default config order (legend, table, end_only panels): oldest first by t0 (first run's start, epoch s; null or absent =
+// not started yet, last), ties in the data's config order; with no t0 anywhere, the data's order (never alphabetical)
+const ORD = new Map(configs.map((c, i) => [c.cid, i]));
+const tStart = c => fin(c.t0) ? c.t0 : Infinity;
+const byAge = (a, b) => (tStart(a) - tStart(b)) || (ORD.get(a.cid) - ORD.get(b.cid));   // Infinity - Infinity = NaN: falls to order
+const HAST0 = configs.some(c => fin(c.t0));
+const ORDTXT = HAST0 ? "oldest first (each config by its first run's start; not yet started last)" : "in the data's config order";
+const ORDSHORT = HAST0 ? 'oldest first' : "the data's config order";
 // legend text: config.short, else the label's most distinctive '; '-separated part (the one fewest configs share) + the count of the rest
 const segs = l => plain(l).split(/;\s+/).map(s => s.trim()).filter(Boolean);
 const SEGN = new Map(); for (const c of configs) for (const s of new Set(segs(c.label))) SEGN.set(s, (SEGN.get(s) || 0) + 1);
@@ -314,7 +324,7 @@ S.evals = S.evals !== false; S.line = S.line !== false;
   for (const k of Object.keys(src)) { const w = src[k]; if (XAX.has(k) && Array.isArray(w) && w.length === 2 && w.every(v => v === null || fin(v)) && (w[0] !== null || w[1] !== null) && !(w[0] !== null && w[1] !== null && !(w[1] > w[0]))) o[k] = w; }
   S.xr = o; }
 const xrOf = x => has(S.xr, x) ? S.xr[x] : null;
-let SEL = [], sortK = 'geo', sortDir = 1, SHOWBASE = false, LGOPEN = false;   // selected configs, in click order (several at once)
+let SEL = [], sortK = 'age', sortDir = 1, SHOWBASE = false, LGOPEN = false;   // selected configs, in click order (several at once); table sort: 'age' = the default order
 const save = () => { try { localStorage.setItem(SK, JSON.stringify(S)); } catch (e) {} };
 
 // ---- derived numbers ----
@@ -476,7 +486,7 @@ $('knobF').addEventListener('click', e => { const b = e.target.closest('.chip');
 $('kfd').addEventListener('toggle', () => { try { const o = $('kfd').open; if (o === KF0) localStorage.removeItem(SK + ':kf'); else localStorage.setItem(SK + ':kf', o ? '1' : '0'); } catch (e) {} });
 $('showEvals').addEventListener('change', e => { S.evals = e.target.checked; update(); });
 $('showLine').addEventListener('change', e => { S.line = e.target.checked; update(); });
-$('reset').addEventListener('click', () => { S = fresh(); SEL = []; sortK = 'geo'; sortDir = 1; SHOWBASE = false; update(); });
+$('reset').addEventListener('click', () => { S = fresh(); SEL = []; sortK = 'age'; sortDir = 1; SHOWBASE = false; update(); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && SEL.length) { SEL = []; update(false); } });
 function select(cid) { SEL = SEL.includes(cid) ? SEL.filter(x => x !== cid) : [...SEL, cid]; update(false); }
 
@@ -488,8 +498,8 @@ function legend() {
   let h = BASEHAS ? `<button class="lg base${SEL.includes(BASE) ? ' on' : ''}" aria-pressed="${SEL.includes(BASE)}" data-cid="${escA(BASE)}"><i></i><span>baseline (${bdi(BASE)})</span></button>` : '';
   let more = '';
   if (S.colorBy === 'config') {
-    // every visible config, in config order, as a toggle (fixed colour; pressed = selected, drawn thick on top)
-    const items = VIS.filter(c => c.cid !== BASE && COL.has(c.cid)).sort((a, b) => a.cid < b.cid ? -1 : 1);
+    // every visible config, in the default order (oldest first), as a toggle (fixed colour; pressed = selected, drawn thick on top)
+    const items = VIS.filter(c => c.cid !== BASE && COL.has(c.cid)).sort(byAge);
     const entry = c => `<button class="lg${SEL.includes(c.cid) ? ' on' : ''}" aria-pressed="${SEL.includes(c.cid)}" data-cid="${escA(c.cid)}" title="${esc(c.label)}"><i style="background:${COL.get(c.cid)}"></i>${bdi(c.cid)} <span class="lgnote">${esc(shortLabel(c))}</span></button>`;
     const nCol = new Set(items.map(c => FIXCOL.get(c.cid))).size;
     if (items.length > 16) {   // many configs: the selected ones stay visible, the rest fold away
@@ -577,8 +587,11 @@ const panels = PANELS.map((p, pi) => {
   });
   P.box.addEventListener('pointercancel', e => { if (P.drag && e.pointerId === P.drag.id) { P.drag = null; P.dragged = false; const z = zsel(); if (z) z.style.display = 'none'; } });
   P.box.addEventListener('pointerleave', () => { if (!P.drag) unhover(P); });
-  P.box.addEventListener('click', e => { if (P.dragged) { P.dragged = false; return; } hover(P, e); if (P.hov && P.hovD <= 24) select(P.hov.r.cid); });
-  P.box.addEventListener('dblclick', e => { if (P.zoomable && xrOf(S.x)) { e.preventDefault(); setXR(null, null); } });
+  // a double-click resets the zoom.  Read from the second click too: a click that selects a line redraws the panel,
+  // and the dblclick that follows it then goes to the removed element and never reaches the panel
+  const unzoom = e => { if (P.zoomable && xrOf(S.x)) { e.preventDefault(); setXR(null, null); } };
+  P.box.addEventListener('click', e => { if (P.dragged) { P.dragged = false; return; } hover(P, e); if (P.hov && P.hovD <= 24) select(P.hov.r.cid); if (e.detail === 2) unzoom(e); });
+  P.box.addEventListener('dblclick', unzoom);
   if (window.ResizeObserver) new ResizeObserver(() => drawPanel(P)).observe(P.box);
   return P;
 });
@@ -608,7 +621,7 @@ function drawPanel(P) {
   const showL = r => r.hasP ? S.line : true;   // a line that is the run's only source for the metric: drawn solid, always
   const fT = SYM ? (v => Math.sign(v) * Math.log10(1 + Math.abs(v))) : (v => v);   // symmetric log: linear near 0
   // end_only: one dot per run at its config's slot (baseline first, then configs in legend order), seeds side by side
-  const cats = END ? [...new Set(drawn.map(r => r.cid))].sort((a, b) => a === BASE ? -1 : b === BASE ? 1 : a < b ? -1 : 1) : [];
+  const cats = END ? [...new Set(drawn.map(r => r.cid))].sort((a, b) => a === BASE ? -1 : b === BASE ? 1 : byAge(cfgById.get(a), cfgById.get(b))) : [];
   const ends = END ? new Map(drawn.map(r => [r, endInfo(r)]).filter(([, e]) => e && ok(e.v))) : null;
   let xmin = 0, xmax = 0, ymin = Infinity, ymax = -Infinity;
   const XW = END ? null : xrOf(S.x);   // the x window (zoom), or none
@@ -856,7 +869,7 @@ function caption(M) {
   if (rat && M.better) t += ` Blue = ${M.better} (better) than baseline, red = ${M.better === 'higher' ? 'lower' : 'higher'}; uncoloured within about 10%.`;
   if (rat) t += ` Geo-mean: the geometric mean of a config's ratios, with (panels it rests on / ${PANELS.length} panels); it sorts by that count first.`;
   t += ` <em>Italic @x</em>: the cell has an unfinished run; every run of the cell is read at that run's latest x (${xl} unless another axis is named)` + (rat ? ', and so is the baseline.' : '.');
-  t += " Click a header to sort. Click rows or lines to add configs to the selection (drawn thick on top, in the config's fixed colour); click again to remove one, Esc clears all.";
+  t += " <span id='tsort'></span> Click rows or lines to add configs to the selection (drawn thick on top, in the config's fixed colour); click again to remove one, Esc clears all.";
   if (PASS) t += ' Pass column: passed panels / panels with a judged run, by the latest step at which they first passed.';
   if (PASS && PASS.rule) t += ' ' + md(PASS.rule);
   if (D.table_note) t += ' ' + md(D.table_note);
@@ -869,6 +882,8 @@ function table() {
   if (PASS) cols.push(['pass', String(PASS.label || 'pass'), 'num']);
   PANELS.forEach((p, i) => cols.push(['p' + i, p.name, 'num', ut]));
   th.innerHTML = '<tr>' + cols.map(([k, t, c, sub]) => `<th class="${c}" data-k="${k}" aria-sort="${sortK === k ? (sortDir > 0 ? 'ascending' : 'descending') : 'none'}">${esc(t)}<span class="ar">${sortK === k ? (sortDir > 0 ? '↑' : '↓') : ''}</span>${sub ? '<small>' + esc(sub) + '</small>' : ''}</th>`).join('') + '</tr>';
+  const ts = $('tsort');   // the row order in words, in the caption
+  if (ts) ts.textContent = sortK === 'age' ? 'Rows: ' + ORDTXT + '; click a header to sort by it, Reset returns to this order.' : 'Rows: sorted by the clicked header (click it again to reverse); Reset returns to ' + ORDSHORT + '.';
   if (!R.length) { tb.innerHTML = `<tr><td colspan="${cols.length}" class="empty">no runs yet</td></tr>`; return; }
   const sv = (c, k) => {
     if (k === 'cid') return c.cid; if (k === 'label') return c.label || '';
@@ -877,7 +892,7 @@ function table() {
     if (k === 'pass') { const q = passSum(c.cid); return q.n == null ? null : [-q.n, q.by]; }
     const x = (CELLS.get(c.cid) || [])[+k.slice(1)]; return x && fin(x.v) ? x.v : null;
   };
-  const rows = VIS.filter(c => c.cid !== BASE).sort((a, b) => {
+  const rows = VIS.filter(c => c.cid !== BASE).sort(sortK === 'age' ? byAge : (a, b) => {   // default: oldest first; a header click sorts by it
     const va = sv(a, sortK), vb = sv(b, sortK);
     if (va == null && vb == null) return a.cid < b.cid ? -1 : 1;
     if (va == null) return 1; if (vb == null) return -1;

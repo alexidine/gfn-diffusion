@@ -149,6 +149,8 @@ INVALID = {
     'unknown color_by': (lambda d: d.update(color_by='nope'), "color_by 'nope' is not a knob"),
     'guide not text': (lambda d: d.update(guide=['a']), 'guide'),
     'bad details item': (lambda d: d['details']['b0'][0]['lines'][0]['items'].append(['k']), 'expected [key, text]'),
+    't0 as text': (lambda d: d['configs'][1].update(t0='2026-12-04 12:00'), 'configs[1].t0: expected int or float, got str'),
+    't0 as bool': (lambda d: d['configs'][1].update(t0=True), 'configs[1].t0: expected int or float, got bool'),
 }
 
 
@@ -178,6 +180,15 @@ def test_optional_contract_fields_validate():
     assert R.validate(R.clean(d)) == []
 
 
+@pytest.mark.parametrize('t0', [1796315588, 1796315588.25, None, float('nan')])
+def test_config_t0_is_a_number_or_null(t0):
+    # t0 = the config's first run start (epoch s); null (or nan, cleaned to null) = not started yet
+    d = valid()
+    d['configs'][1]['t0'] = t0
+    assert R.validate(R.clean(d)) == []
+    assert R.clean(d)['configs'][1]['t0'] == (None if t0 is None or t0 != t0 else t0)
+
+
 def tiny_zoo():
     ev = {'step': [0, 3000, 3000, 3500], 'wall': [0.0, 2.6, 2.7, 3.1], 'kl': [9.0, 2.0, 2.0, 0.5], 'ph': [0, 0, 0, 1],
           'calls': [None, 0, 0, 1000], 'pop': [1.0, 0.5, 0.5, 0.1], 'lost': [0, 0, 0, 0], 'tlo': [0.5, 0.9, 0.9, 0.95],
@@ -199,6 +210,15 @@ def tiny_zoo():
             'knobs': [{'name': 'tb_lr', 'label': 'TB LR', 'base': 3e-4, 'values': [1e-4, 3e-4]}],
             'configs': [{'cid': 'z000', 'diff': {}, 'label': 'baseline'}, {'cid': 'z012', 'diff': {'aniso': 3}, 'label': 'aniso 3'}],
             'stores': {'z000': st, 'z012': st}, 'runs': [run, q]}
+
+
+def test_from_zoo_passes_t0_through():
+    z = tiny_zoo()
+    z['configs'][0]['t0'], z['configs'][1]['t0'] = 1796315588, None   # z012 not started yet
+    d = FZ.convert(z)
+    assert [c.get('t0', 'absent') for c in d['configs']] == [1796315588, None]
+    assert R.validate(R.clean(d)) == []
+    assert all('t0' not in c for c in FZ.convert(tiny_zoo())['configs'])       # older exports: no t0, none invented
 
 
 def test_from_zoo_derives_the_tb_step_baseline():

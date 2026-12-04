@@ -15,7 +15,7 @@ The tool lives in `energy_sampling/analysis/run_dashboard/`. The data format is 
 1. **Exporter.** Reuse the battery's existing exporter, or write one beside the battery code (`analysis/<battery>/dashboard_data.py`), read-only on the run files. Settle these choices, and put each one in the data, not in the template:
    - **Panels.** A panel is a problem, system or start.
    - **Baseline.** A config whose effective arguments match exactly, pooled across seeds.
-   - **Configs.** One per arm. The `diff` holds only knobs; `label` gives the diff in words.
+   - **Configs.** One per arm. The `diff` holds only knobs; `label` gives the diff in words. Set `t0` (the first run's start, epoch seconds; null until it starts) so the page lists configs oldest first; without it the page keeps the order of the `configs` list, so write that list in launch order.
    - **Metrics.** Each has a label and unit. Set `scale`, plus `better` only where one direction is right. Set `floor`/`ceil` so a failed run cannot stretch the axis. Use `end_only` for a value recorded once per run.
    - **Pass rule**, if the battery has one.
    - **Note and guide.** `note` is the short reading guide. Definitions and data sources go in `guide`, which the page folds away.

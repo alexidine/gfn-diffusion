@@ -9,7 +9,9 @@ that stick out past the right edge of the viewport (outside a scrolling containe
 (top, charts).  Then, at desk light, drives every control: each metric on each x axis (checking that no two svg texts
 of a panel overprint), colour by each knob, each status chip, one 'only' chip and one knob-filter chip, the
 points/line toggles, every table header (sort), selection via the legend and via a table row, the x zoom (a drag on the
-first panel, double-click reset, a typed range, the full button), a hover over each panel, Esc, the drawer toggle and Reset, and checks the visible effect of the selection, hover, Esc and Reset.  Every action
+first panel, double-click reset, a typed range, the full button), a hover over each panel, Esc, the drawer toggle and Reset, and checks the visible effect of the selection, hover, Esc and Reset.  On first open the
+legend and the table rows must follow the default config order (oldest first by config.t0, ties and no t0 in the
+data's order), and Reset must restore that order after the header sorts.  Every action
 runs inside a labelled step, so a failure is a reported problem, not a traceback.  Prints a labelled report; exit code 1
 on any problem.  Screenshots go to --out (default: <page>_shots next to the page).
 
@@ -17,6 +19,7 @@ Not covered: whether the numbers shown are the right ones (compare cells with th
 script), and overlap between texts outside the charts.
 """
 import argparse
+import math
 import pathlib
 import sys
 
@@ -50,6 +53,40 @@ OVERLAP = """() => {
 }"""
 
 BIDI = dict.fromkeys(map(ord, '\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069'))
+
+# config order as the page shows it: legend entries (colour by config), table rows below the baseline, the caption's
+# words for the row order
+ORDER = """() => ({
+  legend: [...document.querySelectorAll('#legend button[data-cid]:not(.base)')].map(e => e.dataset.cid),
+  rows: [...document.querySelectorAll('#tbl tbody tr[data-cid]:not(.isbase)')].map(e => e.dataset.cid),
+  words: (document.getElementById('tsort') || {}).textContent || ''
+})"""
+
+
+def default_order(d):
+    """Non-baseline config ids in the format's default order: t0 ascending (not a finite number = not started, last),
+    ties in the configs' list order."""
+    def t0(c):
+        v = c.get('t0')
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else math.inf
+    cs = [(i, c) for i, c in enumerate(d.get('configs') or []) if isinstance(c, dict) and c.get('cid') is not None
+          and c.get('cid') != d.get('baseline')]
+    return [str(c['cid']) for i, c in sorted(cs, key=lambda ic: (t0(ic[1]), ic[0]))]
+
+
+def order_problems(seq, want, where):
+    """seq (cids shown) must follow want (default order) restricted to the configs shown."""
+    unknown = [c for c in seq if c not in want]
+    if unknown:
+        return [f'{where}: configs not in the data {unknown[:5]}']
+    exp = [c for c in want if c in set(seq)]
+    if seq != exp:
+        k = next((i for i, (a, b) in enumerate(zip(seq, exp)) if a != b), None)
+        if k is None:
+            return [f'{where}: {len(seq)} entries for {len(exp)} configs (a config shown twice?)']
+        return [f'{where}: not in the default order (oldest first by t0, ties in data order); position {k + 1} shows '
+                f'{seq[k]!r}, expected {exp[k]!r}']
+    return []
 
 
 def rendered_problems(pg):
@@ -130,6 +167,10 @@ def main():
         pg.wait_for_timeout(600)
         done = []
         overlaps = []
+        # default config order on first open (fresh context: no saved state): legend and table rows oldest first
+        want = default_order(pg.evaluate("() => JSON.parse(document.getElementById('data').textContent)") or {})
+        order0 = pg.evaluate(ORDER)
+        problems.extend(order_problems(order0['legend'], want, 'legend order') + order_problems(order0['rows'], want, 'table row order'))
 
         def step(label, fn):
             n0 = len(errs)
@@ -258,6 +299,10 @@ def main():
         st = pg.evaluate("() => [document.getElementById('metric').value, [...document.querySelectorAll('#xmode button')].find(b => b.getAttribute('aria-pressed') === 'true')?.dataset.v]")
         if metrics and axes and st != [metrics[0], axes[0]]:
             problems.append(f'Reset: metric/x axis {st}, expected {[metrics[0], axes[0]]}')
+        order1 = pg.evaluate(ORDER)   # Reset returns the table (sorted by every header above) to the default order
+        for k, what in (('rows', 'table row order'), ('legend', 'legend order'), ('words', 'row-order caption')):
+            if order1[k] != order0[k]:
+                problems.append(f'Reset: {what} differs from the first open ({str(order1[k])[:80]} vs {str(order0[k])[:80]})')
         step('screenshot after controls', lambda: pg.screenshot(path=str(out / 'desk_after_controls.png')))
         problems.extend(f'text overlap, {o}' for o in overlaps[:20])
         lines.append(f'controls     {len(done)} actions ({len(metrics)} metrics x {len(axes)} x axes, colour by {len(colours)}, '

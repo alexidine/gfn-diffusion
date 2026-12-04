@@ -1,18 +1,30 @@
-"""Export every neural-SDE half-bridge toy battery run (waves w1-w12) as one run-dashboard JSON (schema run_dashboard/1,
+"""Export every neural-SDE half-bridge toy battery run (waves w1-w14) as one run-dashboard JSON (schema run_dashboard/1,
 the contract in analysis/run_dashboard/render.py), validate it, and optionally render the page.
 
     python analysis/nsde_toys/dashboard_data.py [--out SCRATCH/nsde_toys/dashboard/data.json]
                                                 [--page [SCRATCH/nsde_toys/dashboard/index.html]]   (from energy_sampling/)
 
-Exits non-zero if render.validate reports any problem.  Prints five labelled self-check tables (baseline membership,
+Exits non-zero if render.validate reports any problem.  Prints seven labelled self-check tables (baseline membership,
 config diffs against the battery flags, end KL against the raw run files, run counts and status per wave, repeated
-runs: a config whose finished runs all repeat an earlier config's panel, seed and effective args is labelled 'repeat of').
+runs: a config whose finished runs all repeat an earlier config's panel, seed and effective args is labelled 'repeat
+of'; run start times; the barrier-ladder rungs against their grids).
 
 Sources (read-only): battery specs analysis/nsde_toys/batteries/<wave>.json; runs SCRATCH/nsde_toys/out/<wave>/
 <arm>_s<seed>.{json,log}; endpoint reweighting SCRATCH/nsde_toys/out/reweight/<wave>.json and w10_readout.json; grids
-SCRATCH/nsde_toys/out/gt_*.npz (T and dt only).  A battery whose grids set a potential other than the default
-(beta, h, a, eps) = (5, 1, 1, 0.25) of ground_truth.py (the barrier-height ladder, w14) is skipped with a note on
-stderr: every panel describes the default double well.  Every definition below is what the trainers compute
+SCRATCH/nsde_toys/out/gt_*.npz and the json beside each (T, dt, A, the potential; pi(B), p_T(B|A), the exact cost).
+Panels: one per system or start.  A start-conditioned run (w12, w13) is scored once per scored start: the two minima on
+the deep and shallow panels, every other start on its own panel '1D, start A = <a>'; the run name says whether that
+start was held out of the run's training starts.  The barrier-height ladder (w14, potential U = h((x/a)^2 - 1)^2 +
+eps x at another beta per arm) is one panel, each arm a config with its beta and barrier height beta dU, every run
+scored against its own arm's grid; its base arm (beta 5, a grid equal to the default to rounding) stays its own config.
+Any other battery whose grids set a potential other than the default (beta, h, a, eps) = (5, 1, 1, 0.25) of
+ground_truth.py is skipped with a note on stderr.
+Config order: each config carries t0, the earliest start of its runs (epoch seconds; the page lists configs oldest
+first).  A finished run started at its json's modification time minus the json's wall_s; an unfinished run at its
+log's modification time minus the wall_s of the log's last round line (the log's modification time itself while it
+holds no round line yet); a queued run has none.  Log creation times are not used: a log re-used by a relaunch keeps
+the creation time of the first launch on Windows.
+Every definition below is what the trainers compute
 (half_bridge_1d.py, half_bridge_2d.py, half_bridge_nd.py; the frozen copies under SCRATCH/nsde_toys/frozen/ are
 identical in these parts):
   KL to the exact drift   (beta/4) E sum_k |u_theta - u*|^2 dt on the forward's own paths, u* the grid's exact control
@@ -58,9 +70,12 @@ KL_MARK, KL_MARK_FRAC = 0.05, 0.05          # pass mark: max(0.05 nats, 5% of th
 DEFAULT_POTENTIAL = dict(beta=5.0, well_h=1.0, well_a=1.0, tilt=0.25)   # grid npz keys (ground_truth.py)
 BLOCK = 200                                  # training-loss block mean (forward steps)
 RUNNING_S = 900                              # a log touched this recently, with no error line, is a running run
+LADDER = {"w14_ladder_dec04": "ladder"}      # battery on other potentials -> its one panel
+LADDER_MARKS = (0.05, 0.01)                  # scorecard.py MARKS: reverse-KL marks, the same at every rung (nats)
 # args that never define a config difference: run identity, machine, evaluation size, and the panel's own system
+# (potential: the formula text; its beta and barrier height are compared)
 IGNORE = {"seed", "out", "device", "threads", "vram_frac", "n_eval", "eval_gts", "dim", "gt", "angle", "kappa",
-          "start", "c", "rounds", "force_calls"}   # c, rounds: folded into c_sched; force_calls: derived
+          "start", "c", "rounds", "force_calls", "potential"}   # c, rounds: folded into c_sched; force_calls: derived
 FILL = ("pin", "helper_exact", "prefit", "helper_beta2", "helper_var", "start_law", "heldout", "heldout_halfwidth",
         "group", "k_starts", "center", "n_eval_round")   # absent in older run files: the code default applies
 ADAM_BETA2 = 0.999                           # torch.optim.Adam's default beta2
@@ -114,6 +129,9 @@ MEANING = {
     "heldout_halfwidth": ("Data and budget", "starts", "held-out window half-width"),
     "force_calls": ("Data and budget", "budget", "training force calls per run"),
     "start": ("System", "problem", "start A"),
+    "barrier": ("System", "problem", "barrier height beta dU (kT)"),
+    "beta": ("System", "problem", "inverse temperature beta"),
+    "potential": ("System", "problem", "potential"),
     "dim": ("System", "problem", "dimension d"),
     "angle": ("System", "problem", "slow-axis angle in the x1-x2 plane (degrees)"),
     "kappa": ("System", "problem", "curvature of every cross direction"),
@@ -205,8 +223,17 @@ def grid_info(path):
         with np.load(path) as d:
             T, dt, A = float(d["T"]), float(d["dt"]), float(d["A"])
         js = json.load(open(path[:-4] + ".json"))
-        _GRID[path] = dict(T=T, dt=dt, A=A, piB=js["piB"], KL_pi_pT=js["KL_pi_pT"])
+        _GRID[path] = dict(T=T, dt=dt, A=A, piB=js["piB"], KL_pi_pT=js["KL_pi_pT"], pTB=js.get("pTB"),
+                           x_saddle=js.get("x_saddle"), beta_dU=js.get("beta_dU"))
     return _GRID[path]
+
+
+def barrier_kT(pot):
+    """beta dU of U(x) = h ((x/a)^2 - 1)^2 + eps x: beta (U(saddle) - U(deeper minimum)), from the roots of U'."""
+    h, a, eps = pot["well_h"], pot["well_a"], pot["tilt"]
+    r = np.sort(np.roots([4 * h / a ** 4, 0.0, -4 * h / a ** 2, eps]).real)   # three real roots: min, saddle, min
+    U = lambda x: h * ((x / a) ** 2 - 1) ** 2 + eps * x
+    return pot["beta"] * (U(r[1]) - min(U(r[0]), U(r[2])))
 
 
 def compact_csched(cs):
@@ -258,6 +285,10 @@ def fmt(key, v):
         return f"{v:.3g}"
     if key == "heldout":
         return v or "none"
+    if key == "barrier":
+        return f"{v:.3g}"
+    if key == "beta":
+        return f"{v:.4g}"
     return v
 
 
@@ -321,6 +352,11 @@ def effective(raw, kind, defaults):
     g = grid_info(a["gt"])
     a["T"], a["dt"] = g["T"], g["dt"]
     a["start"] = round(g["A"], 4)
+    pot = grid_potential(a["gt"])          # the grid sets the potential (a start-conditioned run: its pi grid)
+    a["beta"] = float(f"{pot['beta']:.6g}")
+    a["barrier"] = float(f"{barrier_kT(pot):.6g}")
+    a["potential"] = (f"U(x) = h ((x/a)^2 - 1)^2 + eps x with h = {pot['well_h']:g}, a = {pot['well_a']:g}, "
+                      f"eps = {pot['tilt']:.4g}" + ("" if kind == "1d" else " along e, OU (kappa) across"))
     if kind == "1d":
         a["dim"] = 1
     elif kind == "2d":
@@ -486,7 +522,7 @@ def build():
         common = parse_flags(B.get("common", ""), types)
         other = sorted({g for g in ({**defs, **common, **parse_flags(arm.get("flags", ""), types)}["gt"]
                                     for arm in B["arms"]) if grid_potential(g) != DEFAULT_POTENTIAL})
-        if other:
+        if other and w not in LADDER:
             print(f"skipped battery {w}: its grids set another potential ({len(other)} grids, e.g. {other[0]}: "
                   f"{grid_potential(other[0])}); no dashboard panel describes it", file=sys.stderr)
             continue
@@ -494,13 +530,16 @@ def build():
             flag_args = {**defs, **parse_flags(B.get("common", ""), types), **parse_flags(arm.get("flags", ""), types)}
             for s in B["seeds"]:
                 stem = os.path.join(OUT, w, f"{arm['name']}_s{s}")
-                base = dict(wave=w, short=short_wave(w), arm=arm["name"], seed=s, kind=kind, script=spath, battery=B)
+                base = dict(wave=w, short=short_wave(w), arm=arm["name"], seed=s, kind=kind, script=spath, battery=B,
+                            ladder=w in LADDER)
                 fa = dict(flag_args, seed=s)
                 base["flag_eff"] = effective(fa, kind, defs)
                 if os.path.exists(stem + ".json"):
                     js = json.load(open(stem + ".json"))
                     e = effective(js["args"], kind, defs)
                     base.update(eff=e, status="done", calls_done=js["calls_train"], wall_s=js.get("wall_s"))
+                    if fin(js.get("wall_s")) is not None:     # started: the json's write time minus its wall time
+                        base.update(t0=os.path.getmtime(stem + ".json") - js["wall_s"], t0_how="json mtime - wall_s")
                     line = loss_line(js["curves"])
                     if "final_per_start" in js:      # start-conditioned: one entry per scored start
                         F = js["args"]["fwd_steps"]
@@ -514,7 +553,8 @@ def build():
                                        spread=fp["logw_spread"], herr=fp["helper_err"], ess=fp["ess_frac"],
                                        var_delta=fp["var_delta"], rw_z=z)
                             entries.append(dict(base, start_key=key, A=gp["A"], piB=gp["piB"], cost=gp["KL_pi_pT"],
-                                                heldout=gp.get("heldout"), pts=pts, line=line, end=end,
+                                                pTB=gp.get("pTB"), heldout=gp.get("heldout"),
+                                                in_window=gp.get("in_window"), pts=pts, line=line, end=end,
                                                 raw_kl=fp["KL_to_target"]))
                         continue
                     pts = points_single(js)
@@ -535,8 +575,8 @@ def build():
                     if key in w10 and "cross_share_t05" in w10[key]:
                         last["cross"] = fin(w10[key]["cross_share_t05"])
                         end["cross"] = w10[key]["cross_share_t05"]
-                    entries.append(dict(base, A=g["A"], piB=g["piB"], cost=cost, pts=pts, line=line, end=end,
-                                        raw_kl=f.get("KL_to_target")))
+                    entries.append(dict(base, A=g["A"], piB=g["piB"], cost=cost, pTB=g.get("pTB"), pts=pts,
+                                        line=line, end=end, raw_kl=f.get("KL_to_target")))
                 else:
                     e = base["flag_eff"]
                     g = grid_info(e["gt"])
@@ -546,11 +586,17 @@ def build():
                         fresh = time.time() - os.path.getmtime(stem + ".log") < RUNNING_S
                         status = "running" if fresh and not is_err else "failed"
                         err = None if status == "running" else f"{msg} (log: {rel(stem + '.log')})"
-                        pts = points_rounds(log_rounds(stem + ".log"), e["fwd_steps"], lambda r: r)
+                        recs = log_rounds(stem + ".log")
+                        pts = points_rounds(recs, e["fwd_steps"], lambda r: r)
+                        # started: the log's last write minus the elapsed time its last round line records
+                        walls = [r["wall_s"] for r in recs if fin(r.get("wall_s")) is not None]
+                        base.update(t0=os.path.getmtime(stem + ".log") - (walls[-1] if walls else 0.0),
+                                    t0_how="log mtime - last round wall_s" if walls else "log mtime (no round yet)")
                     else:
                         status = "queued"
                     entries.append(dict(base, eff=e, status=status, error=err, A=g["A"], piB=g["piB"],
-                                        cost=g["KL_pi_pT"], pts=pts, line=None, end=None, raw_kl=None))
+                                        cost=g["KL_pi_pT"], pTB=g.get("pTB"), pts=pts, line=None, end=None,
+                                        raw_kl=None))
     print(f"read {len(entries)} run entries from {len(bats)} batteries in {time.time() - t0:.0f} s", file=sys.stderr)
     return bats, entries, cross_exact
 
@@ -561,16 +607,32 @@ def panel_of(en):
         return "2d"
     if en["kind"] == "nd":
         return f"d{e['dim']}"
+    if en.get("ladder"):
+        return LADDER[en["wave"]]
     A = en["A"]
     if abs(A - DEEP_A) < 1e-3:
         return "deep"
     if abs(A - SHALLOW_A) < 1e-3:
         return "shallow"
-    if abs(A - 0.3) < 1e-3:
-        return "o2_p030"
-    if abs(A + 0.6) < 1e-3:
-        return "o2_m060"
+    if en.get("start_key"):            # a start-conditioned run's other scored starts: one panel per start
+        return start_panel(A)
     raise ValueError(f"no panel for start {A}")
+
+
+def start_panel(A):
+    """Panel id of a scored start other than the minima (o2_p030 = +0.30, o2_m060 = -0.60)."""
+    return f"o2_{'m' if A < 0 else 'p'}{round(abs(A) * 100):03d}"
+
+
+def start_status(en):
+    """(short, long) words for whether the run trained at its scored start, from the run's own grid record."""
+    if not en.get("heldout"):
+        law = en["eff"]["start_law"]
+        return "in training", ("a training start" if law.startswith("list") else
+                               "inside the training start law")
+    if en.get("in_window"):
+        return "held out", "held out (inside a held-out window)"
+    return "held out", "held out (not one of the training starts)"
 
 
 RECIPE_MEMBERS = {   # panel -> [(wave, arm)] that are the recipe if their effective args agree with w5 R2
@@ -614,7 +676,8 @@ def main():
           "Each candidate arm's effective args (absent keys at the code default, -1 helper settings resolved, c folded "
           "into the c schedule) against w5 R2 seed 2, ignoring seed, out, device, threads, vram_frac, n_eval, eval_gts "
           "and the panel's own system (dim, start, grid path, angle, kappa); T and dt are compared. One row per arm, "
-          "every finished seed checked.",
+          "every finished seed checked; beta and the barrier height beta dU (from each grid's potential) are compared "
+          "too, the potential's formula text is not.",
           ["panel", "arm", "seeds checked", "arg differences from w5 R2", "decision"], rows_a)
     # any other arm with no difference at all would also be a replicate of the recipe
     for en in entries:
@@ -697,28 +760,44 @@ def main():
         knobs.append(dict(name=k, label=MEANING[k][2], base=base_v, values=vals))
     knobs.append(dict(name="wave", label="wave (battery)", base="recipe",
                       values=["recipe"] + list(dict.fromkeys(c["wave"] and short_wave(c["wave"]) for c in cfg.values()))))
+    def first_start(ens):
+        """A config's t0: the earliest start of its runs (epoch seconds, whole), None while none has started."""
+        ts = [en["t0"] for en in ens if en.get("t0") is not None]
+        return int(round(min(ts))) if ts else None
+
     configs = [dict(cid="recipe", label="recipe: c = inf every round, route penalty 1, OU pin, helper noising, "
-                                        "2,000 forward steps x 7 rounds (pooled across waves)", diff={})]
+                                        "2,000 forward steps x 7 rounds (pooled across waves)", diff={},
+                    t0=first_start([en for en in entries if en["is_base"]]))]
     for cid in cfg_order:
         c = cfg[cid]
         diff = dict(c["diff"])
         lab = "; ".join(words(k, v) for k, v in diff.items()
                         if not (k == "pin" and c["eff"].get("helper_exact")))   # an exact helper's pin: inert
+        ladder = "ladder" in c["panels"]
+        if ladder:
+            lab = (f"barrier ladder: {lab}" if lab else
+                   "barrier ladder base rung: the recipe at beta 5 on the ladder's own base grid (the default grid "
+                   "to rounding); its own config, not pooled into the grey recipe")
         lab = lab or "recipe settings, separate battery (replicate)"
         if cid in repeat_of:
             lab = f"{repeat_of[cid]['short']}: {lab}"
         diff["wave"] = short_wave(c["wave"])
-        configs.append(dict(cid=cid, label=lab, diff=diff))
+        cf = dict(cid=cid, label=lab, diff=diff, t0=first_start(c["entries"]))
+        if ladder:
+            cf["short"] = (f"{short_wave(c['wave'])} barrier {fmt('barrier', c['eff']['barrier'])} kT, beta "
+                           f"{fmt('beta', c['eff']['beta'])}")
+        configs.append(cf)
 
     # ---- (b) config diffs against battery flags
     rows_b = []
     picks = ["w1/steps8k", "w2/cert2k_norefit", "w3/J_ou", "w4/Rstar_T1", "w5/R2_w32", "w6/R2_lr3e-3",
-             "w7/J2d_ou", "w9/d8_exact", "w11/d32_ou_hvou", "w12/o2a_minima"]
+             "w7/J2d_ou", "w9/d8_exact", "w11/d32_ou_hvou", "w12/o2a_minima", "w13/o2b_uniform", "w14/base",
+             "w14/beta20"]
     recipe_flag_eff = next(en for en in entries if (en["wave"], en["arm"], en["seed"]) == REF)["flag_eff"]
     for cid in picks:
         c = cfg[cid]
         en = c["entries"][0]
-        base_flag = recipe_flag_eff if en["panel"] in ("deep", "o2_p030", "o2_m060") else next(
+        base_flag = recipe_flag_eff if (en["panel"] in ("deep", "ladder") or en["panel"].startswith("o2_")) else next(
             x for x in entries if x["is_base"] and x["panel"] == en["panel"])["flag_eff"]
         fd = {k: fmt(k, v) for k, v in exact_trim(arg_diff(en["flag_eff"], base_flag), en["flag_eff"]).items()}
         jd = {k: fmt(k, v) for k, v in c["diff_raw"].items()}
@@ -726,7 +805,7 @@ def main():
         rows_b.append((cid, "; ".join(f"{k}={v}" for k, v in jd.items()), arm_flags[:70],
                        "yes" if fd == jd else f"NO: flags give {fd}"))
     table("(b) Config diffs against the battery flags",
-          "Ten configs: the diff the dashboard shows (from the run file's recorded args, first seed) against the same "
+          f"{len(picks)} configs: the diff the dashboard shows (from the run file's recorded args, first seed) against the same "
           "diff rebuilt from the battery spec (trainer defaults read from the script's argparse + common + arm flags) "
           "versus the recipe's spec; 'same' = the two diffs agree key for key. Arm flags truncated at 70 characters.",
           ["config", "dashboard diff (arg=value)", "arm flags in the battery", "same as from flags"], rows_b)
@@ -734,8 +813,10 @@ def main():
     # ---- runs
     runs = []
     for en in entries:
-        mark = max(KL_MARK, KL_MARK_FRAC * en["cost"])
-        name = f"{en['short']}/{en['arm']}_s{en['seed']}" + (f" (start {en['start_key']})" if en.get("start_key") else "")
+        # the ladder's scorecard keeps 0.05 nats at every rung; elsewhere max(0.05 nats, 5% of the exact cost)
+        mark = LADDER_MARKS[0] if en.get("ladder") else max(KL_MARK, KL_MARK_FRAC * en["cost"])
+        name = f"{en['short']}/{en['arm']}_s{en['seed']}" + (
+            f" (start {en['start_key']}, {start_status(en)[0]})" if en.get("start_key") else "")
         r = dict(name=name, cid=en["cid"], panel=en["panel"], seed=en["seed"], status=en["status"])
         if en.get("error"):
             r["error"] = en["error"]
@@ -763,18 +844,25 @@ def main():
     rows_c = []
     cells = [("recipe", "deep"), ("recipe", "d32"), ("w1/base400", "deep"), ("w2/cert8k", "deep"),
              ("w4/Rstar_T5", "deep"), ("w6/R2_norefit", "deep"), ("w7/R2d_8k", "2d"), ("w10/shallow_bb", "shallow"),
-             ("w11/d32_exact_hvou", "d32"), ("w12/o2a_minima", "o2_p030")]
+             ("w11/d32_exact_hvou", "d32"), ("w12/o2a_minima", "o2_p030"), ("w13/o2b_uniform", "o2_m030"),
+             ("w13/o2b_uniform", "o2_p080"), ("w13/o2b_uniform", "shallow"), ("w14/base", "ladder"),
+             ("w14/beta15", "ladder")]
     for cid, panel in cells:
-        en = next(x for x in entries if x["cid"] == cid and x["panel"] == panel and x["status"] == "done")
+        en = next((x for x in entries if x["cid"] == cid and x["panel"] == panel and x["status"] == "done"), None)
+        if en is None:
+            rows_c.append((cid, panel, "no finished run", "", "", "", "", ""))
+            continue
         raw = json.load(open(os.path.join(OUT, en["wave"], f"{en['arm']}_s{en['seed']}.json")))
         rk = raw["final_per_start"][en["start_key"]]["KL_to_target"] if en.get("start_key") else             raw["final"]["KL_to_target"]
         ek = sig(en["run"]["end"]["kl"])          # the value as written (4 significant figures)
         rows_c.append((cid, panel, en["run"]["name"], f"{ek:.4g}", f"{rk:.6g}",
                        "yes" if float(f"{rk:.4g}") == ek else "NO", f"{en['mark']:.4g}", en["run"]["pass_end"]))
     table("(c) End KL per config x panel against the raw run files",
-          "Ten config-panel cells, the first finished run of each: the exported end KL to the exact drift (nats, 4 "
-          "significant figures) against the run file's final.KL_to_target (or final_per_start[start] for w12), both "
-          "on the 20,000-path final evaluation; the pass mark is max(0.05 nats, 5% of the run's exact cost).",
+          f"{len(cells)} config-panel cells, the first finished run of each: the exported end KL to the exact drift "
+          "(nats, 4 significant figures) against the run file's final.KL_to_target (or final_per_start[start] for the "
+          "start-conditioned w12, w13), both on the 20,000-path final evaluation, each against its own grid's exact "
+          "drift; the pass mark is max(0.05 nats, 5% of the run's exact cost), on the barrier ladder (w14) 0.05 nats "
+          "at every rung.",
           ["config", "panel", "run", "exported end KL (nats)", "raw final KL (nats)", "match at 4 s.f.",
            "pass mark (nats)", "passes at end"], rows_c)
 
@@ -783,14 +871,17 @@ def main():
     for B in bats:
         w = B["name"]
         ens = [en for en in entries if en["wave"] == w]
-        per = 4 if w.startswith("w12") else 1
+        # a start-conditioned battery: one entry per scored start (its eval_gts list)
+        mg = re.search(r"--eval_gts[ =](\S+)", B.get("common", ""))
+        per = len(mg.group(1).split(",")) if mg and "--start_law" in B.get("common", "") else 1
         cnt = {s: sum(1 for en in ens if en["status"] == s) for s in render.STATUSES}
         calls_ok = sum(1 for en in ens if en["status"] == "done" and en["calls_done"] == en["eff"]["force_calls"])
         rows_d.append((short_wave(w), len(B["arms"]), len(B["seeds"]), len(B["arms"]) * len(B["seeds"]) * per, len(ens),
                        cnt["done"], cnt["failed"], cnt["running"], cnt["queued"],
                        f"{calls_ok}/{cnt['done']}"))
     table("(d) Run counts and status per wave against the battery definitions",
-          "Expected entries = arms x seeds in the battery spec (w12: x 4 scored starts, one dashboard entry each); "
+          "Expected entries = arms x seeds in the battery spec (start-conditioned w12, w13: x the scored starts of "
+          "eval_gts, 4 and 9, one dashboard entry each); "
           "status from the run files: done = final json present, failed = json missing and the log ends in an error "
           "(partial round-end points from the log), running = json missing and the log touched within 15 min, queued = "
           "no log. Last column: done entries whose recorded training force calls equal the trainers' calls_train "
@@ -805,6 +896,63 @@ def main():
           "difference. A config is marked 'repeat of' when all its finished runs repeat one earlier config.",
           ["run", "repeats run", "panel", "final KL (nats)", "earlier final KL (nats)", "relative difference"],
           rows_e or [("none", "", "", "", "", "")])
+
+    # ---- (f) run start times (config t0) against the log creation times
+    def hm(t):
+        return time.strftime("%m-%d %H:%M", time.localtime(t)) if t is not None else "not started"
+    rows_f = []
+    cfg_t0 = {c["cid"]: c.get("t0") for c in configs}
+    for B in bats:
+        w = B["name"]
+        ens = {(en["arm"], en["seed"]): en for en in entries if en["wave"] == w}.values()   # one per run
+        how = {}
+        for en in ens:
+            how[en.get("t0_how", "queued: none")] = how.get(en.get("t0_how", "queued: none"), 0) + 1
+        gaps = []
+        for en in ens:
+            lg = os.path.join(OUT, w, f"{en['arm']}_s{en['seed']}.log")
+            if en["status"] == "done" and en.get("t0") is not None and os.path.exists(lg):
+                gaps.append(en["t0"] - os.stat(lg).st_ctime)     # Windows st_ctime = creation time
+        ts = [cfg_t0[c] for c in dict.fromkeys(en["cid"] for en in ens) if cfg_t0.get(c) is not None]
+        rows_f.append((short_wave(w), len(ens), "; ".join(f"{k} {v}" for k, v in how.items()),
+                       hm(min(ts)) if ts else "not started", hm(max(ts)) if ts else "not started",
+                       f"{np.median(gaps):.0f}" if gaps else "", sum(1 for g in gaps if abs(g) > 60)))
+    order = [c["cid"] for c in sorted(configs[1:], key=lambda c: (c["t0"] is None, c["t0"] or 0))]
+    table("(f) Run start times (config t0)",
+          "One row per wave: runs and how each run's start was read (finished: json write time - json wall_s; "
+          "unfinished: log write time - the last round line's wall_s), the earliest and latest config t0 (a "
+          "config's t0 = its earliest run start; local time), and, for finished runs with a log, the median of "
+          "(start from the json - log creation time) in seconds and the count off by more than 60 s (a log re-used "
+          f"by a relaunch keeps its first creation time). Page order of the {len(order)} non-recipe configs, oldest "
+          f"first: {', '.join(order[:4])} ... {', '.join(order[-4:])}.",
+          ["wave", "runs", "start read from (runs)", "earliest config t0", "latest config t0",
+           "median json start - log creation (s)", "runs off > 60 s"], rows_f)
+
+    # ---- (g) the barrier ladder: every run against its own rung's grid
+    rows_g = []
+    for en in sorted((x for x in entries if x["panel"] == "ladder"), key=lambda x: (x["eff"]["barrier"], x["seed"])):
+        gpath = en["eff"]["gt"]
+        gj = grid_info(gpath)
+        same = ""
+        if en["status"] == "done":
+            raw = json.load(open(os.path.join(OUT, en["wave"], f"{en['arm']}_s{en['seed']}.json")))
+            same = "yes" if (raw["grid"]["piB"] == gj["piB"] and raw["grid"]["KL_pi_pT"] == gj["KL_pi_pT"]) else "NO"
+        klp = [(p["round"], p["kl"]) for p in en["pts"] if p.get("kl") is not None]
+        last = (f"end {en['end']['kl']:.4g}" if en["status"] == "done" else
+                f"round {klp[-1][0]}: {klp[-1][1]:.4g}" if klp else "none yet")
+        n_rounds = len([p for p in en["pts"] if p["step"] % en["eff"]["fwd_steps"] == 0])
+        rows_g.append((en["run"]["name"], en["status"], fmt("beta", en["eff"]["beta"]), f"{en['eff']['barrier']:.4f}",
+                       f"{gj['beta_dU']:.4f}" if gj.get("beta_dU") is not None else "", f"{en['piB']:.4f}",
+                       f"{en['cost']:.4f}", f"{en['pTB']:.2g}", same, hm(en.get("t0")), n_rounds, last))
+    table("(g) Barrier ladder (w14) runs against their own grids",
+          "One row per run (arm x seed): beta and pi(B), exact cost KL(pi||p_T) and p_T(B|A) of the arm's own grid "
+          "(read from its npz and json); the barrier beta dU computed from the grid's potential against the grid "
+          "json's beta_dU; for finished runs, whether the run file's recorded grid pi(B) and exact cost equal the arm "
+          "grid's (the run was scored on it); the run's start (local time); round ends exported; the KL to the exact "
+          "drift (nats): the final value of a finished run, else the latest round end its log holds.",
+          ["run", "status", "beta", "barrier from potential (kT)", "grid beta_dU (kT)", "pi(B)",
+           "exact cost (nats)", "p_T(B|A)", "run's grid = arm grid", "start", "round ends", "KL to exact drift (nats)"],
+          rows_g)
 
     # ---- panels
     def pcost(p):
@@ -840,22 +988,76 @@ def main():
                          f"y = 0; beta = 5, T = 2, dt = 2e-3. Exact cost {pcost(f'd{d}'):.4f} nats, "
                          f"pi(B) = {ppiB(f'd{d}'):.4f}. Trainer half_bridge_nd.py"
                          + (" (at d = 2 the same system and draws as the 2D panel)." if d == 2 else "."))
-    o2c = {p: next(en["cost"] for en in entries if en["panel"] == p) for p in ("o2_p030", "o2_m060")}
-    desc["o2_p030"] = (f"1D well, start A = +0.30 on the barrier's B side, scored on the start-conditioned run (w12) "
-                       f"that trained on the two minima only; beta = 5, T = 2, dt = 2e-3. Exact cost KL(pi||p_T) = "
-                       f"{o2c['o2_p030']:.3f} nats, pi(B) = 0.0852, p_T(B|A) = 0.806. No recipe runs here.")
-    desc["o2_m060"] = (f"1D well, start A = -0.60 on the deep basin's barrier-side flank, never a training start of "
-                       f"w12; beta = 5, T = 2, dt = 2e-3. Exact cost KL(pi||p_T) = {o2c['o2_m060']:.3f} nats, "
-                       f"pi(B) = 0.0852, p_T(B|A) = 0.0067. No recipe runs here.")
+    # start panels of the start-conditioned runs (w12, w13): every scored start other than the minima, ordered by A
+    sp = {}
+    for en in entries:
+        if en["panel"].startswith("o2_"):
+            sp.setdefault(en["panel"], en)
+    start_ids = sorted(sp, key=lambda p: sp[p]["A"])
+
+    def law_words(e):
+        kind, _, rest = e["start_law"].partition(":")
+        v = [float(x) for x in rest.split(",")]
+        if kind == "list":
+            return "trained on the starts " + ", ".join(f"{x:+.2f}" for x in v) + " only"
+        out = f"trained on a {kind} start law on [{v[0]:g}, {v[1]:g}]"
+        if e.get("heldout"):
+            hv = ", ".join(f"{float(x):+g}" if float(x) else "0" for x in e["heldout"].split(","))
+            out += f" minus held-out windows of half-width {e['heldout_halfwidth']:g} around {hv}"
+        return out
+
+    for p in start_ids:
+        en0 = sp[p]
+        A = en0["A"]
+        side = ("on the B side of the barrier top x = 0.0627" if A > 0.0627 else
+                "on the deep basin's side of the barrier top x = 0.0627")
+        stat = {}
+        for en in entries:
+            if en["panel"] == p:
+                stat.setdefault(en["short"], f"{en['short']} ({law_words(en['eff'])}): {start_status(en)[1]}")
+        desc[p] = (f"1D well, start A = {A:+.2f}, {side}; beta = 5, T = 2, dt = 2e-3. Exact cost KL(pi||p_T) = "
+                   f"{en0['cost']:.3g} nats, pi(B) = {en0['piB']:.4f}, p_T(B|A) = {en0['pTB']:.3g}. Scored on the "
+                   f"start-conditioned runs only, no recipe runs here; whether each run trained at this start: "
+                   + "; ".join(stat.values()) + ". The run names say it too (held out / in training).")
+    # the barrier ladder (w14): one config per rung, every run on its own rung's grid
+    rungs = {}
+    for en in entries:
+        if en["panel"] == "ladder":
+            rungs.setdefault(en["arm"], en)
+    rung_list = sorted(rungs.values(), key=lambda en: en["eff"]["barrier"])
+    rw_txt = "; ".join(f"{fmt('barrier', en['eff']['barrier'])} kT (arm {en['arm']}, beta {fmt('beta', en['eff']['beta'])}): "
+                       f"exact cost {en['cost']:.3f} nats, pi(B) = {en['piB']:.4f}, p_T(B|A) = {en['pTB']:.2g}"
+                       for en in rung_list)
+    if rung_list:
+        desc["ladder"] = (
+            "Barrier-height ladder, beta axis (w14): the tilted double well U(x) = h ((x/a)^2 - 1)^2 + eps x with "
+            "h = a = 1 and beta eps = 1.25 (so pi(B) stays about 0.08), at four values of beta; the start is each "
+            "rung's deep minimum, B = past that rung's barrier top; T = 2, dt = 2e-3, the recipe and the training "
+            "budget held fixed. Rungs: " + rw_txt + ". Every run is scored against its own rung's grid: KL to that "
+            "grid's exact drift, B share and B share vs pi(B) against that rung's pi(B), bias cost against that "
+            "rung's exact cost (one labelled line per rung). B share has no line here (four targets 0.078 to 0.085): "
+            f"read B share vs pi(B), where 0 is every rung's target (its +-2 SE lines are computed at pi(B) = "
+            f"{ppiB('deep'):.4f}, +-{b_dev_2se(20000, ppiB('deep')):.1f}% at 20,000 paths; at the "
+            f"{fmt('barrier', rung_list[-1]['eff']['barrier'])} kT rung's pi(B) they would be "
+            f"+-{b_dev_2se(20000, rung_list[-1]['piB']):.1f}%). The base rung's grid equals the default grid "
+            "(gt_adw_b5_T2) to rounding: its runs are the recipe at beta 5, kept as their own config, not in the "
+            "grey recipe. KL lines: 0.05 and 0.01 nats, the ladder scorecard's marks (the same at every rung; the "
+            "pass mark here is 0.05).")
     names = {"deep": "1D, deep start", "shallow": "1D, shallow start", "2d": "2D rotated well", "d2": "d = 2",
-             "d8": "d = 8", "d32": "d = 32", "o2_p030": "1D, start +0.30 (never a training start)",
-             "o2_m060": "1D, start -0.60 (never a training start)"}
+             "d8": "d = 8", "d32": "d = 32", "ladder": "barrier ladder (beta axis)"}
+    names.update({p: f"1D, start A = {sp[p]['A']:+.2f}" for p in start_ids})
     panels = []
-    for p in ["deep", "shallow", "2d", "d2", "d8", "d32", "o2_p030", "o2_m060"]:
-        cost = pcost(p) if p not in o2c else o2c[p]
-        lines = {"kl": [dict(y=max(KL_MARK, KL_MARK_FRAC * cost), label="pass mark")],
-                 "bias": [dict(y=cost, label="exact cost")],
-                 "B": [dict(y=ppiB(p), label="target pi(B)")]}
+    for p in ["deep", "shallow", "2d", "d2", "d8", "d32"] + start_ids + (["ladder"] if rung_list else []):
+        if p == "ladder":
+            lines = {"kl": [dict(y=LADDER_MARKS[0], label="pass mark 0.05 nats (scorecard, every rung)"),
+                            dict(y=LADDER_MARKS[1], label="0.01 nats (scorecard's second mark)")],
+                     "bias": [dict(y=en["cost"], label=f"exact cost, {fmt('barrier', en['eff']['barrier'])} kT")
+                              for en in rung_list]}
+        else:
+            cost = sp[p]["cost"] if p in sp else pcost(p)
+            lines = {"kl": [dict(y=max(KL_MARK, KL_MARK_FRAC * cost), label="pass mark")],
+                     "bias": [dict(y=cost, label="exact cost")],
+                     "B": [dict(y=ppiB(p), label="target pi(B)")]}
         if p == "deep":
             lines["cross"] = [dict(y=cross_exact, label="exact drift")]
         panels.append(dict(id=p, name=names[p], desc=desc[p], lines=lines))
@@ -881,7 +1083,7 @@ def main():
         dict(id="spread", label="log-w spread within endpoint bins (round ends)", short="log-w spread", unit="nats",
              scale="log", better="lower"),
         dict(id="herr", label="helper error against the exact reversal (end of every round but the last, after the "
-                              "refit, on the paths it was fitted to; w12: fresh per-start paths; exact helper: no "
+                              "refit, on the paths it was fitted to; w12, w13: fresh per-start paths; exact helper: no "
                               "refit, every round end)",
              short="helper error", menu="helper error against the exact reversal (nats)", unit="nats", scale="log",
              better="lower", floor=1e-4, ceil=100),
@@ -987,27 +1189,35 @@ def main():
             "forward's bridges are physical.\n\n"
             "**Dots joined by lines** are evaluations of the current forward on fresh paths: at every on-policy "
             "refresh (every 500 forward steps in the recipe, on its 512 refresh paths) and at every round end (on "
-            "the 4,096 round-end paths); the start-conditioned run (w12) is scored per start at round ends only "
+            "the 4,096 round-end paths); the start-conditioned runs (w12, w13) are scored per start at round ends only "
             "(4,096 paths per start), and spread and helper error are round-end values. The **table's end value** is "
             "the final evaluation on 20,000 fresh paths (helper error: on the first 4,096 of them). ESS, Var delta "
             "and reweighted z come from a separate 20,000-path reweighting draw (reweight_endpoints.py; w10 and w10b: "
-            "w10_readout.py), except w12, which computes them on its final-evaluation draw; "
+            "w10_readout.py), except w12 and w13, which compute them on their final-evaluation draw; "
             f"{no_rw_txt} {'has' if len(no_rw) == 1 else 'have'} no reweighting. The share on "
             "the B side at t = 0.5 comes from w10_readout.py's own 20,000-path draw and exists only for "
             f"{seeds_txt(with_cross)}; the grey value on the deep panel is the mean of {n_cross_base} of the "
             f"{len(deep_base)} deep-start recipe runs. The two training-loss metrics have no dots: their line is the "
             "200-step mean of the per-step value.\n\n**Grey** is the recipe pooled across waves with its seeds (deep: "
             "w3 cert_ou s0-1, w5 R2 s2-3, w8 R2 s4-11; shallow: w10 shallow_ou s0-1; 2D: w7 R2d s0-1; d = 2, 8, 32: "
-            "w9 d*_ou s0-1). **Horizontal lines** are the KL pass mark, the exact bias cost KL(pi||p_T), the target "
+            "w9 d*_ou s0-1). The barrier ladder's base rung (w14 base) is the recipe at beta 5 on a grid equal to the "
+            "default to rounding, kept as its own config on the ladder panel, not in the grey. **Horizontal lines** "
+            "are the KL pass mark, the exact bias cost KL(pi||p_T), the target "
             f"pi(B) (on B share vs pi(B): 0, with +-2 SE of a 20,000-path end value, +-{se_end:.1f}%; at round ends, "
             f"4,096 paths, 2 SE is +-{se_round:.0f}%, at refreshes, 512 paths, +-{se_refresh:.0f}%; pi(B) is the "
             "target only at a = 1, so points from finite-c rounds are left out), +-2 SE for the reweighted z and the exact drift's share on the B side at "
-            "t = 0.5.\n\n**Budget** of the recipe: 7 rounds x 2,000 forward steps = 14,000 steps and 5.79e7 training force calls, where "
+            "t = 0.5; on the barrier ladder, KL lines at 0.05 and 0.01 nats (the ladder scorecard's marks) and one "
+            "exact-cost line per rung.\n\n**Status.** A run whose json is missing is running when its log was "
+            "written in the last 15 min and holds no error (drawn from the round ends its log holds), failed when "
+            "its log ends in an error, queued when it has no log yet.\n\n**Config order.** The legend and the "
+            "table list configs oldest first, by the start of each config's first run: a finished run started at "
+            "its json's write time minus its recorded wall time, an unfinished one at its log's last write minus "
+            "the elapsed time of its last round line; configs not yet started go last.\n\n**Budget** of the recipe: 7 rounds x 2,000 forward steps = 14,000 steps and 5.79e7 training force calls, where "
             "one force call is one evaluation of the physical force b(x) at one point of one simulated path (1,000 "
             "per path at dt = 2e-3, 1,001 with the OU pin), counted over every path simulated for training (forward "
             "draws and noised data paths) and never for evaluation.")
     table_note = ("Ratios are to the recipe's mean on the same panel (the grey row); a panel without recipe runs "
-                  "(starts +0.30, -0.60) has none. Bias cost, B share, B share vs pi(B), reweighted z and the share "
+                  "(the start panels '1D, start A = ...' and the barrier ladder) has none. Bias cost, B share, B share vs pi(B), reweighted z and the share "
                   "on the B side at t = 0.5 are not tinted: the exact value is the target from either side. A failed "
                   "run is left out of its cell's mean (marked +failed; a cell whose seeds all failed reads failed); "
                   "its logged round-end values are drawn in the chart. A config labelled 'repeat of' re-ran an "
@@ -1020,9 +1230,12 @@ def main():
                   "(pin + learned correction); delta = log P_F - log pi~(x_T) - log P_B (pi~ = pi unnormalised), the "
                   "loss residual at a = 1; reweighted B = self-normalised B share under weights exp(-delta), "
                   "z = (reweighted B - pi(B)) / its SE.")
+    above = [(names[p["id"]], p["lines"]["kl"][0]["y"]) for p in panels
+             if p["id"] != "ladder" and p["lines"]["kl"][0]["y"] > KL_MARK]
     rule = ("a run passes when its KL to the exact drift is at most max(0.05 nats, 5% of its exact cost KL(pi||p_T)): "
-            "0.05 nats at the deep start and in 2D / d-dim, 0.167 at the shallow start, 0.063 at start +0.30; the end "
-            "judgement uses the 20,000-path final evaluation, the step is the first evaluation at or below the mark.")
+            "0.05 nats except " + "; ".join(f"{m:.3g} on '{n}'" for n, m in above) + "; on the barrier ladder 0.05 nats "
+            "at every rung (its scorecard's mark). The end judgement uses the 20,000-path final evaluation, the step "
+            "is the first evaluation at or below the mark.")
     data = {
         "schema": render.SCHEMA,
         "title": "Neural-SDE half-bridge toys: all waves",

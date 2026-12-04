@@ -9,6 +9,8 @@ energy-calls axis); units the zoo left blank are named, and the reading guide sp
 axes keep the zoo's cap at 30 (ceil), except the grad norm.  Diff keys that are not zoo knobs (level 9: aniso,
 tb_steps, max_minutes) become knobs, since the format needs every diff key declared; their baseline value is the one
 the zoo code fixes (aniso 1.0; tb_steps = the baseline's budget minus its hand-off step), else unrecorded (null).
+Each config's first run start (t0, in exports from 2026-12-04 on) passes through, so the page lists configs oldest
+first, as the zoo page does.
 """
 import argparse
 import importlib.util
@@ -151,6 +153,8 @@ def convert(z):
     configs = []
     for c in z.get('configs') or []:
         d = {'cid': c['cid'], 'label': c.get('label') or c['cid'], 'diff': c.get('diff') or {}}
+        if 't0' in c:   # the first run's start (epoch s; null = not started): the page lists configs oldest first
+            d['t0'] = c['t0']
         if c['cid'] != 'z000':
             d['color'] = colour(c['cid'])
         configs.append(d)

@@ -48,11 +48,14 @@ nothing else is interpreted.  Bidirectional-override characters are not displaye
                (null: not recorded).  values lists the values to offer as filters (values seen in configs are added
                automatically).  The name 'config' is reserved (the colour-by menu's config entry)
   color_by?    knob name to colour by when the page first opens (default: colour by config)
-  configs      [{cid, label, short?, diff: {knob_name: value}, color?: 1..10}]  label = what this config changes, in
-               words; short = legend text (default: the label's most distinctive '; '-separated part, + the count of
-               the rest).  color: fixed series colour index; default: position among non-baseline configs, cycling
-               over the indices no config claims explicitly.  A config keeps its colour when others are filtered out;
-               selecting it only thickens it
+  configs      [{cid, label, short?, diff: {knob_name: value}, color?: 1..10, t0?: number | null}]  label = what this
+               config changes, in words; short = legend text (default: the label's most distinctive '; '-separated
+               part, + the count of the rest).  color: fixed series colour index; default: position among non-baseline
+               configs, cycling over the indices no config claims explicitly.  A config keeps its colour when others
+               are filtered out; selecting it only thickens it.  t0: when the config's first run started (epoch
+               seconds; null or absent = not started yet).  The legend, the table's default order and the end_only
+               panels list configs oldest first by t0, not-started last, ties in the order of this list; with no t0
+               anywhere, in the order of this list (never alphabetical)
   details?     {cid: [{title, compare?: bool, lines: [{label, items: [[key, text], ...]}]}]}  the run-details drawer:
                every selected config (latest first) then the baseline, one card each.  On a non-baseline card an item
                whose (section title, line label, key) has a different text in the baseline's card, or which the
@@ -271,6 +274,7 @@ def validate(d):
         need(c, "label", str, f"configs[{i}]")
         need(c, "diff", dict, f"configs[{i}]")
         opt(c, "short", str, f"configs[{i}]")
+        opt(c, "t0", (int, float), f"configs[{i}]")
         col = c.get("color") if isinstance(c, dict) else None
         if col is not None and not (isinstance(col, int) and not isinstance(col, bool) and 1 <= col <= 10):
             err.append(f"configs[{i}].color: an integer 1..10")
