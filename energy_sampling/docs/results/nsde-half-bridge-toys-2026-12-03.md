@@ -470,3 +470,37 @@ One start-conditioned run per seed, scored at four starts, against π(B) = 0.085
 - At +0.9671: w10 `shallow_ou` (5.79e7 calls) KL 0.013 on both seeds.
 
 The KL at +0.9671 was still falling in rounds 6–7 (0.059 → 0.029 and 0.062 → 0.028). At −1.0299 it moved 0.012 → 0.011 and 0.020 → 0.015. At +0.3 and −0.6, the exact-control floor (exact drift with the run's learned helper) has ESS 0.011–0.021 and 0.19–0.29. The +0.3 and −0.6 rows are outside the law's support and were never drawn in training.
+
+## Addendum, 2026-12-04 (afternoon): wave 13, one start-conditioned run on a uniform start law with held-out windows (rung O2, arm b)
+
+**Setup.** Battery `analysis/nsde_toys/batteries/w13_o2b_dec04.json` (ab3fb04b), run on CPU (3 threads per run) by the frozen trainer `SCRATCH/nsde_toys/frozen/half_bridge_1d_o2_906c59c3.py`, the same as wave 12's. It differs from wave 12 only in the start law:
+- Starts are drawn uniformly on [−1.2, 1.2], minus windows of half-width 0.075 around −0.6, −0.3, 0, +0.3 and +0.6. Training never drew those five starts, and both minima stay in training.
+- The total training budget is still 5.79e7 force calls, the same as one single-start run.
+
+Each run was scored at the end at nine starts, with 2e4 paths per start, the network's A fixed to that start, and the start's own grid (grids in `SCRATCH/nsde_toys/out/o2_gt/`). The nine are the two minima, the five held-out starts, and two non-minimum starts it trained on, −0.8 and +0.8. Wall time was 2,780–2,805 s per run.
+
+| start A | in training | exact cost (nats) | KL pass mark (nats) | KL to exact drift, w13 s0 / s1 (nats) | KL, w12 s0 / s1 (nats) | z of reweighted B, s0 / s1 | ESS fraction, s0 / s1 | helper error, s0 / s1 (nats) | floor ESS (exact drift + learned helper), s0 / s1 |
+|---|---|---|---|---|---|---|---|---|---|
+| −1.030 | yes | 0.246 | 0.050 | 0.029 / 0.032 | 0.011 / 0.015 | −2.11 / +1.41 | 0.92 / 0.95 | 0.047 / 0.056 | 0.82 / 0.87 |
+| −0.800 | yes | 0.217 | 0.050 | 0.033 / 0.025 | – | −0.20 / −0.42 | 0.91 / 0.94 | 0.038 / 0.051 | 0.87 / 0.88 |
+| −0.600 | no | 0.146 | 0.050 | 0.024 / 0.028 | 1.103 / 2.023 | −0.61 / −0.16 | 0.66 / 0.63 | 0.433 / 0.422 | 0.61 / 0.61 |
+| −0.300 | no | 0.005 | 0.050 | 0.014 / 0.024 | – | +0.92 / +1.18 | 0.91 / 0.94 | 0.044 / 0.053 | 0.90 / 0.89 |
+| 0.000 | no | 0.224 | 0.050 | 0.026 / 0.023 | – | −0.07 / +1.20 | 0.79 / 0.89 | 0.152 / 0.084 | 0.62 / 0.79 |
+| +0.300 | no | 1.252 | 0.063 | 0.022 / 0.018 | 0.816 / 0.882 | +0.74 / +1.10 | 0.90 / 0.89 | 0.067 / 0.046 | 0.83 / 0.88 |
+| +0.600 | no | 2.617 | 0.131 | 0.038 / 0.029 | – | +0.25 / +0.83 | 0.45 / 0.47 | 1.186 / 0.921 | 0.39 / 0.46 |
+| +0.800 | yes | 3.138 | 0.157 | 0.054 / 0.043 | – | −0.52 / +0.85 | 0.89 / 0.88 | 0.094 / 0.088 | 0.82 / 0.81 |
+| +0.967 | yes | 3.332 | 0.167 | 0.063 / 0.046 | 0.030 / 0.029 | −0.97 / −0.81 | 0.89 / 0.89 | 0.087 / 0.070 | 0.82 / 0.84 |
+
+The table shows one start-conditioned run per seed, scored at nine starts. Reference values:
+- π(B) = 0.0852 at every start.
+- The pass mark is max(0.05 nats, 5% of the start's exact cost).
+- The w12 columns are wave 12's run, trained on the two minima only, scored where it was scored.
+- Single-start runs of the same recipe have KL 0.004–0.005 at −1.030 (w3 `cert_ou`) and 0.013 at +0.967 (w10 `shallow_ou`).
+- "Floor ESS" is the ESS of the exp(−δ) reweighting with the grid's exact drift and the run's learned helper. A low value there is set by the helper, not the forward.
+- z of reweighted B = (reweighted B − π(B)) / its SE.
+
+KL at round ends 1–7 (s0; s1 is similar):
+- The left-basin starts ended flat or slowly falling, e.g. −1.030: 0.059 → 0.045 → 0.037 → 0.028 over rounds 4–7.
+- The right-basin starts were still falling at round 7: +0.600 0.062 → 0.041 → 0.037; +0.800 0.106 → 0.069 → 0.054; +0.967 0.144 → 0.077 → 0.065.
+
+The helper error at the held-out starts −0.6 and +0.6 was 0.40–0.51 and 0.63–1.29 nats at every round end from round 2 on. It was 0.03–0.15 at the other starts in late rounds. The OU default's curvature |U''(A)| = |12A² − 4| is zero at A = ±0.577, inside the held-out windows around ±0.6, where |U''(±0.6)| = 0.32.
