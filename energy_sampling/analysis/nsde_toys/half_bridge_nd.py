@@ -822,13 +822,14 @@ def main():
             rec["helper_err_after"], _, rec["helper_err_after_e"], rec["helper_err_after_perp"] = \
                 R.helper_err(helper, xs, parts=True)
         on_x, on_b = xs, bs
+        del xs, bs  # memory only: the pool holds the only reference, so the first refresh frees the old pool
         rec["calls_train"] = R.calls_train
         rec["fwd_loop_s"], rec["refresh_s"] = t_loop, t_ref
         rec["fwd_step_s"] = (t_loop - t_ref) / max(1, args.fwd_steps)
         rec["wall_s"] = time.time() - t0
         log["rounds"].append(rec)
         print(json.dumps(rec), flush=True)
-    del on_x, on_b, off_x, off_b, xs, bs, K_on, K_off
+    del on_x, on_b, off_x, off_b, K_on, K_off
 
     # final evaluation and floors (exact controls through the same evaluator); eval calls not counted.  Paths
     # are drawn and read chunk by chunk (the draws of one sample_forward call); per-path scalars are kept.

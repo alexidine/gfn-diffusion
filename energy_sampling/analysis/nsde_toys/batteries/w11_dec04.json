@@ -1,7 +1,7 @@
 {"name": "w11_dec04",
  "script": "C:/Users/mikem/Projects/mxt_gfn/gfn_diffusion/energy_sampling/SCRATCH/nsde_toys/frozen/half_bridge_nd_hv_dec04.py",
- "note": "Wave 11 (d = 32, helper step width): wave 9's d = 32 arms rerun with the helper's exact step variance (--helper_var ou: the harmonic Euler-Maruyama chain's backward width, instead of the Brownian bridge's k/(k+1)). Exact helper and learned OU-pin helper, seeds 0-1; controls: w9 d32_exact and d32_ou at the same seeds. One GPU process at a time, capped at 25% of VRAM (shared card). Trainer: half_bridge_nd.py frozen with the --helper_var and --vram_frac flags.",
- "common": "--device cuda --threads 2 --vram_frac 0.25 --noise helper --max_off 2048 --c_sched inf,inf,inf,inf,inf,inf,inf --cert 1.0 --fwd_steps 2000 --refresh_every 500 --helper_var ou",
+ "note": "Wave 11 (d = 32, helper step width): wave 9's d = 32 arms rerun with the helper's exact step variance (--helper_var ou: the harmonic Euler-Maruyama chain's backward width, instead of the Brownian bridge's k/(k+1)). Exact helper and learned OU-pin helper, seeds 0-1; controls: w9 d32_exact and d32_ou at the same seeds. One GPU process at a time, capped at 35% of VRAM (shared card). Trainer: half_bridge_nd.py frozen with the --helper_var and --vram_frac flags.",
+ "common": "--device cuda --threads 2 --vram_frac 0.35 --noise helper --max_off 2048 --c_sched inf,inf,inf,inf,inf,inf,inf --cert 1.0 --fwd_steps 2000 --refresh_every 500 --helper_var ou",
  "seeds": [0, 1],
  "order": "seed",
  "arms": [

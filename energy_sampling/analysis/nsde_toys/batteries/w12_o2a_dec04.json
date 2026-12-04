@@ -1,0 +1,9 @@
+{"name": "w12_o2a_dec04",
+ "script": "C:/Users/mikem/Projects/mxt_gfn/gfn_diffusion/energy_sampling/SCRATCH/nsde_toys/frozen/half_bridge_1d_o2_906c59c3.py",
+ "note": "Wave 12, rung O2 arm (a): one start-conditioned run trained on both minima (list law, A as a network input), the O1 final recipe otherwise (OU pin with |U''(A)|, c = inf x 7, certificate 1, helper noising, 2k steps x 7 rounds; same total training budget as ONE single-start run). Scored at both training starts against the single-start runs (w3 cert_ou at the deep start, w10 shallow_ou at the shallow start), and at two starts outside the law (+0.3, -0.6) as an unseen-start baseline for arm (b). CPU only (GPU reserved).",
+ "common": "--device cpu --threads 3 --noise helper --max_off 2048 --fwd_steps 2000 --refresh_every 500 --c_sched inf,inf,inf,inf,inf,inf,inf --cert 1.0 --pin ou --start_law list:-1.0298959882870444,0.9671489346629909 --group 64 --k_starts 8 --center pooled --eval_gts C:/Users/mikem/Projects/mxt_gfn/gfn_diffusion/energy_sampling/SCRATCH/nsde_toys/out/gt_adw_b5_T2.npz,C:/Users/mikem/Projects/mxt_gfn/gfn_diffusion/energy_sampling/SCRATCH/nsde_toys/out/gt_adw_b5_T2_shallow.npz,C:/Users/mikem/Projects/mxt_gfn/gfn_diffusion/energy_sampling/SCRATCH/nsde_toys/out/o2_gt/gt_adw_b5_T2_A+0.3000.npz,C:/Users/mikem/Projects/mxt_gfn/gfn_diffusion/energy_sampling/SCRATCH/nsde_toys/out/o2_gt/gt_adw_b5_T2_A-0.6000.npz",
+ "seeds": [0, 1],
+ "order": "seed",
+ "arms": [
+  {"name": "o2a_minima", "flags": ""}
+ ]}

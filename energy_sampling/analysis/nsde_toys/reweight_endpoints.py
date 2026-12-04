@@ -140,7 +140,7 @@ def stats(delta, inB, n):
 
 
 def main_nd(args, dev):
-    w = "w9_nd_dec03"
+    w = args.nd_wave
     res = {}
     for i, p in enumerate(sorted(glob.glob(f"{OUT}/{w}/*_s*.json"))):
         stem = f"{w}/{os.path.basename(p)[:-5]}"
@@ -149,6 +149,7 @@ def main_nd(args, dev):
         js, a, d, r = reweight_nd(stem, dev, args.n, seed=31415 + 7919 * i)
         piB = js["grid"]["piB"]
         kind = "exact helper" if a.get("helper_exact") else f"learned helper, {a.get('pin')} default"
+        kind += f", {a.get('helper_var', 'bb')} width"
         r.update(stem=stem, d=d, kind=kind, piB=piB, pass_raw=abs(r["B"] - piB) <= 2 * r["B_se"],
                  pass_rw=abs(r["Bw"] - piB) <= 2 * r["Bw_se"], KL=js["final"]["KL_to_target"])
         res[stem] = r
@@ -163,7 +164,8 @@ def main():
     ap.add_argument("--n", type=int, default=20000)
     ap.add_argument("--waves", default=",".join(WAVES))
     ap.add_argument("--device", default="cuda")
-    ap.add_argument("--nd", action="store_true", help="the d-dimensional runs of w9_nd_dec03 instead")
+    ap.add_argument("--nd", action="store_true", help="the d-dimensional runs of --nd_wave instead")
+    ap.add_argument("--nd_wave", default="w9_nd_dec03", help="wave folder of d-dimensional runs (with --nd)")
     args = ap.parse_args()
     dev = torch.device(args.device)
     if dev.type == "cuda":                     # the local card is shared with other sessions
