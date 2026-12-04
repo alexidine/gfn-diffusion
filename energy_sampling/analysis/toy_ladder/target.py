@@ -206,7 +206,7 @@ def hier_layout(N, seed=0, **kw):
 
 class MixtureTarget:
     def __init__(self, N=1, kinds='b', d_c=1, M=1, sigma=0.15, smooth=1.0, mode_amp=0.6, weight_spread=0.0,
-                 level_amp=2.0, n_feat=16, seed=0, device='cpu', aniso=1.0, rot=0, hier=None):
+                 level_amp=2.0, n_feat=16, seed=0, device='cpu', aniso=1.0, rot=0, hier=None, width_mult=None):
         kinds = kinds * N if len(kinds) == 1 else kinds
         lay = None
         if hier is not None:   # a rugged hierarchical landscape (hier_layout); unconditional, every row circular
@@ -245,6 +245,11 @@ class MixtureTarget:
                 row = torch.full((N,), self.sigma / math.sqrt(self.aniso), dtype=torch.float64)
                 row[soft] = self.sigma * math.sqrt(self.aniso)
                 self.sig[m] = row.to(self.dev)
+        if width_mult is not None:   # mixed basin widths: mode m's widths scaled by width_mult[m] (one factor per mode)
+            wm = torch.as_tensor([float(v) for v in width_mult], **dd)
+            if wm.shape != (M,) or bool((wm <= 0).any()):
+                raise ValueError(f'width_mult: {M} positive factors (one per mode), got {list(width_mult)}')
+            self.sig = self.sig * wm[:, None]
         self.rot = bool(rot)
         if self.rot:
             if not all(k == 'c' for k in kinds):

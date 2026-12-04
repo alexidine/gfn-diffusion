@@ -103,6 +103,7 @@ DEFAULTS = dict(
     # target (target.py)
     N=1, kinds='b', d_c=1, M=1, sigma=0.15, smooth=1.0, mode_amp=0.6, weight_spread=0.0, level_amp=2.0, n_feat=16,
     target_seed=0, aniso=1.0, rot=0,   # rot 1 (all rows circular): basins turned to random angles (target.py)
+    width_mult='',   # comma-separated per-mode width factors (one per mode): mixed basin widths; '' = off
     hier='',   # JSON dict of target.hier_layout settings ('{}' = HIER_DEFAULTS): the rugged hierarchical landscape;
       # sets M itself (majors x metas x nests); needs d_c 0, every row circular; '' = off
       # aniso r > 1: stretched basins (target.py: stiff/soft width ratio r)
@@ -142,6 +143,9 @@ DEFAULTS = dict(
     # tb_clip_rel > 0: adaptive TB grad-norm clip (a spike filter): the flow's grad norm is clipped to tb_clip_rel x a
     # running reference, the EMA (decay 0.99) of the clipped norms, after a 50-step warm-up; the norm is traced ('gn')
     tb_clip_rel=0.0,
+    # TB optimizer: 'adam' (default betas) or 'soap' (soap.py: Adam in the Shampoo eigenbasis, betas (0.95, 0.95),
+    # eigenbasis refreshed every soap_freq steps); MLE always Adam
+    tb_opt='adam', soap_freq=10,
     # spline_init 'quantile' (transformer conditioner): the first block's splines start with knots at the quantiles
     # of each row's flattened marginal p^(1/8) + 5% uniform, read from 50,000 exact draws (the toy's stand-in for a
     # covering prior) and set as a per-row output bias (CausalTransformerConditioner.set_row_bias). 'even': the
@@ -208,7 +212,7 @@ DEFAULTS = dict(
 )
 # settings a saved MLE start fixes (init_from refuses a mismatch)
 START_KEYS = ('seed', 'N', 'kinds', 'd_c', 'M', 'sigma', 'smooth', 'mode_amp', 'weight_spread', 'level_amp', 'n_feat',
-              'target_seed', 'aniso', 'rot', 'hier', 'n_cond', 'n_held', 'm_s', 'kicks', 'noise', 'anchor_mode', 'anchor_modes', 'blocks', 'bins', 'hidden', 'depth',
+              'target_seed', 'aniso', 'rot', 'hier', 'width_mult', 'n_cond', 'n_held', 'm_s', 'kicks', 'noise', 'anchor_mode', 'anchor_modes', 'blocks', 'bins', 'hidden', 'depth',
               'context_dim', 'context_hidden', 'level_hidden', 'mle_rows', 'mle_copies', 'kick_law', 'kick_lo', 'kick_hi',
               'mle_fresh', 'mle_decay_steps', 'mle_lr_end', 'conditioner', 'tf_width', 'tf_layers', 'tf_heads', 'tf_norm',
               'tf_mlp_ratio', 'min_bin_height', 'tied', 'tf_dropout', 'tf_ckpt', 'fourier_k', 'spline_init')
@@ -266,7 +270,8 @@ class Arm:
         self.t = MixtureTarget(N=c['N'], kinds=c['kinds'], d_c=c['d_c'], M=c['M'], sigma=c['sigma'],
                                smooth=c['smooth'], mode_amp=c['mode_amp'], weight_spread=c['weight_spread'],
                                level_amp=c['level_amp'], n_feat=c['n_feat'], seed=c['target_seed'], device=self.dev,
-                               aniso=c['aniso'], rot=c['rot'], hier=json.loads(c['hier']) if c['hier'] else None)
+                               aniso=c['aniso'], rot=c['rot'], hier=json.loads(c['hier']) if c['hier'] else None,
+                               width_mult=str(c['width_mult']).split(',') if c['width_mult'] else None)
         if c['hier']:
             c['M'] = self.t.M   # the layout sets the component count
         self.C = self.t.sample_conditions(c['n_cond'], seed=1000 + c['target_seed'])
@@ -1106,8 +1111,17 @@ class Arm:
             torch.manual_seed(c['tb_seed'])
             self.gen.manual_seed(10_000 + c['tb_seed'])
         if c['switch'] == 'fresh':
-            opt, lr0 = torch.optim.Adam(self.flow_params, lr=c['tb_lr'], eps=c['adam_eps']), c['lr_from']
+            if c['tb_opt'] == 'adam':
+                opt = torch.optim.Adam(self.flow_params, lr=c['tb_lr'], eps=c['adam_eps'])
+            elif c['tb_opt'] == 'soap':
+                from soap import SOAP
+                opt = SOAP(self.flow_params, lr=c['tb_lr'], eps=c['adam_eps'], precondition_frequency=c['soap_freq'])
+            else:
+                raise ValueError(f"tb_opt {c['tb_opt']!r}: adam or soap")
+            lr0 = c['lr_from']
         elif c['switch'] == 'tween':
+            if c['tb_opt'] != 'adam':
+                raise SystemExit('switch=tween keeps the MLE Adam optimiser: tb_opt must be adam')
             if c['init_from']:
                 raise SystemExit('switch=tween needs the MLE optimiser: not available with init_from')
             opt, lr0 = self.mle_opt, self.mle_lr_end / c['tb_lr']

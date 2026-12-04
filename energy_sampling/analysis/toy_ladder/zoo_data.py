@@ -17,7 +17,7 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from zoo import OUT, LEVEL, TB_LEVELS, PROBLEMS, PROBLEM_DESC, QUIVER, BASEVAL, BUDGET, run_cfg, label  # noqa: E402
+from zoo import OUT, LEVEL, TB_LEVELS, PROBLEMS, PROBLEM_DESC, EXTRA_PROBLEMS, EXTRA_DESC, QUIVER, BASEVAL, BUDGET, run_cfg, label  # noqa: E402
 
 K = 20   # trace points per mean (trace every 10 steps -> 200-step mean)
 # 'solved' (owner, 2026-12-02): every basin of p mass >= 1e-3 covered (q >= 0.1 p), populations within POP_KT kT,
@@ -40,12 +40,12 @@ def entropy(c):
     return float(-(t.log_r(x, C[ci]) - t.log_z(C[ci])).mean())
 
 
-def entropies():
+def entropies(probs):
     f = f'{OUT}/H.json'
     H = json.load(open(f)) if os.path.exists(f) else {}
-    if set(H) != set(PROBLEMS):
+    if set(probs) - set(H):
         from run import DEFAULTS
-        for p in PROBLEMS:
+        for p in probs:
             if p not in H:
                 H[p] = entropy({**DEFAULTS, **run_cfg({}, p, 0)})
         json.dump(H, open(f, 'w'), indent=1)
@@ -227,7 +227,10 @@ def store_desc(c):
 
 
 def build():
-    H = entropies()
+    # the problems shown: every main one, plus each extra one a config names in its `problems` list
+    _cf = [c for f in sorted(glob.glob(f'{OUT}/index*.jsonl')) for c in jl(f)]
+    probs = list(PROBLEMS) + [p for p in EXTRA_PROBLEMS if any(p in (c.get('problems') or ()) for c in _cf)]
+    H = entropies(probs)
     import glob   # one index per sampler: index.jsonl, or index_a<k>.jsonl on a multi-GPU level
     configs = [c for f in sorted(glob.glob(f'{OUT}/index*.jsonl')) for c in jl(f)]
     runs = [one_run(c, p, s, H) for c in configs for s in c['seeds'] for p in (c.get('problems') or PROBLEMS)]
@@ -248,7 +251,7 @@ def build():
                             f'{BUDGET // 1000}k MLE steps per run; peak LR held, then cosine decay to 0.1x over the '
                             f'shaded window (default the last {int(run_cfg({}, next(iter(PROBLEMS)), 0)["mle_decay_steps"])} steps)'),
             'solved_rule': {'pop_kt': POP_KT, 't_lo': T_LO, 't_hi': T_HI, 'hot': HOT, 'p_min': 1e-3, 'q_count': 1000},
-            'problems': [{'name': p, 'desc': PROBLEM_DESC[p], 'H': rnd(H[p], 5)} for p in PROBLEMS],
+            'problems': [{'name': p, 'desc': {**PROBLEM_DESC, **EXTRA_DESC}[p], 'H': rnd(H[p], 5)} for p in probs],
             'knobs': [{'name': k, 'label': l, 'base': BASEVAL[k], 'values': v} for k, (l, v) in QUIVER.items()],
             'configs': [{'cid': c['cid'], 'diff': c['diff'], 'label': label(c['diff'])} for c in configs],
             'runs': runs}

@@ -249,6 +249,13 @@ if LEVEL in TB_LEVELS:   # owner, 2026-12-03: back to the simple problems, trick
                 'U-Dim8': dict(_P2['U8'], **_T, mle_copies=512, tb_copies=512)}
     PROBLEM_DESC = {'U-Base': '4-D, 4 equal round basins', 'U-Many': '4-D, 16 basins of unequal weight',
                     'U-Str': '4-D, 4 stretched basins (ratio 10), axis-aligned', 'U-Dim8': '8-D, 4 equal round basins'}
+    # problems run only when a config names them in its `problems` list (never by the random sampler)
+    # U-Mixed (2026-12-04, narrow basins are the slow ones): one problem with round basins of widths 0.005 / 0.01 /
+    # 0.02 / 0.05 (sigma 0.01 x width_mult), so no single step size suits every basin. Kicks shaped per basin ('hess'):
+    # MLE starts at 2.5 widths, TB stored rows at 1 width (a thermal draw about each minimum).
+    EXTRA_PROBLEMS = {'U-Mixed': dict(_U, **dict(_T, sigma=0.01, width_mult='0.5,1,2,5', kick_law='hess', noise=0.025,
+                                                 tb_kick_law='hess', tb_noise=0.01), mle_copies=512, tb_copies=512)}
+    EXTRA_DESC = {'U-Mixed': '4-D, 4 round basins of widths 0.005, 0.01, 0.02, 0.05'}
     BASE = dict(BASE, **_T)   # (also inside each problem, which run_cfg applies after BASE)
     BUDGET = 3000 + 6000   # MLE + TB steps (the dashboard reads TB on energy calls)
     DECAY = 2700
@@ -291,6 +298,7 @@ if LEVEL == 10:   # owner, 2026-12-04: designed battery around the level-9 recip
     REC = {'tb_lr': 1e-4, 'tb_clip_rel': 2.0, 'mle_live': 1, 'kick_lo': 0.05}
     BASE = dict(BASE, **REC)
     PROBLEMS = {k: dict(v, **REC) for k, v in PROBLEMS.items()}
+    EXTRA_PROBLEMS = {k: dict(v, **REC) for k, v in EXTRA_PROBLEMS.items()}
     FIXED = ([{'start_heat': h} for h in (0.2, 0.4, 2.0)]                                 # heat, problem-default law
              + [{'kick_law': 'loguni', 'start_heat': h} for h in (0.2, 0.4, 1.0, 2.0)]    # heat, crystal law
              + [{'center': lv} for lv in ('fwd_lme', 'head', 'mean_detached', 'exact')]  # level (pooled loss)
@@ -303,6 +311,8 @@ if LEVEL == 10:   # owner, 2026-12-04: designed battery around the level-9 recip
                   loss=('TB loss form', ['pooled', 'tb', 'vargrad']),
                   start_heat=('MLE start kick, x 2.5 basin widths', [0.2, 0.4, 1.0, 2.0]),
                   tb_kick_law=('stored-row kick law', ['loguni', 'gauss', 'hess']))
+EXTRA_PROBLEMS = globals().get('EXTRA_PROBLEMS', {})
+EXTRA_DESC = globals().get('EXTRA_DESC', {})
 BASE_SEEDS = globals().get('BASE_SEEDS', [0, 1])
 FIXED_SEEDS = globals().get('FIXED_SEEDS', BASE_SEEDS)
 _SPECIAL = {'lr_width': 0, 'tb_decay_frac': 0.25, 'start_heat': 1.0}
@@ -379,6 +389,7 @@ TITLE = {
     'tf_dropout': lambda v: f'dropout {_g(v)}' if v else 'no dropout',
     'tf_fp32': lambda v: 'transformer in fp32' if v else 'transformer in bf16',
     'blocks': lambda v: f'{v} flow block{"s" if v != 1 else ""}',
+    'tb_opt': lambda v: {'adam': 'TB optimiser Adam', 'soap': 'TB optimiser SOAP (Adam in the Shampoo eigenbasis)'}.get(v, str(v)),
     'fourier_k': lambda v: (f'sin/cos input features up to {2 ** v} pi x' if v else 'no extra sin/cos input features'),
     'bins': lambda v: f'{v} spline bins',
     'min_bin_height': lambda v: (f'bin heights floored at {_g(v)}' if v else
@@ -395,7 +406,7 @@ def label(diff):
 
 
 def run_cfg(diff, prob, seed):
-    c = {**CONTROL, **BASE, **PROBLEMS[prob], 'seed': seed}
+    c = {**CONTROL, **BASE, **{**PROBLEMS, **EXTRA_PROBLEMS}[prob], 'seed': seed}
     for k, v in diff.items():
         if k == 'decay_frac':
             c['mle_decay_steps'] = int(round(v * BUDGET))
@@ -424,7 +435,8 @@ def run_cfg(diff, prob, seed):
         if LEVEL == 10:   # a short job: every run must end inside it
             c['max_minutes'] = 75.0
     if LEVEL in TB_LEVELS and GPU_GB <= 0:   # local card: small runs, 4 at a time inside the 40% share (U-Dim8's 16k-draw
-        c['mem_frac'] = 0.09 if c['N'] <= 4 else 0.14   # eval did not fit 0.09); 1024 fresh draws a step: more
+        c['mem_frac'] = 0.09 if c['N'] <= 4 and c.get('blocks', 1) <= 1 else 0.14   # eval did not fit 0.09); 2 flow
+        # blocks or 1024 fresh draws a step: more
         if c.get('fwd_per_cond', 256) > 256:
             c['mem_frac'] = 0.14
     if LEVEL in (6, 7, 8) and GPU_GB <= 0:   # local card: two runs at 0.2 each (the 40% share); a 16k-draw eval peaks ~2.2 GB
