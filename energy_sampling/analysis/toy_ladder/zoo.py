@@ -32,11 +32,17 @@ from run import DEFAULTS  # noqa: E402
 
 LEVEL = int(os.environ.get('ZOO_LEVEL', '1'))
 TB_LEVELS = (9, 10)   # the TB zoos: TB phase read on energy calls
+ARRAY = os.environ.get('ZOO_ARRAY')   # multi-GPU: this sampler's array index (own index file, cid prefix, seed)
+ARRAY = None if ARRAY in (None, '') else int(ARRAY)
+# owner, 2026-12-04: the queued cluster job configs/tbzoo_dec03 (ZOO_LEVEL 9, ZOO_ARRAY 1, on a GPU node) keeps its
+# queue place but runs the level-10 battery instead of level-9 random sampling: remapped here, before anything reads
+# LEVEL (its sbatch body is fixed once submitted; the code it runs is read when it starts)
+if LEVEL == 9 and ARRAY == 1 and float(os.environ.get('ZOO_GPU_GB', '0')) > 0:
+    LEVEL, ARRAY = 10, None
+    print('zoo: level 9 / array 1 on a GPU node -> level 10 (recipe battery; tbzoo_dec03 remap)', flush=True)
 OUT = f'{ROOT}/zoo' if LEVEL == 1 else f'{ROOT}/zoo{LEVEL}'
 MAX_HOURS = float(os.environ.get('ZOO_HOURS', '6.0'))   # no launch after this; each run then stops itself
 MAX_RUNS, CONFIG_SEED = int(os.environ.get('ZOO_MAX_RUNS', '200')), 20261202 + (LEVEL - 1)
-ARRAY = os.environ.get('ZOO_ARRAY')   # multi-GPU: this sampler's array index (own index file, cid prefix, seed)
-ARRAY = None if ARRAY in (None, '') else int(ARRAY)
 CONFIG_SEED += 1000 * (ARRAY or 0)
 SAMPLE_SEEDS = [0]   # seeds per sampled config
 REF = []             # reference configs run next to the baseline (2 seeds), never sampled
