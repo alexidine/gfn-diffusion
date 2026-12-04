@@ -242,6 +242,27 @@ def store_desc(c):
     return {'mle': mle, 'tb': tb}
 
 
+EXTRA_LABELS = {'tb_opt': 'TB optimiser', 'blocks': 'flow blocks', 'aniso': 'target stiff/soft width ratio',
+                'sigma': 'target basin width', 'noise': 'MLE start kick width', 'width_mult': 'target per-basin width factors',
+                'tb_steps': 'TB steps', 'max_minutes': 'run time bound (min)'}
+
+
+def extra_knobs(configs):
+    """Diff keys a designed config sets that are not zoo knobs (QUIVER): listed as knobs too, so the page can filter
+    and colour by them; base = the baseline run's value (the zoo code's), values in order of appearance."""
+    from run import DEFAULTS
+    b = {**DEFAULTS, **run_cfg({}, next(iter(PROBLEMS)), 0)}
+    out = {}
+    for c in configs:
+        for k, v in c['diff'].items():
+            if k in QUIVER or k in ('lr_width', 'decay_frac'):
+                continue
+            kn = out.setdefault(k, {'name': k, 'label': EXTRA_LABELS.get(k, k), 'base': b.get(k), 'values': [b.get(k)]})
+            if v not in kn['values']:
+                kn['values'].append(v)
+    return list(out.values())
+
+
 def build():
     import glob   # one index per sampler: index.jsonl, or index_a<k>.jsonl on a multi-GPU level
     configs = []   # lines with the same cid (a config's runs queued in parts, to order them) merged into one config
@@ -278,7 +299,7 @@ def build():
                             f'shaded window (default the last {int(run_cfg({}, next(iter(PROBLEMS)), 0)["mle_decay_steps"])} steps)'),
             'solved_rule': {'pop_kt': POP_KT, 't_lo': T_LO, 't_hi': T_HI, 'hot': HOT, 'p_min': 1e-3, 'q_count': 1000},
             'problems': [{'name': p, 'desc': {**PROBLEM_DESC, **EXTRA_DESC}[p], 'H': rnd(H[p], 5)} for p in probs],
-            'knobs': [{'name': k, 'label': l, 'base': BASEVAL[k], 'values': v} for k, (l, v) in QUIVER.items()],
+            'knobs': [{'name': k, 'label': l, 'base': BASEVAL[k], 'values': v} for k, (l, v) in QUIVER.items()] + extra_knobs(configs),
             'configs': [{'cid': c['cid'], 'diff': c['diff'], 'label': label(c['diff'])} for c in configs],
             'runs': runs}
 
