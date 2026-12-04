@@ -357,7 +357,8 @@ TITLE = {
 
 
 def label(diff):
-    return '; '.join(TITLE[k](v) if k in TITLE else f'{QUIVER[k][0]} {_g(v)}' for k, v in diff.items()) or 'baseline'
+    return '; '.join(TITLE[k](v) if k in TITLE else (f'{QUIVER[k][0]} {_g(v)}' if k in QUIVER else f'{k} {_g(v)}')
+                     for k, v in diff.items()) or 'baseline'
 
 
 def run_cfg(diff, prob, seed):
