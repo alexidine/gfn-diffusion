@@ -271,7 +271,7 @@ if LEVEL == 9:   # owner, 2026-12-03: back to the simple problems, tricks for a 
         # the term is normed, scheduled and where it is applied (these three only act with a weight > 0)
         'force_w_mle': ('force term weight in MLE', [0.0, 0.01, 0.1, 1.0]),
         'force_w_tb': ('force term weight in TB', [0.0, 0.01, 0.1, 1.0]),
-        'force_norm': ('force term norm', ['huber', 'rel', 'none']),
+        'force_norm': ('force term norm', ['huber', 'rel', 'none', 'metric']),
         'force_anneal': ('force term schedule over its phase', ['const', 'down', 'up']),
         'force_rows': ('TB force term rows', ['fresh', 'stored', 'both']),
     }
@@ -316,7 +316,8 @@ TITLE = {
     'force_w_mle': lambda v: f'force term x{_g(v)} in MLE' if v else 'no force term in MLE',
     'force_w_tb': lambda v: f'force term x{_g(v)} in TB' if v else 'no force term in TB',
     'force_norm': lambda v: {'huber': 'force error Huber-clipped per row', 'rel': 'force error relative to the force',
-                             'none': 'force error squared, unclipped'}.get(v, v),
+                             'none': 'force error squared, unclipped',
+                             'metric': 'force error in basin widths per axis, Huber-clipped'}.get(v, v),
     'force_anneal': lambda v: {'const': 'force weight constant', 'down': 'force weight annealed 1 -> 0',
                                'up': 'force weight ramped 0 -> 1'}.get(v, v),
     'force_rows': lambda v: {'fresh': 'TB forces on fresh draws', 'stored': 'TB forces on stored rows',

@@ -448,8 +448,18 @@ class Arm:
         elif c['force_norm'] == 'huber':
             a = (r2 / N).clamp_min(1e-12).sqrt()
             e = torch.where(a < 1.0, 0.5 * a ** 2, a - 0.5)
+        elif c['force_norm'] == 'metric':   # in each row's basin frame, axis k scaled by that basin's own width on k
+            # (the error in thermal units per axis: stiff and soft directions count alike), then Huber per row
+            xv = x[:k][ok].detach().double()
+            m = t.resp(xv, cc[ok]).argmax(-1)
+            d = (gq[ok] - gp[ok]).double()
+            if getattr(t, 'rot', False):
+                d = torch.einsum('nd,nde->ne', d, t.R[m])
+            rb = (d * t.sig_of(m)).float()
+            a = ((rb ** 2).sum(1) / N).clamp_min(1e-12).sqrt()
+            e = torch.where(a < 1.0, 0.5 * a ** 2, a - 0.5)
         else:
-            raise ValueError(f"force_norm {c['force_norm']!r}: none, rel or huber")
+            raise ValueError(f"force_norm {c['force_norm']!r}: none, rel, huber or metric")
         return e.mean(), float((r2.detach() / N).sqrt().mean())
 
     def score_err(self, n=1024):
