@@ -144,8 +144,10 @@ DEFAULTS = dict(
     # running reference, the EMA (decay 0.99) of the clipped norms, after a 50-step warm-up; the norm is traced ('gn')
     tb_clip_rel=0.0,
     # TB optimizer: 'adam' (default betas) or 'soap' (soap.py: Adam in the Shampoo eigenbasis, betas (0.95, 0.95),
-    # eigenbasis refreshed every soap_freq steps); MLE always Adam
-    tb_opt='adam', soap_freq=10,
+    # eigenbasis refreshed every soap_freq steps); MLE always Adam. soap_1d 1: 1-D parameters (biases, norms) also
+    # preconditioned (a full [n, n] statistic each; the original setting), 0: plain Adam on them (the reference's);
+    # soap_refresh 'eigh' (full eigendecomposition each refresh) or 'qr' (one power-iteration step + QR, cheaper)
+    tb_opt='adam', soap_freq=10, soap_1d=1, soap_refresh='eigh',
     # spline_init 'quantile' (transformer conditioner): the first block's splines start with knots at the quantiles
     # of each row's flattened marginal p^(1/8) + 5% uniform, read from 50,000 exact draws (the toy's stand-in for a
     # covering prior) and set as a per-row output bias (CausalTransformerConditioner.set_row_bias). 'even': the
@@ -1115,7 +1117,8 @@ class Arm:
                 opt = torch.optim.Adam(self.flow_params, lr=c['tb_lr'], eps=c['adam_eps'])
             elif c['tb_opt'] == 'soap':
                 from soap import SOAP
-                opt = SOAP(self.flow_params, lr=c['tb_lr'], eps=c['adam_eps'], precondition_frequency=c['soap_freq'])
+                opt = SOAP(self.flow_params, lr=c['tb_lr'], eps=c['adam_eps'], precondition_frequency=c['soap_freq'],
+                           precondition_1d=bool(c['soap_1d']), refresh=c['soap_refresh'])
             else:
                 raise ValueError(f"tb_opt {c['tb_opt']!r}: adam or soap")
             lr0 = c['lr_from']

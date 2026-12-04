@@ -235,7 +235,9 @@ def store_desc(c):
                   + store,
           'train': [['level', f"level {LEVEL_NAMES.get(c['center'], c['center'])}"],
                     ['knees', f"knees {c['beta_fwd']:g} fresh / {c['beta']:g} stored"],
-                    ['opt', 'optimiser SOAP' if c.get('tb_opt') == 'soap' else 'optimiser Adam'],
+                    ['opt', (f"optimiser SOAP (refresh {c.get('soap_refresh', 'eigh')} every {c.get('soap_freq', 10)}, "
+                             f"1-D params {'preconditioned' if c.get('soap_1d', 1) else 'on Adam'})")
+                            if c.get('tb_opt') == 'soap' else 'optimiser Adam'],
                     ['lr', f"LR {c['tb_lr']:g}, warm-up {c['tb_ramp']}, decay last {round(100 * dec / c['tb_steps'])}% to {_end(c['tb_lr_end'])}"],
                     ['start', ('from MLE avg weights' if c['tb_from_ema'] else 'from MLE raw weights')
                      + (', blended switch' if c['switch'] == 'tween' else '')],
@@ -247,7 +249,8 @@ def store_desc(c):
     return {'mle': mle, 'tb': tb}
 
 
-EXTRA_LABELS = {'tb_opt': 'TB optimiser', 'blocks': 'flow blocks', 'aniso': 'target stiff/soft width ratio',
+EXTRA_LABELS = {'tb_opt': 'TB optimiser', 'soap_freq': 'SOAP refresh interval (steps)', 'soap_1d': 'SOAP preconditions 1-D params',
+                'soap_refresh': 'SOAP refresh method', 'blocks': 'flow blocks', 'aniso': 'target stiff/soft width ratio',
                 'sigma': 'target basin width', 'noise': 'MLE start kick width', 'width_mult': 'target per-basin width factors',
                 'tb_steps': 'TB steps', 'max_minutes': 'run time bound (min)'}
 
