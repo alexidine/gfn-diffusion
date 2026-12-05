@@ -9,9 +9,9 @@
    COLOUR white / near-black ground, ink text, ten validated series hues, blue-red diverging table tint
    TYPE system sans throughout, tabular figures in the table and axes
    LAYOUT laptop: title row with counts, one control row, 2-column panels, table; phone: title, panels in one column, table scrolls */
-:root{color-scheme:light dark;--bg:#ffffff;--panel:#f5f5f3;--ink:#191919;--ink2:#5e5e5e;--grid:#ececec;--axis:#c2c2c2;--edge:rgba(11,11,11,.12);--base:#4d4d4d;--rest:#c6c6c6;--decay:rgba(25,25,25,.055);--cool:#257de0;--warm:#ec4647;--bad:#c42f30;--c1:#257de0;--c2:#f47230;--c3:#00b894;--c4:#f2a600;--c5:#ee7fac;--c6:#008a17;--c7:#6a4ce2;--c8:#ec4647;--c9:#0b8fa8;--c10:#8f9a00}
-@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#191919;--panel:#202020;--ink:#efefef;--ink2:#a3a3a3;--grid:#2d2d2d;--axis:#4a4a4a;--edge:rgba(255,255,255,.12);--base:#c4c4c4;--rest:#4e4e4e;--decay:rgba(255,255,255,.06);--cool:#338ced;--warm:#eb6263;--bad:#eb6263;--c1:#338ced;--c2:#e76624;--c3:#00a888;--c4:#d28e05;--c5:#e24d8b;--c6:#0aac23;--c7:#9887ef;--c8:#eb6263;--c9:#22a2b6;--c10:#97a114}}
-:root[data-theme=dark]{--bg:#191919;--panel:#202020;--ink:#efefef;--ink2:#a3a3a3;--grid:#2d2d2d;--axis:#4a4a4a;--edge:rgba(255,255,255,.12);--base:#c4c4c4;--rest:#4e4e4e;--decay:rgba(255,255,255,.06);--cool:#338ced;--warm:#eb6263;--bad:#eb6263;--c1:#338ced;--c2:#e76624;--c3:#00a888;--c4:#d28e05;--c5:#e24d8b;--c6:#0aac23;--c7:#9887ef;--c8:#eb6263;--c9:#22a2b6;--c10:#97a114}
+:root{color-scheme:light dark;--bg:#ffffff;--panel:#f5f5f3;--ink:#191919;--ink2:#5e5e5e;--grid:#ececec;--axis:#c2c2c2;--edge:rgba(11,11,11,.12);--base:#4d4d4d;--rest:#c6c6c6;--decay:rgba(25,25,25,.055);--cool:#257de0;--warm:#ec4647;--bad:#c42f30;--c1:#257de0;--c2:#f47230;--c3:#00b894;--c4:#f2a600;--c5:#ee7fac;--c6:#008a17;--c7:#6a4ce2;--c8:#ec4647;--c9:#0b8fa8;--c10:#8f9a00;--sq0:#cce3fd;--sq1:#338ced;--sq2:#0e3d7e}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#191919;--panel:#202020;--ink:#efefef;--ink2:#a3a3a3;--grid:#2d2d2d;--axis:#4a4a4a;--edge:rgba(255,255,255,.12);--base:#c4c4c4;--rest:#4e4e4e;--decay:rgba(255,255,255,.06);--cool:#338ced;--warm:#eb6263;--bad:#eb6263;--c1:#338ced;--c2:#e76624;--c3:#00a888;--c4:#d28e05;--c5:#e24d8b;--c6:#0aac23;--c7:#9887ef;--c8:#eb6263;--c9:#22a2b6;--c10:#97a114;--sq0:#0e3d7e;--sq1:#338ced;--sq2:#9dc8f7}}
+:root[data-theme=dark]{--bg:#191919;--panel:#202020;--ink:#efefef;--ink2:#a3a3a3;--grid:#2d2d2d;--axis:#4a4a4a;--edge:rgba(255,255,255,.12);--base:#c4c4c4;--rest:#4e4e4e;--decay:rgba(255,255,255,.06);--cool:#338ced;--warm:#eb6263;--bad:#eb6263;--c1:#338ced;--c2:#e76624;--c3:#00a888;--c4:#d28e05;--c5:#e24d8b;--c6:#0aac23;--c7:#9887ef;--c8:#eb6263;--c9:#22a2b6;--c10:#97a114;--sq0:#0e3d7e;--sq1:#338ced;--sq2:#9dc8f7}
 :root[data-theme=light]{color-scheme:light}
 :root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box;min-width:0}
@@ -125,6 +125,36 @@ td.fail{color:var(--bad);text-align:right;text-decoration:underline dotted;curso
 .drawer .ph div{padding-left:10px}
 .drawer .ph.m{color:var(--ink2)}
 .drawer mark{background:color-mix(in srgb,#f2c94c 45%,transparent);color:inherit;border-radius:3px;padding:0 2px}
+/* panel call-outs (panels[].info): an 'about' button in the panel header; one popover by the panel (a bottom sheet on a phone) */
+.panel figcaption .about{display:inline-flex;align-items:center;gap:4px;align-self:center;font-size:12px;line-height:1;color:var(--ink2);padding:3px 9px 3px 6px;min-height:26px;border-radius:999px}
+.panel figcaption .about:hover,.panel figcaption .about[aria-expanded=true]{color:var(--ink);border-color:var(--axis)}
+.about svg{flex:none;display:block}
+.ipop{position:fixed;z-index:60;top:12px;left:12px;width:min(640px,calc(100vw - 24px));max-height:calc(100vh - 24px);overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;background:var(--bg);color:var(--ink);border:1px solid var(--edge);border-radius:10px;box-shadow:0 10px 36px rgba(0,0,0,.24);font-size:14px;line-height:1.5}
+.ipop:focus{outline:none}
+.ipop-head{position:sticky;top:0;z-index:2;display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:12px 10px 8px 16px;background:var(--bg);border-bottom:1px solid var(--grid)}
+.ipop-head h2{margin:0;padding-top:3px;font-size:16px;overflow-wrap:anywhere}
+.ipop-x{flex:none;width:32px;height:32px;min-height:0;padding:0;font-size:20px;line-height:1;color:var(--ink2)}
+.ipop-x:hover{color:var(--ink)}
+.ipop-body{padding:10px 16px 16px}
+.ipop-body>p{margin:0 0 8px;max-width:76ch;overflow-wrap:anywhere}
+.ipop-body b{font-weight:650}
+.ifig{margin:16px 0 0}
+.ifig h3{margin:0 0 4px;font-size:13.5px;font-weight:650;overflow-wrap:anywhere}
+.ileg{display:flex;flex-wrap:wrap;gap:2px 14px;margin:0 0 2px;font-size:12.5px;color:var(--ink2)}
+.ileg span{display:inline-flex;align-items:center;gap:6px;overflow-wrap:anywhere}
+.ileg i{display:inline-block;flex:none;width:18px;height:2px;border-radius:1px}
+.ifbox{position:relative}
+.ifbox>svg{display:block}
+.ifbox svg .dl{fill:var(--ink)}
+.ifbox>svg:focus{outline:none}
+.ifbox>svg:focus-visible{outline:2px solid var(--cool);outline-offset:2px}
+.ifig figcaption{margin-top:4px;font-size:12.5px;color:var(--ink2);overflow-wrap:anywhere}
+.ifig figcaption b{color:var(--ink);font-weight:600}
+.ftip{position:absolute;z-index:3;pointer-events:none;background:var(--bg);border:1px solid var(--edge);border-radius:6px;padding:5px 8px;font-size:12.5px;line-height:1.4;box-shadow:0 2px 10px rgba(0,0,0,.12);max-width:min(280px,70vw);overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.ftip b{font-weight:650}
+.ftip .m{color:var(--ink2)}
+.ftip i{display:inline-block;width:12px;height:2px;border-radius:1px;margin-right:5px;vertical-align:3px}
+.ipop.sheet{top:auto;left:0;right:0;bottom:0;width:100%;max-height:85vh;border-radius:14px 14px 0 0;border-bottom:0;padding-bottom:env(safe-area-inset-bottom,0px)}
 </style>
 
 <header class="band">
@@ -555,9 +585,9 @@ function drawer() {
 const grid = $('charts');
 const panels = PANELS.map((p, pi) => {
   const fig = document.createElement('figure'); fig.className = 'panel';
-  fig.innerHTML = `<figcaption><b>${esc(p.name)}</b><span>${esc(p.desc || '')}</span><span class="pn"></span></figcaption><div class="fig"><svg role="img"></svg><div class="tip" hidden></div></div>`;
+  fig.innerHTML = `<figcaption><b>${esc(p.name)}</b>${infoOf(p) ? aboutBtn(p, pi) : ''}<span>${esc(p.desc || '')}</span><span class="pn"></span></figcaption><div class="fig"><svg role="img"></svg><div class="tip" hidden></div></div>`;
   grid.appendChild(fig);
-  const P = { p, fig, box: fig.querySelector('.fig'), svg: fig.querySelector('svg'), tip: fig.querySelector('.tip'), pn: fig.querySelector('.pn'), hp: [], hov: null, idx: pi };
+  const P = { p, fig, box: fig.querySelector('.fig'), svg: fig.querySelector('.fig>svg'), tip: fig.querySelector('.tip'), pn: fig.querySelector('.pn'), hp: [], hov: null, idx: pi };
   // drag-zoom: P.m, P.iw, P.xinv (pixel -> x) and P.zoomable come from the panel's last draw
   const zsel = () => P.svg.querySelector('.zsel');
   P.box.addEventListener('pointerdown', e => {
@@ -919,6 +949,366 @@ function table() {
 }
 $('tbl').tHead.addEventListener('click', e => { const t = e.target.closest('th'); if (!t) return; const k = t.dataset.k; if (sortK === k) sortDir = -sortDir; else { sortK = k; sortDir = 1; } table(); });
 $('tbl').tBodies[0].addEventListener('click', e => { const t = e.target.closest('tr[data-cid]'); if (t) select(t.dataset.cid); });
+
+// ---- panel call-outs (panels[].info).  The 'about' button in a panel's header opens one popover beside the panel
+// where the screen has room, else below or above the button (a bottom sheet below 600 px): the panel name, the motivation text, then up to 3 figures drawn from data (curves or a
+// heatmap) at their real pixel size, redrawn when the width changes.  Esc, the close button, a click outside or focus
+// moving elsewhere close it; focus goes into it on open and back to the button on close; opening another panel's
+// replaces it.  In a figure every text is placed only where it overprints no other text: reference-line and band
+// labels stack in rows above the plot, direct labels spread in the right margin (dropped, legend kept, when they
+// cannot fit), and a point or segment label with no free spot is left to the hover read-out.  Colours: series take
+// --c1.. in data order; a heatmap one sequential hue (--sq0 low, --sq1, --sq2 high; light to dark on a light page,
+// dark to light on a dark one), interpolated in oklab ----
+function infoOf(p) { const i = obj(p && p.info); return (typeof i.text === 'string' && i.text.trim()) || arr(i.figures).length ? i : null; }
+function aboutBtn(p, pi) {
+  return `<button type="button" class="about" data-pi="${pi}" aria-label="About ${esc(p.name)}" aria-haspopup="dialog" aria-expanded="false"><svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.7" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 7.3v4.4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="8" cy="4.8" r="1.05" fill="currentColor"/></svg>about</button>`;
+}
+const POP = { el: null, body: null, opener: null, figs: [], w: 0, raf: 0, ro: 0 };
+const paras = s => String(s == null ? '' : s).split(/\n\s*\n/).map(q => q.trim()).filter(Boolean).map(q => '<p>' + md(q) + '</p>').join('');
+const p1 = v => v.toFixed(1);
+const lim2 = (v, log) => Array.isArray(v) && v.length === 2 && fin(v[0]) && fin(v[1]) && v[1] > v[0] && (!log || v[0] > 0) ? v : null;
+const tickTxt = v => { const a = Math.abs(v); return v === 0 ? '0' : a >= 1e5 || a < 1e-3 ? fmtV(v) : String(+v.toPrecision(4)); };
+const overl = (a, b) => a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+// one figure text at (x, baseline y), anchor a; its box (measured width + 4, 12 px above the baseline, 3 below) joins T.
+// opt: left out ('') when the box would overprint a box already in T
+function fTxt(T, x, y, s, a, cls, opt) {
+  const w = textW(s), x0 = a === 'end' ? x - w : a === 'middle' ? x - w / 2 : x, b = [x0, y - 12, x0 + w, y + 3];
+  if (opt && T.some(q => overl(q, b))) return '';
+  T.push(b);
+  return `<text x="${p1(x)}" y="${p1(y)}" text-anchor="${a}"${cls ? ` class="${cls}"` : ''}>${esc(s)}</text>`;
+}
+// does the segment (x1, y1)-(x2, y2) cross box b (Liang-Barsky)
+function segBox(x1, y1, x2, y2, b) {
+  if (Math.max(x1, x2) < b[0] || Math.min(x1, x2) > b[2] || Math.max(y1, y2) < b[1] || Math.min(y1, y2) > b[3]) return false;
+  let t0 = 0, t1 = 1; const dx = x2 - x1, dy = y2 - y1;
+  for (const [p, q] of [[-dx, x1 - b[0]], [dx, b[2] - x1], [-dy, y1 - b[1]], [dy, b[3] - y1]]) {
+    if (p === 0) { if (q < 0) return false; continue; }
+    const r = q / p;
+    if (p < 0) { if (r > t1) return false; if (r > t0) t0 = r; } else { if (r < t0) return false; if (r < t1) t1 = r; }
+  }
+  return true;
+}
+// a label near a mark: the first candidate [x, baseline y, anchor] whose box stays inside area and overprints no text in
+// T, preferring one that crosses none of the drawn lines L ([x1, y1, x2, y2] each); '' when every candidate overprints
+function fLab(T, cands, s, area, L) {
+  const w = textW(s);
+  for (const pass of [0, 1]) for (const [x, y, a] of cands) {
+    const x0 = a === 'end' ? x - w : a === 'middle' ? x - w / 2 : x, b = [x0, y - 12, x0 + w, y + 3];
+    if (b[0] < area[0] || b[2] > area[2] || b[1] < area[1] || b[3] > area[3] || T.some(q => overl(q, b))) continue;
+    if (!pass && L && L.some(l => segBox(l[0], l[1], l[2], l[3], b))) continue;
+    return fTxt(T, x, y, s, a, '', false);
+  }
+  return '';
+}
+const dotCands = (x, y) => [[x + 8, y + 4, 'start'], [x - 8, y + 4, 'end'], [x, y - 9, 'middle'], [x, y + 18, 'middle'], [x + 6, y - 7, 'start'], [x - 6, y - 7, 'end'], [x + 6, y + 16, 'start'], [x - 6, y + 16, 'end']];
+// bottom tick labels: the most ticks (at most 6) whose labels fit side by side, each kept inside the figure
+function xTickLabs(T, lo, hi, X, yb, W) {
+  let tk = [];
+  for (let n = 6; n >= 2; n--) {
+    tk = niceTicks(lo, hi, n); let last = -Infinity, ok = true;
+    for (const v of tk) { const w = textW(tickTxt(v)), c = Math.min(Math.max(X(v), w / 2), W - w / 2); if (c - w / 2 < last + 6) { ok = false; break; } last = c + w / 2; }
+    if (ok) break;
+  }
+  let h = '';
+  for (const v of tk) { const x = X(v), w = textW(tickTxt(v)); h += `<line x1="${p1(x)}" x2="${p1(x)}" y1="${yb - 17}" y2="${yb - 13}" stroke="var(--axis)"/>` + fTxt(T, Math.min(Math.max(x, w / 2), W - w / 2), yb, tickTxt(v), 'middle', '', true); }
+  return h;
+}
+// linear ticks at least 17 px apart (ih px for lo..hi)
+const yTicksLin = (lo, hi, ih) => { const out = []; for (const v of niceTicks(lo, hi, Math.max(5, Math.round(ih / 34)))) if (!out.length || (v - out[out.length - 1]) / (hi - lo) * ih >= 17) out.push(v); return out; };
+const seqFill = t => { t = Math.min(1, Math.max(0, fin(t) ? t : 0)); const q = v => Math.round(v * 100); return t <= 0.5 ? `color-mix(in oklab,var(--sq1) ${q(t * 2)}%,var(--sq0))` : `color-mix(in oklab,var(--sq2) ${q(t * 2 - 1)}%,var(--sq1))`; };
+const keyBg = q => q.dash ? `background:repeating-linear-gradient(90deg,${q.col} 0 5px,transparent 5px 8px)` : `background:${q.col}`;
+function tipAt(F, html, ax, ay, W, H, above) {   // the read-out beside (ax, ay), kept inside the figure
+  F.tip.innerHTML = html; F.tip.hidden = false;
+  const tw = F.tip.offsetWidth, th = F.tip.offsetHeight;
+  let x = ax + 14; if (x + tw > W) x = ax - 14 - tw; x = Math.max(0, Math.min(x, W - tw));
+  let y = above ? ay - th - 10 : ay; if (y < 0) y = ay + 14; y = Math.max(0, Math.min(y, H - th));
+  F.tip.style.left = x + 'px'; F.tip.style.top = y + 'px';
+}
+function hideTip(F) { F.tip.hidden = true; for (const el of F.svg.querySelectorAll('.xh,.xd,.hc')) el.style.display = 'none'; }
+
+function drawCurves(F, W) {
+  const f = F.f, LOG = f.y_scale === 'log', okY = LOG ? pos : fin, xl = plain(f.x_label || 'x'), yl = plain(f.y_label || 'y');
+  const SER = arr(f.series).filter(s => s && typeof s === 'object').slice(0, 6).map((s, k) => {
+    const xs = arr(s.x), ys = arr(s.y), P = [];
+    for (let i = 0; i < Math.min(xs.length, ys.length); i++) P.push(fin(xs[i]) && okY(ys[i]) ? [xs[i], ys[i]] : null);
+    return { k, P, col: 'var(--c' + (k + 1) + ')', dash: s.dash === true, label: plain(s.label || 'series ' + (k + 1)) };
+  });
+  const XL = lim2(f.x_lim), YL = lim2(f.y_lim, LOG);
+  const VL = arr(f.vlines).filter(v => v && fin(v.x)), PT = arr(f.points).filter(p => p && fin(p.x) && okY(p.y)), BD = arr(f.bands).filter(b => b && fin(b.from) && fin(b.to) && b.to > b.from);
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  if (XL) [x0, x1] = XL;
+  else { for (const q of SER) for (const p of q.P) if (p) { x0 = Math.min(x0, p[0]); x1 = Math.max(x1, p[0]); } for (const v of VL.concat(PT)) { x0 = Math.min(x0, v.x); x1 = Math.max(x1, v.x); } }
+  if (!fin(x0)) { x0 = 0; x1 = 1; } if (!(x1 > x0)) { const d = Math.abs(x0) * 0.1 || 1; x0 -= d; x1 += d; }
+  const inX = x => x >= x0 && x <= x1;
+  if (YL) [y0, y1] = YL;
+  else {
+    for (const q of SER) for (const p of q.P) if (p && inX(p[0])) { y0 = Math.min(y0, p[1]); y1 = Math.max(y1, p[1]); }
+    for (const p of PT) if (inX(p.x)) { y0 = Math.min(y0, p.y); y1 = Math.max(y1, p.y); }
+    if (!fin(y0)) { y0 = LOG ? 0.1 : 0; y1 = LOG ? 10 : 1; }
+    if (LOG) { y0 = 10 ** Math.floor(Math.log10(y0)); y1 = 10 ** Math.ceil(Math.log10(y1)); if (!(y1 > y0)) y1 = y0 * 10; }
+    else { if (!(y1 > y0)) { const d = Math.abs(y0) * 0.1 || 1; y0 -= d; y1 += d; } const pd = (y1 - y0) * 0.06; y0 -= pd; y1 += pd; }
+  }
+  const fy = LOG ? Math.log10 : (v => v), fy0 = fy(y0), fy1 = fy(y1), inY = v => fy(v) >= fy0 - 1e-12 && fy(v) <= fy1 + 1e-12;
+  const ih = W < 480 ? 170 : 190, mb = 40;
+  let ytk;
+  if (LOG) { const d = []; for (let e = Math.ceil(fy0 - 1e-9); e <= fy1 + 1e-9; e++) d.push(e); const st = Math.max(1, Math.ceil(d.length * 17 / ih)); const ex = d.some(e => e >= 5 || e < -3); ytk = d.filter((e, i) => i % st === 0).map(e => [10 ** e, ex ? '1e' + e : e >= 0 ? String(10 ** e) : String(+(10 ** e).toPrecision(1))]); }
+  else ytk = yTicksLin(y0, y1, ih).map(v => [v, tickTxt(v)]);
+  const ml = Math.max(28, Math.max(0, ...ytk.map(t => textW(t[1]))) + 8);
+  let direct = SER.length <= 4, dlw = direct ? Math.min(Math.max(...SER.map(q => textW(q.label))) + 12, Math.round(W * 0.3)) : 0;
+  if (W - ml - dlw < 140) { direct = false; dlw = 0; }
+  const mr = direct ? dlw : 14, iw = W - ml - mr;
+  const X = v => ml + (v - x0) / (x1 - x0) * iw;
+  // reference-line and band labels: rows above the plot, each label in the first row where it overprints nothing
+  const LI = [], rows = [];
+  for (const v of VL) if (inX(v.x)) LI.push({ cx: X(v.x), label: v.label });
+  for (const b of BD) { const a = Math.max(b.from, x0), e = Math.min(b.to, x1); if (e > a) LI.push({ cx: (X(a) + X(e)) / 2, label: b.label }); }
+  LI.sort((a, b) => a.cx - b.cx);
+  for (const it of LI) {
+    it.s = fit(it.label, W * 0.45); const w = textW(it.s); it.cx = Math.min(Math.max(it.cx, w / 2 + 1), W - w / 2 - 1);
+    const b = [it.cx - w / 2, it.cx + w / 2]; let j = 0;
+    while (rows[j] && rows[j].some(q => b[0] < q[1] + 6 && q[0] < b[1] + 6)) j++;
+    (rows[j] = rows[j] || []).push(b); it.row = j;
+  }
+  const mt = 30 + 16 * rows.length, H = mt + ih + mb;
+  const Y = v => mt + (1 - (fy(v) - fy0) / (fy1 - fy0)) * ih;
+  const T = []; let h = '', lab = '';
+  lab += fTxt(T, 2, 13, fit(yl, W - 4), 'start');
+  for (const it of LI) lab += fTxt(T, it.cx, 32 + 16 * it.row, it.s, 'middle');
+  BD.slice().sort((a, b) => a.from - b.from).forEach((b, i) => { const a = Math.max(b.from, x0), e = Math.min(b.to, x1); if (e > a) h += `<rect x="${p1(X(a))}" y="${mt}" width="${p1(X(e) - X(a))}" height="${ih}" style="fill:color-mix(in srgb,var(--ink) ${i % 2 ? 4 : 8}%,transparent)"/>`; });   // neighbours alternate in strength
+  for (const [v, s] of ytk) { const y = Y(v); h += `<line x1="${ml}" x2="${ml + iw}" y1="${p1(y)}" y2="${p1(y)}" stroke="var(--grid)"/>`; lab += fTxt(T, ml - 6, y + 4, s, 'end'); }
+  h += `<line x1="${ml}" x2="${ml + iw}" y1="${mt + ih}" y2="${mt + ih}" stroke="var(--axis)"/>` + xTickLabs(T, x0, x1, X, mt + ih + 17, W);
+  lab += fTxt(T, ml + iw, H - 5, fit(xl, iw), 'end', '', true);
+  for (const v of VL) if (inX(v.x)) { const x = p1(X(v.x)); h += `<line x1="${x}" x2="${x}" y1="${mt}" y2="${mt + ih}" stroke="var(--ink)" opacity="0.6"/>`; }
+  // series: 2 px lines, gaps at null; a point with no drawn neighbour is a dot; segments far outside the x range are not drawn
+  let sh = ''; const LN = [];   // LN: drawn line pieces (screen), which point labels prefer not to cross
+  for (const q of SER) {
+    let d = '', dots = '', pen = false;
+    for (let i = 0; i < q.P.length; i++) {
+      const p = q.P[i], a = q.P[i - 1], b = q.P[i + 1];
+      if (!p || !(inX(p[0]) || (a && inX(a[0])) || (b && inX(b[0])))) { pen = false; continue; }
+      const x = X(p[0]), y = Y(p[1]);
+      if (pen && LN.length < 60000) LN.push([X(a[0]), Y(a[1]), x, y]);
+      d += (pen ? 'L' : 'M') + p1(x) + ' ' + p1(y);
+      if (!a && !b) dots += `M${p1(x - 2.5)} ${p1(y)}a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0`;
+      pen = true;
+    }
+    sh += `<path d="${d}" fill="none" style="stroke:${q.col}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"${q.dash ? ' stroke-dasharray="6 4"' : ''}/>` + (dots ? `<path d="${dots}" style="fill:${q.col}"/>` : '');
+  }
+  const cid = 'ifc' + F.k;
+  h += `<defs><clipPath id="${cid}"><rect x="${ml - 1}" y="${mt - 1}" width="${iw + 2}" height="${ih + 2}"/></clipPath></defs><g clip-path="url(#${cid})">${sh}</g>`;
+  // points: ink dots with a surface ring; labels where they overprint nothing (dots are obstacles too)
+  const PB = PT.filter(p => inX(p.x) && inY(p.y)).map(p => ({ p, x: X(p.x), y: Y(p.y) }));
+  for (const q of PB) T.push([q.x - 5, q.y - 5, q.x + 5, q.y + 5]);
+  // direct labels at the line ends, in the right margin, spread 16 px apart (with a leader where moved); none if they cannot fit
+  if (direct) {
+    const ends = SER.map(q => { for (let i = q.P.length - 1; i >= 0; i--) { const p = q.P[i]; if (p && inX(p[0]) && inY(p[1])) return { q, x: X(p[0]), y: Y(p[1]) }; } return null; }).filter(Boolean).sort((a, b) => a.y - b.y);
+    const lo = mt + 4, hi = mt + ih - 6, gap = 16;
+    if (ends.length && (ends.length - 1) * gap <= hi - lo) {
+      let prev = -Infinity; for (const e of ends) { e.ly = Math.max(e.y, prev + gap, lo); prev = e.ly; }
+      let next = Infinity; for (let i = ends.length - 1; i >= 0; i--) { const e = ends[i]; e.ly = Math.min(e.ly, next - gap, hi); next = e.ly; }
+      for (const e of ends) {
+        const gx = ml + iw + 7;
+        if (Math.abs(e.ly - e.y) > 1.5 || e.x < ml + iw - 1) h += `<path d="M${p1(Math.min(e.x + 3, ml + iw + 1))} ${p1(e.y)}L${p1(gx)} ${p1(e.ly)}" fill="none" style="stroke:${e.q.col}" stroke-width="1" opacity="0.8"/>`;
+        lab += fTxt(T, gx + 3, e.ly + 4, fit(e.q.label, dlw - 12), 'start', 'dl', true);
+      }
+    }
+  }
+  for (const q of PB) { h += `<circle cx="${p1(q.x)}" cy="${p1(q.y)}" r="4" style="fill:var(--ink)" stroke="var(--bg)" stroke-width="2"/>`; lab += fLab(T, dotCands(q.x, q.y), fit(q.p.label, W * 0.4), [ml, mt, ml + iw, mt + ih], LN.concat(VL.filter(v => inX(v.x)).map(v => [X(v.x), mt, X(v.x), mt + ih]))); }
+  h += `<line class="xh" y1="${mt}" y2="${mt + ih}" stroke="var(--ink2)" stroke-width="1" style="display:none"/><g class="xd" style="display:none"></g>`;
+  F.svg.setAttribute('width', W); F.svg.setAttribute('height', H); F.svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  F.svg.innerHTML = h + lab;
+  F.svg.setAttribute('aria-label', plain(f.title || '') + ': ' + yl + ' against ' + xl + ', ' + SER.length + ' series (' + SER.map(q => q.label).join(', ') + '). Arrow keys move the read-out.');
+  F.leg.innerHTML = SER.length >= 2 ? SER.map(q => `<span><i style="${keyBg(q)}"></i>${esc(q.label)}</span>`).join('') : ''; F.leg.hidden = SER.length < 2;
+  // read-out: a crosshair snapped to the nearest x any series records; every series' value there (linear between its
+  // recorded neighbours, exact on a recorded x), the points, lines and bands at that x
+  const UX = [...new Set(SER.flatMap(q => q.P.filter(p => p && inX(p[0])).map(p => p[0])))].sort((a, b) => a - b);
+  const valAt = (q, x) => { for (let i = 0; i < q.P.length; i++) { const p = q.P[i]; if (!p) continue; if (p[0] === x) return p[1]; if (p[0] > x) return null; const n = q.P[i + 1]; if (n && n[0] > x) return LOG ? 10 ** (Math.log10(p[1]) + (x - p[0]) / (n[0] - p[0]) * (Math.log10(n[1]) - Math.log10(p[1]))) : p[1] + (x - p[0]) / (n[0] - p[0]) * (n[1] - p[1]); } return null; };
+  const xh = F.svg.querySelector('.xh'), xd = F.svg.querySelector('.xd');
+  const show = j => {
+    if (!UX.length) return;
+    F.ki = j = Math.max(0, Math.min(UX.length - 1, j));
+    const xv = UX[j], x = X(xv), vals = SER.map(q => ({ q, v: valAt(q, xv) }));
+    xh.setAttribute('x1', p1(x)); xh.setAttribute('x2', p1(x)); xh.style.display = '';
+    xd.innerHTML = vals.filter(r => r.v != null && inY(r.v)).map(r => `<circle cx="${p1(x)}" cy="${p1(Y(r.v))}" r="3.5" style="fill:${r.q.col}" stroke="var(--bg)" stroke-width="2"/>`).join(''); xd.style.display = '';
+    const near = PB.filter(q => Math.abs(q.x - x) <= 6).map(q => `<br><span class="m">point</span> ${esc(q.p.label)} <span class="m">(${esc(fmtV(q.p.x))}, ${esc(fmtV(q.p.y))})</span>`);
+    const vls = VL.filter(v => inX(v.x) && Math.abs(X(v.x) - x) <= 6).map(v => `<br><span class="m">line</span> ${esc(v.label)}`);
+    const bds = BD.filter(b => xv >= b.from && xv <= b.to).map(b => `<br><span class="m">in</span> ${esc(b.label)}`);
+    tipAt(F, `<span class="m">${esc(xl)}</span> ${esc(fmtV(xv))}` + vals.map(r => `<br><i style="${keyBg(r.q)}"></i><b>${r.v == null ? '–' : esc(fmtV(r.v))}</b> <span class="m">${esc(r.q.label)}</span>`).join('') + near.join('') + vls.join('') + bds.join(''), x, mt + 4, W, H, false);
+  };
+  F.at = (px, py) => {
+    if (px < ml - 4 || px > ml + iw + 4 || py < mt - 4 || py > mt + ih + 4 || !UX.length) { hideTip(F); return; }
+    const v = x0 + (px - ml) / iw * (x1 - x0); let j = bs(UX, v); if (j > 0 && Math.abs(UX[j - 1] - v) <= Math.abs(UX[j] - v)) j--; show(j);
+  };
+  F.key = k => { const j = F.ki != null ? F.ki : UX.length >> 1; show(k == null ? j : j + (k === 'ArrowRight' || k === 'ArrowUp' ? 1 : -1)); };
+}
+
+function drawHeat(F, W) {
+  const f = F.f, xs = arr(f.x), ys = arr(f.y), Z = arr(f.z), nx = xs.length, ny = ys.length;
+  const xl = plain(f.x_label || 'x'), yl = plain(f.y_label || 'y'), zl = plain(f.z_label || 'z');
+  F.leg.innerHTML = ''; F.leg.hidden = true;
+  if (nx < 2 || ny < 2 || !xs.every(fin) || !ys.every(fin)) { F.svg.innerHTML = ''; console.error('heatmap figure without a grid: ' + plain(f.title || '')); return; }
+  const edges = c => { const e = [c[0] - (c[1] - c[0]) / 2]; for (let i = 1; i < c.length; i++) e.push((c[i - 1] + c[i]) / 2); e.push(c[c.length - 1] + (c[c.length - 1] - c[c.length - 2]) / 2); return e; };
+  const ex = edges(xs), ey = edges(ys);
+  let zlo = Infinity, zhi = -Infinity;
+  for (const row of Z) for (const v of arr(row)) if (fin(v)) { zlo = Math.min(zlo, v); zhi = Math.max(zhi, v); }
+  const ZL = lim2(f.z_lim); if (ZL) [zlo, zhi] = ZL;
+  if (!fin(zlo)) { zlo = 0; zhi = 1; } if (!(zhi > zlo)) zhi = zlo + (Math.abs(zlo) * 0.1 || 1);
+  const mt = 30, mb = 40, barW = 10;
+  let ih = W < 480 ? 200 : 240, ztk, ytk, ml, mr, iw;
+  const lay = () => {
+    ztk = yTicksLin(zlo, zhi, ih).filter(v => v >= zlo && v <= zhi);
+    ytk = yTicksLin(ey[0], ey[ny], ih).filter(v => v >= ey[0] && v <= ey[ny]);
+    ml = Math.max(28, Math.max(0, ...ytk.map(v => textW(tickTxt(v)))) + 8);
+    mr = 16 + barW + 6 + Math.max(0, ...ztk.map(v => textW(tickTxt(v)))); iw = W - ml - mr;
+  };
+  lay();
+  // equal_scale: a unit of x and of y the same length; the height follows the width (80 px to 300 / 340 px), and a
+  // plot too wide for the tallest height is narrowed instead (the colour scale moves with it)
+  if (f.equal_scale === true) {
+    const r = (ey[ny] - ey[0]) / (ex[nx] - ex[0]);
+    ih = Math.round(Math.min(W < 480 ? 300 : 340, Math.max(80, iw * r))); lay();
+    if (iw * r > ih) iw = ih / r; else if (iw * r >= 80) ih = iw * r;
+  }
+  const H = mt + ih + mb;
+  const X = v => ml + (v - ex[0]) / (ex[nx] - ex[0]) * iw, Y = v => mt + (1 - (v - ey[0]) / (ey[ny] - ey[0])) * ih;
+  const T = []; let h = '', lab = '';
+  { const zt = fit(zl, W * 0.45), zw = textW(zt); lab += fTxt(T, W - 2, 13, zt, 'end') + fTxt(T, 2, 13, fit(yl, W - zw - 14), 'start', '', true); }
+  // cells (a run of equal colours along a row is one rect), clipped to the plot
+  let cells = '';
+  for (let j = 0; j < ny; j++) {
+    const row = arr(Z[j]), ya = Y(ey[j + 1]), yb = Y(ey[j]); let run = null;
+    const flush = () => { if (run) cells += `<rect x="${p1(run.x)}" y="${p1(ya)}" width="${p1(run.e - run.x + 0.6)}" height="${p1(yb - ya + 0.6)}" style="fill:${run.c}"/>`; run = null; };
+    for (let i = 0; i < nx; i++) {
+      const v = row[i]; if (!fin(v)) { flush(); continue; }
+      const c = seqFill((v - zlo) / (zhi - zlo)), xa = X(ex[i]), xb = X(ex[i + 1]);
+      if (run && run.c === c) run.e = xb; else { flush(); run = { x: xa, e: xb, c }; }
+    }
+    flush();
+  }
+  const cid = 'ifc' + F.k;
+  h += `<defs><clipPath id="${cid}"><rect x="${ml}" y="${mt}" width="${iw}" height="${ih}"/></clipPath></defs><g clip-path="url(#${cid})" shape-rendering="crispEdges">${cells}</g>`;
+  h += `<line x1="${ml}" x2="${ml + iw}" y1="${mt + ih}" y2="${mt + ih}" stroke="var(--axis)"/><line x1="${ml}" x2="${ml}" y1="${mt}" y2="${mt + ih}" stroke="var(--axis)"/>`;
+  for (const v of ytk) { const y = Y(v); h += `<line x1="${ml - 4}" x2="${ml}" y1="${p1(y)}" y2="${p1(y)}" stroke="var(--axis)"/>`; lab += fTxt(T, ml - 6, y + 4, tickTxt(v), 'end', '', true); }
+  h += xTickLabs(T, ex[0], ex[nx], X, mt + ih + 17, W);
+  lab += fTxt(T, ml + iw, H - 5, fit(xl, iw), 'end', '', true);
+  // colour scale: the same fill as the cells, low at the bottom
+  { const bx = ml + iw + 16, n = 48; for (let k = 0; k < n; k++) { const y = mt + ih - (k + 1) * ih / n; h += `<rect x="${bx}" y="${p1(y)}" width="${barW}" height="${p1(ih / n + 0.6)}" style="fill:${seqFill((k + 0.5) / n)}" shape-rendering="crispEdges"/>`; }
+    for (const v of ztk) { const y = mt + (1 - (v - zlo) / (zhi - zlo)) * ih; h += `<line x1="${bx + barW}" x2="${bx + barW + 3}" y1="${p1(y)}" y2="${p1(y)}" stroke="var(--axis)"/>`; lab += fTxt(T, bx + barW + 5, y + 4, tickTxt(v), 'start', '', true); } }
+  // segments (ink over a surface halo), then points; their labels where they overprint nothing
+  const area = [ml, mt, ml + iw, mt + ih];
+  const SG = arr(f.segments).filter(s => s && [s.x1, s.y1, s.x2, s.y2].every(fin)).map(s => ({ s, a: [X(s.x1), Y(s.y1)], b: [X(s.x2), Y(s.y2)] }));
+  const PB = arr(f.points).filter(p => p && fin(p.x) && fin(p.y)).map(p => ({ p, x: X(p.x), y: Y(p.y) })).filter(q => q.x >= ml && q.x <= ml + iw && q.y >= mt && q.y <= mt + ih);
+  let marks = '';
+  for (const g of SG) { const d = `M${p1(g.a[0])} ${p1(g.a[1])}L${p1(g.b[0])} ${p1(g.b[1])}`; marks += `<path d="${d}" fill="none" stroke="var(--bg)" stroke-width="4.5" stroke-linecap="round" opacity="0.85"/><path d="${d}" fill="none" stroke="var(--ink)" stroke-width="1.75" stroke-linecap="round"/>`; }
+  for (const q of PB) { marks += `<circle cx="${p1(q.x)}" cy="${p1(q.y)}" r="4" style="fill:var(--ink)" stroke="var(--bg)" stroke-width="2"/>`; T.push([q.x - 5, q.y - 5, q.x + 5, q.y + 5]); }
+  h += `<g clip-path="url(#${cid})">${marks}</g>`;
+  const LS = SG.map(g => [g.a[0], g.a[1], g.b[0], g.b[1]]);   // segment labels and point labels prefer not to cross a segment
+  for (const q of PB) lab += fLab(T, dotCands(q.x, q.y), fit(q.p.label, W * 0.4), area, LS);
+  for (const g of SG) {
+    const s = fit(g.s.label, W * 0.4), w = textW(s), dx = g.b[0] - g.a[0], dy = g.b[1] - g.a[1], L = Math.hypot(dx, dy) || 1, nx_ = -dy / L, ny_ = dx / L, cands = [];
+    // sd = 1 is the right of a -> b in data (y up), on screen too (the axes keep their sense); side picks one
+    for (const t of [0.5, 0.3, 0.7, 0.15, 0.85]) for (const sd of g.s.side === 'right' ? [1] : g.s.side === 'left' ? [-1] : [1, -1]) { const off = Math.abs(nx_) * w / 2 + Math.abs(ny_) * 7.5 + 6, cx = g.a[0] + dx * t + nx_ * sd * off, cy = g.a[1] + dy * t + ny_ * sd * off; cands.push([cx, cy + 4.5, 'middle']); }
+    lab += fLab(T, cands, s, area, LS);
+  }
+  h += `<rect class="hc" fill="none" stroke="var(--bg)" stroke-width="3.5" style="display:none"/><rect class="hc" fill="none" stroke="var(--ink)" stroke-width="1.5" style="display:none"/>`;
+  F.svg.setAttribute('width', W); F.svg.setAttribute('height', H); F.svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  F.svg.innerHTML = h + lab;
+  F.svg.setAttribute('aria-label', plain(f.title || '') + ': ' + zl + ' over ' + xl + ' and ' + yl + ', ' + nx + ' by ' + ny + ' cells, colour range ' + fmtV(zlo) + ' to ' + fmtV(zhi) + '. Arrow keys move the read-out.');
+  // read-out: the cell under the pointer (outlined): its value, x, y, and any point or segment label within 8 px
+  const hc = [...F.svg.querySelectorAll('.hc')];
+  const idx = (e, v) => { if (!(v >= e[0] && v <= e[e.length - 1])) return -1; let lo = 0, hi = e.length - 2; while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (e[mid] <= v) lo = mid; else hi = mid - 1; } return lo; };
+  const segD = (g, x, y) => { const vx = g.b[0] - g.a[0], vy = g.b[1] - g.a[1], L2 = vx * vx + vy * vy || 1, t = Math.max(0, Math.min(1, ((x - g.a[0]) * vx + (y - g.a[1]) * vy) / L2)); return Math.hypot(g.a[0] + t * vx - x, g.a[1] + t * vy - y); };
+  const show = (i, j) => {
+    F.ci = i = Math.max(0, Math.min(nx - 1, i)); F.cj = j = Math.max(0, Math.min(ny - 1, j));
+    const xa = X(ex[i]), xb = X(ex[i + 1]), ya = Y(ey[j + 1]), yb = Y(ey[j]), v = arr(Z[j])[i], cx = (xa + xb) / 2, cy = (ya + yb) / 2;
+    for (const r of hc) { r.setAttribute('x', p1(xa)); r.setAttribute('y', p1(ya)); r.setAttribute('width', p1(Math.max(2, xb - xa))); r.setAttribute('height', p1(Math.max(2, yb - ya))); r.style.display = ''; }
+    const clip = !fin(v) ? '' : v > zhi ? ` <span class="m">(above the colour range: drawn at ${esc(fmtV(zhi))})</span>` : v < zlo ? ` <span class="m">(below the colour range: drawn at ${esc(fmtV(zlo))})</span>` : '';
+    const near = PB.filter(q => Math.hypot(q.x - cx, q.y - cy) <= 8).map(q => `<br><span class="m">point</span> ${esc(q.p.label)}`).concat(SG.filter(g => segD(g, cx, cy) <= 8).map(g => `<br><span class="m">line</span> ${esc(g.s.label)}`));
+    tipAt(F, `<b>${fin(v) ? esc(fmtV(v)) : 'no value'}</b> <span class="m">${esc(zl)}</span>${clip}<br><span class="m">${esc(xl)}</span> ${esc(fmtV(xs[i]))}, <span class="m">${esc(yl)}</span> ${esc(fmtV(ys[j]))}` + near.join(''), cx, ya, W, H, true);
+  };
+  F.at = (px, py) => { const i = idx(ex, ex[0] + (px - ml) / iw * (ex[nx] - ex[0])), j = idx(ey, ey[0] + (1 - (py - mt) / ih) * (ey[ny] - ey[0])); if (i < 0 || j < 0) hideTip(F); else show(i, j); };
+  F.key = k => { const i = F.ci != null ? F.ci : nx >> 1, j = F.cj != null ? F.cj : ny >> 1; show(i + (k === 'ArrowRight' ? 1 : k === 'ArrowLeft' ? -1 : 0), j + (k === 'ArrowUp' ? 1 : k === 'ArrowDown' ? -1 : 0)); };
+}
+
+function drawFigs() {
+  if (!POP.el || POP.el.hidden) return;
+  POP.w = POP.body.clientWidth;
+  for (const F of POP.figs) {
+    const W = Math.floor(F.box.clientWidth); if (W < 120) continue;
+    hideTip(F); F.ki = F.ci = F.cj = null;
+    try { (F.f.kind === 'heatmap' ? drawHeat : drawCurves)(F, W); }
+    catch (e) { F.svg.innerHTML = ''; F.leg.hidden = false; F.leg.textContent = 'this figure could not be drawn'; console.error('figure ' + plain(F.f.title || '') + ': ' + e); }
+  }
+}
+function placePop(redraw) {
+  const el = POP.el; if (!el || el.hidden) return;
+  const sheet = window.innerWidth < 600, vw = document.documentElement.clientWidth, vh = window.innerHeight;
+  el.classList.toggle('sheet', sheet);
+  if (sheet) el.style.left = el.style.top = el.style.width = el.style.maxHeight = '';
+  else { el.style.width = Math.min(640, vw - 24) + 'px'; el.style.maxHeight = (vh - 24) + 'px'; }
+  if (redraw || POP.body.clientWidth !== POP.w) drawFigs();
+  if (sheet || !POP.opener) return;
+  const r = POP.opener.getBoundingClientRect(), w = el.offsetWidth, ht = el.offsetHeight;
+  // beside its panel where the screen has room (two columns): over the other column, the panel's chart left in view
+  const P = (POP.opener.closest('.panel') || POP.opener).getBoundingClientRect(), bx = P.right + 12 + w <= vw - 12 ? P.right + 12 : P.left - 12 - w;
+  if (bx >= 12) { el.style.left = bx + 'px'; el.style.top = Math.max(12, Math.min(r.top, vh - 12 - ht)) + 'px'; return; }
+  let top = r.bottom + 6;
+  if (top + ht > vh - 12) { const up = r.top - 6 - ht; top = up >= 12 ? up : Math.max(12, vh - 12 - ht); }
+  el.style.left = Math.max(12, Math.min(r.left - 8, vw - w - 12)) + 'px'; el.style.top = top + 'px';
+}
+function closeInfo(restore) {
+  const el = POP.el; if (!el || el.hidden) return null;
+  const b = POP.opener;
+  el.hidden = true; POP.body.innerHTML = ''; POP.figs = []; POP.opener = null; POP.w = 0;
+  if (b) { b.setAttribute('aria-expanded', 'false'); if (restore) b.focus({ preventScroll: true }); }
+  return b;
+}
+function openInfo(pi, btn) {
+  const p = PANELS[pi], inf = p && infoOf(p); if (!inf) return;
+  if (!POP.el) {
+    const el = POP.el = document.createElement('div');
+    el.id = 'infoPop'; el.className = 'ipop'; el.hidden = true; el.tabIndex = -1;
+    el.setAttribute('role', 'dialog'); el.setAttribute('aria-modal', 'false'); el.setAttribute('aria-labelledby', 'ipopH');
+    el.innerHTML = '<div class="ipop-head"><h2 id="ipopH"></h2><button type="button" class="ipop-x">×</button></div><div class="ipop-body"></div>';
+    document.body.appendChild(el);
+    POP.body = el.querySelector('.ipop-body');
+    el.querySelector('.ipop-x').addEventListener('click', () => closeInfo(true));
+    el.addEventListener('pointermove', e => { const F = POP.figs.find(F => F.svg.contains(e.target)); for (const G of POP.figs) if (G !== F) hideTip(G); if (F && F.at) { const r = F.svg.getBoundingClientRect(); F.at(e.clientX - r.left, e.clientY - r.top); } });
+    el.addEventListener('pointerdown', e => { const F = POP.figs.find(F => F.svg.contains(e.target)); if (F && F.at) { const r = F.svg.getBoundingClientRect(); F.at(e.clientX - r.left, e.clientY - r.top); } });
+    el.addEventListener('pointerleave', () => { for (const F of POP.figs) hideTip(F); });
+    el.addEventListener('focusin', e => { const F = POP.figs.find(F => F.svg === e.target); if (F && F.key) F.key(null); });
+    el.addEventListener('focusout', e => { const F = POP.figs.find(F => F.svg === e.target); if (F) hideTip(F); });
+    el.addEventListener('keydown', e => { const F = POP.figs.find(F => F.svg === e.target); if (F && F.key && /^Arrow(Left|Right|Up|Down)$/.test(e.key)) { e.preventDefault(); F.key(e.key); } });
+    if (window.ResizeObserver) new ResizeObserver(() => { if (!el.hidden && !POP.ro) POP.ro = requestAnimationFrame(() => { POP.ro = 0; if (!el.hidden && POP.body.clientWidth !== POP.w) drawFigs(); }); }).observe(POP.body);
+  }
+  const el = POP.el;
+  if (POP.opener && POP.opener !== btn) POP.opener.setAttribute('aria-expanded', 'false');
+  POP.opener = btn; btn.setAttribute('aria-expanded', 'true');
+  el.querySelector('#ipopH').textContent = plain(p.name);
+  el.querySelector('.ipop-x').setAttribute('aria-label', 'Close about ' + plain(p.name));
+  const figs = arr(inf.figures).filter(f => f && typeof f === 'object').slice(0, 3);
+  POP.body.innerHTML = paras(inf.text) + figs.map(f => `<figure class="ifig">${f.title ? `<h3>${esc(f.title)}</h3>` : ''}<div class="ileg" hidden></div><div class="ifbox"><svg role="img" tabindex="0"></svg><div class="ftip" hidden></div></div>${f.caption ? `<figcaption>${md(f.caption)}</figcaption>` : ''}</figure>`).join('');
+  POP.figs = [...POP.body.querySelectorAll('.ifig')].map((fg, k) => ({ f: figs[k], k, leg: fg.querySelector('.ileg'), box: fg.querySelector('.ifbox'), svg: fg.querySelector('svg'), tip: fg.querySelector('.ftip') }));
+  el.hidden = false; el.scrollTop = 0;
+  placePop(true);
+  el.focus({ preventScroll: true });
+}
+if (PANELS.some(infoOf)) {
+  grid.addEventListener('click', e => { const b = e.target.closest('button.about'); if (!b) return; if (POP.opener === b && POP.el && !POP.el.hidden) closeInfo(true); else openInfo(+b.dataset.pi, b); });
+  // Esc closes the call-out first (capture: before the page's own Esc, which clears the selection)
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && POP.el && !POP.el.hidden) { e.stopPropagation(); e.preventDefault(); closeInfo(true); } }, true);
+  // focus landing anywhere outside it (other than its button) closes it, also after Tab left the page and came back
+  // (focus leaving the page alone, e.g. to another window, does not)
+  document.addEventListener('focusin', e => { if (POP.el && !POP.el.hidden && !POP.el.contains(e.target) && e.target !== POP.opener) closeInfo(false); });
+  // a press outside closes it (the press still acts on what it hits); focus returns to the button unless the press took it
+  document.addEventListener('pointerdown', e => {
+    if (!POP.el || POP.el.hidden || POP.el.contains(e.target) || (e.target.closest && e.target.closest('button.about'))) return;
+    const b = closeInfo(false);
+    setTimeout(() => { const a = document.activeElement; if (b && (!a || a === document.body)) b.focus({ preventScroll: true }); }, 0);
+  }, true);
+  const rePlace = () => { if (POP.el && !POP.el.hidden && !POP.raf) POP.raf = requestAnimationFrame(() => { POP.raf = 0; placePop(false); }); };
+  window.addEventListener('resize', rePlace); window.addEventListener('scroll', rePlace, { passive: true });
+}
 
 function update(persist = true) {
   if (persist) save();

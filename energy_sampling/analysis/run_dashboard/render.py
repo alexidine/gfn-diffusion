@@ -4,7 +4,9 @@ The page (template.html) is the toy-ladder run-zoo dashboard with every zoo-spec
 chart per panel (a problem, a system, a test case), every config's runs drawn on it against a grey baseline, a
 metric menu, x-axis switch, knob filters, colour by config or by knob, multi-select (click lines, rows or legend),
 hover read-outs, a run-details drawer that marks what differs from the baseline, and a sortable table of end values
-with their ratio to the baseline, tinted by which way is better.
+with their ratio to the baseline, tinted by which way is better.  A panel may carry a call-out (panels[].info): an
+'about' button that opens the panel's motivation in words and up to three figures drawn from data (curves along a
+coordinate, a heatmap over a plane), e.g. the potential-energy surface the problem is posed on.
 
     python analysis/run_dashboard/render.py data.json page.html       (from energy_sampling/)
 
@@ -41,8 +43,37 @@ nothing else is interpreted.  Bidirectional-override characters are not displaye
                both values are > 0; tinting needs ratio and better.  line_label: the dashed line's name in tooltips
                for this metric (default terms.line).  end_only: the metric is recorded once per run (at its end); the
                panel then draws one dot per run, configs side by side, instead of curves
-  panels       [{id, name, desc?, lines?: {metric_id: [{y, label}]}}]  one chart each, in this order.  Panel lines are
-               drawn in addition to the metric's lines (a per-panel pass mark, a per-panel target)
+  panels       [{id, name, desc?, lines?: {metric_id: [{y, label}]}, info?}]  one chart each, in this order.  Panel lines
+               are drawn in addition to the metric's lines (a per-panel pass mark, a per-panel target)
+    info       {text, figures?: [figure, ...]}  the panel's call-out: an 'about' button in the panel's header opens it
+               (a popover by the panel; a bottom sheet on a phone), headed by the panel name.  text (md): why the panel
+               (problem) is there, its motivation; a blank line starts a new paragraph.  figures: at most 3, drawn
+               below the text, each as a chart with hover read-outs.  A figure is data, never markup:
+                 {title, kind: "curves" | "heatmap", x_label, y_label, caption? (md), + the kind's keys}
+               kind "curves" (y against x: a potential along a coordinate, a free-energy profile):
+                 series    [{label, x: [...], y: [...], dash?: bool}]  1..6 series, colours in this order; x and y of
+                           equal length (at most 5,000), numbers or null (null = a gap), x increasing (nulls aside).
+                           A legend from 2 series; direct labels at the line ends up to 4
+                 y_scale?  "linear" (default) | "log" (values <= 0 are gaps)
+                 x_lim?, y_lim?  [lo, hi], lo < hi (log: both > 0); default: the data's range, with the vlines and points
+                 vlines?   [{x, label}] (at most 8)  labelled vertical lines (a barrier top, a dividing surface)
+                 points?   [{x, y, label}] (at most 12)  labelled dots (a minimum, a saddle)
+                 bands?    [{from, to, label}] (at most 6), from < to  shaded x-ranges (a basin, a held-out window)
+               kind "heatmap" (z over an x-y grid: a 2-D potential):
+                 x, y      cell centres, increasing numbers (at least 2 each)
+                 z         [[...]]: len(y) rows of len(x) numbers or null; z[j][i] is the value at (x[i], y[j]); null =
+                           no cell.  At most 10,000 cells (thin a finer grid)
+                 z_label   the colour scale's name and unit (one sequential hue, light = low on a light page)
+                 z_lim?    [lo, hi], lo < hi: the colour range; values outside are drawn at the nearer end (the read-out
+                           shows the value).  Default: the data's range
+                 points?   [{x, y, label}] (at most 12)  labelled dots
+                 segments? [{x1, y1, x2, y2, label, side?}] (at most 8)  labelled lines (a reaction coordinate, a
+                           dividing line).  side "left" | "right": put the label only on that side of the line, looking
+                           from (x1, y1) to (x2, y2) with y up (with no room there, the read-out carries it); default
+                           either side
+                 equal_scale? true: one unit of x and of y take the same length on screen, so a direction in the
+                           plane reads at its true angle (the plot's height follows its width, within limits)
+               Labels are required everywhere.  No other keys are allowed in info, a figure or a figure's items
   baseline?    cid of the reference config (null or absent: no baseline; no ratios, no grey layer)
   knobs?       [{name, label, base, values: [...]}]  the settings configs differ in; base = the baseline's value
                (null: not recorded).  values lists the values to offer as filters (values seen in configs are added
@@ -114,6 +145,14 @@ SCALES = ("log", "linear", "symlog")
 RUN_KEYS = {"name", "cid", "panel", "seed", "status", "error", "points", "line", "end", "extent", "bands", "marks",
             "pass_end", "pass_at"}
 HREF_SCHEMES = ("", "http", "https", "file")
+# panel call-outs (panels[].info): allowed keys and sizes
+INFO_KEYS = {"text", "figures"}
+FIG_COMMON = {"title", "kind", "x_label", "y_label", "caption"}
+FIG_KEYS = {"curves": FIG_COMMON | {"series", "y_scale", "x_lim", "y_lim", "vlines", "points", "bands"},
+            "heatmap": FIG_COMMON | {"x", "y", "z", "z_label", "z_lim", "points", "segments", "equal_scale"}}
+FIG_ITEMS = {"vlines": (("x",), 8), "points": (("x", "y"), 12), "bands": (("from", "to"), 6),
+             "segments": (("x1", "y1", "x2", "y2"), 8)}   # key -> (numeric fields besides label, at most)
+MAX_FIGURES, MAX_SERIES, MAX_SERIES_LEN, MAX_CELLS = 3, 6, 5000, 10000
 
 
 def clean(o):
@@ -146,6 +185,172 @@ def href_ok(h):
         return urlsplit(s).scheme.lower() in HREF_SCHEMES
     except ValueError:
         return False
+
+
+def info_problems(info, where):
+    """Problems in one panel's call-out (panels[].info, format in the module docstring) as a list of strings."""
+    err = []
+    if not isinstance(info, dict):
+        return [f"{where}: expected an object {{text, figures?}}, got {type(info).__name__}"]
+
+    def keys(o, allowed, w):
+        extra = sorted(str(k) for k in set(o) - allowed)
+        if extra:
+            err.append(f"{w}: unknown keys {extra} (allowed: {sorted(allowed)})")
+
+    def text(o, k, w, required=True):
+        v = o.get(k)
+        if v is None and not required:
+            return
+        if not isinstance(v, str) or not v.strip():
+            err.append(f"{w}.{k}: " + ("needs a non-empty text" if v is None or isinstance(v, str) else f"expected text, got {type(v).__name__}"))
+
+    def lim(o, k, w, log=False):
+        v = o.get(k)
+        if v is None:
+            return
+        if not (isinstance(v, list) and len(v) == 2 and all(num(q) for q in v)):
+            err.append(f"{w}.{k}: expected [lo, hi], two numbers")
+        elif not v[0] < v[1]:
+            err.append(f"{w}.{k}: lo must be below hi ({v})")
+        elif log and v[0] <= 0:
+            err.append(f"{w}.{k}: both ends must be > 0 on a log scale ({v})")
+
+    def increasing(v, w, nulls):
+        """v a list of numbers (or null where nulls), strictly increasing over its numbers; problems appended."""
+        if not isinstance(v, list):
+            err.append(f"{w}: expected a list, got {type(v).__name__}")
+            return False
+        none = object()
+        bad = next((q for q in v if not (num(q) or (nulls and q is None))), none)
+        if bad is not none:
+            err.append(f"{w}: values must be numbers{' or null' if nulls else ''} (found {bad!r})")
+            return False
+        xs = [q for q in v if q is not None]
+        k = next((i for i in range(1, len(xs)) if not xs[i] > xs[i - 1]), None)
+        if k is not None:
+            err.append(f"{w}: must increase ({xs[k - 1]!r} then {xs[k]!r})")
+            return False
+        return True
+
+    def items(o, k, w):
+        v = o.get(k)
+        if v is None:
+            return
+        fields, cap = FIG_ITEMS[k]
+        if not isinstance(v, list):
+            err.append(f"{w}.{k}: expected a list, got {type(v).__name__}")
+            return
+        if len(v) > cap:
+            err.append(f"{w}.{k}: at most {cap} (got {len(v)})")
+        for j, it in enumerate(v):
+            wj = f"{w}.{k}[{j}]"
+            if not isinstance(it, dict):
+                err.append(f"{wj}: expected an object {{{', '.join(fields)}, label}}")
+                continue
+            keys(it, set(fields) | {"label"} | ({"side"} if k == "segments" else set()), wj)
+            if k == "segments" and it.get("side") is not None and it["side"] not in ("left", "right"):
+                err.append(f"{wj}.side: 'left' or 'right'")
+            for f in fields:
+                if not num(it.get(f)):
+                    err.append(f"{wj}.{f}: expected a number, got {type(it.get(f)).__name__}")
+            text(it, "label", wj)
+            if k == "bands" and num(it.get("from")) and num(it.get("to")) and not it["from"] < it["to"]:
+                err.append(f"{wj}: from must be below to ({it['from']} >= {it['to']})")
+
+    keys(info, INFO_KEYS, where)
+    text(info, "text", where)
+    figs = info.get("figures")
+    if figs is None:
+        return err
+    if not isinstance(figs, list):
+        return err + [f"{where}.figures: expected a list, got {type(figs).__name__}"]
+    if len(figs) > MAX_FIGURES:
+        err.append(f"{where}.figures: at most {MAX_FIGURES} (got {len(figs)})")
+    for fi, f in enumerate(figs):
+        w = f"{where}.figures[{fi}]"
+        if not isinstance(f, dict):
+            err.append(f"{w}: expected an object (a figure is data, never markup), got {type(f).__name__}")
+            continue
+        kind = f.get("kind")
+        if kind not in FIG_KEYS:
+            err.append(f"{w}.kind: 'curves' or 'heatmap', got {kind!r}")
+            continue
+        keys(f, FIG_KEYS[kind], w)
+        for k in ("title", "x_label", "y_label"):
+            text(f, k, w)
+        text(f, "caption", w, required=False)
+        items(f, "points", w)
+        if kind == "curves":
+            ys = f.get("y_scale", "linear")
+            if ys not in ("linear", "log"):
+                err.append(f"{w}.y_scale: 'linear' or 'log', got {ys!r}")
+            log = ys == "log"
+            lim(f, "x_lim", w)
+            lim(f, "y_lim", w, log)
+            for k in ("vlines", "bands"):
+                items(f, k, w)
+            ss = f.get("series")
+            if not isinstance(ss, list) or not 1 <= len(ss) <= MAX_SERIES:
+                err.append(f"{w}.series: a list of 1..{MAX_SERIES} series" + (f" (got {len(ss)})" if isinstance(ss, list) else ""))
+                continue
+            for si, s in enumerate(ss):
+                wi = f"{w}.series[{si}]"
+                if not isinstance(s, dict):
+                    err.append(f"{wi}: expected an object {{label, x, y, dash?}}")
+                    continue
+                keys(s, {"label", "x", "y", "dash"}, wi)
+                text(s, "label", wi)
+                if s.get("dash") is not None and not isinstance(s["dash"], bool):
+                    err.append(f"{wi}.dash: true or false")
+                okx = increasing(s.get("x"), f"{wi}.x", True)
+                y = s.get("y")
+                if not isinstance(y, list):
+                    err.append(f"{wi}.y: expected a list, got {type(y).__name__}")
+                    continue
+                bad = next((q for q in y if q is not None and not num(q)), None)
+                if bad is not None:
+                    err.append(f"{wi}.y: values must be numbers or null (found {bad!r})")
+                    continue
+                if not okx:
+                    continue
+                if len(s["x"]) != len(y):
+                    err.append(f"{wi}: x and y of different lengths ({len(s['x'])}, {len(y)})")
+                elif len(y) > MAX_SERIES_LEN:
+                    err.append(f"{wi}: at most {MAX_SERIES_LEN} points (got {len(y)}); thin the series")
+                elif not any(num(a) and num(b) and (b > 0 or not log) for a, b in zip(s["x"], y)):
+                    err.append(f"{wi}: no point to draw (no x, y pair of numbers{', y > 0' if log else ''})")
+        else:
+            text(f, "z_label", w)
+            lim(f, "z_lim", w)
+            if f.get("equal_scale") is not None and not isinstance(f["equal_scale"], bool):
+                err.append(f"{w}.equal_scale: true or false")
+            items(f, "segments", w)
+            okx = increasing(f.get("x"), f"{w}.x", False)
+            oky = increasing(f.get("y"), f"{w}.y", False)
+            if not (okx and oky):
+                continue
+            nx, ny = len(f["x"]), len(f["y"])
+            if nx < 2 or ny < 2:
+                err.append(f"{w}: x and y need at least 2 cell centres each (got {nx}, {ny})")
+                continue
+            if nx * ny > MAX_CELLS:
+                err.append(f"{w}: {nx} x {ny} = {nx * ny} cells, at most {MAX_CELLS}; thin the grid")
+                continue
+            z = f.get("z")
+            if not isinstance(z, list) or len(z) != ny:
+                err.append(f"{w}.z: expected len(y) = {ny} rows" + (f", got {len(z)}" if isinstance(z, list) else f", got {type(z).__name__}"))
+                continue
+            rowbad = next((j for j, row in enumerate(z) if not isinstance(row, list) or len(row) != nx), None)
+            if rowbad is not None:
+                err.append(f"{w}.z[{rowbad}]: expected a row of len(x) = {nx} values")
+                continue
+            bad = next((q for row in z for q in row if q is not None and not num(q)), None)
+            if bad is not None:
+                err.append(f"{w}.z: values must be numbers or null (found {bad!r})")
+            elif not any(num(q) for row in z for q in row):
+                err.append(f"{w}.z: no number to draw")
+    return err
 
 
 def validate(d):
@@ -265,6 +470,8 @@ def validate(d):
         if not isinstance(p, dict):
             continue
         opt(p, "desc", str, f"panels[{i}]")
+        if p.get("info") is not None:
+            err.extend(info_problems(p["info"], f"panels[{i}].info"))
         for k, lns in dct(p.get("lines"), f"panels[{i}].lines").items():
             if k not in m_ids:
                 err.append(f"panels[{i}].lines: unknown metric '{k}'")

@@ -4,10 +4,10 @@ the contract in analysis/run_dashboard/render.py), validate it, and optionally r
     python analysis/nsde_toys/dashboard_data.py [--out SCRATCH/nsde_toys/dashboard/data.json]
                                                 [--page [SCRATCH/nsde_toys/dashboard/index.html]]   (from energy_sampling/)
 
-Exits non-zero if render.validate reports any problem.  Prints seven labelled self-check tables (baseline membership,
+Exits non-zero if render.validate reports any problem.  Prints eight labelled self-check tables (baseline membership,
 config diffs against the battery flags, end KL against the raw run files, run counts and status per wave, repeated
 runs: a config whose finished runs all repeat an earlier config's panel, seed and effective args is labelled 'repeat
-of'; run start times; the barrier-ladder rungs against their grids).
+of'; run start times; the barrier-ladder rungs against their grids; each panel call-out's grid).
 
 Sources (read-only): battery specs analysis/nsde_toys/batteries/<wave>.json; runs SCRATCH/nsde_toys/out/<wave>/
 <arm>_s<seed>.{json,log}; endpoint reweighting SCRATCH/nsde_toys/out/reweight/<wave>.json and w10_readout.json; grids
@@ -19,6 +19,11 @@ eps x at another beta per arm) is one panel, each arm a config with its beta and
 scored against its own arm's grid; its base arm (beta 5, a grid equal to the default to rounding) stays its own config.
 Any other battery whose grids set a potential other than the default (beta, h, a, eps) = (5, 1, 1, 0.25) of
 ground_truth.py is skipped with a note on stderr.
+Call-outs: every panel carries panels[].info, its motivation in words (taken from the battery notes, the results
+record docs/results/nsde-half-bridge-toys-2026-12-03.md and the design note's section 3.19 and Table 10, each text
+ending with its sources) and up to three figures computed from the panel's grids and potential: beta U along x (or
+along e) with the start, minima, barrier top and B marked, the endpoint laws pi and p_T(.|A) the bias must connect,
+the 2D well as a heatmap, the harmonic profile across e, the ladder's four rungs.  Table (h) checks each grid.
 Config order: each config carries t0, the earliest start of its runs (epoch seconds; the page lists configs oldest
 first).  A finished run started at its json's modification time minus the json's wall_s; an unfinished run at its
 log's modification time minus the wall_s of the log's last round line (the log's modification time itself while it
@@ -553,7 +558,7 @@ def build():
                                        spread=fp["logw_spread"], herr=fp["helper_err"], ess=fp["ess_frac"],
                                        var_delta=fp["var_delta"], rw_z=z)
                             entries.append(dict(base, start_key=key, A=gp["A"], piB=gp["piB"], cost=gp["KL_pi_pT"],
-                                                pTB=gp.get("pTB"), heldout=gp.get("heldout"),
+                                                pTB=gp.get("pTB"), heldout=gp.get("heldout"), gt_path=gp.get("path"),
                                                 in_window=gp.get("in_window"), pts=pts, line=line, end=end,
                                                 raw_kl=fp["KL_to_target"]))
                         continue
@@ -642,6 +647,465 @@ RECIPE_MEMBERS = {   # panel -> [(wave, arm)] that are the recipe if their effec
     "d2": [("w9_nd_dec03", "d2_ou")], "d8": [("w9_nd_dec03", "d8_ou")], "d32": [("w9_nd_dec03", "d32_ou")],
 }
 REF = ("w5_dec02", "R2", 2)
+
+
+# ---------------------------------------------------------------------------------------------------- panel call-outs
+# panels[].info: each panel's motivation in words and its potential drawn from data.  Every 'why' comes from a battery
+# note (analysis/nsde_toys/batteries/<wave>.json), the results record RECORD or the design note DESIGN (section 3.19 and
+# Table 10's rungs O1, O2); each text ends with its sources.  Every number in a figure, and every grid number in a text
+# (pi(B), p_T(B|A), the exact cost, positions and heights on U), is computed here from the grids and the potential.
+DESIGN = "docs/design/neural_sde_enhanced_sampling.md"
+RECORD = "docs/results/nsde-half-bridge-toys-2026-12-03.md"
+XR = (-1.6, 1.6)            # x range of the 1D figures
+NCURVE = 257                # points per drawn curve (at most 300)
+HEAT_MAX_KT = 12.0          # colour range top of the 2D potential (kT)
+# a wave's question in a few words: the results record's Design table (w1-w9) and the battery notes (w10-w14)
+WAVE_TAG = {"w1": "is it under-training?", "w2": "route penalty, one knob each", "w3": "helper defaults and the exact helper",
+            "w4": "Brownian-default recipe: seeds, dt, T, budget", "w5": "OU-default recipe: seeds, dt, T, budget",
+            "w6": "one knob each on the OU-default recipe", "w7": "does the bias point along e?",
+            "w8": "source of the B-share undershoot", "w9": "accuracy as directions are added",
+            "w10b": "misweighted data endpoints", "w11": "the helper's exact step width",
+            "w12": "one network trained on both minima", "w13": "one network on a uniform start law",
+            "w14": "barrier-height ladder"}
+
+
+def e3(v, f=".3g"):
+    """A number in text: 5.79e7, 9e-7 (no '+' or leading zero in the exponent)."""
+    return re.sub(r"e([+-])0*(\d)", lambda m: "e" + ("-" if m.group(1) == "-" else "") + m.group(2), format(v, f))
+
+
+def U_of(x, pot):
+    """U(x) = h ((x/a)^2 - 1)^2 + eps x (ground_truth.py's family; pot as grid_potential gives it)."""
+    return pot["well_h"] * ((x / pot["well_a"]) ** 2 - 1) ** 2 + pot["tilt"] * x
+
+
+def d2U_of(x, pot):
+    return pot["well_h"] * (12 * (x / pot["well_a"]) ** 2 - 4) / pot["well_a"] ** 2
+
+
+def stationary(pot):
+    """(deep minimum, barrier top, shallow minimum): the sorted real roots of U' (as barrier_kT)."""
+    h, a, eps = pot["well_h"], pot["well_a"], pot["tilt"]
+    lo, top, hi = np.sort(np.roots([4 * h / a ** 4, 0.0, -4 * h / a ** 2, eps]).real)
+    return float(lo), float(top), float(hi)
+
+
+def bU(x, pot):
+    """beta (U(x) - U(deep minimum)), kT."""
+    return pot["beta"] * (U_of(x, pot) - U_of(stationary(pot)[0], pot))
+
+
+def pot_text(pot):
+    if pot["well_h"] == 1.0 and pot["well_a"] == 1.0:
+        return f"(x^2 - 1)^2 + {pot['tilt']:.4g}x"
+    return f"{pot['well_h']:g} ((x/{pot['well_a']:g})^2 - 1)^2 + {pot['tilt']:.4g}x"
+
+
+_GA = {}
+
+
+def grid_arrays(path):
+    """x, pi and p_T(.|A) (node masses), the node spacing, A, x_saddle and T of a grid npz (only those members), the
+    grid json's pi(B), p_T(B|A) and exact cost, the potential, and three checks: |pi(B) and p_T(B|A) summed over the
+    nodes x > x_saddle - the json's|, and |barrier top from the roots of U' - the grid's x_saddle|."""
+    path = path.replace("\\", "/")
+    if path not in _GA:
+        with np.load(path) as d:
+            g = dict(x=np.array(d["x"]), pi=np.array(d["pi"]), pT=np.array(d["pT"]), h=float(d["h"]), A=float(d["A"]),
+                     xs=float(d["x_saddle"]), T=float(d["T"]))
+        js = json.load(open(path[:-4] + ".json"))
+        g.update(piB=js["piB"], pTB=js["pTB"], KL=js["KL_pi_pT"], pot=grid_potential(path), path=path)
+        m = g["x"] > g["xs"]
+        g["check"] = dict(piB=abs(float(g["pi"][m].sum()) - js["piB"]), pTB=abs(float(g["pT"][m].sum()) - js["pTB"]),
+                          saddle=abs(stationary(g["pot"])[1] - g["xs"]))
+        _GA[path] = g
+    return _GA[path]
+
+
+def band(lo, hi, label):
+    return {"from": lo, "to": hi, "label": label}
+
+
+def fig_potential(g, title, x_label="x", extra_bands=(), what="x"):
+    """beta U along x (or along e) with the start, the minima and the barrier top marked, B shaded."""
+    pot = g["pot"]
+    lo, top, hi = stationary(pot)
+    xs = np.linspace(*XR, NCURVE)
+    top_kT, hi_kT, A = float(bU(top, pot)), float(bU(hi, pot)), g["A"]
+    at = "deep minimum" if abs(A - lo) < 1e-3 else "shallow minimum" if abs(A - hi) < 1e-3 else None
+    pts = ([] if at == "deep minimum" else [dict(x=lo, y=0.0, label="deep min, 0 kT")]) + \
+          ([] if at == "shallow minimum" else [dict(x=hi, y=hi_kT, label=f"shallow min, {hi_kT:.2f} kT")]) + \
+          [dict(x=top, y=top_kT, label=f"barrier top, {top_kT:.2f} kT")]
+    return dict(
+        title=title, kind="curves", x_label=x_label, y_label="beta (U - U at the deep minimum) (kT)",
+        series=[dict(label="beta U", x=xs, y=bU(xs, pot))],
+        vlines=[dict(x=A, label=f"A = {A:+.3f}" + (f" ({at.replace('minimum', 'min')})" if at else ""))],
+        points=pts, bands=[band(g["xs"], XR[1], f"B: {what} > x_saddle = {g['xs']:.3f}")] + list(extra_bands),
+        caption=(f"U({what}) = {pot_text(pot).replace('x', what) if what != 'x' else pot_text(pot)} at beta = "
+                 f"{pot['beta']:.4g}, in kT above the deep minimum ({what} = {lo:.3f}). The barrier top ({what} = "
+                 f"{top:.4f}) is {top_kT:.2f} kT above the deep minimum and {top_kT - hi_kT:.2f} kT above the shallow "
+                 f"one ({what} = {hi:.3f}). Potential from the grid {rel(g['path'])}."))
+
+
+def fig_transport(g, extra_bands=()):
+    """The endpoint densities the bias must connect: pi and physics' p_T(.|A) at T, from the grid's nodes."""
+    idx = np.nonzero((g["x"] >= XR[0]) & (g["x"] <= XR[1]))[0]
+    i = np.unique(np.round(np.linspace(idx[0], idx[-1], NCURVE)).astype(int))
+    x, A = g["x"][i], g["A"]
+    pi_d, pT_d = g["pi"][i] / g["h"], g["pT"][i] / g["h"]
+    top = 10.0 ** math.ceil(math.log10(max(pi_d.max(), pT_d.max())))
+    return dict(
+        title=f"What the bias must transport: the endpoint at T = {g['T']:g}", kind="curves", x_label="x",
+        y_label="density of the endpoint x_T (per unit x)", y_scale="log", y_lim=[1e-5, top],
+        series=[dict(label="pi: the Boltzmann target", x=x, y=pi_d),
+                dict(label="p_T(.|A): physics alone from A", x=x, y=pT_d, dash=True)],
+        vlines=[dict(x=A, label=f"start A = {A:+.3f}")],
+        bands=[band(g["xs"], XR[1], f"B: x > {g['xs']:.3f}")] + list(extra_bands),
+        caption=(f"Endpoint densities at T = {g['T']:g} on the grid {rel(g['path'])} ({len(i)} of its nodes, mass / "
+                 f"node spacing). pi puts pi(B) = {g['piB']:.4f} in B; physics alone from A puts p_T(B|A) = "
+                 f"{e3(g['pTB'])} there. The exact bias turns the dashed law into the solid one at the least path "
+                 f"cost, KL(pi || p_T(.|A)) = {g['KL']:.3g} nats."))
+
+
+def cross_bound(beta, kappa, T):
+    """(q, sigma^2 a_y) across e (half_bridge_2d.py): v_inf = sigma^2 / (2 kappa), v_T = v_inf (1 - q) with
+    q = exp(-2 kappa T), a_y = 1 / v_T - 1 / v_inf; the exact bias across e is u*_y <= sigma^2 a_y y (at t = T)."""
+    v_inf = 1.0 / (beta * kappa)                       # sigma^2 / (2 kappa), sigma^2 = 2 / beta
+    q = math.exp(-2.0 * kappa * T)
+    return q, 2.0 / beta * (1.0 / (v_inf * (1.0 - q)) - 1.0 / v_inf)
+
+
+def geo_of(e):
+    """angle (degrees) and kappa of a 2D / d-dim run's effective args."""
+    return float(e["angle"]), float(e["kappa"])
+
+
+def fig_heat2d(g, angle, kappa):
+    """beta U(x1, x2) of the rotated well, the start, the dividing line s = x_saddle and the direction e marked."""
+    pot = g["pot"]
+    lo, top, hi = stationary(pot)
+    c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+    x1, x2 = np.linspace(-1.9, 1.9, 80), np.linspace(-1.5, 1.5, 63)
+    X1, X2 = np.meshgrid(x1, x2)                       # rows: x2 (z[j][i] at (x1[i], x2[j]))
+    S, Y = c * X1 + s * X2, -s * X1 + c * X2
+    Z = bU(S, pot) + pot["beta"] * kappa / 2 * Y ** 2
+    on_e = lambda t: (t * c, t * s)                    # noqa: E731
+    xs = g["xs"]
+    ends = [(xs * c - 1.6 * -s, xs * s - 1.6 * c), (xs * c + 1.6 * -s, xs * s + 1.6 * c)]   # xs e -+ 1.6 f
+    top_kT = float(bU(top, pot))
+    return dict(
+        title="The 2D rotated well: beta U over the plane", kind="heatmap", x_label="x1", y_label="x2",
+        x=x1, y=x2, z=Z, z_label="beta U (kT)", z_lim=[0.0, HEAT_MAX_KT], equal_scale=True,
+        points=[dict(x=on_e(g["A"])[0], y=on_e(g["A"])[1], label="start A (deep minimum)"),
+                dict(x=on_e(hi)[0], y=on_e(hi)[1], label="shallow minimum"),
+                dict(x=on_e(top)[0], y=on_e(top)[1], label=f"saddle, {top_kT:.2f} kT")],
+        segments=[dict(x1=on_e(-1.75)[0], y1=on_e(-1.75)[1], x2=on_e(1.75)[0], y2=on_e(1.75)[1],
+                       label=f"e at {angle:g} deg"),
+                  dict(x1=ends[0][0], y1=ends[0][1], x2=ends[1][0], y2=ends[1][1], label=f"B: s > {xs:.3f}",
+                       side="right")],                 # drawn along +f: its right is +e, the B side
+        caption=(f"beta U = beta [U1(s) + (kappa/2) y^2], s = e.x along e = (cos {angle:g} deg, sin {angle:g} deg), y "
+                 f"the coordinate across e; U1(s) = {pot_text(pot).replace('x', 's')}, kappa = {kappa:g}, beta = "
+                 f"{pot['beta']:g}; in kT above the deep minimum. Values above {HEAT_MAX_KT:g} kT are drawn at the top "
+                 f"of the colour scale (the read-out gives the value). B = {{s > {xs:.3f}}}, beyond the dividing line. "
+                 f"Axes at equal scale; {len(x1)} x {len(x2)} cells."))
+
+
+def fig_across(beta, kappa, T, d, angle):
+    """beta kappa y^2 / 2 along one direction across e, pi's spread across marked."""
+    y = np.linspace(-1.0, 1.0, 201)
+    v_inf = 1.0 / (beta * kappa)
+    q, bound = cross_bound(beta, kappa, T)
+    n = d - 1
+    dirs = (f"f = (-sin {angle:g} deg, cos {angle:g} deg) in the x1-x2 plane" + (f" and x3 .. x{d}" if d > 2 else ""))
+    return dict(
+        title="Across e: one of the harmonic directions", kind="curves", x_label="y (a coordinate across e)",
+        y_label="beta kappa y^2 / 2 (kT)", series=[dict(label="beta U across", x=y, y=beta * kappa * y ** 2 / 2)],
+        vlines=[dict(x=0.0, label="start y = 0")],
+        bands=[band(-math.sqrt(v_inf), math.sqrt(v_inf), f"pi across: +-1 SD = {math.sqrt(v_inf):.3f}")],
+        caption=(f"Each of the d - 1 = {n} direction{'s' if n > 1 else ''} across e ({dirs}) is this harmonic well, "
+                 f"kappa = {kappa:g}, beta = {beta:g}, independent of s{' and of the others; all ' + str(n) + ' are identical' if n > 1 else ''}. "
+                 f"Physics from y = 0 reaches pi's variance across e by T = {T:g} to within a fraction {e3(q, '.1e')}, so "
+                 f"the exact bias across e is at most {e3(bound, '.1e')} y (sigma^2 a_y y, half_bridge_2d.py)."))
+
+
+def fig_ladder(rungs):
+    """The four rungs' potentials overlaid, each start and barrier top marked, B shaded."""
+    xs = np.linspace(*XR, NCURVE)
+    series, pts = [], []
+    for bk, g in rungs:
+        pot = g["pot"]
+        _, top, _ = stationary(pot)
+        series.append(dict(label=f"{bk:.3g} kT", x=xs, y=bU(xs, pot)))
+        pts.append(dict(x=top, y=float(bU(top, pot)), label=f"top, {bk:.3g} kT"))
+    sad, starts = [g["xs"] for _, g in rungs], [g["A"] for _, g in rungs]   # the starts lie within 0.03 of each other:
+    # one narrow band, labelled above the plot, instead of four crowded dots
+    tops = max(float(bU(stationary(g["pot"])[1], g["pot"])) for _, g in rungs)
+    return dict(
+        title="Four barrier heights, one shape", kind="curves", x_label="x",
+        y_label="beta (U - U at the deep minimum) (kT)", y_lim=[-1.0, math.ceil(tops / 5.0) * 5.0 + 4.0],
+        series=series, points=pts,
+        bands=[band(min(starts), max(starts), f"start A ({min(starts):.2f} to {max(starts):.2f})"),
+               band(min(sad), XR[1], f"B: x > top ({min(sad):.3f} to {max(sad):.3f})")],
+        caption=("beta (U - U at the deep minimum) for U = (x^2 - 1)^2 + eps x with beta eps = "
+                 + ", ".join(f"{g['pot']['beta'] * g['pot']['tilt']:.3g}" for _, g in rungs)
+                 + " (beta = " + ", ".join(f"{g['pot']['beta']:.4g}" for _, g in rungs) + "), one curve per rung "
+                 "from its own grid: the same shape in x, the barrier in kT scaled by beta, the tilt shrunk as 1/beta "
+                 "so that pi(B) stays near 0.08 (" + ", ".join(f"{g['piB']:.4f}" for _, g in rungs) + "). Each start "
+                 "A is that rung's deep minimum (x = " + ", ".join(f"{g['A']:.3f}" for _, g in rungs) + "); B is "
+                 "past that rung's barrier top (x = " + ", ".join(f"{g['xs']:.4f}" for _, g in rungs) + ")."))
+
+
+def fig_ladder_pT(rungs):
+    """physics' endpoint density from A per rung: how rarely physics alone reaches B.  Every curve is cut at the same
+    x, the first place where one of them falls to 10x the plot's floor, so the curves end together at the right edge
+    in barrier order (their direct labels would otherwise sort by where each leaves the plot, and cross)."""
+    dens, lows = [], []
+    for bk, g in rungs:
+        m = (g["x"] >= XR[0]) & (g["x"] <= XR[1])
+        dens.append((bk, g, g["x"][m], g["pT"][m] / g["h"]))
+        lows.append(float(dens[-1][3][dens[-1][2] > g["xs"]].max()))
+    lo = 10.0 ** (math.floor(math.log10(min(lows))) - 2)
+    cut, by = min((float(x[y >= 10.0 * lo].max()), bk) for bk, _, x, y in dens)
+    series = []
+    for bk, g, x, y in dens:
+        idx = np.nonzero(x <= cut)[0]
+        i = np.unique(np.round(np.linspace(idx[0], idx[-1], NCURVE)).astype(int))
+        series.append(dict(label=f"{bk:.3g} kT", x=x[i], y=y[i]))
+    sad = [g["xs"] for _, g in rungs]
+    return dict(
+        title="Physics alone from A at T = 2, per rung", kind="curves", x_label="x",
+        y_label="density of x_T under physics, p_T(x|A) (per unit x)", y_scale="log", y_lim=[lo, 10.0],
+        series=series, bands=[band(min(sad), cut, f"B: x > top ({min(sad):.3f} to {max(sad):.3f})")],
+        caption=("Endpoint density of plain physics from each rung's A at T = 2 (grid nodes, mass / node spacing), "
+                 f"drawn up to x = {cut:.2f}, where the {by:.3g} kT curve falls to "
+                 f"{10.0 * lo:.0e}. p_T(B|A) = " + ", ".join(e3(g['pTB'], ".2g") for _, g in rungs) + " at the four "
+                 "rungs, against pi(B) = " + ", ".join(f"{g['piB']:.4f}" for _, g in rungs) + "; exact cost "
+                 "KL(pi || p_T(.|A)) = " + ", ".join(f"{g['KL']:.3f}" for _, g in rungs) + " nats."))
+
+
+def waves_line(ens, panel):
+    """'Waves here: ...' from the panel's entries, each wave with its question in a few words."""
+    out = []
+    for w in sorted(dict.fromkeys(en["short"] for en in ens), key=wave_key):
+        tag = WAVE_TAG.get(w)
+        if w == "w10":
+            tag = "the shallow start" if panel == "shallow" else "no route penalty"
+        if w in ("w12", "w13") and panel in ("deep", "shallow"):
+            tag += ", scored at this start"
+        out.append(f"{w} ({tag})")
+    return "**Waves here:** " + "; ".join(out) + "."
+
+
+def build_infos(entries, start_ids, sp, rung_list, law_words):
+    """{panel id: info} for every panel (format: render.py, panels[].info), and the check-table rows."""
+    infos, rows = {}, []
+
+    def ens_of(p):
+        return [en for en in entries if en["panel"] == p]
+
+    def grid_of(p):
+        """The panel's own grid: its T = 2, dt = 2e-3 single-start runs' grid (one, checked)."""
+        gs = {en["eff"]["gt"] for en in ens_of(p) if not en.get("start_key") and en["eff"]["T"] == 2.0
+              and en["eff"]["dt"] == 0.002}
+        assert len(gs) == 1, f"panel {p}: grids {gs}"
+        return grid_arrays(gs.pop())
+
+    def row(p, g, figs, src):
+        pot = g["pot"]
+        rows.append((p, "; ".join(f"{f['kind']}: {f['title']}" for f in figs), f"{g['A']:+.4f}", f"{g['xs']:.4f}",
+                     f"{float(bU(stationary(pot)[1], pot)):.3f}", f"{g['piB']:.4f}", f"{g['pTB']:.3g}",
+                     f"{g['KL']:.4f}", f"{max(g['check'].values()):.1e}", src))
+
+    # ---- deep start (the base problem, rung O1)
+    g = grid_of("deep")
+    top_kT = float(bU(stationary(g["pot"])[1], g["pot"]))
+    figs = [fig_potential(g, "The potential and the start"), fig_transport(g)]
+    infos["deep"] = dict(text=(
+        f"**The base problem (rung O1).** The owner's sampler starts every path at a given state A and must end at "
+        f"time T = {g['T']:g} with the Boltzmann law pi, by adding a learned bias to the physical force. Of all such "
+        f"biases it targets the one that departs least from physics, the exact minimum-bias drift u*: its path cost "
+        f"is KL(pi || p_T(.|A)) = {g['KL']:.3f} nats here, and its paths that land in B are physical paths "
+        f"(design note section 3.19, items 3 and 5).\n\n"
+        f"Here A is the deeper minimum (x = {g['A']:.3f}) of U(x) = {pot_text(g['pot'])} at beta = "
+        f"{g['pot']['beta']:g}, and B is the other basin, past the barrier top at x = {g['xs']:.3f}, {top_kT:.2f} kT "
+        f"above A. Physics alone puts p_T(B|A) = {e3(g['pTB'])} of its paths in B by T = {g['T']:g}, against pi(B) = "
+        f"{g['piB']:.4f}: the bias must carry {g['piB'] / g['pTB']:.0f} times more mass over the barrier.\n\n"
+        "This is rung O1 of the design note's Table 10, the smallest trained version: one fixed start, scored by the "
+        "B share against pi(B), the reweighted estimate of p_T(B|A), and the log-w spread against its exact-drift "
+        "value; scorecard.py adds a threshold of 0.05 nats on the KL to the exact drift (record, Design). Waves 1-6 "
+        "and 8 searched for, then stress-tested, a training recipe on this start.\n\n" + waves_line(ens_of("deep"), "deep") + "\n\n"
+        f"Sources: {DESIGN} section 3.19 items 3 and 5, Table 10 (O1); {RECORD}, Design; the battery notes of the "
+        "waves listed (analysis/nsde_toys/batteries/)."), figures=figs)
+    row("deep", g, figs, "design note 3.19 items 3, 5, Table 10 O1; record Design; notes w1-w6, w8, w10, w10b, w12, w13")
+    g_deep = g
+
+    # ---- shallow start (w10)
+    g = grid_of("shallow")
+    pot = g["pot"]
+    lo, top, hi = stationary(pot)
+    figs = [fig_potential(g, "The potential and the start"), fig_transport(g)]
+    infos["shallow"] = dict(text=(
+        f"**The same well, started in the other basin (w10).** A is now the shallower minimum (x = {g['A']:+.3f}), "
+        f"so B (x > {g['xs']:.3f}) is the start's own basin: physics alone keeps p_T(B|A) = {g['pTB']:.3f} of its "
+        f"paths there at T = {g['T']:g}, but pi puts only {g['piB']:.4f} in B.\n\n"
+        f"The bias must move most of the mass out of the start's basin, over the barrier ("
+        f"{float(bU(top, pot) - bU(hi, pot)):.2f} kT from this side) into the deeper well: the exact cost "
+        f"KL(pi || p_T(.|A)) is {g['KL']:.3f} nats, {g['KL'] / g_deep['KL']:.1f} times the deep start's. w10 runs the "
+        "final recipe on this larger transport, with the OU helper default and with the Brownian one. A B share above "
+        "pi(B) on this panel means too many paths stayed.\n\n"
+        "w12 trains on both minima; w13's uniform start law includes this one; both are scored here against the "
+        "single-start w10 runs.\n\n" + waves_line(ens_of("shallow"), "shallow") + "\n\n"
+        f"Sources: battery notes w10, w12, w13; {RECORD}, addendum 2026-12-03 (night); {DESIGN} section 3.19 item 3."),
+        figures=figs)
+    row("shallow", g, figs, "notes w10, w12, w13; record addendum dec03 night; design note 3.19 item 3")
+
+    # ---- 2D rotated well (w7)
+    ens2 = ens_of("2d")
+    geos = {geo_of(en["eff"]) for en in ens2}
+    assert len(geos) == 1, f"2d panel: geometries {geos}"
+    angle, kappa = geos.pop()
+    g = grid_of("2d")
+    beta = g["pot"]["beta"]
+    bound = cross_bound(beta, kappa, g["T"])[1]
+    figs = [fig_heat2d(g, angle, kappa),
+            fig_potential(g, "Profile along e (the 1D well)", x_label="s = e.x (along e)", what="s")]
+    infos["2d"] = dict(text=(
+        f"**Does the learned bias point along the reaction direction? (w7)** The 1D well is laid along the direction "
+        f"e at {angle:g} degrees in the (x1, x2) plane, with a harmonic well of curvature kappa = {kappa:g} across it; "
+        f"beta = {beta:g}, T = {g['T']:g}, A = the deep minimum on e, B = past the barrier top along e (s = e.x > "
+        f"{g['xs']:.3f}).\n\n"
+        "The noise is isotropic and U separates along and across e, so the exact answer factorises: across e physics "
+        f"is at equilibrium by T = {g['T']:g}, and the exact bias there is at most {e3(bound, '.0e')} y. A learned component "
+        "across e is a learning error; w7 reads the direction of the learned bias near the barrier against e.\n\n"
+        "w7 ran the final recipe, the same at 8k steps per round, and the finite-c (J) recipe with the OU default. "
+        "w9's d2_ou arm, run by the d-dimensional trainer, reproduces w7's R2d runs (seeds 0 and 1) to rounding "
+        "(record, Design); the d = 2 panel holds those runs and a Brownian-default arm.\n\n"
+        + waves_line(ens2, "2d") + "\n\n"
+        f"Sources: battery note w7; analysis/nsde_toys/half_bridge_2d.py (ground truth); {RECORD}, Design and "
+        "Wave 7."), figures=figs)
+    row("2d", g, figs, "note w7; half_bridge_2d.py docstring; record Design, Wave 7")
+
+    # ---- d = 2, 8, 32 (w9, w11)
+    for d in (2, 8, 32):
+        p = f"d{d}"
+        ens = ens_of(p)
+        geos = {geo_of(en["eff"]) for en in ens}
+        assert len(geos) == 1, f"{p} panel: geometries {geos}"
+        angle, kappa = geos.pop()
+        g = grid_of(p)
+        beta = g["pot"]["beta"]
+        figs = [fig_potential(g, "Profile along e (the 1D well)", x_label="s = e.x (along e)", what="s"),
+                fig_across(beta, kappa, g["T"], d, angle)]
+        if d == 2:
+            sys_txt = (f"The 2D rotated well (the 1D well along e at {angle:g} degrees, one harmonic direction of "
+                       f"curvature kappa = {kappa:g} across it), run by the d-dimensional trainer: the same system as "
+                       "the 2D panel, the base of the ladder in d. Its OU-default arm reproduces w7's R2d runs (seeds 0 "
+                       "and 1) to rounding (record, Design).")
+        else:
+            sys_txt = (f"The 2D rotated well in d = {d} dimensions: the 1D well along e ({angle:g} degrees in the "
+                       f"x1-x2 plane) and d - 1 = {d - 1} independent harmonic directions (kappa = {kappa:g}) across it, "
+                       "which the exact bias leaves alone.")
+        width = ("w11 reran d = 32 with the exact step width of the harmonic chain: the Brownian bridge's width "
+                 "k/(k+1), used in w9, adds about 0.0056 nats^2 to Var delta per harmonic direction, which no drift "
+                 "can cancel." if d == 32 else
+                 "w9 used the Brownian bridge's step width k/(k+1) for the helper, which adds about 0.0056 nats^2 to "
+                 "Var delta per harmonic direction that no drift can cancel; the exact width was rerun at d = 32 only "
+                 "(w11).")
+        infos[p] = dict(text=(
+            f"**Does accuracy degrade as non-reactive dimensions are added? (w9)** {sys_txt} beta = {beta:g}, T = "
+            f"{g['T']:g}, A = the deep minimum on e, B = past the barrier top along e.\n\n"
+            "w9 reads the endpoint mass in B and the KL to the exact drift at d = 2, 8 and 32, comparing the OU "
+            "helper default (its mean is exact across e, so only the e part must be learned), the Brownian default "
+            "(the helper must learn every reversal across e) and, at d = 8 and 32, the exact helper, which separates "
+            "forward learning from helper learning. Context, not w9's stated reason: the design note's novelty "
+            "search lists high dimension among what looks open (section 3.19).\n\n"
+            f"{width}\n\n" + waves_line(ens, p) + "\n\n"
+            f"Sources: battery notes w9{', w11' if d == 32 else ''}; analysis/nsde_toys/half_bridge_nd.py; {RECORD}, "
+            f"Wave 9 and addendum 2026-12-04 (early morning); {DESIGN} section 3.19 (novelty search, what looks "
+            "open)."), figures=figs)
+        row(p, g, figs, "notes w9" + (", w11" if d == 32 else "") + "; half_bridge_nd.py; record Wave 9, addendum "
+            "dec04 early morning; design note 3.19 novelty search")
+
+    # ---- start panels (rung O2: w12, w13)
+    for p in start_ids:
+        ens = ens_of(p)
+        g = grid_arrays(sp[p]["gt_path"])
+        assert abs(g["A"] - sp[p]["A"]) < 1e-9, f"{p}: grid A {g['A']} against the run's {sp[p]['A']}"
+        pot, A = g["pot"], g["A"]
+        bands, stat, held = [], [], []
+        for en in sorted({en["short"]: en for en in ens}.values(), key=lambda en: wave_key(en["short"])):
+            e = en["eff"]
+            if e["start_law"].startswith("list"):
+                stat.append(f"{en['short']} {law_words(e)}: this start lies outside its training law, the unseen-start "
+                            "baseline.")
+            elif en.get("heldout"):
+                cs = [float(v) for v in e["heldout"].split(",")]
+                cc = min(cs, key=lambda v: abs(v - A))
+                hw = float(e["heldout_halfwidth"])
+                bands.append(band(cc - hw, cc + hw, f"held out {cc:+.2f} +- {hw:g}"))
+                held.append(en["short"])
+                stat.append(f"{en['short']} {law_words(e)}, so it never drew this start: the test of transfer to "
+                            "an unseen start.")
+            else:
+                stat.append(f"{en['short']} {law_words(e)}; this start lies inside that law: a trained start that "
+                            "is not a minimum.")
+        curv = abs(float(d2U_of(A, pot)))
+        flat = (f" The OU helper default uses the curvature |U''(A)|, which is {curv:.2f} here (zero at x = "
+                f"+-{math.sqrt(4.0 / 12.0) * pot['well_a']:.3f}; {RECORD}, addendum 2026-12-04 afternoon)."
+                if curv < 1.0 else "")
+        side = "on the B side" if A > g["xs"] else "on the deep side"
+        calls = sorted({en["eff"]["force_calls"] for en in ens})
+        figs = [fig_potential(g, "The potential and the start", extra_bands=bands), fig_transport(g, bands)]
+        for f in figs if held else ():
+            f["caption"] += (f" The band 'held out' is {', '.join(held)}'s held-out start window around this start "
+                             "(no training start was drawn inside it).")
+        infos[p] = dict(text=(
+            "**Rung O2: one network for every start.** O2 makes the start A an input of the networks, so one trained "
+            "model serves every start; it must meet O1's criteria at 5 held-out starts with fewer force calls in "
+            "total than 5 separate single-start runs, or the amortisation claim fails on this toy (design note "
+            "Table 10). Amortisation over starts is, by the design note's account, the main cost of the proposal "
+            f"(section 3.19 item 14). Each start-conditioned run here trains on {', '.join(e3(c) for c in calls)} "
+            "force calls, the budget of one single-start run, and is scored with A fixed to this start, against "
+            "this start's own grid.\n\n"
+            f"A = {A:+.2f} lies {side} of the barrier top (x = {g['xs']:.3f}), {float(bU(A, pot)):.2f} kT above the "
+            f"deep minimum. Physics alone from here puts p_T(B|A) = {e3(g['pTB'])} in B by T = {g['T']:g}, against "
+            f"pi(B) = {g['piB']:.4f}; the exact bias cost is {e3(g['KL'])} nats.{flat}\n\n"
+            + " ".join(stat) + "\n\n" + waves_line(ens, p) + "\n\n"
+            f"Sources: {DESIGN} Table 10 (O2) and section 3.19 item 14; battery notes "
+            + ", ".join(dict.fromkeys(en["short"] for en in ens)) + f"; {RECORD}, addenda 2026-12-04 (early morning, "
+            "afternoon)."), figures=figs)
+        row(p, g, figs, "design note Table 10 O2, 3.19 item 14; notes " + ", ".join(dict.fromkeys(
+            en["short"] for en in ens)) + "; record addenda dec04")
+
+    # ---- barrier ladder (w14)
+    if rung_list:
+        rungs = [(en["eff"]["barrier"], grid_arrays(en["eff"]["gt"])) for en in rung_list]
+        for bk, gr in rungs:
+            assert abs(float(bU(stationary(gr["pot"])[1], gr["pot"])) - bk) < 1e-4, f"ladder rung {bk}: barrier"
+        figs = [fig_ladder(rungs), fig_ladder_pT(rungs)]
+        calls = sorted({en["eff"]["force_calls"] for en in rung_list})
+        infos["ladder"] = dict(text=(
+            "**How does training difficulty grow with barrier height? (w14)** The same tilted double well at four "
+            "values of beta, so the barrier from the deep minimum is "
+            + ", ".join(f"{bk:.3g}" for bk, _ in rungs) + " kT. Held fixed: the well's shape, pi(B) near 0.08 (the "
+            f"tilt is 1.25 / beta), T = {rungs[0][1]['T']:g}, dt, the final recipe and the training budget "
+            f"({', '.join(e3(c) for c in calls)} force calls per run).\n\n"
+            "What moves is how rarely physics alone crosses: p_T(B|A) = "
+            + ", ".join(e3(gr['pTB'], ".2g") for _, gr in rungs) + ", and the exact cost KL(pi || p_T) = "
+            + ", ".join(f"{gr['KL']:.3f}" for _, gr in rungs) + " nats. The exact drift switches from about 0 at "
+            "the well bottom to about 2U' on the flank (twice the force and against it, so that physics plus bias is "
+            "about the reversed force +U'), over a width of about kT / force that sharpens as beta grows.\n\n"
+            "The w14 note's question: how does the final O1 recipe's training difficulty scale with barrier height? "
+            "Its difficulty readout is the training force calls to reach KL 0.05 and 0.01 nats to each rung's own "
+            "exact drift, with the B share within 2 SE of pi(B). The other way to raise the barrier, at fixed "
+            "curvature (the climb axis), is the same physics in stretched coordinates and was not run.\n\n"
+            + waves_line(ens_of("ladder"), "ladder") + "\n\n"
+            f"Sources: battery note w14; {RECORD}, addendum 2026-12-04 (evening); analysis/nsde_toys/ground_truth.py "
+            "(the potential family)."), figures=figs)
+        for bk, gr in rungs:
+            row(f"ladder ({bk:.3g} kT)", gr, figs, "note w14; record addendum dec04 evening")
+    # numpy arrays and scalars as plain lists and floats (sig then rounds them like every other number)
+    return json.loads(json.dumps(infos, default=lambda o: o.tolist())), rows
 
 
 def main():
@@ -987,7 +1451,7 @@ def main():
                          f"{d - 1} independent OU direction{'s' if d > 2 else ''} (kappa = 4) across; start s = -1.030, "
                          f"y = 0; beta = 5, T = 2, dt = 2e-3. Exact cost {pcost(f'd{d}'):.4f} nats, "
                          f"pi(B) = {ppiB(f'd{d}'):.4f}. Trainer half_bridge_nd.py"
-                         + (" (at d = 2 the same system and draws as the 2D panel)." if d == 2 else "."))
+                         + (" (at d = 2 the same system as the 2D panel; w9 d2_ou reproduces w7 R2d, seeds 0-1, to rounding)." if d == 2 else "."))
     # start panels of the start-conditioned runs (w12, w13): every scored start other than the minima, ordered by A
     sp = {}
     for en in entries:
@@ -1046,6 +1510,20 @@ def main():
     names = {"deep": "1D, deep start", "shallow": "1D, shallow start", "2d": "2D rotated well", "d2": "d = 2",
              "d8": "d = 8", "d32": "d = 32", "ladder": "barrier ladder (beta axis)"}
     names.update({p: f"1D, start A = {sp[p]['A']:+.2f}" for p in start_ids})
+    infos, rows_h = build_infos(entries, start_ids, sp, rung_list, law_words)
+    table("(h) Panel call-outs (panels[].info): the grid behind each and its source",
+          "One row per panel (the ladder: per rung): the figures drawn; the grid's start A, barrier top x_saddle; "
+          "the barrier above the deep minimum computed from the grid's potential (kT); pi(B), p_T(B|A) and the exact "
+          "cost KL(pi||p_T) from the grid json (they are the numbers the texts quote); the largest of three checks "
+          "(|pi(B) and p_T(B|A) summed over the grid nodes x > x_saddle - the json's|, |barrier top from the roots of "
+          "U' - the grid's x_saddle|, all dimensionless or in x units; 0 to rounding expected); the sources the "
+          "motivation text cites.",
+          ["panel", "figures (kind: title)", "start A", "x_saddle", "barrier (kT)", "pi(B)", "p_T(B|A)",
+           "exact cost (nats)", "largest check", "motivation from"], rows_h)
+    bad = [r for r in rows_h if float(r[8]) > 1e-6]
+    if bad:
+        print(f"CALL-OUT GRID CHECK FAILED on {[r[0] for r in bad]}")
+        sys.exit(1)
     panels = []
     for p in ["deep", "shallow", "2d", "d2", "d8", "d32"] + start_ids + (["ladder"] if rung_list else []):
         if p == "ladder":
@@ -1060,7 +1538,7 @@ def main():
                      "B": [dict(y=ppiB(p), label="target pi(B)")]}
         if p == "deep":
             lines["cross"] = [dict(y=cross_exact, label="exact drift")]
-        panels.append(dict(id=p, name=names[p], desc=desc[p], lines=lines))
+        panels.append(dict(id=p, name=names[p], desc=desc[p], lines=lines, info=infos[p]))
 
     def loss_scale(k):     # log if every recorded value is positive, else symlog
         vals = [v for en in entries if en.get("line") for v in en["line"].get(k, []) if fin(v) is not None]

@@ -189,6 +189,185 @@ def test_config_t0_is_a_number_or_null(t0):
     assert R.clean(d)['configs'][1]['t0'] == (None if t0 is None or t0 != t0 else t0)
 
 
+# ---- panel call-outs (panels[].info).  Synthetic numbers: a tilted double well U = (x^2 - 1)^2 + tilt x (2-D: + 2 y^2);
+# the call-out text says it is check data, not a result ----
+def _u(x, tilt=0.25):
+    return (x * x - 1.0) ** 2 + tilt * x
+
+
+def info_curves():
+    xs = [round(-1.6 + 3.2 * i / 160, 4) for i in range(161)]
+    series = [{'label': f'tilt {t}', 'x': xs, 'y': [round(_u(x, t), 5) for x in xs]} for t in (0.0, 0.25)]
+    series[0]['y'][80] = None                                                          # a gap
+    series.append({'label': 'tilt 0.5 </script>', 'x': xs, 'y': [round(_u(x, 0.5), 5) for x in xs], 'dash': True})
+    return {'title': 'Potential along x', 'kind': 'curves', 'x_label': 'x', 'y_label': 'U(x) (kT units)',
+            'caption': '**Synthetic** double well, three tilts.',
+            'vlines': [{'x': 0.0627, 'label': 'barrier top (tilt 0.25)'}],
+            'bands': [{'from': -1.6, 'to': 0.0627, 'label': 'left basin'}, {'from': 0.0627, 'to': 1.6, 'label': 'right basin'}],
+            'points': [{'x': -1.0299, 'y': round(_u(-1.0299), 4), 'label': 'deep minimum'},
+                       {'x': 0.9671, 'y': round(_u(0.9671), 4), 'label': 'shallow minimum'},
+                       {'x': 0.0627, 'y': round(_u(0.0627), 4), 'label': 'saddle'}],
+            'series': series}
+
+
+def info_heatmap():
+    xs = [round(-1.6 + 3.2 * i / 64, 4) for i in range(65)]
+    ys = [round(-1.0 + 2.0 * j / 40, 4) for j in range(41)]
+    z = [[round(_u(x) + 2 * y * y, 4) for x in xs] for y in ys]
+    z[0][0] = None                                                                     # a missing cell
+    return {'title': 'Potential over the plane', 'kind': 'heatmap', 'x_label': 'x', 'y_label': 'y', 'x': xs, 'y': ys, 'z': z,
+            'z_label': 'U (kT units)', 'z_lim': [-0.3, 2.0], 'caption': 'values above 2 are drawn at 2',
+            'points': [{'x': -1.0299, 'y': 0.0, 'label': 'deep minimum'}, {'x': 0.9671, 'y': 0.0, 'label': 'shallow minimum'}],
+            'segments': [{'x1': 0.0627, 'y1': -1.0, 'x2': 0.0627, 'y2': 1.0, 'label': 'dividing line'},
+                         {'x1': -1.0299, 'y1': 0.0, 'x2': 0.9671, 'y2': 0.0, 'label': 'reaction coordinate'}]}
+
+
+def info_single():
+    xs = [round(-1.6 + 3.2 * i / 80, 4) for i in range(81)]
+    return {'text': 'Text and one single-series figure on a log scale (synthetic check data).',
+            'figures': [{'title': 'Boltzmann weight', 'kind': 'curves', 'x_label': 'x', 'y_label': 'exp(-5 U)', 'y_scale': 'log',
+                         'series': [{'label': 'tilt 0.25', 'x': xs, 'y': [math.exp(-5 * _u(x)) for x in xs]}]}]}
+
+
+def with_info():
+    d = valid()
+    d['panels'][0]['info'] = {'text': '**Synthetic check data**, not a result.\n\nSecond paragraph </script> & "quotes".',
+                              'figures': [info_curves(), info_heatmap()]}
+    return d
+
+
+def demo_dataset():
+    """with_info() plus panel B (a text and single-series call-out) and panel C (none), each with the same two runs:
+    the page check_page.py drives for the call-outs."""
+    d = with_info()
+    d['panels'] += [{'id': 'B', 'name': 'B log weights', 'info': info_single()}, {'id': 'C', 'name': 'C no call-out'}]
+    for pid in ('B', 'C'):
+        for r in copy.deepcopy(valid()['runs']):
+            r.update(name=r['name'].replace('_A', '_' + pid), panel=pid)
+            d['runs'].append(r)
+    return d
+
+
+def test_info_validates_and_embeds(tmp_path):
+    d = with_info()
+    assert R.validate(R.clean(d)) == []
+    assert R.validate(R.clean(demo_dataset())) == []
+    html = open(R.render(d, str(tmp_path / 'p.html')), encoding='utf-8').read()
+    pre, post = split_template()
+    back = json.loads(html[len(pre):len(html) - len(post)])
+    assert back['panels'][0]['info'] == R.clean(d)['panels'][0]['info']              # figures are data, embedded as is
+    assert html.count('<script') == 2                                                 # '</script>' in labels stays escaped
+
+
+def test_info_at_the_size_limits_validates():
+    d = valid()
+    xs = list(range(100))
+    heat = {'title': 'h', 'kind': 'heatmap', 'x_label': 'x', 'y_label': 'y', 'z_label': 'z', 'x': xs, 'y': xs,
+            'z': [[float(i + j) for i in xs] for j in xs]}                             # 10,000 cells
+    curves = {'title': 'c', 'kind': 'curves', 'x_label': 'x', 'y_label': 'y',
+              'series': [{'label': f's{k}', 'x': list(range(5000)), 'y': [1.0] * 5000} for k in range(6)],
+              'vlines': [{'x': k, 'label': 'v'} for k in range(8)], 'points': [{'x': 1, 'y': 1, 'label': 'p'}] * 12,
+              'bands': [{'from': 0, 'to': 1, 'label': 'b'}] * 6}
+    d['panels'][0]['info'] = {'text': 't', 'figures': [heat, curves, info_curves()]}
+    assert R.validate(R.clean(d)) == []
+    d['panels'][0]['info'] = {'text': 'text only'}
+    assert R.validate(R.clean(d)) == []
+
+
+def test_info_heatmap_equal_scale_validates():
+    for v in (True, False):
+        d = with_info()
+        _fig(d, 1)['equal_scale'] = v
+        assert R.validate(R.clean(d)) == []
+
+
+def test_info_segment_side_validates():
+    for v in ('left', 'right'):
+        d = with_info()
+        _fig(d, 1)['segments'][0]['side'] = v
+        assert R.validate(R.clean(d)) == []
+
+
+def _fig(d, k=0):
+    return d['panels'][0]['info']['figures'][k]
+
+
+INFO_INVALID = {
+    'info not an object': (lambda d: d['panels'][0].update(info='why'), 'info: expected an object'),
+    'no text': (lambda d: d['panels'][0]['info'].pop('text'), 'info.text: needs a non-empty text'),
+    'blank text': (lambda d: d['panels'][0]['info'].update(text='  '), 'info.text: needs a non-empty text'),
+    'unknown info key': (lambda d: d['panels'][0]['info'].update(html='<b>x</b>'), "unknown keys ['html']"),
+    'figures not a list': (lambda d: d['panels'][0]['info'].update(figures={}), 'figures: expected a list'),
+    'four figures': (lambda d: d['panels'][0]['info']['figures'].extend([info_curves()] * 2), 'figures: at most 3'),
+    'figure as markup': (lambda d: d['panels'][0]['info']['figures'].__setitem__(0, '<svg></svg>'), 'never markup'),
+    'svg key in a figure': (lambda d: _fig(d).update(svg='<svg></svg>'), "unknown keys ['svg']"),
+    'bad kind': (lambda d: _fig(d).update(kind='image'), "kind: 'curves' or 'heatmap'"),
+    'no title': (lambda d: _fig(d).pop('title'), 'figures[0].title: needs a non-empty text'),
+    'no x label': (lambda d: _fig(d).pop('x_label'), 'figures[0].x_label'),
+    'caption not text': (lambda d: _fig(d).update(caption=3), 'caption: expected text'),
+    'no series': (lambda d: _fig(d).update(series=[]), 'series: a list of 1..6'),
+    'seven series': (lambda d: _fig(d)['series'].extend([_fig(d)['series'][0]] * 4), '(got 7)'),
+    'series lengths differ': (lambda d: _fig(d)['series'][1]['y'].pop(), 'x and y of different lengths'),
+    'text y value': (lambda d: _fig(d)['series'][1]['y'].__setitem__(3, '1.0'), "y: values must be numbers or null (found '1.0')"),
+    'x not increasing': (lambda d: _fig(d)['series'][1]['x'].reverse(), 'x: must increase'),
+    'dash not bool': (lambda d: _fig(d)['series'][2].update(dash='yes'), 'dash: true or false'),
+    'empty series label': (lambda d: _fig(d)['series'][0].update(label=''), 'series[0].label: needs a non-empty text'),
+    'unknown series key': (lambda d: _fig(d)['series'][0].update(color='red'), "series[0]: unknown keys ['color']"),
+    'series with nothing to draw': (lambda d: _fig(d)['series'][0].update(y=[None] * 161), 'no point to draw'),
+    'log series all <= 0': (lambda d: (_fig(d).update(y_scale='log'), [s.update(y=[-1.0] * 161) for s in _fig(d)['series']]), 'y > 0'),
+    'too long series': (lambda d: _fig(d)['series'][0].update(x=list(range(5001)), y=[1.0] * 5001), 'at most 5000 points'),
+    'bad y_scale': (lambda d: _fig(d).update(y_scale='log10'), "y_scale: 'linear' or 'log'"),
+    'log y_lim not > 0': (lambda d: _fig(d).update(y_scale='log', y_lim=[0, 10]), 'both ends must be > 0'),
+    'reversed y_lim': (lambda d: _fig(d).update(y_lim=[3, 1]), 'y_lim: lo must be below hi'),
+    'x_lim of three': (lambda d: _fig(d).update(x_lim=[0, 1, 2]), 'x_lim: expected [lo, hi]'),
+    'vline without label': (lambda d: _fig(d)['vlines'][0].pop('label'), 'vlines[0].label: needs a non-empty text'),
+    'vline text x': (lambda d: _fig(d)['vlines'][0].update(x='0.06'), 'vlines[0].x: expected a number'),
+    'nine vlines': (lambda d: _fig(d).update(vlines=[{'x': 0, 'label': 'v'}] * 9), 'vlines: at most 8'),
+    'band reversed': (lambda d: _fig(d)['bands'][0].update(**{'from': 1.0, 'to': 0.0}), 'from must be below to'),
+    'point without y': (lambda d: _fig(d)['points'][0].pop('y'), 'points[0].y: expected a number'),
+    'unknown point key': (lambda d: _fig(d)['points'][0].update(r=5), "points[0]: unknown keys ['r']"),
+    'heatmap key on curves': (lambda d: _fig(d).update(z_label='z'), "unknown keys ['z_label']"),
+    'curves key on heatmap': (lambda d: _fig(d, 1).update(series=[]), "unknown keys ['series']"),
+    'heatmap wrong row count': (lambda d: _fig(d, 1)['z'].pop(), 'z: expected len(y) = 41 rows, got 40'),
+    'heatmap short row': (lambda d: _fig(d, 1)['z'][3].pop(), 'z[3]: expected a row of len(x) = 65'),
+    'heatmap text z': (lambda d: _fig(d, 1)['z'][3].__setitem__(2, 'hi'), "z: values must be numbers or null (found 'hi')"),
+    'heatmap all null': (lambda d: _fig(d, 1).update(z=[[None] * 65 for _ in range(41)]), 'z: no number to draw'),
+    'heatmap null centre': (lambda d: _fig(d, 1)['x'].__setitem__(4, None), 'x: values must be numbers (found None)'),
+    'heatmap x not increasing': (lambda d: _fig(d, 1)['y'].reverse(), 'y: must increase'),
+    'heatmap one centre': (lambda d: _fig(d, 1).update(x=[0.0], z=[[1.0]] * 41), 'at least 2 cell centres'),
+    'heatmap too many cells': (lambda d: _fig(d, 1).update(x=list(range(101)), y=list(range(100)), z=[[1.0] * 101] * 100), 'at most 10000'),
+    'heatmap no z label': (lambda d: _fig(d, 1).pop('z_label'), 'z_label: needs a non-empty text'),
+    'heatmap reversed z_lim': (lambda d: _fig(d, 1).update(z_lim=[2.0, -0.3]), 'z_lim: lo must be below hi'),
+    'segment without x2': (lambda d: _fig(d, 1)['segments'][0].pop('x2'), 'segments[0].x2: expected a number'),
+    'segment without label': (lambda d: _fig(d, 1)['segments'][1].update(label=None), 'segments[1].label'),
+    'equal_scale not bool': (lambda d: _fig(d, 1).update(equal_scale='yes'), 'equal_scale: true or false'),
+    'segment side not left or right': (lambda d: _fig(d, 1)['segments'][0].update(side='up'), "segments[0].side: 'left' or 'right'"),
+    'side on a point': (lambda d: _fig(d, 1)['points'][0].update(side='left'), "points[0]: unknown keys ['side']"),
+    'equal_scale on curves': (lambda d: _fig(d).update(equal_scale=True), "unknown keys ['equal_scale']"),
+}
+
+
+@pytest.mark.parametrize('case', sorted(INFO_INVALID))
+def test_invalid_info_is_reported(case, tmp_path):
+    mutate, expect = INFO_INVALID[case]
+    d = with_info()
+    mutate(d)
+    problems = R.validate(R.clean(d))
+    assert any(expect in p for p in problems), f'{case}: {problems}'
+    with pytest.raises(ValueError):
+        R.render(d, str(tmp_path / 'never.html'))
+
+
+def test_info_problems_never_raises():
+    for junk in (None, 3, [], 'x', {'text': 't', 'figures': [None, 1, [], {'kind': None}]},
+                 {'text': 't', 'figures': [{'kind': 'curves', 'series': [None, {'x': 'a', 'y': 3}]}]},
+                 {'text': 't', 'figures': [{'kind': 'heatmap', 'x': [1, 2], 'y': [1, 2], 'z': 'zz'}]},
+                 {'text': 't', 'figures': [{'kind': 'heatmap', 'x': [1, 2], 'y': [1, 2], 'z': [None, None]}]},
+                 {'text': 't', 'figures': [{'kind': 'curves', 'series': [{'label': 's', 'x': [1], 'y': [1]}], 'points': [5],
+                                            'vlines': 'v', 'bands': [{'from': 'a'}]}]}):
+        assert isinstance(R.info_problems(junk, 'info'), list)
+
+
 def tiny_zoo():
     ev = {'step': [0, 3000, 3000, 3500], 'wall': [0.0, 2.6, 2.7, 3.1], 'kl': [9.0, 2.0, 2.0, 0.5], 'ph': [0, 0, 0, 1],
           'calls': [None, 0, 0, 1000], 'pop': [1.0, 0.5, 0.5, 0.1], 'lost': [0, 0, 0, 0], 'tlo': [0.5, 0.9, 0.9, 0.95],

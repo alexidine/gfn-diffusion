@@ -19,6 +19,7 @@ The tool lives in `energy_sampling/analysis/run_dashboard/`. The data format is 
    - **Metrics.** Each has a label and unit. Set `scale`, plus `better` only where one direction is right. Set `floor`/`ceil` so a failed run cannot stretch the axis. Use `end_only` for a value recorded once per run.
    - **Pass rule**, if the battery has one.
    - **Note and guide.** `note` is the short reading guide. Definitions and data sources go in `guide`, which the page folds away.
+   - **Panel call-outs** (optional). `panels[].info` gives a panel an 'about' button: `text` is its motivation (cite the spec or record it comes from; invent none), and `figures` (at most 3) are data, never markup: `curves` (PES or profile along a coordinate) or `heatmap` (a 2-D landscape; set `equal_scale: true` when a direction in the plane matters, so its angle reads true; give a segment `side: "left"` or `"right"` when its label names one side, e.g. a dividing line's 'B: s > ...'), keys in `render.py`'s docstring.
 
    End values come from the final evaluation. Mark a failed run `failed` and keep its logged points.
 2. **Validate and render.** Run `python analysis/run_dashboard/render.py data.json page.html` from `energy_sampling/`. It refuses a malformed file and lists every problem. Data and pages go under `SCRATCH/<battery>/dashboard/`, never `D:` and never a commit.
