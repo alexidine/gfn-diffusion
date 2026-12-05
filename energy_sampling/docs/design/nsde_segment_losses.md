@@ -25,7 +25,7 @@
 
 ## 2. The problem: path-space coverage
 
-**The collapsed fixed point** [DERIVED, `tests.md` §3.1; the killed object and its bias cost are computed on the grid (`tests.md` Table 1); its zero loss is not yet checked numerically (Stage 0c)]. Take a forward whose endpoint is $\pi$ but which routes only through channel 1, with physical bridges inside it. Let $m(y)$ be the share of physical paths from $A$ ending at $y$ that used channel 1. Then
+**The collapsed fixed point** [DERIVED, `tests.md` §3.1; the killed object and its bias cost are computed on the grid (`tests.md` Table 1); its near-zero loss on its own forward and data paths was measured in Stage 0c, `docs/results/nsde-stage0-exact-2d-2026-12-05.md` Table 4]. Take a forward whose endpoint is $\pi$ but which routes only through channel 1, with physical bridges inside it. Let $m(y)$ be the share of physical paths from $A$ ending at $y$ that used channel 1. Then
 $$P_F(\tau)=P_{\rm phys}(\tau\mid A)\,\mathbf 1_{\rm ch1}(\tau)\,\frac{\pi(x_T)}{p_T(x_T\mid A)\,m(x_T)},\qquad \log w=\log p_T(x_T\mid A)+\log m(x_T)-\log\pi(x_T).$$
 - $\log w$ depends on the endpoint only, so $g$ absorbs it and the route penalty is zero.
 - If the helper's bridges are the same channel-1 physical bridges ($P_B=B_{\rm phys}\mathbf 1_{\rm ch1}/m$), then $\delta=-\log Z_U$ on every path and Var δ = 0.
@@ -251,6 +251,8 @@ What follows from Table 1:
   4. *Composites in TB.* The critic's splices enter both terms; coverage and tests use the route penalty only. This memo takes the route penalty only (§5.1).
 
 ## 7. Proposed tests (proposal; the owner approves each stage)
+
+**Status, 2026-12-05.** Stages 0a–0d ran (no training, owner go "keep going on any local work"). The measurements are in `docs/results/nsde-stage0-exact-2d-2026-12-05.md`, with code in `analysis/nsde_toys/ground_truth_2d.py`, `stage0.py` and `stage0d.py`. Neither Stage 0 kill condition below was met. Stages 1 and 2 have not run.
 
 **Already done, without training:**
 - Tables 1–2;
