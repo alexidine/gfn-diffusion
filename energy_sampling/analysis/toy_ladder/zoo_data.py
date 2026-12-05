@@ -288,29 +288,28 @@ def extra_knobs(configs):
 
 def first_start(c):
     """When the config's first run started (epoch s: its config.json, written at launch); None while none has."""
-    ts = [os.path.getmtime(f'{OUT}/{c["cid"]}_{p}_s{s_}/config.json') for s_ in c['seeds'] for p in (c.get('problems') or PROBLEMS)
+    ts = [os.path.getmtime(f'{OUT}/{c["cid"]}_{p}_s{s_}/config.json') for p, s_ in c['_pairs']
           if os.path.exists(f'{OUT}/{c["cid"]}_{p}_s{s_}/config.json')]
     return round(min(ts)) if ts else None
 
 
 def build():
     import glob   # one index per sampler: index.jsonl, or index_a<k>.jsonl on a multi-GPU level
-    configs = []   # lines with the same cid (a config's runs queued in parts, to order them) merged into one config
+    configs = []   # lines with the same cid (a config's runs queued in parts, to order them) merged into one config;
+    # its runs are the union of each line's own seeds x problems (never the cross product of the merged lists)
     for c in (c for f in sorted(glob.glob(f'{OUT}/index*.jsonl')) for c in jl(f)):
+        pairs = [(p_, s_) for s_ in c['seeds'] for p_ in (c.get('problems') or PROBLEMS)]
         m = next((q for q in configs if q['cid'] == c['cid']), None)
         if m is None:
-            configs.append(dict(c, seeds=list(c['seeds'])))
-            continue
-        m['seeds'] += [s_ for s_ in c['seeds'] if s_ not in m['seeds']]
-        if m.get('problems') and c.get('problems'):
-            m['problems'] = list(m['problems']) + [p_ for p_ in c['problems'] if p_ not in m['problems']]
-        else:
-            m.pop('problems', None)
+            m = dict(c, seeds=[], problems=[], _pairs=[])
+            configs.append(m)
+        m['_pairs'] += [q for q in pairs if q not in m['_pairs']]
+        m['seeds'] += [s_ for _, s_ in pairs if s_ not in m['seeds']]
+        m['problems'] += [p_ for p_, _ in pairs if p_ not in m['problems']]
     # the problems shown: every main one, plus each extra one a config names in its `problems` list
     probs = list(PROBLEMS) + [p for p in EXTRA_PROBLEMS if any(p in (c.get('problems') or ()) for c in configs)]
     H = entropies([({}, p) for p in probs] + [(c['diff'], p) for c in configs for p in (c.get('problems') or PROBLEMS)])
-    runs = [one_run(c, p, s, {p: H[h_key(c['diff'], p)]}) for c in configs for s in c['seeds']
-            for p in (c.get('problems') or PROBLEMS)]
+    runs = [one_run(c, p, s, {p: H[h_key(c['diff'], p)]}) for c in configs for p, s in c['_pairs']]
     return {'updated': time.strftime('%Y-%m-%d %H:%M'),
             'level': LEVEL,
             'title': (f'TB run zoo, level {LEVEL}: TB phase by energy calls' + (' (cluster: designed battery around the recipe)' if LEVEL == 10 else
