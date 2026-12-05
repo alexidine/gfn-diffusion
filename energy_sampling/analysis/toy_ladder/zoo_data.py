@@ -298,7 +298,7 @@ def build():
             for p in (c.get('problems') or PROBLEMS)]
     return {'updated': time.strftime('%Y-%m-%d %H:%M'),
             'level': LEVEL,
-            'title': ('TB run zoo, level 9: TB phase by energy calls' if LEVEL in TB_LEVELS else
+            'title': (f'TB run zoo, level {LEVEL}: TB phase by energy calls' + (' (cluster: designed battery around the recipe)' if LEVEL == 10 else '') if LEVEL in TB_LEVELS else
                       'MLE run zoo' + ('' if LEVEL == 1 else f', level {LEVEL}') + ': time series by problem'),
             'x_label': 'step',
             'has_calls': LEVEL in TB_LEVELS,
