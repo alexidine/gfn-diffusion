@@ -667,6 +667,8 @@ Verifiers or the reviewer named these. None was trained here. Each line gives it
   - Production would use a closely physical representation, not the GFN's crystal chart, which is built for uniqueness.
   - On transfer across systems: "We know with factual certainty that physics transfers."
   - The program is a separate side project, to be judged as if run by a different team, not weighed against the crystal priorities.
+  - The owner trusts no MLIP on disordered or interface states. A physics-form force field (the exp-6 working force field) is trusted "definitely more so" there.
+  - The sampling claim is exact Boltzmann statistics under whatever potential E(x) is supplied, whether or not E is correct: "If our generative methods are good, they will systematically improve along with the MLIPs."
 
 **Notation.** $P_{\rm phys}$ is the law of $dX=-\nabla U\,dt+\sigma dW$ from $X_0=A$ on $[0,T]$, $p_T(y\mid A)$ is its transition density, $\pi$ is the normalised Boltzmann density, and $\sigma^2=2/\beta$. In Table 1's terms: a point start, a fixed horizon, and $R=\tilde\pi$.
 
