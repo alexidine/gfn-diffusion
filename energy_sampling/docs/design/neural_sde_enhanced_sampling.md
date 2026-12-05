@@ -662,6 +662,11 @@ Verifiers or the reviewer named these. None was trained here. Each line gives it
 - Value claims, which the owner calls aggressive: (1) the whole landscape in one object, for example the free-energy map of a multi-polymorph system; (2) conditional training over many systems.
 - The owner expects it to be very expensive, possibly the reason the field does not do it. The owner calls the $A\to B$ drift "a" CV-bias object, not "the" CV-bias object.
 - The owner wanted the backward and the reference not to be learned (for example a Brownian bridge), and suggested running the reference very hot and annealing.
+- **Owner, 2026-12-04 (replying to a red-team review):**
+  - The target problem is solid-state polymorphic kinetic networks: related to crystal structure prediction, but a different problem.
+  - Production would use a closely physical representation, not the GFN's crystal chart, which is built for uniqueness.
+  - On transfer across systems: "We know with factual certainty that physics transfers."
+  - The program is a separate side project, to be judged as if run by a different team, not weighed against the crystal priorities.
 
 **Notation.** $P_{\rm phys}$ is the law of $dX=-\nabla U\,dt+\sigma dW$ from $X_0=A$ on $[0,T]$, $p_T(y\mid A)$ is its transition density, $\pi$ is the normalised Boltzmann density, and $\sigma^2=2/\beta$. In Table 1's terms: a point start, a fixed horizon, and $R=\tilde\pi$.
 
