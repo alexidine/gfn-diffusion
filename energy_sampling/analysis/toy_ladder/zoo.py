@@ -31,9 +31,15 @@ from ladder import ROOT, PY, CONTROL, _U, _UP2, _M1B  # noqa: E402
 from run import DEFAULTS  # noqa: E402
 
 LEVEL = int(os.environ.get('ZOO_LEVEL', '1'))
-TB_LEVELS = (9, 10)   # the TB zoos: TB phase read on energy calls
+TB_LEVELS = (9, 10, 11)   # the TB zoos: TB phase read on energy calls
 ARRAY = os.environ.get('ZOO_ARRAY')   # multi-GPU: this sampler's array index (own index file, cid prefix, seed)
 ARRAY = None if ARRAY in (None, '') else int(ARRAY)
+# ZOO_ARRAY_N = n (with ZOO_ARRAY = k; designed levels only): n array tasks share ONE index.jsonl (task 0 writes the
+# baseline / fixed lines once; the others wait for the file, at most until the launch cutoff) and task k launches only
+# the queue items at positions i with i % n == k (positions in the full queue: config lines in file order x seeds x
+# problems, so every task computes the same split). Unset: the per-array behaviour (own index file, cid prefix, seed).
+ARRAY_N = os.environ.get('ZOO_ARRAY_N')
+ARRAY_N = None if ARRAY_N in (None, '') else int(ARRAY_N)
 # owner, 2026-12-04: the queued cluster job configs/tbzoo_dec03 (ZOO_LEVEL 9, ZOO_ARRAY 1, on a GPU node) keeps its
 # queue place but runs the level-10 battery instead of level-9 random sampling: remapped here, before anything reads
 # LEVEL (its sbatch body is fixed once submitted; the code it runs is read when it starts)
@@ -42,12 +48,22 @@ if LEVEL == 9 and ARRAY == 1 and float(os.environ.get('ZOO_GPU_GB', '0')) > 0:
     print('zoo: level 9 / array 1 on a GPU node -> level 10 (recipe battery; tbzoo_dec03 remap)', flush=True)
 OUT = f'{ROOT}/zoo' if LEVEL == 1 else f'{ROOT}/zoo{LEVEL}'
 MAX_HOURS = float(os.environ.get('ZOO_HOURS', '6.0'))   # no launch after this; each run then stops itself
-MAX_RUNS, CONFIG_SEED = int(os.environ.get('ZOO_MAX_RUNS', '200')), 20261202 + (LEVEL - 1)
+MAX_RUNS, CONFIG_SEED = int(os.environ.get('ZOO_MAX_RUNS', '5000' if LEVEL == 11 else '200')), 20261202 + (LEVEL - 1)
 CONFIG_SEED += 1000 * (ARRAY or 0)
 SAMPLE_SEEDS = [0]   # seeds per sampled config
 REF = []             # reference configs run next to the baseline (2 seeds), never sampled
 GPU_GB = float(os.environ.get('ZOO_GPU_GB', '0'))   # > 0 (cluster): per-run memory caps sized from the card
-N_KNOBS = {9: ([1, 2], [0.6, 0.4]), 10: ([1], [1.0]), 6: ([1], [1.0]), 7: ([1], [1.0]), 8: ([1], [1.0]), 1: ([1, 2, 3], [0.4, 0.35, 0.25]), 2: ([2, 3, 4], [0.4, 0.35, 0.25]),
+# ZOO_MAX_MIN (minutes): when set, every run's wall-time bound (max_minutes) is this value, replacing the level's own
+# rule (cluster: 120 at level 9, 75 at level 10; level 11 keeps each config's own max_minutes, per problem)
+MAX_MIN = os.environ.get('ZOO_MAX_MIN')
+MAX_MIN = None if MAX_MIN in (None, '') else float(MAX_MIN)
+# ZOO_BIG_JOBS = w (> 0): workers per card for big runs, i.e. at most w big runs at once, the other job slots going to
+# the rest of the queue (big = a run whose memory cap x jobs exceeds the card on the cluster, or the 40% share
+# locally). The cap formula (run_cfg) is unchanged; this only stops many big caps stacking on one card (2-block 12-D /
+# 16-D runs: 7.8-9.1 GB each, so 16 per card would claim 125-145 GB of an 80 GB A100). Unset / 0: no limit (the old
+# behaviour). summary.json's peak_mem_gb (measured peak) is the evidence to size w and the caps from.
+BIG_JOBS = int(os.environ.get('ZOO_BIG_JOBS', '0') or 0)
+N_KNOBS = {9: ([1, 2], [0.6, 0.4]), 10: ([1], [1.0]), 11: ([1], [1.0]), 6: ([1], [1.0]), 7: ([1], [1.0]), 8: ([1], [1.0]), 1: ([1, 2, 3], [0.4, 0.35, 0.25]), 2: ([2, 3, 4], [0.4, 0.35, 0.25]),
            3: ([2, 3, 4, 5], [0.3, 0.3, 0.25, 0.15]), 4: ([1], [1.0]),
            5: ([1, 2, 3, 4], [0.2, 0.35, 0.3, 0.15])}[LEVEL]
 FIXED = None   # a designed level: every config listed up front, none sampled
@@ -311,6 +327,80 @@ if LEVEL == 10:   # owner, 2026-12-04: designed battery around the level-9 recip
                   loss=('TB loss form', ['pooled', 'tb', 'vargrad']),
                   start_heat=('MLE start kick, x 2.5 basin widths', [0.2, 0.4, 1.0, 2.0]),
                   tb_kick_law=('stored-row kick law', ['loguni', 'gauss', 'hess']))
+if LEVEL == 11:   # owner, 2026-12-04: "unconditional mastery": a designed TB battery (configs queued by hand into
+    # index.jsonl; no random sampling) on the current best recipe = level 10's recipe (TB LR 1e-4: 500-step ramp, hold,
+    # cosine to 0.1x over the last 1500 of 6000 TB steps; adaptive grad clip 2x; live MLE kicks) + 2 flow blocks + fast
+    # SOAP (power step + QR refresh every 50 steps, 1-D params on Adam). Regular problems: the four round ones and
+    # U-Mixed (baseline z000, 2 seeds, on these five). Hard problems run only when a config names them (`problems`).
+    REC = {'tb_lr': 1e-4, 'tb_clip_rel': 2.0, 'mle_live': 1, 'kick_lo': 0.05,
+           'blocks': 2, 'tb_opt': 'soap', 'soap_1d': 0, 'soap_refresh': 'qr', 'soap_freq': 50}
+    BASE = dict(BASE, **REC, max_minutes=120.0)
+    PROBLEMS = {k: dict(v, **REC, max_minutes=120.0) for k, v in {**PROBLEMS, **EXTRA_PROBLEMS}.items()}
+    PROBLEM_DESC = {**PROBLEM_DESC, **EXTRA_DESC}
+
+    def _merge(*ds, **kw):
+        out = {}
+        for d in ds + (kw,):
+            out.update(d)
+        return out
+
+    # Kick sizes (rule for every level-11 entry; the level-9/10 problems keep their absolute 0.05 / 0.02, which is
+    # this rule at width 0.02): w = the problem's representative basin width = the target's sigma (round basins: their
+    # width; stretched or rotated basins: the geometric-mean width, which the 'hess' law turns into each basin's own
+    # per-axis widths; hierarchical targets: t.sigma = w_min, the median stiffest width). MLE start kicks noise = 2.5 w
+    # (2.5 widths, start_heat 1); TB stored-row kicks tb_noise = 1 w (a thermal draw, laws 'gauss' / 'hess'; the
+    # 'loguni' law reads tb_kick_lo / tb_kick_hi in units of sigma instead). Kick laws: round basins keep level 9's
+    # (MLE 'gauss', stored rows 'loguni'); stretched, rotated or hierarchical basins kick 'hess' in both phases.
+    def _kicks(w):
+        return dict(noise=2.5 * w, tb_noise=1.0 * w)
+    _T11 = _merge(_T, REC)
+    _HESS = dict(kick_law='hess', tb_kick_law='hess')
+    # copies per basin keep the store at ~2-8k rows (copies x basins); m_s >= M (anchor_mode 'equal': every basin gets
+    # an anchor, run.py refuses fewer); eval_samples (survey 2026-12-04): enough q draws for the per-basin readouts
+    # (temperature needs >= 1000 per basin, populations count basins >= 1e-3 mass), 65,536 where there are many unequal
+    # basins in few rows, 32,768 on the 24-72-component hierarchical rungs (a 16k-draw hierarchical eval peaked ~2.2 GB at
+    # level 6, so memory, not readout need, sets it there); max_minutes per problem (local wall, 2 blocks + SOAP,
+    # estimated with ~2x margin; ZOO_MAX_MIN overrides)
+    _hj = lambda **kw: json.dumps(kw, sort_keys=True)
+    _H11 = _merge(_T11, _HESS, _kicks(0.006), N=12, kinds='c' * 12, d_c=0, n_cond=1, n_held=1, M=1, sigma=0.006,
+                  eval_conds=1)
+    EXTRA_PROBLEMS = {
+        'U-Rot': _merge(_U, _T11, _HESS, _kicks(0.02), kinds='cccc', aniso=10.0, rot=1, m_s=64, mle_copies=512,
+                        tb_copies=512, eval_samples=16384, max_minutes=120.0),
+        'U-RotMany': _merge(_U, _T11, _HESS, _kicks(0.02), N=8, kinds='c' * 8, M=16, weight_spread=1.0, aniso=10.0,
+                            rot=1, m_s=64, mle_copies=128, tb_copies=128, eval_samples=65536, max_minutes=180.0),
+        'U-Many64': _merge(_U, _T11, _kicks(0.02), M=64, weight_spread=1.0, m_s=64, mle_copies=32, tb_copies=32,
+                           eval_samples=65536, max_minutes=150.0),
+        'U-Dim12': _merge(_U, _T11, _kicks(0.02), N=12, kinds='bc' * 6, m_s=64, mle_copies=512, tb_copies=512,
+                          eval_samples=16384, max_minutes=180.0),
+        'U-Dim16': _merge(_U, _T11, _kicks(0.02), N=16, kinds='bc' * 8, m_s=64, mle_copies=512, tb_copies=512,
+                          eval_samples=16384, max_minutes=240.0),
+        'U-Narrow': _merge(_U, _T11, _kicks(0.005), sigma=0.005, m_s=64, mle_copies=512, tb_copies=512,
+                           eval_samples=16384, max_minutes=120.0),
+        'H1': _merge(_H11, hier=_hj(majors=6, metas=1, nests=1), m_s=64, mle_copies=512, tb_copies=512,
+                     eval_samples=16384, max_minutes=180.0),
+        'H2': _merge(_H11, hier=_hj(majors=6, metas=4, nests=1), m_s=64, mle_copies=128, tb_copies=128,
+                     eval_samples=32768, max_minutes=240.0),
+        'H3': _merge(_H11, hier=_hj(majors=6, metas=4, nests=3), m_s=72, mle_copies=64, tb_copies=64,
+                     eval_samples=32768, max_minutes=240.0),
+        'H4': _merge(_H11, hier=_hj(majors=6, metas=4, nests=3, f_major=4.0, f_meta=4.0, f_nest=2.0), m_s=72,
+                     mle_copies=64, tb_copies=64, eval_samples=32768, max_minutes=240.0)}
+    EXTRA_DESC = {'U-Rot': '4-D, 4 stretched basins (ratio 10) at random angles to the rows',
+                  'U-RotMany': '8-D, 16 stretched basins (ratio 10) at random angles, unequal weights',
+                  'U-Many64': '4-D, 64 basins, masses over 2 decades',
+                  'U-Dim12': '12-D, 4 equal round basins', 'U-Dim16': '16-D, 4 equal round basins',
+                  'U-Narrow': '4-D, 4 round basins of width 0.005 (a quarter of the usual)',
+                  'H1': '12-D, 6 crystal-shaped basins >= 10 kT apart (hierarchical rung 1)',
+                  'H2': '12-D, 6 major basins x 4 metastable basins (barriers 2-5 kT)',
+                  'H3': '12-D, 6 x 4 basins, each with 3 nested minima (barriers 0.5-1 kT)',
+                  'H4': 'H3 with masses spread over ~10 kT instead of ~5'}
+    FIXED = []   # designed: the sampler runs the index's lines and ends when they are done (never samples)
+    BASE_SEEDS = [0, 1]
+    FIXED_SEEDS = [0]
+    QUIVER = dict(QUIVER, kick_law=('MLE kick law', ['gauss', 'hess', 'loguni']),
+                  loss=('TB loss form', ['pooled', 'tb', 'vargrad']),
+                  start_heat=('MLE start kick, x 2.5 basin widths', [0.2, 0.4, 1.0, 2.0]),
+                  tb_kick_law=('stored-row kick law', ['loguni', 'gauss', 'hess']))
 EXTRA_PROBLEMS = globals().get('EXTRA_PROBLEMS', {})
 EXTRA_DESC = globals().get('EXTRA_DESC', {})
 BASE_SEEDS = globals().get('BASE_SEEDS', [0, 1])
@@ -393,6 +483,13 @@ TITLE = {
     'soap_1d': lambda v: 'SOAP preconditions 1-D params' if v else 'SOAP: 1-D params on plain Adam',
     'soap_refresh': lambda v: {'eigh': 'SOAP refresh by eigendecomposition', 'qr': 'SOAP refresh by power step + QR'}.get(v, str(v)),
     'tb_opt': lambda v: {'adam': 'TB optimiser Adam', 'soap': 'TB optimiser SOAP (Adam in the Shampoo eigenbasis)'}.get(v, str(v)),
+    'tb_b1': lambda v: 'TB Adam beta1 0.9 (library default)' if v is None else f'TB Adam beta1 {_g(v)}',
+    'tb_b2': lambda v: 'TB Adam beta2 0.999 (library default)' if v is None else f'TB Adam beta2 {_g(v)}',
+    'soap_b1': lambda v: f'SOAP beta1 {_g(v)}',
+    'soap_b2': lambda v: f'SOAP beta2 {_g(v)} (also its Shampoo statistics)',
+    'tb_clip_decay': lambda v: (f'TB grad-clip reference averaged over ~{round(1 / (1 - v))} steps (decay {_g(v)})'
+                                if v < 1 else f'TB grad-clip reference decay {_g(v)}'),
+    'tb_clip_warm': lambda v: f'TB grad clip active after {v} steps',
     'fourier_k': lambda v: (f'sin/cos input features up to {2 ** v} pi x' if v else 'no extra sin/cos input features'),
     'bins': lambda v: f'{v} spline bins',
     'min_bin_height': lambda v: (f'bin heights floored at {_g(v)}' if v else
@@ -433,15 +530,21 @@ def run_cfg(diff, prob, seed):
         c['mem_frac'] = min(0.45, max(c['mem_frac'], 0.2 * est ** 0.5))
         if GPU_GB > 0:   # a cap in GB (3.2 GB at the baseline, the local card's 0.2), as a fraction of this card
             c['mem_frac'] = min(0.5, 3.2 * max(1.0, est) ** 0.5 / GPU_GB)
-    if LEVEL in TB_LEVELS and GPU_GB > 0:    # cluster, 16 runs per card: slower per run, so a longer per-run bound
-        c['max_minutes'] = 120.0
+    if LEVEL in (9, 10) and GPU_GB > 0:    # cluster, 16 runs per card: slower per run, so a longer per-run bound
+        c['max_minutes'] = 120.0             # (level 11: each config's own max_minutes, set per problem)
         if LEVEL == 10:   # a short job: every run must end inside it
             c['max_minutes'] = 75.0
+    if MAX_MIN is not None:   # ZOO_MAX_MIN: the job's own per-run bound, whatever the level's rule
+        c['max_minutes'] = MAX_MIN
     if LEVEL in TB_LEVELS and GPU_GB <= 0:   # local card: small runs, 4 at a time inside the 40% share (U-Dim8's 16k-draw
         c['mem_frac'] = 0.09 if c['N'] <= 4 and c.get('blocks', 1) <= 1 else 0.14   # eval did not fit 0.09); 2 flow
         # blocks or 1024 fresh draws a step: more
         if c.get('fwd_per_cond', 256) > 256:
             c['mem_frac'] = 0.14
+        if LEVEL == 11 and (c['N'] >= 12 or c.get('hier')):   # 12-16 rows, or a hierarchical eval (level 6: a 16k-draw
+            c['mem_frac'] = 0.25                               # one peaked ~2.2 GB); fewer jobs alongside them
+        elif LEVEL == 11 and c.get('eval_samples', 16384) > 16384:   # 65k-draw evals (footprint unmeasured)
+            c['mem_frac'] = 0.2
     if LEVEL in (6, 7, 8) and GPU_GB <= 0:   # local card: two runs at 0.2 each (the 40% share); a 16k-draw eval peaks ~2.2 GB
         c['mem_frac'] = 0.2
     return c
@@ -491,8 +594,21 @@ def done(name):
 def main(jobs):
     os.makedirs(OUT, exist_ok=True)
     rng = random.Random(CONFIG_SEED)
-    idx_f = f'{OUT}/index.jsonl' if ARRAY is None else f'{OUT}/index_a{ARRAY}.jsonl'
-    pfx = '' if ARRAY is None else f'a{ARRAY}'
+    shared = ARRAY_N is not None   # ZOO_ARRAY_N: array tasks share one index, each launching its share of the queue
+    if shared and (ARRAY is None or not 0 <= ARRAY < ARRAY_N):
+        raise SystemExit(f'ZOO_ARRAY_N={ARRAY_N} needs ZOO_ARRAY in 0..{ARRAY_N - 1} (got {ARRAY})')
+    if shared and FIXED is None:
+        raise SystemExit(f'ZOO_ARRAY_N needs a designed level: level {LEVEL} samples configs, and tasks sharing one '
+                         f'index would race')
+    idx_f = f'{OUT}/index.jsonl' if ARRAY is None or shared else f'{OUT}/index_a{ARRAY}.jsonl'
+    pfx = '' if ARRAY is None or shared else f'a{ARRAY}'
+    if shared and ARRAY != 0:   # task 0 writes the shared index (if new): wait for it, bounded by the launch cutoff
+        tw = time.time()        # (no launch could follow it anyway), so a task 0 that never starts ends this task too
+        while not os.path.exists(idx_f):
+            if time.time() - tw > MAX_HOURS * 3600:
+                print(f'zoo stopped: no {idx_f} by the launch cutoff ({MAX_HOURS} h); task 0 never wrote it', flush=True)
+                return
+            time.sleep(10)
     configs = [json.loads(l) for l in open(idx_f)] if os.path.exists(idx_f) else []
     seen = {json.dumps(c['diff'], sort_keys=True) for c in configs}
     if not configs and ARRAY in (None, 0):   # the baseline and the fixed configs: once, on the first sampler
@@ -501,10 +617,26 @@ def main(jobs):
             configs.append({'cid': f'z{len(configs):03d}', 'diff': diff, 'label': label(diff),
                             'seeds': list(FIXED_SEEDS)})
             seen.add(json.dumps(diff, sort_keys=True))
-        with open(idx_f, 'a') as f:
-            for c in configs:
-                f.write(json.dumps(c) + '\n')
+        if shared:   # written whole, then moved into place: a waiting task never reads a half-written index
+            with open(idx_f + '.tmp', 'w') as f:
+                for c in configs:
+                    f.write(json.dumps(c) + '\n')
+            os.replace(idx_f + '.tmp', idx_f)
+        else:
+            with open(idx_f, 'a') as f:
+                for c in configs:
+                    f.write(json.dumps(c) + '\n')
     queue = [(c, p, s) for c in configs for s in c['seeds'] for p in (c.get('problems') or PROBLEMS)]
+    if shared:   # this task's share: queue positions i with i % n == k (the same full queue in every task)
+        queue = [q for i, q in enumerate(queue) if i % ARRAY_N == ARRAY]
+        print(f'array task {ARRAY} of {ARRAY_N}: {len(queue)} queue items from {idx_f}', flush=True)
+    big_of = {}   # ZOO_BIG_JOBS: run name -> big (its memory cap x jobs exceeds the card / the local share)
+
+    def big(name, c_, p_, s_):
+        if name not in big_of:
+            big_of[name] = run_cfg(c_['diff'], p_, s_)['mem_frac'] * jobs > (1.0 if GPU_GB > 0 else 0.4)
+        return big_of[name]
+    items = {f'{c_["cid"]}_{p_}_s{s_}': (c_, p_, s_) for c_, p_, s_ in queue}
     t0, launched, running, ext = time.time(), 0, [], []
     for c_, p_, s_ in queue:   # adopt, up front, every run an earlier sampler started and that still writes its log
         n_ = f'{c_["cid"]}_{p_}_s{s_}'
@@ -541,8 +673,20 @@ def main(jobs):
                     f.write(json.dumps(c) + '\n')
                 queue = [(c, p, s) for s in SAMPLE_SEEDS for p in PROBLEMS]
                 print(f'sampled {c["cid"]}: {c["label"]}', flush=True)
-            c, prob, seed = queue.pop(0)
+            if BIG_JOBS > 0:   # at most BIG_JOBS big runs at once: the first queued run that fits; none fits -> wait
+                # for a slot (every blocking big run ends at its own max_minutes; an adopted one leaves `ext` once its
+                # log goes quiet or its summary appears; past the cutoff nothing is launched and the sampler drains)
+                nbig = (sum(big(r[0], *items[r[0]]) for r in running if r[0] in items)
+                        + sum(big(n, *items[n]) for n in ext if n in items))
+                i = next((i for i, q in enumerate(queue) if nbig < BIG_JOBS
+                          or not big(f'{q[0]["cid"]}_{q[1]}_s{q[2]}', *q)), None)
+                if i is None:
+                    break
+                c, prob, seed = queue.pop(i)
+            else:
+                c, prob, seed = queue.pop(0)
             name = f'{c["cid"]}_{prob}_s{seed}'
+            items[name] = (c, prob, seed)
             if done(name):
                 continue
             lf = f'{OUT}/{name}.log'   # launched by an earlier sampler and still writing (a restarted sampler): skip

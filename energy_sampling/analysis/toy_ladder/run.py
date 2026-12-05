@@ -141,13 +141,15 @@ DEFAULTS = dict(
     # its raw weights
     tb_from_ema=0,
     # tb_clip_rel > 0: adaptive TB grad-norm clip (a spike filter): the flow's grad norm is clipped to tb_clip_rel x a
-    # running reference, the EMA (decay 0.99) of the clipped norms, after a 50-step warm-up; the norm is traced ('gn')
-    tb_clip_rel=0.0,
-    # TB optimizer: 'adam' (default betas) or 'soap' (soap.py: Adam in the Shampoo eigenbasis, betas (0.95, 0.95),
-    # eigenbasis refreshed every soap_freq steps); MLE always Adam. soap_1d 1: 1-D parameters (biases, norms) also
+    # running reference, the EMA (decay tb_clip_decay) of the clipped norms, after a tb_clip_warm-step warm-up (no
+    # clip before it); the norm is traced ('gn')
+    tb_clip_rel=0.0, tb_clip_decay=0.99, tb_clip_warm=50,
+    # TB optimizer: 'adam' (betas (tb_b1, tb_b2); None = the library's 0.9 / 0.999) or 'soap' (soap.py: Adam in the
+    # Shampoo eigenbasis, betas (soap_b1, soap_b2), its second-moment statistics also averaged at soap_b2; eigenbasis
+    # refreshed every soap_freq steps); MLE always Adam. soap_1d 1: 1-D parameters (biases, norms) also
     # preconditioned (a full [n, n] statistic each; the original setting), 0: plain Adam on them (the reference's);
     # soap_refresh 'eigh' (full eigendecomposition each refresh) or 'qr' (one power-iteration step + QR, cheaper)
-    tb_opt='adam', soap_freq=10, soap_1d=1, soap_refresh='eigh',
+    tb_opt='adam', soap_freq=10, soap_1d=1, soap_refresh='eigh', tb_b1=None, tb_b2=None, soap_b1=0.95, soap_b2=0.95,
     # spline_init 'quantile' (transformer conditioner): the first block's splines start with knots at the quantiles
     # of each row's flattened marginal p^(1/8) + 5% uniform, read from 50,000 exact draws (the toy's stand-in for a
     # covering prior) and set as a per-row output bias (CausalTransformerConditioner.set_row_bias). 'even': the
@@ -349,6 +351,10 @@ class Arm:
         if c['anchor_mode'] == 'p':
             x, m = self.t.sample(rep, gen=self.gen)
         elif c['anchor_mode'] in ('equal', 'subset'):
+            if c['anchor_mode'] == 'equal' and c['m_s'] < c['M']:   # anchor slots go round the modes once each:
+                # with fewer slots than modes, M - m_s basins would get no anchor (no minimum, no MLE or TB rows)
+                raise ValueError(f"anchor_mode 'equal' needs m_s >= M: m_s {c['m_s']} < M {c['M']} leaves "
+                                 f"{c['M'] - c['m_s']} basins without an anchor")
             k = c['M'] if c['anchor_mode'] == 'equal' else int(c['anchor_modes'])
             allowed = torch.rand(C.shape[0], c['M'], generator=self.gen, device=self.dev).argsort(1)[:, :k]
             slot = torch.arange(c['m_s'], device=self.dev) % k                  # each allowed mode in turn
@@ -511,11 +517,16 @@ class Arm:
         if law == 'gauss':
             return self.t.kick(x, noise, gen=gen) if noise > 0 else x
         if law == 'hess':   # Gaussian kicks shaped by each basin's own widths (the crystal's Hessian at the minimum):
-            # per row d, N(0, (noise / sigma x sig_md)^2), so noise = sigma is a thermal draw about the minimum
+            # per basin axis d, N(0, (noise / sigma x sig_md)^2), so noise = sigma is a thermal draw about the minimum.
+            # A rotated basin (target rot): the kick is drawn in the basin's own frame and turned onto the chart's rows
+            # by its rotation R_m, as the target's exact sampler does (target.sample); unrotated: no turn
             if modes is None:
                 raise ValueError("kick law 'hess' needs each row's basin")
             sc = (noise / self.t.sigma) * self.t.sig_of(modes).to(x.dtype)
-            return self.t.fold(x + sc * torch.randn(x.shape, dtype=x.dtype, generator=gen, device=x.device))
+            z = sc * torch.randn(x.shape, dtype=x.dtype, generator=gen, device=x.device)
+            if getattr(self.t, 'rot', False):
+                z = torch.einsum('nde,ne->nd', self.t.R[modes].to(x.dtype), z)
+            return self.t.fold(x + z)
         if law == 'loguni':
             a, b = math.log10(lo), math.log10(hi)
             u = torch.rand(x.shape[0], dtype=torch.float64, generator=gen, device=self.dev)
@@ -1113,12 +1124,16 @@ class Arm:
             torch.manual_seed(c['tb_seed'])
             self.gen.manual_seed(10_000 + c['tb_seed'])
         if c['switch'] == 'fresh':
-            if c['tb_opt'] == 'adam':
-                opt = torch.optim.Adam(self.flow_params, lr=c['tb_lr'], eps=c['adam_eps'])
+            if c['tb_opt'] == 'adam':   # betas passed only when set (None: the library's defaults, 0.9 / 0.999)
+                bk = ({} if c['tb_b1'] is None and c['tb_b2'] is None else
+                      {'betas': (0.9 if c['tb_b1'] is None else float(c['tb_b1']),
+                                 0.999 if c['tb_b2'] is None else float(c['tb_b2']))})
+                opt = torch.optim.Adam(self.flow_params, lr=c['tb_lr'], eps=c['adam_eps'], **bk)
             elif c['tb_opt'] == 'soap':
                 from soap import SOAP
                 opt = SOAP(self.flow_params, lr=c['tb_lr'], eps=c['adam_eps'], precondition_frequency=c['soap_freq'],
-                           precondition_1d=bool(c['soap_1d']), refresh=c['soap_refresh'])
+                           precondition_1d=bool(c['soap_1d']), refresh=c['soap_refresh'],
+                           betas=(float(c['soap_b1']), float(c['soap_b2'])))
             else:
                 raise ValueError(f"tb_opt {c['tb_opt']!r}: adam or soap")
             lr0 = c['lr_from']
@@ -1366,14 +1381,16 @@ class Arm:
             gn = float(torch.nn.utils.clip_grad_norm_(self.flow_params, float('inf')))   # the norm, unclipped
             gn_used = gn
             if c['tb_clip_rel'] > 0 and math.isfinite(gn):
-                if gn_ref is not None and s_tb >= 50 and gn > c['tb_clip_rel'] * gn_ref:
+                if gn_ref is not None and s_tb >= int(c['tb_clip_warm']) and gn > c['tb_clip_rel'] * gn_ref:
                     gn_used = c['tb_clip_rel'] * gn_ref
                     with torch.no_grad():
                         for p_ in self.flow_params:
                             if p_.grad is not None:
                                 p_.grad.mul_(gn_used / gn)
                     n_clip += 1
-                gn_ref = gn_used if gn_ref is None else 0.99 * gn_ref + 0.01 * gn_used
+                cd_ = float(c['tb_clip_decay'])
+                cw_ = 0.01 if cd_ == 0.99 else 1.0 - cd_   # (1 - 0.99 is not 0.01 in floating point: the default
+                gn_ref = gn_used if gn_ref is None else cd_ * gn_ref + cw_ * gn_used   # keeps its old arithmetic)
             opt.step()
             hopt.step()
             if ema is not None:
@@ -1463,7 +1480,12 @@ class Arm:
                 'stopped': 'time' if self.out_of_time() else 'done', 'wall_s': round(time.time() - self.t0, 1),
                 'steps': self.step, 'tb_steps_done': self.step - self.mle_steps, 'last_lr': end.get('lr'),
                 'window4': win, 'hold': hold, 'hold_evals': len(hold_recs), 'first_below_kl_bar': self.first_bar, 'mle_end': mle_end, 'end': end,
-                'params': sum(p.numel() for p in self.flow.parameters())}
+                'params': sum(p.numel() for p in self.flow.parameters()),
+                # peak GPU memory over the run (GB = 2^30 bytes; None on CPU): sizes the per-run memory caps
+                'peak_mem_gb': (round(torch.cuda.max_memory_allocated(self.dev) / 2 ** 30, 3)
+                                if self.dev.type == 'cuda' else None),
+                'peak_mem_reserved_gb': (round(torch.cuda.max_memory_reserved(self.dev) / 2 ** 30, 3)
+                                         if self.dev.type == 'cuda' else None)}
         with open(os.path.join(out, 'summary.json'), 'w') as f:
             json.dump(summ, f, indent=1)
         return summ
@@ -1481,6 +1503,9 @@ def parse(argv):
         k, v = kv.split('=', 1)
         if k not in cfg:
             raise SystemExit(f'unknown key {k!r}; known: {sorted(cfg)}')
+        if cfg[k] is None:   # an optional float (default None = off / library default): 'None' or '' keeps it off
+            cfg[k] = None if v in ('None', 'none', '') else float(v)
+            continue
         cfg[k] = type(cfg[k])(v) if not isinstance(cfg[k], bool) else v.lower() in ('1', 'true', 'yes')
     cfg['name'], cfg['battery'] = a.name, a.battery
     out = a.out or f"{os.environ.get('TOY_ROOT', 'D:/crystal_datasets/local_runs/toy_ladder')}/{a.battery}/{a.name}"

@@ -38,7 +38,11 @@ def entropy(c):
     g = torch.Generator().manual_seed(0)
     ci = torch.randint(0, C.shape[0], (200000,), generator=g)
     x, _ = t.sample(C[ci], gen=g)
-    return float(-(t.log_r(x, C[ci]) - t.log_z(C[ci])).mean())
+    # log R in chunks of 20k draws (a 72-component 12-D target makes [draws, M, N] float64 temporaries: 1.4 GB each at
+    # 200k draws in one piece)
+    lp = torch.cat([t.log_r(x[i:i + 20000], C[ci[i:i + 20000]]) - t.log_z(C[ci[i:i + 20000]])
+                    for i in range(0, x.shape[0], 20000)])
+    return float(-lp.mean())
 
 
 # the settings that define the target: a config whose diff changes one of them has its own entropy
@@ -212,6 +216,10 @@ def store_desc(c):
     every problem: copies x basins)."""
     from run import DEFAULTS
     c = {**DEFAULTS, **c}
+    if c.get('hier'):   # a hierarchical target sets its own component count (majors x metas x nests; config M is 1)
+        from target import HIER_DEFAULTS
+        h = {**HIER_DEFAULTS, **json.loads(c['hier'])}
+        c['M'] = int(h['majors']) * int(h['metas']) * int(h['nests'])
     n_mle = c['mle_copies'] * c['M'] if c['mle_rows'] == 'centres' else c['m_s'] * c['kicks']
     mle = {'data': [['rows', 'fresh exact draws of the target every step' if c.get('mle_fresh') else
                      'fresh kicks of the minima every step' if c.get('mle_live') else
@@ -252,7 +260,14 @@ def store_desc(c):
 EXTRA_LABELS = {'tb_opt': 'TB optimiser', 'soap_freq': 'SOAP refresh interval (steps)', 'soap_1d': 'SOAP preconditions 1-D params',
                 'soap_refresh': 'SOAP refresh method', 'blocks': 'flow blocks', 'aniso': 'target stiff/soft width ratio',
                 'sigma': 'target basin width', 'noise': 'MLE start kick width', 'width_mult': 'target per-basin width factors',
-                'tb_steps': 'TB steps', 'max_minutes': 'run time bound (min)'}
+                'tb_steps': 'TB steps', 'max_minutes': 'run time bound (min)',
+                'tb_b1': 'TB Adam beta1 (null = library default 0.9)',
+                'tb_b2': 'TB Adam beta2 (null = library default 0.999)',
+                'soap_b1': 'SOAP beta1', 'soap_b2': 'SOAP beta2 (also its Shampoo statistics)',
+                'tb_clip_decay': 'TB grad-clip reference decay', 'tb_clip_warm': 'TB grad-clip warm-up (steps)',
+                'tb_noise': 'TB stored-row kick width', 'eval_samples': 'eval draws',
+                'm_s': 'anchor slots (>= basins)', 'mle_copies': 'MLE rows per basin minimum',
+                'tb_copies': 'TB stored rows per basin minimum'}
 
 
 def extra_knobs(configs):
@@ -298,12 +313,17 @@ def build():
             for p in (c.get('problems') or PROBLEMS)]
     return {'updated': time.strftime('%Y-%m-%d %H:%M'),
             'level': LEVEL,
-            'title': (f'TB run zoo, level {LEVEL}: TB phase by energy calls' + (' (cluster: designed battery around the recipe)' if LEVEL == 10 else '') if LEVEL in TB_LEVELS else
+            'title': (f'TB run zoo, level {LEVEL}: TB phase by energy calls' + (' (cluster: designed battery around the recipe)' if LEVEL == 10 else
+                                                                                  ' (unconditional mastery: designed battery, 2 blocks + SOAP recipe, simple and hard problems)' if LEVEL == 11 else '') if LEVEL in TB_LEVELS else
                       'MLE run zoo' + ('' if LEVEL == 1 else f', level {LEVEL}') + ': time series by problem'),
             'x_label': 'step',
             'has_calls': LEVEL in TB_LEVELS,
             'extra_metrics': ['score', 'jf', 'uncov', 'uncov_b', 'ovf_tb', 'ovf_mle', 'tbloss', 'gn'] if LEVEL in TB_LEVELS else [],
-            'stores': {c['cid']: store_desc(run_cfg(c['diff'], next(iter(PROBLEMS)), 0)) for c in configs}
+            # the run-details card: each config's stores and training on its first problem (levels 9-10: the first
+            # main problem for every config, as before; level 11: the config's own first problem, so a config naming
+            # only hard problems shows their rows and kicks)
+            'stores': {c['cid']: store_desc(run_cfg(c['diff'], ((c.get('problems') or list(PROBLEMS)) if LEVEL >= 11
+                                                                 else list(PROBLEMS))[0], 0)) for c in configs}
                       if LEVEL in TB_LEVELS else {},
             'budget_note': (f'3k MLE steps (no energy calls) on kicked copies of the basin minima, then '
                             f"6k TB steps (hand-off rule; MLE evaluations dotted, TB solid). The 'energy calls' axis counts the "
