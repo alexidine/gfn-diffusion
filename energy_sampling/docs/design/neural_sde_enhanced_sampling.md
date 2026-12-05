@@ -1096,7 +1096,7 @@ At $u_0$ with bridge killing, the IS $\log Z$ is within 0.002 nats of the target
 
 **B1: bias branch.** Mean-force regression (§3.10) inside the $u_{\rm phys}+u_\theta$ frame, against VES, OPES and metadynamics at matched force calls. The slow orthogonal barrier is where mean-force methods are expected to fail silently. Deciding measurement: the $\beta$-RMS error of $F$ against force calls, with the metric floor (0.011 kT) stated.
 
-**Table 10.** The branch for the owner's proposal (§3.19). It is independent of the committor ladder until rung 14. Each row has the same columns as Table 8. Nothing in it has been run, and the owner has not given a go.
+**Table 10.** The branch for the owner's proposal (§3.19). It is independent of the committor ladder until rung 14. Each row has the same columns as Table 8. O1 and O2 have since run (battery record `docs/results/nsde-half-bridge-toys-2026-12-03.md`, waves 1–14); O3 has not.
 
 | rung | adds (one thing) | toy | must show | training budget (force calls) | if it fails |
 |---|---|---|---|---|---|
@@ -1118,6 +1118,12 @@ Two-state estimates (reviser) place both horizons inside the spectral window. Ta
 **O3.** The TPT upper-channel share at $\beta=6.67$ (0.629) is the stationary reactive-path value. The share among finite-$T$ physical paths that land in $B$ needs its own grid computation, which has not been built.
 
 Multi-system conditioning, value claim (2), stays out of scope until O2 passes. The branch would join rungs 14–15 after O2.
+
+**Reserve tests** (owner, 2026-12-04: "keep these in our quiver for upcoming tests"). Each is one cheap test aimed at one open risk. None is approved or run.
+1. **Missing channels** (the owner's current concern). Stage 0 (no training), then the minimum Stage 1, of `nsde_segment_losses.md` §7.
+2. **Data cost of transfer.** Train one model with the barrier height as an input, over a continuous β range with one window held out. This is wave 13's design with the landscape in place of the start. It measures how much data transfer needs, not whether a transferable map exists: that map exists, because the bias is fixed by the energy, the start and $T$.
+3. **Underdamped form.** Derive the half-bridge with momenta, and check it on a 1D grid against an exact reference (§7 risk 12).
+4. **Solid-state scale.** A small 2D particle crystal with a known shape transition, small enough to have a brute-force reference. It asks whether $T$ can exceed the crossing time at an affordable $T/dt$ on a stiff, many-basin surface.
 
 ---
 
