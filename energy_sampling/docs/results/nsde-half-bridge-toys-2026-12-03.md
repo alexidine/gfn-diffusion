@@ -504,3 +504,37 @@ KL at round ends 1–7 (s0; s1 is similar):
 - The right-basin starts were still falling at round 7: +0.600 0.062 → 0.041 → 0.037; +0.800 0.106 → 0.069 → 0.054; +0.967 0.144 → 0.077 → 0.065.
 
 The helper error at the held-out starts −0.6 and +0.6 was 0.40–0.51 and 0.63–1.29 nats at every round end from round 2 on. It was 0.03–0.15 at the other starts in late rounds. The OU default's curvature |U''(A)| = |12A² − 4| is zero at A = ±0.577, inside the held-out windows around ±0.6, where |U''(±0.6)| = 0.32.
+
+## Addendum, 2026-12-04 (evening): wave 14, barrier-height ladder (beta axis)
+
+**Setup.** Battery `analysis/nsde_toys/batteries/w14_ladder_dec04.json` (code 90d3669f), run on CPU (3 threads per run, 3 runs at a time) by the frozen trainer `SCRATCH/nsde_toys/frozen/half_bridge_1d_ladder_54c92755.py`. At the default potential that trainer matches the earlier one bit for bit.
+- Potential: U(x) = (x² − 1)² + εx at four values of β, with ε = 1.25/β so π(B) stays about 0.08. The barrier from the deep minimum is β ΔU = 6.31 (β 5, the base), 10, 15 and 20 kT (β 8.717, 13.73, 18.73).
+- Each arm reads its potential from its own grid (`analysis/nsde_toys/barrier_ladder.py`, `SCRATCH/nsde_toys/out/ladder/`).
+- Held fixed: the recipe (OU pin, certificate weight 1, helper noising, c = ∞ for 7 rounds × 2000 steps), T = 2, dt = 2e-3, and the budget (5.79e7 training force calls per run).
+- T is 2.5 to 1.9 transition-path times at the four rungs.
+- A "climb" axis (a higher barrier at fixed curvature, a = √h) is the same SDE under y = x/a and was not run.
+
+**Training force calls to the first probe with KL ≤ 0.05 and ≤ 0.01 nats** (reverse KL to the rung's own exact drift, with the B fraction within 2 SE of π(B); `scorecard.py`):
+
+| rung (β ΔU, kT) | seed | calls to KL ≤ 0.05 | calls to KL ≤ 0.01 | end KL (nats) | exact cost KL(π‖p_T) (nats) | end helper error (nats) |
+|---|---|---|---|---|---|---|
+| 6.31 | 0 | 2.20e7 | 2.97e7 | 0.0028 | 0.246 | 0.008 |
+| 6.31 | 1 | 2.72e7 | 4.51e7 | 0.0068 | 0.246 | 0.021 |
+| 10 | 0 | 2.97e7 | 5.38e7 | 0.0071 | 0.547 | 0.012 |
+| 10 | 1 | 2.97e7 | not reached | 0.0233 | 0.547 | 0.044 |
+| 15 | 0 | 4.56e7 | not reached | 0.0193 | 0.948 | 0.023 |
+| 15 | 1 | 3.74e7 | not reached | 0.0209 | 0.948 | 0.050 |
+| 20 | 0 | not reached | not reached | 0.0668 | 1.344 | 0.163 |
+| 20 | 1 | 5.28e7 | not reached | 0.0459 | 1.344 | 0.103 |
+
+One run per row, trained on 5.79e7 force calls. KL is probed every 500 steps on 512 refresh paths; the end values come from 2e4 final paths. Compare the calls-to-mark column down the rungs against the budget, 5.79e7.
+
+KL at round ends 3–7:
+- Base: 0.014 → 0.003 and 0.048 → 0.007.
+- 20 kT: 2.99 → 1.09 → 0.43 → 0.22 → 0.067 and 0.90 → 0.33 → 0.12 → 0.069 → 0.046. Still falling steeply at round 7, so the end values at 20 kT are limited by budget.
+
+**B fraction and endpoint reweighting** (`reweight_endpoints.py --waves w14_ladder_dec04 --device cpu`, 2e4 fresh paths per run, `SCRATCH/nsde_toys/out/reweight/w14_ladder_dec04.json`):
+- The trainer's plain B fraction is off by −4.2 to −5.5 SE in every seed-0 run and +2.1 to +6.3 SE in every seed-1 run.
+- After reweighting by exp(−δ), all 8 runs are within 2 SE of their π(B).
+- ESS fraction is 0.973–0.975 at 6.31 kT, 0.92–0.97 at 10, 0.94–0.96 at 15 and 0.82–0.90 at 20 kT.
+- Var δ is 0.024–0.029, 0.041–0.061, 0.071–0.102 and 0.094–0.163 nats² at the same four rungs.
