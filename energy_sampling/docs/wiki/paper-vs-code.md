@@ -60,7 +60,7 @@ At the stamped commit all six subjects still differ, and the code side of four o
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

@@ -185,7 +185,7 @@ The parameter groups are `forward_policy`, the flow's blocks; `conditions_embedd
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

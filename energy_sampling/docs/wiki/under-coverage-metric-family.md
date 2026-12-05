@@ -78,7 +78,7 @@ Two naming facts. The analysis package carries `bwd/under_coverage_wcen` in `ana
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

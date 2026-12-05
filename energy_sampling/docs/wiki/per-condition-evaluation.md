@@ -90,7 +90,7 @@ One crystal has many rows of 12 latents that build it: any basis of its lattice,
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

@@ -62,7 +62,7 @@ The `calibrate_rdf_metric.py` module docstring also records, per molecule, the s
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

@@ -200,7 +200,7 @@ A run takes the rewritten condition through four keys: `cfg:prior_path`, `cfg:mo
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

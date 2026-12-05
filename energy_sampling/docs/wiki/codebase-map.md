@@ -76,7 +76,7 @@ Two markers exist, and `conftest.py::pytest_collection_modifyitems` assigns one 
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

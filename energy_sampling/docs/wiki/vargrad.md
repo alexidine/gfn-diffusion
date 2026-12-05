@@ -70,7 +70,7 @@ The docstring of `gflownet_losses.py::condition_grouped_empirical_z` states the 
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

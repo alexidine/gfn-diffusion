@@ -65,7 +65,7 @@ Retired keys fail loudly at load (`utils.py::_RETIRED_KEYS`): the occupancy actu
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

@@ -117,7 +117,7 @@ gfn_diffusion `eval/campaign_compack.py` measures, on a campaign's own shard sta
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

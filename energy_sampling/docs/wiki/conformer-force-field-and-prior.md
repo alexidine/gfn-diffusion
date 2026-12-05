@@ -135,7 +135,7 @@ A *dihedral well* is an interval of one projected torsion coordinate between bar
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

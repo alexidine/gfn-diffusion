@@ -66,7 +66,7 @@ The derivation treats the free-axis gauge fix as applying at any $Z'$; the code 
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

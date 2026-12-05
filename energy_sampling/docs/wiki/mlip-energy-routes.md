@@ -77,7 +77,7 @@ fairchem's `_run_inference` selects `torch.no_grad()` only when `direct_forces` 
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

@@ -93,7 +93,7 @@ The two frame angles a dummy row involves are $\angle(X_d, b, c) = \pi/2 \pm \rh
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

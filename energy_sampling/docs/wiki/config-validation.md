@@ -120,7 +120,7 @@ Nothing in the load path or the rules judges whether a path is reachable from th
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

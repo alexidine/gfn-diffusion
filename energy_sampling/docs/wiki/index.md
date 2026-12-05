@@ -1,6 +1,6 @@
 # GFN knowledge base
 
-Fifty-four pages, each drafted from the code and the derivation notes, verified against the code at the stamped commit, and reviewed against the writing protocol. Owner-choice sections are placeholders until the owner writes them. Not yet written: acridine-reference-system, experiment-design; dropped as retired: lr-selection-protocol, lr-sensors, controller-bench.
+Fifty-four pages, each drafted from the code and the derivation notes, verified against the code at the stamped commit, and reviewed against the writing protocol. Owner-choice sections are placeholders until the owner decides something; an agent records each decision there. Not yet written: acridine-reference-system, experiment-design; dropped as retired: lr-selection-protocol, lr-sensors, controller-bench.
 
 ## Theory of the objective
 
@@ -93,5 +93,5 @@ Not in this knowledge base: what a closed battery measured is a frozen record un
 - **Drift class** in the first line: T (theory, does not move with code), C (code-bound), M (mixed).
 - **Verified against** a commit hash. Pages are overwritten in place.
 - **Calibrations** are the only numbers that carry a run: constants used operationally, tagged `[calibration, run, date]`, with no interpretation attached.
-- **Owner choices** are written by the owner, in three buckets: bullets bitten, design choices, priorities. A page written by an agent leaves the section as a placeholder.
+- **Owner choices** record the owner's decisions, in three buckets: bullets bitten, design choices, priorities. The owner does not edit the wiki: an agent writes each decision there, dated and attributed, from the owner's own words; with none, the section is a placeholder.
 - **Code references** in a fixed notation, checked by a script: `cfg:block.key` for a config key, `file.py::Class.method` for a symbol.

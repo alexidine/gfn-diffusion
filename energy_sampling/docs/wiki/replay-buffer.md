@@ -68,7 +68,7 @@ with `replay/absorbed_frac` its complement, `replay/lambda_tau` its negative log
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

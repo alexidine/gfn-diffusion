@@ -106,7 +106,7 @@ The note writes the TB loss as the square of the residual and reads off $\log Z 
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

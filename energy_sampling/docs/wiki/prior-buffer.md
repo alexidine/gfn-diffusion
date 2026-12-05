@@ -100,7 +100,7 @@ Under `cfg:buffers.store.enabled` on `model.kind nf`, `draw_bwd_sample` returns 
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

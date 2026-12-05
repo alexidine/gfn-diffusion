@@ -50,7 +50,7 @@ Utilisation is a ratio and throughput is a rate, and they are not monotonically 
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

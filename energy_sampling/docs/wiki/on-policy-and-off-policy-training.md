@@ -60,7 +60,7 @@ docs/design/replay_seat_pb_freeze.md lists `replay_loss_coeffs.detach_pb` and `b
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

@@ -64,7 +64,7 @@ with $E_{\text{phys}}$ = crystal energy + `reduction_coeff` $\times$ reduction +
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

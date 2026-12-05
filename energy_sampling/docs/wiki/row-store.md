@@ -186,7 +186,7 @@ Under `cfg:smoke`, `Modeller._store_check_currency` re-scores up to `Modeller.ST
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

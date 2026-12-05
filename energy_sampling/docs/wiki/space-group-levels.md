@@ -76,7 +76,7 @@ The trainer does not call it: `train.py::Modeller._level_group_draw` and `train.
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

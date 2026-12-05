@@ -133,7 +133,7 @@ The two paths order atoms differently: `models/graph_encodings.py::graph_from_sm
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

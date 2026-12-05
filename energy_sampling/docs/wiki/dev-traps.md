@@ -60,7 +60,7 @@ The project interpreter is `C:\Users\mikem\venvs\csd_mxt_gfn\Scripts\python.exe`
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

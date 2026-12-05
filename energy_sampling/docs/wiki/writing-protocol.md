@@ -8,7 +8,7 @@ How a page of this knowledge base is produced. Every drafter and reviewer reads 
 - Sources are the code at the stamped commit, the derivation notes under `docs/design/` and `docs/*.tex`, and the canonical config. Agent memory files may be used to locate things and never as evidence. Where a memory says the code does X, check the code; the page states what the code does today.
 - Every symbol cited exists. Check by grep before citing. Notation: `cfg:block.key` for a config key, `file.py::Class.method` or `file.py::function` for a symbol, paths relative to the repo that owns them.
 - Prose for a graduate student or a new agent. Define terms. Equations in `$...$` and `$$...$$`. A Mermaid diagram only where it shows a real mechanism. Plain punctuation: no em or en dashes.
-- Sections: introduction without a heading; headings as the content needs; then `Owner choices` as the placeholder line; `Config keys`; `Could be tooling` on code-bound pages; `Sources`.
+- Sections: introduction without a heading; headings as the content needs; then `Owner choices` (a placeholder line until the owner has decided something); `Config keys`; `Could be tooling` on code-bound pages; `Sources`.
 - Length follows the subject: a page is as long as its mechanics and derivations need and no longer. A config key with three consumers may be three hundred words; a page carrying derivations may be several times that. There is no target length, and padding toward one or trimming to one is a defect.
 - First line after the title: `*Drift: **T|C|M** (...). Verified against commit \`<hash>\`, <date>. Sources at the end.*`
 
@@ -18,13 +18,17 @@ The page says **what**: what the code does, what the theory derives, and where t
 
 - No verdicts. Not "this shows", "rules out", "the lever is", "full stop". A single run is never a conclusion.
 - No doctrine. No "principle", "rule", "we hold that". A description of the code is not a rule the project has adopted.
-- No owner voice. No rationale for a choice ("for this reason", "which is why the config ships"). Rationale is the owner's to write, under `Owner choices`.
+- No owner voice. No rationale for a choice ("for this reason", "which is why the config ships"). Rationale belongs only under `Owner choices`, and only as the owner gave it.
 - No narrative. No "we tried", no chronology, no battery or run names as evidence for a claim in the body.
 - No insight commentary. Not "the whole page is", "half true", "the reframing".
 - No second-person procedure. Not "do not read X from Y", "always seed after". If a fact makes a procedure necessary, state the fact; the reader draws the procedure.
 - Numbers only as tagged calibrations: `**[calibration, run, date]**` for a constant that is used operationally, with no interpretation attached. Any other number in prose needs its source in the same sentence or comes out.
 - Where a derivation and the code disagree: one plain sentence each, what the derivation says and what the code does. No recommendation.
 - A dated retirement of a key or mechanism is a fact and stays. A message the code prints is a fact and stays.
+
+## 2a. Owner choices
+
+The owner does not read or edit this knowledge base. When the owner states a decision in conversation, the agent writes it into the page's `Owner choices` section: one bullet in one of three buckets (bullets bitten, design choices, priorities), labelled `(owner decision, <date>)`, in the owner's terms, with no rationale the owner did not give. The placeholder line is removed once the section has a bullet. An agent never fills the section from its own inference.
 
 ## 3. Verify
 

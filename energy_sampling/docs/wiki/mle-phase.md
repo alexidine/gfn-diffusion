@@ -62,7 +62,7 @@ The `phase1_exit` snapshot is written by an `on_exit` action of `train_prior`, s
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

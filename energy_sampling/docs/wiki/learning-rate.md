@@ -46,7 +46,7 @@ A stage may declare `cfg:stage.lr_sensor`, parsed by `protocol.py::Stage._parse_
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

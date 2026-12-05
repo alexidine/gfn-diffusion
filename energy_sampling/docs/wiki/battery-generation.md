@@ -71,7 +71,7 @@ Cluster fields are set by the generator beside the experiment. `cfg:cuda_memory_
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

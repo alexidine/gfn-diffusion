@@ -57,7 +57,7 @@ Independently of the anchor currency, `energies/molecular_crystal.py::MolecularC
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

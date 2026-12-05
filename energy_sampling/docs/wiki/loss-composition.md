@@ -99,7 +99,7 @@ In the equilibration stage of the canonical config the forward block is `fwd: { 
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

@@ -52,7 +52,7 @@ Written this way, $\beta_t/s_t^2 = e^{\kappa_v - \kappa_f}\,V(t_{\text{prev}})/V
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

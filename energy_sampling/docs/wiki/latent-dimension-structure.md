@@ -86,7 +86,7 @@ Three rules are marked R1, R2 and R3 in `models/gfn.py`. R1: `::GFN.gauss_logpro
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

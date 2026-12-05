@@ -77,7 +77,7 @@ At a rung, every row's reward and force are recomposed at the new $\lambda$, whi
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

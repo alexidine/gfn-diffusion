@@ -42,7 +42,7 @@ The two paths order atoms differently: `::graph_from_smiles` returns RDKit's ord
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

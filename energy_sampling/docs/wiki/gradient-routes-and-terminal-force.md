@@ -80,7 +80,7 @@ and the last expectation is $\varepsilon\,\mathbb{E}_{q}[\partial_\theta \log q_
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

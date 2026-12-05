@@ -113,7 +113,7 @@ The stream key `prior_buffer_length` counts a different set in each trainer. In 
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

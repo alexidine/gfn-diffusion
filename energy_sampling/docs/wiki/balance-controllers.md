@@ -79,7 +79,7 @@ The buffer freshness servo, `buffer_servo`, was retired on 2026-09-09 and its co
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

@@ -58,7 +58,7 @@ Checkpoints reach the tests from outside the repo: `tests/conftest.py::pytest_ad
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 

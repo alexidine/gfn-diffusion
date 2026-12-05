@@ -50,7 +50,7 @@ Every optimizer constructed in `train.py` is `torch.optim.Adam`, which is invari
 
 ## Owner choices
 
-*Left for the owner. Three buckets: bullets bitten, design choices, priorities.*
+*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
 
 ## Config keys
 
