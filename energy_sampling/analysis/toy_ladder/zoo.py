@@ -18,6 +18,7 @@ and control.json, re-read before every launch, which steers sampling (the owner'
                                         configs; the sampler ends when that queue is empty
 Running runs are never killed by the sampler. Bound: no launch after MAX_HOURS or MAX_RUNS runs; each run stops itself
 at max_minutes, so the sampler always ends."""
+import hashlib
 import json
 import os
 import random
@@ -57,12 +58,15 @@ GPU_GB = float(os.environ.get('ZOO_GPU_GB', '0'))   # > 0 (cluster): per-run mem
 # rule (cluster: 120 at level 9, 75 at level 10; level 11 keeps each config's own max_minutes, per problem)
 MAX_MIN = os.environ.get('ZOO_MAX_MIN')
 MAX_MIN = None if MAX_MIN in (None, '') else float(MAX_MIN)
-# ZOO_BIG_JOBS = w (> 0): workers per card for big runs, i.e. at most w big runs at once, the other job slots going to
-# the rest of the queue (big = a run whose memory cap x jobs exceeds the card on the cluster, or the 40% share
-# locally). The cap formula (run_cfg) is unchanged; this only stops many big caps stacking on one card (2-block 12-D /
-# 16-D runs: 7.8-9.1 GB each, so 16 per card would claim 125-145 GB of an 80 GB A100). Unset / 0: no limit (the old
-# behaviour). summary.json's peak_mem_gb (measured peak) is the evidence to size w and the caps from.
-BIG_JOBS = int(os.environ.get('ZOO_BIG_JOBS', '0') or 0)
+# ZOO_MEM_BUDGET = b (fraction of the card, > 0): the summed memory caps (mem_frac, run_cfg) of this sampler's running
+# runs stay <= b. The queue is launched in order: the next run starts only when its cap fits beside the running ones
+# (or nothing runs), so a large-cap run is never starved by smaller ones behind it; --jobs still bounds the count.
+# Default: level 11 0.4 locally (the session's 40% share of the shared card) and 0.95 on a cluster card (ZOO_GPU_GB);
+# other levels 0 = off (count bound only, the old behaviour). The caps are per-process limits, not measured use:
+# summary.json's peak_mem_gb is the evidence to resize caps or b from.
+MEM_BUDGET = float(os.environ.get('ZOO_MEM_BUDGET', '') or ((0.95 if GPU_GB > 0 else 0.4) if LEVEL == 11 else 0.0))
+LIVE_S = 900   # a run counts as live (an earlier sampler still runs it) while its log or trace.jsonl was written this
+# recently: trace.jsonl gets a line every 10 steps, the log one per eval (250 steps); 900 s covers a slow eval
 N_KNOBS = {9: ([1, 2], [0.6, 0.4]), 10: ([1], [1.0]), 11: ([1], [1.0]), 6: ([1], [1.0]), 7: ([1], [1.0]), 8: ([1], [1.0]), 1: ([1, 2, 3], [0.4, 0.35, 0.25]), 2: ([2, 3, 4], [0.4, 0.35, 0.25]),
            3: ([2, 3, 4, 5], [0.3, 0.3, 0.25, 0.15]), 4: ([1], [1.0]),
            5: ([1, 2, 3, 4], [0.2, 0.35, 0.3, 0.15])}[LEVEL]
@@ -550,11 +554,32 @@ def run_cfg(diff, prob, seed):
     return c
 
 
+_CTL = {'exclude': {}, 'weights': {}, 'stop': False}
+
+
 def control():
+    """control.json, created whole if missing (written to a private temp file, then moved into place, so a sampler
+    sharing OUT never reads it half-written). A file being saved by hand that does not parse: retried for ~1 s, then
+    the last good control is used (and said)."""
+    global _CTL
     f = f'{OUT}/control.json'
     if not os.path.exists(f):
-        json.dump({'exclude': {}, 'weights': {}, 'stop': False}, open(f, 'w'), indent=1)
-    return json.load(open(f))
+        tmp = f'{f}.{os.getpid()}.tmp'
+        with open(tmp, 'w') as fh:
+            json.dump({'exclude': {}, 'weights': {}, 'stop': False}, fh, indent=1)
+        try:
+            os.replace(tmp, f)
+        except OSError:   # another sampler's copy landed first
+            os.remove(tmp)
+    for k in range(5):
+        try:
+            with open(f) as fh:
+                _CTL = json.load(fh)
+            return _CTL
+        except (json.JSONDecodeError, OSError):
+            time.sleep(0.2)
+    print(f'control.json does not parse: using the last good control {_CTL}', flush=True)
+    return _CTL
 
 
 def allowed(diff, ctl):
@@ -587,11 +612,35 @@ def sample(rng, ctl, seen):
 
 
 def done(name):
+    """A finished run, not launched again: its summary says 'done', or 'time' (it hit its own max_minutes; a rerun at
+    the same bound would likely time out again, and would overwrite its record). Delete its directory to rerun it."""
     f = f'{OUT}/{name}/summary.json'
-    return os.path.exists(f) and json.load(open(f)).get('stopped') == 'done'
+    if not os.path.exists(f):
+        return False
+    st = json.load(open(f)).get('stopped')
+    if st == 'time':
+        print(f'kept {name}: it stopped at its time bound (delete its directory to rerun it)', flush=True)
+    return st in ('done', 'time')
+
+
+def live(name):
+    """An earlier sampler still runs `name`: no summary yet, and its log or trace.jsonl written within LIVE_S."""
+    if os.path.exists(f'{OUT}/{name}/summary.json'):
+        return False
+    ts = [os.path.getmtime(p) for p in (f'{OUT}/{name}.log', f'{OUT}/{name}/trace.jsonl') if os.path.exists(p)]
+    return bool(ts) and time.time() - max(ts) < LIVE_S
+
+
+def read_index(f):
+    """index.jsonl's config lines (blank lines skipped; absent file: none)."""
+    if not os.path.exists(f):
+        return []
+    with open(f) as fh:
+        return [json.loads(l) for l in fh if l.strip()]
 
 
 def main(jobs):
+    t0 = time.time()   # the launch cutoff (MAX_HOURS) counts from here, so any wait for the shared index counts too
     os.makedirs(OUT, exist_ok=True)
     rng = random.Random(CONFIG_SEED)
     shared = ARRAY_N is not None   # ZOO_ARRAY_N: array tasks share one index, each launching its share of the queue
@@ -602,14 +651,16 @@ def main(jobs):
                          f'index would race')
     idx_f = f'{OUT}/index.jsonl' if ARRAY is None or shared else f'{OUT}/index_a{ARRAY}.jsonl'
     pfx = '' if ARRAY is None or shared else f'a{ARRAY}'
-    if shared and ARRAY != 0:   # task 0 writes the shared index (if new): wait for it, bounded by the launch cutoff
-        tw = time.time()        # (no launch could follow it anyway), so a task 0 that never starts ends this task too
-        while not os.path.exists(idx_f):
-            if time.time() - tw > MAX_HOURS * 3600:
-                print(f'zoo stopped: no {idx_f} by the launch cutoff ({MAX_HOURS} h); task 0 never wrote it', flush=True)
+    if shared and ARRAY != 0:   # task 0 writes the shared index if it is absent or empty: wait for config lines,
+        # bounded by the launch cutoff (same clock t0: no launch could follow it anyway), so a task 0 that never
+        # starts ends this task too
+        while not read_index(idx_f):
+            if time.time() - t0 > MAX_HOURS * 3600:
+                print(f'zoo stopped: no config lines in {idx_f} by the launch cutoff ({MAX_HOURS} h); task 0 never '
+                      f'wrote them', flush=True)
                 return
             time.sleep(10)
-    configs = [json.loads(l) for l in open(idx_f)] if os.path.exists(idx_f) else []
+    configs = read_index(idx_f)
     seen = {json.dumps(c['diff'], sort_keys=True) for c in configs}
     if not configs and ARRAY in (None, 0):   # the baseline and the fixed configs: once, on the first sampler
         configs.append({'cid': 'z000', 'diff': {}, 'label': 'baseline', 'seeds': list(BASE_SEEDS)})
@@ -627,24 +678,26 @@ def main(jobs):
                 for c in configs:
                     f.write(json.dumps(c) + '\n')
     queue = [(c, p, s) for c in configs for s in c['seeds'] for p in (c.get('problems') or PROBLEMS)]
-    if shared:   # this task's share: queue positions i with i % n == k (the same full queue in every task)
+    if shared:   # this task's share: queue positions i with i % n == k (the same full queue in every task: the
+        # fingerprint below must match across tasks; lines edited in place, not appended, between task starts break it)
         queue = [q for i, q in enumerate(queue) if i % ARRAY_N == ARRAY]
-        print(f'array task {ARRAY} of {ARRAY_N}: {len(queue)} queue items from {idx_f}', flush=True)
-    big_of = {}   # ZOO_BIG_JOBS: run name -> big (its memory cap x jobs exceeds the card / the local share)
+        fp = hashlib.sha1(json.dumps([[c['cid'], c['diff'], c['seeds'], c.get('problems')] for c in configs],
+                                     sort_keys=True).encode()).hexdigest()[:10]
+        print(f'array task {ARRAY} of {ARRAY_N}: {len(queue)} queue items from {idx_f} ({len(configs)} config lines, '
+              f'fingerprint {fp})', flush=True)
+    cap_of = {}   # run name -> its memory cap (mem_frac), for ZOO_MEM_BUDGET
 
-    def big(name, c_, p_, s_):
-        if name not in big_of:
-            big_of[name] = run_cfg(c_['diff'], p_, s_)['mem_frac'] * jobs > (1.0 if GPU_GB > 0 else 0.4)
-        return big_of[name]
+    def cap(name, c_, p_, s_):
+        if name not in cap_of:
+            cap_of[name] = float(run_cfg(c_['diff'], p_, s_)['mem_frac'])
+        return cap_of[name]
     items = {f'{c_["cid"]}_{p_}_s{s_}': (c_, p_, s_) for c_, p_, s_ in queue}
-    t0, launched, running, ext = time.time(), 0, [], []
-    for c_, p_, s_ in queue:   # adopt, up front, every run an earlier sampler started and that still writes its log
+    launched, running, ext = 0, [], []
+    for c_, p_, s_ in queue:   # adopt, up front, every run an earlier sampler started and that is still live
         n_ = f'{c_["cid"]}_{p_}_s{s_}'
-        lf_ = f'{OUT}/{n_}.log'
-        if (os.path.exists(lf_) and time.time() - os.path.getmtime(lf_) < 300
-                and not os.path.exists(f'{OUT}/{n_}/summary.json')):
+        if live(n_):
             ext.append(n_)
-            print(f'adopted {n_}: its log is live (an earlier sampler runs it); counted against jobs', flush=True)
+            print(f'adopted {n_}: live (an earlier sampler runs it); counted against jobs', flush=True)
     th = os.environ.get('ZOO_OMP', '2')   # CPU threads per run
     env = dict(os.environ, OMP_NUM_THREADS=th, MKL_NUM_THREADS=th)
     while True:
@@ -654,9 +707,8 @@ def main(jobs):
             running.remove((name, p, log))
             print(f'finished {name}: exit {p.returncode}', flush=True)
         stopping = ctl.get('stop') or time.time() - t0 > MAX_HOURS * 3600 or launched >= MAX_RUNS
-        # runs an earlier sampler launched and that still write their log count against jobs (adopted)
-        ext = [n for n in ext if os.path.exists(f'{OUT}/{n}.log') and time.time() - os.path.getmtime(f'{OUT}/{n}.log') < 300
-               and not os.path.exists(f'{OUT}/{n}/summary.json')]
+        # runs an earlier sampler launched and that are still live count against jobs and the budget (adopted)
+        ext = [n for n in ext if live(n)]
         while not stopping and len(running) + len(ext) < jobs:
             queue = [q for q in queue if allowed(q[0]['diff'], ctl)]
             if not queue and (ctl.get('sample', True) is False or FIXED is not None):
@@ -673,28 +725,25 @@ def main(jobs):
                     f.write(json.dumps(c) + '\n')
                 queue = [(c, p, s) for s in SAMPLE_SEEDS for p in PROBLEMS]
                 print(f'sampled {c["cid"]}: {c["label"]}', flush=True)
-            if BIG_JOBS > 0:   # at most BIG_JOBS big runs at once: the first queued run that fits; none fits -> wait
-                # for a slot (every blocking big run ends at its own max_minutes; an adopted one leaves `ext` once its
-                # log goes quiet or its summary appears; past the cutoff nothing is launched and the sampler drains)
-                nbig = (sum(big(r[0], *items[r[0]]) for r in running if r[0] in items)
-                        + sum(big(n, *items[n]) for n in ext if n in items))
-                i = next((i for i, q in enumerate(queue) if nbig < BIG_JOBS
-                          or not big(f'{q[0]["cid"]}_{q[1]}_s{q[2]}', *q)), None)
-                if i is None:
-                    break
-                c, prob, seed = queue.pop(i)
-            else:
-                c, prob, seed = queue.pop(0)
+            c, prob, seed = queue[0]
             name = f'{c["cid"]}_{prob}_s{seed}'
             items[name] = (c, prob, seed)
             if done(name):
+                queue.pop(0)
                 continue
-            lf = f'{OUT}/{name}.log'   # launched by an earlier sampler and still writing (a restarted sampler): skip
-            if os.path.exists(lf) and time.time() - os.path.getmtime(lf) < 300 and not os.path.exists(f'{OUT}/{name}/summary.json'):
+            if live(name):   # launched by an earlier sampler and still running (a restarted sampler): adopt, skip
+                queue.pop(0)
                 if name not in ext:
-                    print(f'adopted {name}: its log is live (an earlier sampler runs it); counted against jobs', flush=True)
+                    print(f'adopted {name}: live (an earlier sampler runs it); counted against jobs', flush=True)
                     ext.append(name)
                 continue
+            if MEM_BUDGET > 0 and (running or ext):   # in queue order: wait until the head's cap fits beside the
+                # running caps (termination: every running run ends at its own max_minutes, an adopted one leaves
+                # `ext` once it is no longer live, and with nothing running the head always starts)
+                used = sum(cap(n, *items[n]) for n in [r[0] for r in running] + ext if n in items)
+                if used + cap(name, c, prob, seed) > MEM_BUDGET + 1e-9:
+                    break
+            queue.pop(0)
             kv = [f'{k}={v}' for k, v in run_cfg(c['diff'], prob, seed).items()]
             log = open(f'{OUT}/{name}.log', 'w')
             p = subprocess.Popen([PY, '-u', os.path.join(HERE, 'run.py'), '--name', name, '--battery', os.path.basename(OUT), *kv],

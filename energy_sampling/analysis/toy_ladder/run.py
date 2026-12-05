@@ -266,6 +266,7 @@ def _swapped(params, ema, fn):
 class Arm:
     def __init__(self, cfg):
         self.cfg = c = cfg
+        self._refuse_inert(c)
         self.dev = torch.device(c['device'])
         if self.dev.type == 'cuda':
             torch.cuda.set_per_process_memory_fraction(float(c['mem_frac']), self.dev.index or 0)
@@ -278,6 +279,10 @@ class Arm:
                                width_mult=str(c['width_mult']).split(',') if c['width_mult'] else None)
         if c['hier']:
             c['M'] = self.t.M   # the layout sets the component count
+            if abs(float(c['sigma']) - self.t.sigma) > 1e-12:   # the layout's w_min is the target's sigma: the kicks
+                # ('hess' scales by noise / sigma) and the dashboard's widths (noise / config sigma) must read the same
+                raise ValueError(f"hier: sigma {c['sigma']} must equal the layout's w_min {self.t.sigma} (the target's "
+                                 f"width scale); set sigma (and noise / tb_noise, absolute) with w_min")
         self.C = self.t.sample_conditions(c['n_cond'], seed=1000 + c['target_seed'])
         self.Ch = self.t.sample_conditions(c['n_held'], seed=2000 + c['target_seed'])
         self.X, self.cid, self.cov, self.X0, self.cid0, self.ancnt = self._anchors(self.C)
@@ -510,6 +515,25 @@ class Arm:
         if kind == 'up':
             return f
         raise ValueError(f'force_anneal {kind!r}: const, down or up')
+
+    @staticmethod
+    def _refuse_inert(c):
+        """Refuse a config whose knob would be silently ignored (the run would train like one without it, under its
+        label): optimiser betas for an optimiser the TB phase does not build, clip-reference knobs with the adaptive
+        clip off, and a stored-row kick law on the path that does not read it."""
+        bad = []
+        if (c['tb_b1'] is not None or c['tb_b2'] is not None) and not (c['tb_opt'] == 'adam' and c['switch'] == 'fresh'):
+            bad.append(f"tb_b1 / tb_b2 act only with tb_opt adam and switch fresh (got {c['tb_opt']}, {c['switch']})")
+        if ((float(c['soap_b1']), float(c['soap_b2'])) != (0.95, 0.95)
+                and not (c['tb_opt'] == 'soap' and c['switch'] == 'fresh')):
+            bad.append(f"soap_b1 / soap_b2 act only with tb_opt soap and switch fresh (got {c['tb_opt']}, {c['switch']})")
+        if (float(c['tb_clip_decay']), int(c['tb_clip_warm'])) != (0.99, 50) and not float(c['tb_clip_rel']) > 0:
+            bad.append('tb_clip_decay / tb_clip_warm act only with tb_clip_rel > 0')
+        if c['tb_rows'] == 'anchors' and float(c['tb_noise']) > 0 and c['tb_kick_law'] != 'gauss':
+            bad.append(f"tb_rows anchors kicks its stored rows 'gauss' at tb_noise; tb_kick_law {c['tb_kick_law']!r} "
+                       f"acts only with tb_rows centres_kicked")
+        if bad:
+            raise ValueError('knobs that would do nothing: ' + '; '.join(bad))
 
     def kick_rows(self, x, law, noise, lo, hi, gen, modes=None):
         """Rows x [n, N] (float64) kicked by `law`: 'gauss' N(0, noise^2) per row (none at noise 0); 'loguni' a uniform
@@ -1477,7 +1501,11 @@ class Arm:
                 if v:
                     dst[m] = sum(v) / len(v)
         summ = {'config': self.cfg, 'mle_steps': self.mle_steps, 'mle_trigger': self.mle_trigger,
-                'stopped': 'time' if self.out_of_time() else 'done', 'wall_s': round(time.time() - self.t0, 1),
+                # 'done' = every step ran (TB: all tb_steps; MLE-only: MLE not cut by the clock), whatever the clock
+                # says after the final eval; 'time' = cut short by max_minutes
+                'stopped': ('done' if (self.step - self.mle_steps >= c['tb_steps'] if c['tb_steps'] > 0
+                                       else self.mle_trigger != 'time') else 'time'),
+                'wall_s': round(time.time() - self.t0, 1),
                 'steps': self.step, 'tb_steps_done': self.step - self.mle_steps, 'last_lr': end.get('lr'),
                 'window4': win, 'hold': hold, 'hold_evals': len(hold_recs), 'first_below_kl_bar': self.first_bar, 'mle_end': mle_end, 'end': end,
                 'params': sum(p.numel() for p in self.flow.parameters()),

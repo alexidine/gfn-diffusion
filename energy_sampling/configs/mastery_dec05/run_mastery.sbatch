@@ -18,12 +18,14 @@
 # index once, at its start; lines appended later run on the next submission). If the file is absent, task 0 writes the
 # baseline line.
 # The array shares one index (ZOO_ARRAY_N = number of tasks): task k launches the queue items at positions i with
-# i % n == k. Bounds: no launch after ZOO_HOURS; each run stops itself at its config's max_minutes (120-240 min by
-# problem; ZOO_MAX_MIN overrides); a task waiting for task 0's index gives up at ZOO_HOURS. So every task ends by
-# ZOO_HOURS + the longest max_minutes (19.5 h + 4 h) inside --time. Resubmitting resumes (finished runs are skipped).
-# Memory: per-run caps from zoo.py's formula; ZOO_BIG_JOBS = at most that many runs at once whose cap x WORKERS exceeds
-# the card (12-D / 16-D and hierarchical problems: 7.8-9.1 GB caps), the other slots going to small runs. Each run's
-# summary.json records peak_mem_gb: size WORKERS / ZOO_BIG_JOBS from it after the first runs.
+# i % n == k (each task prints the index's fingerprint: it must match across tasks). Bounds: no launch after ZOO_HOURS,
+# counted from the task's start (a wait for task 0's index counts against it); each run stops itself at its config's
+# max_minutes (120-240 min by problem; ZOO_MAX_MIN overrides). So every task ends by ZOO_HOURS + the longest
+# max_minutes (19.5 h + 4 h) inside --time. Resubmitting resumes: runs with a summary are skipped, including runs that
+# stopped at their time bound (delete such a run's directory to rerun it).
+# Memory: per-run caps (mem_frac) from zoo.py's formula (2-block runs ~4.5 GB, 12-D / 16-D and hierarchical 6.4-9.1 GB);
+# ZOO_MEM_BUDGET = the fraction of the card the running runs' caps may sum to (in queue order: the next run waits
+# until its cap fits). Caps are limits, not use: each run's summary.json records peak_mem_gb; resize from it.
 # Outputs: ${TOY_ROOT}/zoo11/ (data.json from task 0 every 10 min).
 #   cd /scratch/mk8347/projects/gfn_cond/gfn-diffusion && git pull && sbatch energy_sampling/configs/mastery_dec05/run_mastery.sbatch
 module purge 2>/dev/null
@@ -38,7 +40,7 @@ TOY_ROOT=/scratch/mk8347/data/toy_ladder
 LOGS=${BATTERY}/joblogs
 WORKERS=${WORKERS:-16}
 ZOO_HOURS=${ZOO_HOURS:-19.5}
-ZOO_BIG_JOBS=${ZOO_BIG_JOBS:-8}
+ZOO_MEM_BUDGET=${ZOO_MEM_BUDGET:-0.95}
 ZOO_MAX_MIN=${ZOO_MAX_MIN:-}
 LEVEL=11
 A=${SLURM_ARRAY_TASK_ID:-0}
@@ -47,7 +49,7 @@ N_TASKS=${SLURM_ARRAY_TASK_COUNT:-4}
 for F in analysis/toy_ladder/zoo.py analysis/toy_ladder/zoo_data.py analysis/toy_ladder/run.py analysis/toy_ladder/target.py analysis/toy_ladder/soap.py; do
     if [ ! -f ${WORKDIR}/${F} ]; then echo "FATAL: ${WORKDIR}/${F} is missing -- git pull gfn-diffusion" >&2; exit 1; fi
 done
-if ! grep -q "if LEVEL == 11:" ${WORKDIR}/analysis/toy_ladder/zoo.py || ! grep -q "ZOO_ARRAY_N" ${WORKDIR}/analysis/toy_ladder/zoo.py; then
+if ! grep -q "if LEVEL == 11:" ${WORKDIR}/analysis/toy_ladder/zoo.py || ! grep -q "ZOO_MEM_BUDGET" ${WORKDIR}/analysis/toy_ladder/zoo.py; then
     echo "FATAL: zoo.py has no level 11 / shared array index -- git pull gfn-diffusion" >&2; exit 1
 fi
 if ! grep -q "peak_mem_gb" ${WORKDIR}/analysis/toy_ladder/run.py; then
@@ -62,7 +64,7 @@ mkdir -p ${CUDA_MPS_PIPE_DIRECTORY} ${CUDA_MPS_LOG_DIRECTORY}
 if command -v nvidia-cuda-mps-control >/dev/null 2>&1 && nvidia-cuda-mps-control -d; then MPS=on; else
     MPS=off; unset CUDA_MPS_PIPE_DIRECTORY CUDA_MPS_LOG_DIRECTORY; fi
 GPU_GB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1 | awk '{printf "%.1f", $1 / 1024}')
-{ nvidia-smi -L; echo "zoo level ${LEVEL}  array task ${A} of ${N_TASKS}  MPS: ${MPS}  workers ${WORKERS}  big runs <= ${ZOO_BIG_JOBS}  card ${GPU_GB} GB  stop launching after ${ZOO_HOURS} h  per-run bound ${ZOO_MAX_MIN:-config}"
+{ nvidia-smi -L; echo "zoo level ${LEVEL}  array task ${A} of ${N_TASKS}  MPS: ${MPS}  workers ${WORKERS}  summed caps <= ${ZOO_MEM_BUDGET} of the card  card ${GPU_GB} GB  stop launching after ${ZOO_HOURS} h  per-run bound ${ZOO_MAX_MIN:-config}"
   echo "gfn-diffusion $(git -C ${PROJECT_ROOT}/gfn-diffusion rev-parse HEAD 2>&1)"
 } > ${J}.info 2>&1
 epilogue() { if [ "${MPS}" = "on" ]; then echo quit | nvidia-cuda-mps-control 2>/dev/null; fi; }
@@ -72,7 +74,7 @@ INNER=${J}_inner.sh
 {
     echo 'source /ext3/env.sh'
     echo "export PYTHONPATH=${WORKDIR}:${PROJECT_ROOT}/gfn-diffusion:${PYLIBS}:\$PYTHONPATH"
-    echo "export TOY_ROOT=${TOY_ROOT} ZOO_LEVEL=${LEVEL} ZOO_ARRAY=${A} ZOO_ARRAY_N=${N_TASKS} ZOO_HOURS=${ZOO_HOURS} ZOO_GPU_GB=${GPU_GB} ZOO_BIG_JOBS=${ZOO_BIG_JOBS} ZOO_MAX_MIN=${ZOO_MAX_MIN} ZOO_OMP=1 PYTHONUNBUFFERED=1"
+    echo "export TOY_ROOT=${TOY_ROOT} ZOO_LEVEL=${LEVEL} ZOO_ARRAY=${A} ZOO_ARRAY_N=${N_TASKS} ZOO_HOURS=${ZOO_HOURS} ZOO_GPU_GB=${GPU_GB} ZOO_MEM_BUDGET=${ZOO_MEM_BUDGET} ZOO_MAX_MIN=${ZOO_MAX_MIN} ZOO_OMP=1 PYTHONUNBUFFERED=1"
     echo "cd ${WORKDIR}/analysis/toy_ladder"
     # every import the runs need, before any work: a missing package costs seconds and names itself
     echo "python -c 'import torch, numpy, zoo, zoo_data, run, soap; assert torch.cuda.is_available()' || { echo 'FATAL: an import fails in this container' >&2; exit 1; }"
