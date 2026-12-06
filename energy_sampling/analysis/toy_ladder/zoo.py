@@ -61,7 +61,9 @@ MAX_MIN = None if MAX_MIN in (None, '') else float(MAX_MIN)
 # ZOO_FAST=1: every run gets the speed-only knobs (run.py tf_ckpt 0: no layer recomputation in backward; graph_mest 1:
 # the M-estimate replayed from a CUDA graph). Same training trajectory bit for bit (checked on z000 U-Base, 2026-12-06);
 # ~0.1 GB more reserved memory. A run saved with tf_ckpt 1 (save_mle) cannot be loaded into a fast run (START_KEYS)
-FAST = os.environ.get('ZOO_FAST', '') not in ('', '0')
+# Default (owner 2026-12-06, "implement these for the toy"): on for local runs (no ZOO_GPU_GB), off on a cluster card;
+# ZOO_FAST=0 / 1 overrides either way
+FAST = os.environ.get('ZOO_FAST', '1' if GPU_GB <= 0 else '0') not in ('', '0')
 # ZOO_MEM_BUDGET = b (fraction of the card, > 0): the summed memory caps (mem_frac, run_cfg) of this sampler's running
 # runs stay <= b. The queue is launched in order: the next run starts only when its cap fits beside the running ones
 # (or nothing runs), so a large-cap run is never starved by smaller ones behind it; --jobs still bounds the count.
