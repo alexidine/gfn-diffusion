@@ -321,7 +321,8 @@ def build():
             'level': LEVEL,
             'title': (f'TB run zoo, level {LEVEL}: TB phase by energy calls' + (' (cluster: designed battery around the recipe)' if LEVEL == 10 else
                                                                                   ' (unconditional mastery: designed battery, 2 blocks + SOAP recipe, simple and hard problems)' if LEVEL == 11 else
-                                                                                  ' (mastery, read on averaged weights: no decay confound, isolated evaluations)' if LEVEL == 12 else '') if LEVEL in TB_LEVELS else
+                                                                                  ' (mastery, read on averaged weights: no decay confound, isolated evaluations)' if LEVEL == 12 else
+                                                                                  ' (further afield: harder problems, extreme arms)' if LEVEL == 13 else '') if LEVEL in TB_LEVELS else
                       'MLE run zoo' + ('' if LEVEL == 1 else f', level {LEVEL}') + ': time series by problem'),
             'x_label': 'step',
             'has_calls': LEVEL in TB_LEVELS,
