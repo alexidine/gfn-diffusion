@@ -39,6 +39,8 @@ HIER_DEFAULTS = dict(majors=6, metas=4, nests=3, w_min=0.006, ratio=(8.0, 30.0),
                      b_major=10.0, b_meta=(2.0, 5.0), b_nest=(0.5, 1.0), f_major=2.0, f_meta=2.0, f_nest=1.0)
 MAX_TRIES = 50       # redraws of one placement (nested component, metastable basin) before the layout gives up
 MAX_MAJOR_TRIES = 200
+CHUNK_ELEMS = 2 ** 25   # row-chunking threshold for [rows, M, N] float64 intermediates (2026-12-06: H5's 32k-draw eval
+# and U-Many256's 65k-draw eval ran out of memory; every earlier problem stays below it, so computes as before)
 W_MAX = 0.19         # widest basin axis: MixtureTarget keeps the nearest periodic image only (guard at 0.2)
 
 
@@ -314,8 +316,17 @@ class MixtureTarget:
         circ = torch.logsumexp(-0.5 * (dw / s[..., None]) ** 2, -1) - torch.log(s) - 0.5 * _LOG2PI
         return torch.where(self.circ, circ, lin).sum(-1)
 
+    def _chunk_rows(self, n):
+        """Rows per chunk so the [rows, M, N] intermediates stay under CHUNK_ELEMS; n itself (no chunking) when they
+        fit, so every target that fitted before computes exactly as before."""
+        k = max(1, CHUNK_ELEMS // (int(self.sig.shape[0]) * int(self.N)))
+        return n if n <= k else k
+
     def log_r(self, x, c):
-        """[n] log R(x | c)."""
+        """[n] log R(x | c) (rows in chunks when n x M x N is large: row-wise, so the values do not change)."""
+        k = self._chunk_rows(x.shape[0])
+        if k < x.shape[0]:
+            return torch.cat([self.log_r(x[i:i + k], c[i:i + k]) for i in range(0, x.shape[0], k)])
         return self.level(c) + torch.logsumexp(self.log_w(c) + self._log_comp(x, self.mu(c)), -1)
 
     def log_z(self, c):
@@ -328,6 +339,9 @@ class MixtureTarget:
 
     def resp(self, x, c):
         """[n, M] each mode's responsibility for x (p(m | x, c)): the soft assignment mode masses are read with."""
+        k = self._chunk_rows(x.shape[0])
+        if k < x.shape[0]:
+            return torch.cat([self.resp(x[i:i + k], c[i:i + k]) for i in range(0, x.shape[0], k)])
         return torch.softmax(self.log_w(c) + self._log_comp(x, self.mu(c)), -1)
 
     @torch.no_grad()
@@ -335,6 +349,11 @@ class MixtureTarget:
         """One exact draw per row of c: (x [n, N], mode index [n]). modes [n] (long): draw row i from mode modes[i]
         (exact within the mode, i.e. the target restricted to that mode) instead of picking the mode by its mass."""
         n = c.shape[0]
+        k = self._chunk_rows(n)
+        if k < n:   # large n x M x N (e.g. 288 components x 32k draws): exact draws chunk by chunk (other RNG order)
+            out = [self.sample(c[i:i + k], gen=gen, modes=None if modes is None else modes[i:i + k])
+                   for i in range(0, n, k)]
+            return torch.cat([o[0] for o in out]), torch.cat([o[1] for o in out])
         mu = self.mu(c)
         m = torch.multinomial(self.mode_mass(c), 1, generator=gen).squeeze(-1) if modes is None else modes
         mu = mu[torch.arange(n, device=self.dev), m]                       # [n, N]

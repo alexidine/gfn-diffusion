@@ -6,6 +6,7 @@ Per run: the training loss minus the exact target entropy H(p) (with fresh exact
 H(p) + KL(p||q), so this is a running KL estimate), as 200-step means, and the KL(p||q) evaluations. H(p) per problem is
 a 200k-draw Monte Carlo estimate from the exact target (cached in zoo/H.json)."""
 import argparse
+import collections
 import json
 import math
 import re
@@ -67,7 +68,12 @@ def entropies(pairs):
         from run import DEFAULTS
         for k, (d, p) in todo.items():
             if k not in H:
-                H[k] = entropy({**DEFAULTS, **run_cfg(d, p, 0)})
+                try:
+                    H[k] = entropy({**DEFAULTS, **run_cfg(d, p, 0)})
+                except (RuntimeError, MemoryError):   # e.g. 256 basins: the estimate needs GBs. The TB levels never
+                    if LEVEL not in TB_LEVELS:      # read H (it only turns an MLE loss into a KL), so: none
+                        raise
+                    H[k] = None
         json.dump(H, open(f, 'w'), indent=1)
     return H
 
@@ -153,7 +159,7 @@ def one_run(c, prob, seed, H):
     if len(tr) >= K:
         st = np.array([e['step'] for e in tr], float)
         raw = np.array([e['loss'] for e in tr], float)
-        lo = raw - H[prob]
+        lo = raw - (H[prob] if H[prob] is not None else 0.0)   # (TB levels: H unused below)
         n = len(lo) // K
         sm, ss = lo[:n * K].reshape(n, K).mean(1), st[:n * K].reshape(n, K)[:, -1]
         wall = np.interp(ss, es, ew) if len(es) > 1 else np.full_like(ss, np.nan)
@@ -315,7 +321,10 @@ def build():
         m['problems'] += [p_ for p_, _ in pairs if p_ not in m['problems']]
     # the problems shown: every main one, plus each extra one a config names in its `problems` list
     probs = list(PROBLEMS) + [p for p in EXTRA_PROBLEMS if any(p in (c.get('problems') or ()) for c in configs)]
-    H = entropies([({}, p) for p in probs] + [(c['diff'], p) for c in configs for p in (c.get('problems') or PROBLEMS)])
+    # the problems' entropies turn an MLE loss into a KL; the TB pages never read them, and from level 13 they are
+    # unaffordable (256 basins, 32 rows: GBs or a crash), so TB levels >= 13 skip them
+    H = (entropies([({}, p) for p in probs] + [(c['diff'], p) for c in configs for p in (c.get('problems') or PROBLEMS)])
+         if LEVEL < 13 else collections.defaultdict(lambda: None))
     runs = [one_run(c, p, s, {p: H[h_key(c['diff'], p)]}) for c in configs for p, s in c['_pairs']]
     return {'updated': time.strftime('%Y-%m-%d %H:%M'),
             'level': LEVEL,
