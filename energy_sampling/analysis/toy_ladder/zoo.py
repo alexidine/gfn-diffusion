@@ -64,6 +64,12 @@ MAX_MIN = None if MAX_MIN in (None, '') else float(MAX_MIN)
 # Default (owner 2026-12-06, "implement these for the toy"): on for local runs (no ZOO_GPU_GB), off on a cluster card;
 # ZOO_FAST=0 / 1 overrides either way
 FAST = os.environ.get('ZOO_FAST', '1' if GPU_GB <= 0 else '0') not in ('', '0')
+# owner 2026-12-06: the laptop's card stays below ~80% use and ~80% memory (above, the machine stutters). Local
+# default: ZOO_UTIL_CAP 65 (run.py gpu_util_cap: each run paces itself on the whole card's utilisation) and
+# ZOO_VRAM_MAX 0.8 (a run launches only while the card's memory in use plus its cap stays under it; the first queue
+# item that fits goes first, so a large run waits while small ones proceed). Cluster: both off; 0 = off
+UTIL_CAP = float(os.environ.get('ZOO_UTIL_CAP', '65' if GPU_GB <= 0 else '0'))
+VRAM_MAX = float(os.environ.get('ZOO_VRAM_MAX', '0.8' if GPU_GB <= 0 else '0'))
 # ZOO_MEM_BUDGET = b (fraction of the card, > 0): the summed memory caps (mem_frac, run_cfg) of this sampler's running
 # runs stay <= b. The queue is launched in order: the next run starts only when its cap fits beside the running ones
 # (or nothing runs), so a large-cap run is never starved by smaller ones behind it; --jobs still bounds the count.
@@ -607,11 +613,16 @@ def run_cfg(diff, prob, seed):
             c['mem_frac'] = 0.2
     if LEVEL in (6, 7, 8) and GPU_GB <= 0:   # local card: two runs at 0.2 each (the 40% share); a 16k-draw eval peaks ~2.2 GB
         c['mem_frac'] = 0.2
+    if UTIL_CAP > 0:
+        c['gpu_util_cap'] = UTIL_CAP
     if FAST:
         c.update(tf_ckpt=0, graph_mest=1)
         if GPU_GB <= 0:   # no recomputation keeps every layer's activations: more memory than the 0.1 GB seen on 2-block
             # U-Base (b3_U-Dim8_s0, 3 blocks x 8 rows, ran out at the 0.14 cap = 2.2 GB, 2026-12-06): local caps doubled
             c['mem_frac'] = min(0.45, 2.0 * float(c['mem_frac']))
+    if VRAM_MAX > 0 and GPU_GB <= 0:   # under the card-memory limit, one run's cap at most 0.35 of the card (the owner's
+        # other programs hold ~0.4; an H3-24 run peaked at 4.3 GB allocated = 0.26)
+        c['mem_frac'] = min(0.35, float(c['mem_frac']))
     return c
 
 
@@ -804,6 +815,27 @@ def main(jobs):
                 used = sum(cap(n, *items[n]) for n in [r[0] for r in running] + ext if n in items)
                 if used + cap(name, c, prob, seed) > MEM_BUDGET + 1e-9:
                     break
+            if VRAM_MAX > 0:   # the card's memory in use (every process) plus this run's cap must stay under VRAM_MAX;
+                # if the head does not fit, the first later item that does goes first (termination: no launch after the
+                # MAX_HOURS cutoff, so a run that never fits ends the wait there)
+                import gpu_load
+                vm = gpu_load.mem_frac()
+                if vm is not None:
+                    fit = next((i for i, (c2, p2, s2) in enumerate(queue)
+                                if not done(f'{c2["cid"]}_{p2}_s{s2}') and not live(f'{c2["cid"]}_{p2}_s{s2}')
+                                and vm + cap(f'{c2["cid"]}_{p2}_s{s2}', c2, p2, s2) <= VRAM_MAX + 1e-9), None)
+                    if fit is None:
+                        if not getattr(main, '_vram_wait', False):
+                            print(f'waiting: card memory {vm:.0%} in use, no queued run fits under {VRAM_MAX:.0%}',
+                                  flush=True)
+                            main._vram_wait = True
+                        break
+                    main._vram_wait = False
+                    if fit > 0:
+                        queue.insert(0, queue.pop(fit))
+                        c, prob, seed = queue[0]
+                        name = f'{c["cid"]}_{prob}_s{seed}'
+                        items[name] = (c, prob, seed)
             queue.pop(0)
             kv = [f'{k}={v}' for k, v in run_cfg(c['diff'], prob, seed).items()]
             log = open(f'{OUT}/{name}.log', 'w')

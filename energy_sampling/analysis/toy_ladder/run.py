@@ -154,6 +154,11 @@ DEFAULTS = dict(
     # min_bin_width > 0: the spline bins' floor (fraction of the interval; the library's _MIN_BIN 1e-3), set in this
     # process only (energies/prior_flow._MIN_BIN); it floors the widths, and the heights where min_bin_height is 0
     min_bin_width=0.0,
+    # gpu_util_cap > 0 (percent; owner 2026-12-06: keep the laptop's card below ~80% so the machine does not stutter):
+    # after every training step (and between evaluation chunks) the run sleeps; every 5 steps the whole card's
+    # utilisation (NVML, every process counted: gpu_load.py) moves the sleep up while above the cap, down while 10
+    # points below it, within [0, 0.5] s. Speed only: the arithmetic is unchanged. 0 = off
+    gpu_util_cap=0.0,
     # tb_from_ema 1 (with mle_ema > 0): TB starts from MLE's averaged weights (what MLE's evaluations read) instead of
     # its raw weights
     tb_from_ema=0,
@@ -671,12 +676,32 @@ class Arm:
     # chunk < 65,536 rows: on A100 the fused attention kernel puts the batch on a CUDA grid axis capped at 65,535,
     # so a 65,536-row call fails ('invalid configuration argument'; zoo11 U-Many64 / U-RotMany, eval_samples 65,536)
     @torch.no_grad()
+    def _duty(self, fn):
+        """fn() and, with gpu_util_cap, a sleep after it of its own compute time x (100 / cap - 1): an evaluation chunk
+        then keeps the card busy at most cap% of the time (evaluations, not training steps, are the long full-card
+        bursts: an H3-24 eval ran seconds at 100%)."""
+        cap = float(self.cfg['gpu_util_cap'])
+        if cap <= 0 or self.dev.type != 'cuda':
+            return fn()
+        t = time.time()
+        out = fn()
+        torch.cuda.synchronize(self.dev)
+        time.sleep(min(2.0, (time.time() - t) * (100.0 / cap - 1.0)))
+        return out
+
+    def _eval_chunk(self, chunk):
+        return 4096 if float(self.cfg['gpu_util_cap']) > 0 and self.dev.type == 'cuda' else chunk
+
     def _log_q(self, x, c, chunk=16384):
-        return torch.cat([self.flow.log_prob(x[i:i + chunk], c[i:i + chunk]) for i in range(0, x.shape[0], chunk)])
+        k = self._eval_chunk(chunk)
+        return torch.cat([self._duty(lambda i=i: self.flow.log_prob(x[i:i + k], c[i:i + k]))
+                          for i in range(0, x.shape[0], k)])
 
     @torch.no_grad()
     def _sample_q(self, c, chunk=16384):
-        return torch.cat([self.flow.sample(c[i:i + chunk].shape[0], c[i:i + chunk]) for i in range(0, c.shape[0], chunk)])
+        k = self._eval_chunk(chunk)
+        return torch.cat([self._duty(lambda i=i: self.flow.sample(c[i:i + k].shape[0], c[i:i + k]))
+                          for i in range(0, c.shape[0], k)])
 
     @torch.no_grad()
     def evaluate(self, C, cov, X=None, cid=None):
@@ -1653,11 +1678,32 @@ class Arm:
             if self.out_of_time():
                 break
 
+    def _pace(self, read=True):
+        """gpu_util_cap: sleep the current pace; with read, every 5th call first re-read the card's utilisation and move
+        the pace (x1.3 + 2 ms above the cap, x0.85 - 1 ms more than 10 points below it, within [0, 0.5] s)."""
+        cap = float(self.cfg['gpu_util_cap'])
+        if cap <= 0 or self.dev.type != 'cuda':
+            return
+        s = getattr(self, '_pace_s', 0.0)
+        if read:
+            self._pace_n = getattr(self, '_pace_n', 0) + 1
+            if self._pace_n % 5 == 0:
+                import gpu_load
+                u = gpu_load.util(self.dev.index or 0)
+                if u is not None:
+                    s = min(0.5, s * 1.3 + 0.002) if u > cap else (max(0.0, s * 0.85 - 0.001) if u < cap - 10 else s)
+                    self._pace_s = s
+        if s > 0:
+            time.sleep(s)
+
     def trace_line(self, loss, lr, every=10, gn=None):
         """trace.jsonl: phase, step, LR and training loss every `every` steps (the evals are every eval_every); in TB
         also the flow's grad norm before any clip ('gn')."""
+        self._pace()   # once per training step (gpu_util_cap)
         if self.step % every == 0:
             rec = {'phase': self.phase, 'step': self.step, 'lr': lr, 'loss': loss.item()}
+            if getattr(self, '_pace_s', 0.0) > 0:
+                rec['pace_s'] = round(self._pace_s, 4)
             if gn is not None:
                 rec['gn'] = gn
             self.trace.write(json.dumps(rec) + '\n')
