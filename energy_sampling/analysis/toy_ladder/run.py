@@ -578,12 +578,14 @@ class Arm:
         self.start = s
 
     # ---------------------------------------------------------------- readouts
+    # chunk < 65,536 rows: on A100 the fused attention kernel puts the batch on a CUDA grid axis capped at 65,535,
+    # so a 65,536-row call fails ('invalid configuration argument'; zoo11 U-Many64 / U-RotMany, eval_samples 65,536)
     @torch.no_grad()
-    def _log_q(self, x, c, chunk=65536):
+    def _log_q(self, x, c, chunk=16384):
         return torch.cat([self.flow.log_prob(x[i:i + chunk], c[i:i + chunk]) for i in range(0, x.shape[0], chunk)])
 
     @torch.no_grad()
-    def _sample_q(self, c, chunk=65536):
+    def _sample_q(self, c, chunk=16384):
         return torch.cat([self.flow.sample(c[i:i + chunk].shape[0], c[i:i + chunk]) for i in range(0, c.shape[0], chunk)])
 
     @torch.no_grad()
