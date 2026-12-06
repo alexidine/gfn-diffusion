@@ -96,6 +96,8 @@ def one_run(c, prob, seed, H):
     # level 9 (TB): steps run over MLE then TB (hand-off at mle_max); each eval also carries its phase (0 MLE, 1 TB)
     # and its energy calls (q's fresh draws in TB; 0 at the hand-off, none in MLE) for the energy-calls axis
     m0, fw = int(cfg['mle_max']), int(cfg['fwd_per_cond']) * int(cfg['conds_per_step'])
+    if float(cfg.get('pw_frac', 0.0)) > 0:   # the pathwise term's forces: one energy call per row (run.py counts them)
+        fw += min(int(cfg.get('pw_rows', 64)), fw)   # (run.py DEFAULTS pw_rows 64)
     extra = {}
     if LEVEL in TB_LEVELS:
         budget = m0 + int(cfg['tb_steps'])
@@ -145,7 +147,8 @@ def one_run(c, prob, seed, H):
     if LEVEL in TB_LEVELS:   # the extra readouts (runs launched before they existed have none)
         g = lambda k, f=lambda v: v: [None if e['train'].get(k) is None else rnd(f(e['train'][k])) for e in ev]
         r['evals'].update({'score': g('score_err'), 'jf': g('rkl_med'), 'uncov': g('cover', lambda v: 1.0 - v),
-                           'uncov_b': g('cover_basin', lambda v: 1.0 - v), 'ovf_tb': g('ovf_tb'), 'ovf_mle': g('ovf_mle')})
+                           'uncov_b': g('cover_basin', lambda v: 1.0 - v), 'ovf_tb': g('ovf_tb'), 'ovf_mle': g('ovf_mle'),
+                           'kl_raw': g('kl_raw'), 'kl_e99': g('kl_ema0.99'), 'kl_e995': g('kl_ema0.995')})
     tr = [e for e in jl(f'{d}/trace.jsonl') if 'loss' in e]
     if len(tr) >= K:
         st = np.array([e['step'] for e in tr], float)
@@ -173,6 +176,9 @@ def one_run(c, prob, seed, H):
     if os.path.exists(summ) and json.load(open(summ)).get('stopped') == 'done':
         r['status'] = 'done'
         r['kl_end'] = rnd(ev[-1]['train']['kl_mean']) if ev else None
+        fk = json.load(open(summ)).get('final_kl')   # level 12: the 262k-draw end KL (evaluated and raw weights)
+        if fk:
+            r['kl_final'], r['kl_final_se'], r['kl_final_raw'] = rnd(fk['kl']), rnd(fk['kl_se']), rnd(fk['kl_raw'])
         return r
     if os.path.exists(summ) and json.load(open(summ)).get('stopped') == 'time':   # hit max_minutes before the budget
         r['status'] = 'failed'
@@ -203,7 +209,7 @@ def _kick(law, noise, sigma, lo, hi):
 LEVEL_NAMES = {'mest': 'step Huber J_fb', 'head': 'learned lme J_f', 'fwd_lme': 'step lme J_f',
                'mean': 'step mean J_fb (in the graph)', 'mean_detached': 'step mean J_fb', 'exact': 'exact log Z',
                'fwd_mean': 'step mean J_f',
-               'fwd_median': 'step median J_f'}
+               'fwd_median': 'step median J_f', 'mid': 'step (J_f + J_b) / 2'}
 
 
 def _end(v):
@@ -232,8 +238,9 @@ def store_desc(c):
                      ['force', (f"force x{c['force_w_mle']:g}, {c['force_norm']}, {c['force_anneal']}"
                                 if c.get('force_w_mle') else 'no force term')]]}
     if c['tb_rows'] == 'centres_kicked':
-        store = [['store', f"store {c['tb_copies'] * c['M']:,} ({c['tb_copies']} per minimum, new copies)"],
-                 ['law', _kick(c['tb_kick_law'], c['tb_noise'], c['sigma'], c['tb_kick_lo'], c['tb_kick_hi'])]]
+        cp, rm = max(1, int(round(c['tb_copies'] * float(c.get('tb_copies_mult', 1.0))))), float(c.get('tb_reach_mult', 1.0))
+        store = [['store', f"store {cp * c['M']:,} ({cp} per minimum, new copies)"],
+                 ['law', _kick(c['tb_kick_law'], c['tb_noise'] * rm, c['sigma'], c['tb_kick_lo'] * rm, c['tb_kick_hi'] * rm)]]
     else:
         store = [['store', 'store = the basin minima' if c['tb_rows'] == 'centres' else 'store = the MLE rows']]
     dec = int(c['tb_decay_steps'])
@@ -313,11 +320,13 @@ def build():
     return {'updated': time.strftime('%Y-%m-%d %H:%M'),
             'level': LEVEL,
             'title': (f'TB run zoo, level {LEVEL}: TB phase by energy calls' + (' (cluster: designed battery around the recipe)' if LEVEL == 10 else
-                                                                                  ' (unconditional mastery: designed battery, 2 blocks + SOAP recipe, simple and hard problems)' if LEVEL == 11 else '') if LEVEL in TB_LEVELS else
+                                                                                  ' (unconditional mastery: designed battery, 2 blocks + SOAP recipe, simple and hard problems)' if LEVEL == 11 else
+                                                                                  ' (mastery, read on averaged weights: no decay confound, isolated evaluations)' if LEVEL == 12 else '') if LEVEL in TB_LEVELS else
                       'MLE run zoo' + ('' if LEVEL == 1 else f', level {LEVEL}') + ': time series by problem'),
             'x_label': 'step',
             'has_calls': LEVEL in TB_LEVELS,
-            'extra_metrics': ['score', 'jf', 'uncov', 'uncov_b', 'ovf_tb', 'ovf_mle', 'tbloss', 'gn'] if LEVEL in TB_LEVELS else [],
+            'extra_metrics': (['score', 'jf', 'uncov', 'uncov_b', 'ovf_tb', 'ovf_mle', 'tbloss', 'gn']
+                              + (['kl_raw', 'kl_e99', 'kl_e995'] if LEVEL >= 12 else [])) if LEVEL in TB_LEVELS else [],
             # the run-details card: each config's stores and training on its first problem (levels 9-10: the first
             # main problem for every config, as before; level 11: the config's own first problem, so a config naming
             # only hard problems shows their rows and kicks)

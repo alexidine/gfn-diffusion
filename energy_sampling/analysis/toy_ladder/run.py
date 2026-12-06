@@ -137,6 +137,23 @@ DEFAULTS = dict(
     # tb_ema in (0, 1): the same weight averaging through TB (restarted from the weights TB starts from, same warm-up
     # rule): every TB evaluation reads the averaged flow; q's training draws stay on the raw weights (on-policy)
     tb_ema=0.0,
+    # eval_iso 1: every evaluation draws from its own random streams (p's draws on a generator and q's draws on the
+    # global RNG, both seeded by the step; the training streams saved before and restored after), so evaluations do not
+    # perturb training and runs at the same step share their evaluation draws. 0: evaluations consume the training
+    # streams (the old behaviour)
+    eval_iso=0,
+    # ema_extra: comma-separated extra TB weight-averaging decays (same warm-up rule as tb_ema); kl_raw 1: at each TB
+    # evaluation also the raw weights. Each extra readout is KL(p||q) alone (q's density on eval_samples exact draws of
+    # p per eval condition, one draw set per evaluation shared by all of them, and by kl_ema: tb_ema's average on the
+    # same draws), in 'train' as kl_raw / kl_ema<decay> / kl_ema
+    ema_extra='', kl_raw=0,
+    # final_eval_samples > 0: after training, KL(p||q) on this many exact draws of p per eval condition (fixed seed,
+    # chunked), for the evaluated weights (TB: tb_ema's average if on; MLE-only: mle_ema's) and the raw weights:
+    # summary 'final_kl' {kl, kl_se, kl_raw, kl_raw_se, samples}
+    final_eval_samples=0,
+    # min_bin_width > 0: the spline bins' floor (fraction of the interval; the library's _MIN_BIN 1e-3), set in this
+    # process only (energies/prior_flow._MIN_BIN); it floors the widths, and the heights where min_bin_height is 0
+    min_bin_width=0.0,
     # tb_from_ema 1 (with mle_ema > 0): TB starts from MLE's averaged weights (what MLE's evaluations read) instead of
     # its raw weights
     tb_from_ema=0,
@@ -189,6 +206,16 @@ DEFAULTS = dict(
     #                    tb_kick_law: 'gauss' at width tb_noise, or 'loguni' at radii sigma x 10^U(tb_kick_lo, tb_kick_hi)
     tb_copies=32, tb_kick_law='gauss', tb_kick_lo=0.1, tb_kick_hi=4.2,
     tb_copies_by='equal',   # centres_kicked: 'equal' copies per found basin, or 'mass' (in proportion to its mass)
+    tb_copies_mult=1.0,   # centres_kicked: tb_copies x this (rounded, at least 1 per basin)
+    tb_reach_mult=1.0,    # centres_kicked: the stored rows' kick size x this ('gauss' / 'hess': tb_noise; 'loguni': both
+    #                       tb_kick_lo and tb_kick_hi, so the radius range keeps its decades)
+    fkl_w=0.0,         # > 0: + fkl_w x the self-normalised importance-weighted forward KL on q's fresh draws, per condition
+    #                    -sum_i (w_i - 1/n) log q(x_i), w = softmax over the condition's n draws of log R - log q
+    #                    (detached; the -1/n is a zero-mean baseline); no extra energy calls
+    pw_frac=0.0,       # > 0: the pathwise reverse-KL gradient on pw_rows of q's fresh draws (implicit draw: d/dtheta of
+    #                    sum_i f_i . x_i, f = grad_x(log q - log R) at fixed weights) added to the TB gradient at
+    #                    pw_frac x its norm, before the clip; each row's force counts as an energy call
+    pw_rows=64,
     level_kappa=0.0,   # center 'exact': L(c) = exact log Z(c) + level_kappa (nats)
     head_nf=0,         # > 0: the level head's regression target uses only the first head_nf draws per condition
     knee_mad=0.0,      # > 0 (own-level pooled loss only): each side's knee = knee_mad x its residual scale this step,
@@ -208,6 +235,8 @@ DEFAULTS = dict(
     ratio=0.0,         # in (0, 1): pooled loss stored-row share target (subsamples a side)
     adam_eps=1e-8,     # TB optimiser's Adam eps
     head_prefit=0,     # > 0: steps fitting the level head alone (on q's draws) before TB
+    graph_mest=0,      # 1 (center mest, CUDA): the M-estimate's bisection replayed from a captured CUDA graph (speed
+    #                    only: the same kernels, the same level bit for bit; ~600 kernel launches a step fewer)
     # MLE start reuse: save_mle=<path.pt> writes the MLE-end state; init_from=<path.pt> loads it and skips MLE (target,
     # anchor and flow settings must match the saved ones)
     save_mle='', init_from='',
@@ -228,7 +257,9 @@ START_KEYS = ('seed', 'N', 'kinds', 'd_c', 'M', 'sigma', 'smooth', 'mode_amp', '
 #   fwd_median    L = median of log R - log q over the condition's draws this step
 #   fwd_lme       L = log-mean-exp of the same (the per-step importance estimate of log Z)
 #   fwd_mean_h    L = mean of the same: pooled center fwd_mean, recomputed here (a check on this path)
-OWN_CENTERS = ('exact', 'exact_nolift', 'fwd_median', 'fwd_lme', 'fwd_mean_h', 'mest')
+#   mid           L = (J_f + J_b) / 2: the midpoint of the fresh draws' and the stored rows' mean log R - log q,
+#                 whatever their row counts (J_f alone for a condition with no stored row this step)
+OWN_CENTERS = ('exact', 'exact_nolift', 'fwd_median', 'fwd_lme', 'fwd_mean_h', 'mest', 'mid')
 
 
 def lme(v, dim=-1):
@@ -267,6 +298,9 @@ class Arm:
     def __init__(self, cfg):
         self.cfg = c = cfg
         self._refuse_inert(c)
+        if float(c['min_bin_width']) > 0:   # this process only: the spline functions read the module global at call time
+            import energies.prior_flow as _pf
+            _pf._MIN_BIN = float(c['min_bin_width'])
         self.dev = torch.device(c['device'])
         if self.dev.type == 'cuda':
             torch.cuda.set_per_process_memory_fraction(float(c['mem_frac']), self.dev.index or 0)
@@ -505,6 +539,56 @@ class Arm:
         r2 = r2[torch.isfinite(r2)]
         return float(r2.sqrt().mean()) if r2.numel() else None
 
+    def _pathwise_add(self, xf, cf, frac, n):
+        """The pathwise reverse-KL gradient (the crystal trainer's flow-policy term, gflownet_losses.py::pathwise_term,
+        on-policy, at unit entropy) added into the flow's .grad at frac x the norm of the gradient already there.
+        On the first n of q's fresh draws x (held fixed): the force f = grad_x(log q - log R) at the current weights, and
+        x as a function of the weights at its base point (models/spline_flow.py::ConditionalLatentFlow.implicit_draw);
+        the gradient of mean_i f_i . x_i is the reparameterised gradient of E_q[log q - log R] with the score term (zero
+        in expectation) dropped. Rows with a non-finite force carry none. Returns readouts (realised share, force
+        size, bad rows)."""
+        k = min(int(n), xf.shape[0])
+        gp, f, ok = self._pathwise_grads(xf[:k].detach().float(), self.C[cf[:k]])
+        gm = math.sqrt(sum(float(p.grad.pow(2).sum()) for p in self.flow_params if p.grad is not None))
+        gpn = math.sqrt(sum(float(g.pow(2).sum()) for g in gp if g is not None))
+        scale = frac * gm / gpn if gpn > 0 and math.isfinite(gpn) and gm > 0 else 0.0
+        if scale > 0:
+            with torch.no_grad():
+                for p, g in zip(self.flow_params, gp):
+                    if g is None:
+                        continue
+                    if p.grad is None:
+                        p.grad = (scale * g).to(p.dtype)
+                    else:
+                        p.grad.add_(g.to(p.grad.dtype), alpha=scale)
+        return {'pw_share': scale * gpn / gm if gm > 0 else 0.0, 'pw_force': float(f[ok].norm(dim=1).median())
+                if ok.any() else float('nan'), 'pw_bad': 1.0 - float(ok.float().mean())}
+
+    def _pathwise_grads(self, x, cc):
+        """The parameter gradient of mean_i f_i . x_i(theta) over rows x (fixed values, conditions cc), f = grad_x(log q
+        - log R) at the current weights, x_i(theta) the implicit draw; plus f and the finite-row mask."""
+        from torch.nn.attention import sdpa_kernel, SDPBackend
+        mades = [b.made for b in self.flow.flow.blocks if hasattr(getattr(b, 'made', None), 'checkpoint_layers')]
+        was = [m.checkpoint_layers for m in mades]
+        try:
+            for m in mades:
+                m.checkpoint_layers = False
+            with sdpa_kernel(SDPBackend.MATH), torch.enable_grad():
+                xs = x.clone().requires_grad_(True)
+                gq = torch.autograd.grad(self.flow.log_prob(xs, cc.float()).sum(), xs)[0]
+                xd = x.double().clone().requires_grad_(True)
+                gr = torch.autograd.grad(self.t.log_r(xd, cc).sum(), xd)[0].float()
+                f = (gq - gr).detach()
+                ok = torch.isfinite(f).all(1)
+                f = torch.where(ok[:, None], f, torch.zeros_like(f))
+                xi = self.flow.implicit_draw(x, cc.float())
+                term = (f * xi).sum() / max(int(ok.sum()), 1)
+                gp = torch.autograd.grad(term, self.flow_params, allow_unused=True)
+        finally:
+            for m, w in zip(mades, was):
+                m.checkpoint_layers = w
+        return gp, f, ok
+
     @staticmethod
     def _anneal(kind, s, n):
         if kind == 'const':
@@ -532,6 +616,12 @@ class Arm:
         if c['tb_rows'] == 'anchors' and float(c['tb_noise']) > 0 and c['tb_kick_law'] != 'gauss':
             bad.append(f"tb_rows anchors kicks its stored rows 'gauss' at tb_noise; tb_kick_law {c['tb_kick_law']!r} "
                        f"acts only with tb_rows centres_kicked")
+        if (float(c['tb_copies_mult']), float(c['tb_reach_mult'])) != (1.0, 1.0) and c['tb_rows'] != 'centres_kicked':
+            bad.append('tb_copies_mult / tb_reach_mult act only with tb_rows centres_kicked')
+        if (c['ema_extra'] or int(c['kl_raw'])) and int(c['tb_steps']) <= 0:
+            bad.append('ema_extra / kl_raw are TB readouts: no TB steps')
+        if float(c['min_bin_width']) > 0 and not float(c['min_bin_width']) < 1.0 / int(c['bins']):
+            bad.append(f"min_bin_width {c['min_bin_width']} must lie below 1/bins")
         if bad:
             raise ValueError('knobs that would do nothing: ' + '; '.join(bad))
 
@@ -936,12 +1026,57 @@ class Arm:
                 'tst_off_mean': float(self._st_off.mean())}
 
     def record(self, extra):
+        """One evaluation (_record). eval_iso: on its own random streams, seeded by the step (p's draws: a fresh
+        generator in place of self.gen; q's draws and anything else on the global RNG: forked and restored), so the
+        training streams come out exactly as they went in."""
+        if not int(self.cfg['eval_iso']):
+            return self._record(extra)
+        g_train = self.gen
+        self.gen = torch.Generator(device=self.dev).manual_seed(900_000 + self.step)
+        devs = [self.dev.index if self.dev.index is not None else torch.cuda.current_device()] \
+            if self.dev.type == 'cuda' else []
+        try:
+            with torch.random.fork_rng(devices=devs):
+                torch.manual_seed(800_000 + self.step)
+                return self._record(extra)
+        finally:
+            self.gen = g_train
+
+    @torch.no_grad()
+    def _kl_p(self, S, seed, chunk=32768):
+        """KL(p||q) = E_p[log p - log q] on S exact draws of p per eval condition (generator seeded `seed`, drawn in
+        chunks), median over the eval conditions, with its standard error (the conditions' median of sd / sqrt S).
+        Touches no training stream."""
+        c = self.cfg
+        n = min(self.C.shape[0], c['eval_conds'])
+        C = self.C[:n]
+        log_z = self.t.log_z(C)
+        g = torch.Generator(device=self.dev).manual_seed(int(seed))
+        s1 = torch.zeros(n, dtype=torch.float64, device=self.dev)
+        s2 = torch.zeros_like(s1)
+        done = 0
+        while done < S:
+            k = min(chunk, S - done)
+            rep = C.repeat_interleave(k, 0)
+            xp, _ = self.t.sample(rep, gen=g)
+            d = (self.t.log_r(xp, rep) - log_z.repeat_interleave(k)
+                 - self._log_q(xp.float(), rep.float()).double()).view(n, k)
+            s1 += d.sum(1)
+            s2 += (d * d).sum(1)
+            done += k
+        m = s1 / S
+        se = ((s2 / S - m * m).clamp_min(0) / S).sqrt()
+        return float(m.median()), float(se.median())
+
+    def _record(self, extra):
         c = self.cfg
         wall = time.time() - self.t0
         rec = {'phase': self.phase, 'step': self.step, 'wall_s': round(wall, 2), **extra}
         self.flow.eval()
         self._parity = None
         rec['train'] = self.evaluate(self.C, self.cov, self.X, self.cid)
+        rec['train'].update(getattr(self, '_quick', None) or {})   # the extra KL readouts (run_tb, same eval step)
+        self._quick = None
         if getattr(self, 'Xtb', None) is not None:
             rec['train'].update(self.stored_stats())
         rec['train'].update(self.overfit_stats())
@@ -1116,6 +1251,43 @@ class Arm:
         swapped(lambda: self.record({'loss': loss.item(), 'held_nll': self.held_nll(), 'event': 'mle_end:' + self.mle_trigger}))
 
     # ---------------------------------------------------------------- TB
+    @staticmethod
+    def _count(idx, n):
+        """torch.bincount(idx, minlength=n) for 0 <= idx < n, without its host sync (bincount reads idx's maximum)."""
+        return torch.zeros(n, dtype=torch.long, device=idx.device).index_add_(0, idx, torch.ones_like(idx))
+
+    @staticmethod
+    def _host(v):
+        """A list of per-step readouts (device scalars of one dtype, or host floats) as host floats, one sync."""
+        if v and all(torch.is_tensor(x) for x in v):
+            return torch.stack(v).tolist()
+        return [float(x) for x in v]
+
+    def _mest_graphed(self, uf, ub, gb, kf, kb):
+        """_mest replayed from a CUDA graph captured once per (shapes, knees): the same kernels, so the same result
+        bit for bit, at one launch instead of ~600 (60 bisection steps of ~10 small kernels each). CPU: _mest."""
+        if uf.device.type != 'cuda':
+            return self._mest(uf, ub, gb, kf, kb)
+        key = (tuple(uf.shape), tuple(ub.shape), float(kf), float(kb))
+        cache = self.__dict__.setdefault('_mest_graphs', {})
+        if key not in cache:
+            sx = (uf.clone(), ub.clone(), gb.clone())
+            st = torch.cuda.Stream()
+            st.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(st):   # warm-up off the capture (allocator, kernel load), as torch.cuda.graph asks
+                for _ in range(2):
+                    self._mest(*sx, kf, kb)
+            torch.cuda.current_stream().wait_stream(st)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                out = self._mest(*sx, kf, kb)
+            cache[key] = (g, sx, out)
+        g, sx, out = cache[key]
+        for s_, x_ in zip(sx, (uf, ub, gb)):
+            s_.copy_(x_)
+        g.replay()
+        return out.clone()
+
     def _mest(self, uf, ub, gb, kf, kb, iters=60):
         """[B] the Huber M-estimate per group: the root in L of sum_f clamp(uf - L, +-kf) + sum_b clamp(ub - L, +-kb),
         which is monotone decreasing in L; bisection on [min u - k, max u + k] (60 halvings)."""
@@ -1196,14 +1368,16 @@ class Arm:
                 pm = self.t.mode_mass(self.C)[cond, mode]
                 tot = pm.new_zeros(self.C.shape[0]).index_add_(0, cond, pm)
                 nfound = torch.bincount(cond, minlength=self.C.shape[0]).double()
-                reps = (c['tb_copies'] * nfound[cond] * pm / tot[cond]).round().clamp_min(1).long()
+                reps = (c['tb_copies'] * float(c['tb_copies_mult']) * nfound[cond] * pm / tot[cond]).round().clamp_min(
+                    1).long()
             elif c['tb_copies_by'] == 'equal':
-                reps = torch.full_like(cond, c['tb_copies'])
+                reps = torch.full_like(cond, max(1, int(round(c['tb_copies'] * float(c['tb_copies_mult'])))))
             else:
                 raise ValueError(f"tb_copies_by {c['tb_copies_by']!r}: equal or mass")
             Xc = self.t.mu(self.C)[cond, mode].repeat_interleave(reps, 0)
-            Xtb = self.kick_rows(Xc, c['tb_kick_law'], c['tb_noise'], c['tb_kick_lo'], c['tb_kick_hi'], g,
-                                 modes=mode.repeat_interleave(reps, 0)).float()
+            rm = float(c['tb_reach_mult'])
+            Xtb = self.kick_rows(Xc, c['tb_kick_law'], c['tb_noise'] * rm, c['tb_kick_lo'] * rm, c['tb_kick_hi'] * rm,
+                                 g, modes=mode.repeat_interleave(reps, 0)).float()
             cidtb = cond.repeat_interleave(reps, 0)
             self.Xho_tb = self._mirror(Xtb, Xc)   # overfit sensor: each stored row's mirror through its minimum
             self.cidho_tb = cidtb
@@ -1225,6 +1399,9 @@ class Arm:
         gn_ref, n_clip = None, 0   # adaptive grad clip (tb_clip_rel): reference norm, steps clipped
         tb_ema = float(c['tb_ema'])
         ema = [p.detach().clone() for p in self.flow_params] if tb_ema > 0 else None
+        self._tb_ema_w = ema
+        ema_x = [(float(d_), [p.detach().clone() for p in self.flow_params])
+                 for d_ in str(c['ema_extra']).split(',') if d_.strip()]
         s_tb = 0
         n_stored = int(torch.unique(Xtb, dim=0).shape[0])   # distinct stored rows (each one scored once)
         # stored rows grouped by condition, for the aligned draw
@@ -1295,15 +1472,21 @@ class Arm:
                             L = uf.median(1).values
                         elif c['center'] == 'fwd_lme':
                             L = lme(uf, 1)
+                        elif c['center'] == 'mid':
+                            nbm = torch.bincount(gb, minlength=B).double()
+                            jb_ = torch.zeros(B, dtype=torch.float64, device=self.dev).index_add_(
+                                0, gb, u_b.detach().double()) / nbm.clamp_min(1)
+                            L = torch.where(nbm > 0, 0.5 * (uf.mean(1) + jb_), uf.mean(1))
                         elif c['center'] == 'mest':   # Huber M-estimate of the level over BOTH sides: the L at
                             # which the clipped pulls of fresh (knee kf) and stored rows (knee beta) cancel, so it
                             # sits between J_f and J_b and no single row moves it by more than its knee
                             ubd = u_b.detach().double()
-                            nbg_ = torch.bincount(gb, minlength=B).double()
+                            nbg_ = self._count(gb, B).double()
                             L = (uf.sum(1) + torch.zeros(B, dtype=torch.float64, device=self.dev).index_add_(0, gb, ubd)) / (nf + nbg_)
                             for _rnd in range(2 if c['knee_mad'] > 0 else 1):
                                 kf_, kb_ = self._knees(uf, ubd, L, gb)
-                                L = self._mest(uf, ubd, gb, kf_, kb_)
+                                L = (self._mest_graphed(uf, ubd, gb, kf_, kb_) if c['graph_mest']
+                                     else self._mest(uf, ubd, gb, kf_, kb_))
                             self._mest_knees = (kf_, kb_)
                         else:
                             L = uf.mean(1)
@@ -1314,9 +1497,12 @@ class Arm:
                         kf, kb = self._knees(u_f.detach().view(B, nf).double(), u_b.detach().double(), L.double(), gb)
                     stats['knee_f'], stats['knee_b'] = kf, kb
                     self._step_knees = (kf, kb)
-                    with torch.no_grad():   # where the level sits between J_f and J_b (0 = J_f, 1 = J_b)
-                        jf, jb = float(u_f.detach().mean()), float(u_b.detach().mean())
-                        stats['lvl_pos'] = (float(L.mean()) - jf) / (jb - jf) if abs(jb - jf) > 1e-6 else float('nan')
+                    with torch.no_grad():   # where the level sits between J_f and J_b (0 = J_f, 1 = J_b); kept
+                        # on the device (float64, the same arithmetic as on host floats): no host sync per step
+                        jf, jb = u_f.detach().mean().double(), u_b.detach().mean().double()
+                        dj = jb - jf
+                        stats['lvl_pos'] = torch.where(dj.abs() > 1e-6, (L.mean().double() - jf) / dj,
+                                                       torch.full_like(dj, float('nan')))
                     d = torch.cat([L.repeat_interleave(nf) - u_f, L[gb] - u_b])
                     knee = torch.cat([torch.full_like(u_f, kf), torch.full_like(u_b, kb)])
                     ad = d.abs()
@@ -1347,9 +1533,10 @@ class Arm:
                 else:
                     raise ValueError(f"loss {c['loss']!r}: vargrad, pooled, zc or tb")
                 if c['tail_drop'] <= 0:   # each row's offset d = L - u from the step's level, over the rows the
-                    with torch.no_grad():  # loss sees (after the stored-side subsample)
+                    with torch.no_grad():  # loss sees (after the stored-side subsample); kept as device scalars
+                        # until the eval reads them (no host sync per step)
                         uf, ub = (lr_fl - lq_fl).detach(), (lr_b - lq_b).detach()
-                        nbg = torch.bincount(gb, minlength=B)
+                        nbg = self._count(gb, B)
                         if own:
                             Lc = L
                         elif c['loss'] in ('tb', 'zc') or c['center'] == 'head':
@@ -1367,13 +1554,13 @@ class Arm:
                         kf, kb_s = sk if sk else ((c['beta_fwd'] if c['beta_fwd'] > 0 else c['beta']), c['beta'])
                         self._step_knees = None
                         db, df = Lc[gb] - ub, Lc.repeat_interleave(nf) - uf
-                        acc.setdefault('no_stored_frac', []).append(float((nbg == 0).float().mean()))
+                        acc.setdefault('no_stored_frac', []).append((nbg == 0).float().mean())
                         for k, v in (('off_b_p10', torch.quantile(db, 0.1)), ('off_b_p50', db.median()),
                                      ('off_b_mean', db.mean()), ('sat_b', (db.abs() > kb_s).float().mean()),
                                      ('pull_b', db.clamp(-kb_s, kb_s).mean()),
                                      ('sat_f', (df.abs() > kf).float().mean()), ('coef_f', df.clamp(-kf, kf).mean()),
                                      ('lvl_err', (Lc.double() - self.t.log_z(self.C[ci])).mean())):
-                            acc.setdefault(k, []).append(float(v))
+                            acc.setdefault(k, []).append(v)
             if c['switch'] == 'tween' and s < c['tween_steps']:   # (1 - a) MLE + a TB, a rising 0 -> 1
                 a = (s + 1) / c['tween_steps']
                 i = torch.randint(0, self.X.shape[0], (c['mle_batch'],), device=self.dev, generator=self.gen)
@@ -1392,6 +1579,12 @@ class Arm:
                 fl, self._force_r = self._force_loss(fx, fc, c['force_n'], iw=(fr == 'fresh_iw'))
                 loss = loss + c['force_w_tb'] * self._anneal(c['force_anneal'], s, c['tb_steps']) * fl
                 acc.setdefault('force_r', []).append(self._force_r)
+            if c['fkl_w'] > 0:   # self-normalised importance-weighted forward KL on q's fresh draws
+                with torch.no_grad():
+                    w_ = torch.softmax((lr_f - lq_f).detach().view(B, nf).double(), 1)
+                    acc.setdefault('fkl_ess', []).append(float((1.0 / (w_ * w_).sum(1)).mean()) / nf)
+                    w_ = (w_ - 1.0 / nf).float().flatten()
+                loss = loss - c['fkl_w'] * (w_ * lq_f).sum() / B
             if c['mle_mix'] > 0:   # an MLE share on TB's stored rows
                 i = torch.randint(0, Xtb.shape[0], (c['mle_batch'],), device=self.dev, generator=self.gen)
                 loss = loss - c['mle_mix'] * self.flow.log_prob(Xtb[i], Cf[cidtb[i]]).mean()
@@ -1404,6 +1597,10 @@ class Arm:
             opt.zero_grad(set_to_none=True)
             hopt.zero_grad(set_to_none=True)
             loss.backward()
+            if c['pw_frac'] > 0:   # the pathwise term joins the gradient before the norm and the clip read it
+                for k_, v_ in self._pathwise_add(xf, cf, float(c['pw_frac']), int(c['pw_rows'])).items():
+                    acc.setdefault(k_, []).append(v_)
+                calls += min(int(c['pw_rows']), xf.shape[0])   # one force per row
             gn = float(torch.nn.utils.clip_grad_norm_(self.flow_params, float('inf')))   # the norm, unclipped
             gn_used = gn
             if c['tb_clip_rel'] > 0 and math.isfinite(gn):
@@ -1424,6 +1621,11 @@ class Arm:
                 with torch.no_grad():
                     for e, p in zip(ema, self.flow_params):
                         e.mul_(bt).add_(p.detach(), alpha=1.0 - bt)
+            for d_, ex in ema_x:
+                bx = min(d_, (1.0 + s_tb) / (10.0 + s_tb))
+                with torch.no_grad():
+                    for e, p in zip(ex, self.flow_params):
+                        e.mul_(bx).add_(p.detach(), alpha=1.0 - bx)
             s_tb += 1
             self.step += 1
             calls += B * nf
@@ -1435,8 +1637,18 @@ class Arm:
                           'lvl_pos'):
                     if k in stats:
                         extra[k] = float(stats[k])
-                extra.update({k: round(sum(v) / len(v), 4) for k, v in acc.items()})   # interval means
+                extra.update({k: round(sum(self._host(v)) / len(v), 4) for k, v in acc.items()})   # interval means
                 acc = {}
+                if int(c['kl_raw']) or ema_x:   # KL(p||q) of the raw weights and the extra averages, one shared draw set
+                    self.flow.eval()
+                    S_, sd_ = int(c['eval_samples']), 700_000 + self.step
+                    q_ = {'kl_raw': self._kl_p(S_, sd_)[0]} if int(c['kl_raw']) else {}
+                    if ema is not None:   # the evaluated average on the same draws, so all of these pair
+                        q_['kl_ema'] = _swapped(self.flow_params, ema, lambda: self._kl_p(S_, sd_)[0])
+                    for d_, ex in ema_x:
+                        q_[f'kl_ema{d_:g}'] = _swapped(self.flow_params, ex, lambda: self._kl_p(S_, sd_)[0])
+                    self.flow.train()
+                    self._quick = q_
                 _swapped(self.flow_params, ema, lambda: self.record(extra))
             if self.out_of_time():
                 break
@@ -1479,6 +1691,16 @@ class Arm:
                     for p_, e in zip(self.flow_params, self.mle_ema):
                         p_.copy_(e)
             self.run_tb()
+        final_kl = None
+        if int(self.cfg['final_eval_samples']) > 0:   # a large fixed-seed KL(p||q): evaluated weights and raw weights
+            S_ = int(self.cfg['final_eval_samples'])
+            ev_w = getattr(self, '_tb_ema_w', None) if self.phase == 'tb' else getattr(self, 'mle_ema', None)
+            self.flow.eval()
+            raw_ = self._kl_p(S_, 4242)
+            ev_ = _swapped(self.flow_params, ev_w, lambda: self._kl_p(S_, 4242)) if ev_w is not None else raw_
+            self.flow.train()
+            final_kl = {'samples': S_, 'kl': ev_[0], 'kl_se': ev_[1], 'kl_raw': raw_[0], 'kl_raw_se': raw_[1],
+                        'weights': 'average' if ev_w is not None else 'raw'}
         end = self.records[-1]
         tb = [r for r in self.records if r['phase'] == 'tb']
         if not tb:   # an MLE-only run (tb_steps 0): window4 = the last 4 MLE evals
@@ -1510,6 +1732,7 @@ class Arm:
                 'wall_s': round(time.time() - self.t0, 1),
                 'steps': self.step, 'tb_steps_done': self.step - self.mle_steps, 'last_lr': end.get('lr'),
                 'window4': win, 'hold': hold, 'hold_evals': len(hold_recs), 'first_below_kl_bar': self.first_bar, 'mle_end': mle_end, 'end': end,
+                'final_kl': final_kl,
                 'params': sum(p.numel() for p in self.flow.parameters()),
                 # peak GPU memory over the run (GB = 2^30 bytes; None on CPU): sizes the per-run memory caps
                 'peak_mem_gb': (round(torch.cuda.max_memory_allocated(self.dev) / 2 ** 30, 3)

@@ -32,7 +32,7 @@ from ladder import ROOT, PY, CONTROL, _U, _UP2, _M1B  # noqa: E402
 from run import DEFAULTS  # noqa: E402
 
 LEVEL = int(os.environ.get('ZOO_LEVEL', '1'))
-TB_LEVELS = (9, 10, 11)   # the TB zoos: TB phase read on energy calls
+TB_LEVELS = (9, 10, 11, 12)   # the TB zoos: TB phase read on energy calls
 ARRAY = os.environ.get('ZOO_ARRAY')   # multi-GPU: this sampler's array index (own index file, cid prefix, seed)
 ARRAY = None if ARRAY in (None, '') else int(ARRAY)
 # ZOO_ARRAY_N = n (with ZOO_ARRAY = k; designed levels only): n array tasks share ONE index.jsonl (task 0 writes the
@@ -49,7 +49,7 @@ if LEVEL == 9 and ARRAY == 1 and float(os.environ.get('ZOO_GPU_GB', '0')) > 0:
     print('zoo: level 9 / array 1 on a GPU node -> level 10 (recipe battery; tbzoo_dec03 remap)', flush=True)
 OUT = f'{ROOT}/zoo' if LEVEL == 1 else f'{ROOT}/zoo{LEVEL}'
 MAX_HOURS = float(os.environ.get('ZOO_HOURS', '6.0'))   # no launch after this; each run then stops itself
-MAX_RUNS, CONFIG_SEED = int(os.environ.get('ZOO_MAX_RUNS', '5000' if LEVEL == 11 else '200')), 20261202 + (LEVEL - 1)
+MAX_RUNS, CONFIG_SEED = int(os.environ.get('ZOO_MAX_RUNS', '5000' if LEVEL in (11, 12) else '200')), 20261202 + (LEVEL - 1)
 CONFIG_SEED += 1000 * (ARRAY or 0)
 SAMPLE_SEEDS = [0]   # seeds per sampled config
 REF = []             # reference configs run next to the baseline (2 seeds), never sampled
@@ -58,16 +58,20 @@ GPU_GB = float(os.environ.get('ZOO_GPU_GB', '0'))   # > 0 (cluster): per-run mem
 # rule (cluster: 120 at level 9, 75 at level 10; level 11 keeps each config's own max_minutes, per problem)
 MAX_MIN = os.environ.get('ZOO_MAX_MIN')
 MAX_MIN = None if MAX_MIN in (None, '') else float(MAX_MIN)
+# ZOO_FAST=1: every run gets the speed-only knobs (run.py tf_ckpt 0: no layer recomputation in backward; graph_mest 1:
+# the M-estimate replayed from a CUDA graph). Same training trajectory bit for bit (checked on z000 U-Base, 2026-12-06);
+# ~0.1 GB more reserved memory. A run saved with tf_ckpt 1 (save_mle) cannot be loaded into a fast run (START_KEYS)
+FAST = os.environ.get('ZOO_FAST', '') not in ('', '0')
 # ZOO_MEM_BUDGET = b (fraction of the card, > 0): the summed memory caps (mem_frac, run_cfg) of this sampler's running
 # runs stay <= b. The queue is launched in order: the next run starts only when its cap fits beside the running ones
 # (or nothing runs), so a large-cap run is never starved by smaller ones behind it; --jobs still bounds the count.
 # Default: level 11 0.4 locally (the session's 40% share of the shared card) and 0.95 on a cluster card (ZOO_GPU_GB);
 # other levels 0 = off (count bound only, the old behaviour). The caps are per-process limits, not measured use:
 # summary.json's peak_mem_gb is the evidence to resize caps or b from.
-MEM_BUDGET = float(os.environ.get('ZOO_MEM_BUDGET', '') or ((0.95 if GPU_GB > 0 else 0.4) if LEVEL == 11 else 0.0))
+MEM_BUDGET = float(os.environ.get('ZOO_MEM_BUDGET', '') or ((0.95 if GPU_GB > 0 else 0.4) if LEVEL in (11, 12) else 0.0))
 LIVE_S = 900   # a run counts as live (an earlier sampler still runs it) while its log or trace.jsonl was written this
 # recently: trace.jsonl gets a line every 10 steps, the log one per eval (250 steps); 900 s covers a slow eval
-N_KNOBS = {9: ([1, 2], [0.6, 0.4]), 10: ([1], [1.0]), 11: ([1], [1.0]), 6: ([1], [1.0]), 7: ([1], [1.0]), 8: ([1], [1.0]), 1: ([1, 2, 3], [0.4, 0.35, 0.25]), 2: ([2, 3, 4], [0.4, 0.35, 0.25]),
+N_KNOBS = {9: ([1, 2], [0.6, 0.4]), 10: ([1], [1.0]), 11: ([1], [1.0]), 12: ([1], [1.0]), 6: ([1], [1.0]), 7: ([1], [1.0]), 8: ([1], [1.0]), 1: ([1, 2, 3], [0.4, 0.35, 0.25]), 2: ([2, 3, 4], [0.4, 0.35, 0.25]),
            3: ([2, 3, 4, 5], [0.3, 0.3, 0.25, 0.15]), 4: ([1], [1.0]),
            5: ([1, 2, 3, 4], [0.2, 0.35, 0.3, 0.15])}[LEVEL]
 FIXED = None   # a designed level: every config listed up front, none sampled
@@ -331,7 +335,7 @@ if LEVEL == 10:   # owner, 2026-12-04: designed battery around the level-9 recip
                   loss=('TB loss form', ['pooled', 'tb', 'vargrad']),
                   start_heat=('MLE start kick, x 2.5 basin widths', [0.2, 0.4, 1.0, 2.0]),
                   tb_kick_law=('stored-row kick law', ['loguni', 'gauss', 'hess']))
-if LEVEL == 11:   # owner, 2026-12-04: "unconditional mastery": a designed TB battery (configs queued by hand into
+if LEVEL in (11, 12):   # owner, 2026-12-04: "unconditional mastery": a designed TB battery (configs queued by hand into
     # index.jsonl; no random sampling) on the current best recipe = level 10's recipe (TB LR 1e-4: 500-step ramp, hold,
     # cosine to 0.1x over the last 1500 of 6000 TB steps; adaptive grad clip 2x; live MLE kicks) + 2 flow blocks + fast
     # SOAP (power step + QR refresh every 50 steps, 1-D params on Adam). Regular problems: the four round ones and
@@ -405,6 +409,17 @@ if LEVEL == 11:   # owner, 2026-12-04: "unconditional mastery": a designed TB ba
                   loss=('TB loss form', ['pooled', 'tb', 'vargrad']),
                   start_heat=('MLE start kick, x 2.5 basin widths', [0.2, 0.4, 1.0, 2.0]),
                   tb_kick_law=('stored-row kick law', ['loguni', 'gauss', 'hess']))
+if LEVEL == 12:   # owner, 2026-12-06: level 11's problems and recipe, read without the LR-decay confound: every run
+    # evaluates TB's averaged weights (tb_ema 0.999; also logs the raw weights and averages at 0.99 / 0.995, KL only:
+    # every decay d is capped at (1 + s) / (10 + s) at TB step s, so 0.999 averages ~s / 9 steps for the whole 6k-step run
+    # and only decays reached by then differ: 0.99 from s ~ 900, 0.995 from s ~ 1800),
+    # its evaluations draw from their own streams (eval_iso: they no longer perturb training, so level-12 runs do not
+    # pair with level 11's), and it ends with a 262,144-draw KL(p||q) (summary final_kl). Designed battery, configs
+    # queued by hand into zoo12/index.jsonl; baseline z000.
+    REC12 = dict(tb_ema=0.999, eval_iso=1, ema_extra='0.99,0.995', kl_raw=1, final_eval_samples=262144)
+    BASE = dict(BASE, **REC12)
+    PROBLEMS = {k: dict(v, **REC12) for k, v in PROBLEMS.items()}
+    EXTRA_PROBLEMS = {k: dict(v, **REC12) for k, v in EXTRA_PROBLEMS.items()}
 EXTRA_PROBLEMS = globals().get('EXTRA_PROBLEMS', {})
 EXTRA_DESC = globals().get('EXTRA_DESC', {})
 BASE_SEEDS = globals().get('BASE_SEEDS', [0, 1])
@@ -433,7 +448,7 @@ TITLE = {
     # learned; exact) . estimator (mean / Huber / lme) . target (J_f fresh draws, J_b stored rows, J_fb both, by count)
     'center': lambda v: {'mest': 'level: step Huber J_fb', 'head': 'level: learned lme J_f',
                          'fwd_lme': 'level: step lme J_f', 'mean': 'level: step mean J_fb (in the graph)',
-                         'mean_detached': 'level: step mean J_fb',
+                         'mean_detached': 'level: step mean J_fb', 'mid': 'level: step (J_f + J_b) / 2',
                          'fwd_mean': 'level: step mean J_f', 'exact': 'level: exact log Z'}.get(v, f'level {v}'),
     'bwd_per_cond': lambda v: f'{v} stored rows per step',
     'fwd_per_cond': lambda v: f'{v} fresh draws (energy calls) per step',
@@ -501,6 +516,21 @@ TITLE = {
     'tied': lambda v: 'knot slopes tied to the neighbouring bins' if v else 'knot slopes free',
     'spline_init': lambda v: ('spline starts from the data quantiles' if v == 'quantile' else
                               'spline starts with even knots'),
+    'fkl_w': lambda v: f'forward KL x{_g(v)} on fresh draws (importance-weighted)' if v else 'no forward-KL term',
+    'pw_frac': lambda v: (f'pathwise reverse-KL gradient at {_g(v)}x the TB gradient norm' if v else
+                          'no pathwise gradient'),
+    'pw_rows': lambda v: f'pathwise term on {v} fresh draws',
+    'tb_copies_mult': lambda v: f'stored copies per basin x{_g(v)}',
+    'tb_reach_mult': lambda v: f'stored-row kick size x{_g(v)}',
+    'min_bin_width': lambda v: f'spline bin floor {_g(v)} (library 1e-3)' if v else 'spline bin floor 1e-3',
+    'mle_fresh': lambda v: 'MLE on fresh exact draws of p' if v else 'MLE on kicked minima',
+    'ema_extra': lambda v: f'extra averaged-weight readouts {v}' if v else 'no extra averaged-weight readouts',
+    'kl_raw': lambda v: 'raw-weight KL readout' if v else 'no raw-weight KL readout',
+    'noise': lambda v: f'MLE kick width {_g(v)}' if v else 'MLE rows unkicked (exact)',
+    'tb_steps': lambda v: f'{v} TB steps' if v else 'MLE only (no TB)',
+    'mle_max': lambda v: f'{v} MLE steps',
+    'mle_decay_steps': lambda v: f'MLE LR decays over the last {v} steps',
+    'max_minutes': lambda v: f'wall bound {_g(v)} min',
 }
 
 
@@ -522,7 +552,7 @@ def run_cfg(diff, prob, seed):
         elif k != 'lr_width':
             c[k] = v
     if LEVEL in TB_LEVELS:   # the TB decay window never longer than what the TB warm-up leaves
-        c['tb_decay_steps'] = min(int(c['tb_decay_steps']), int(c['tb_steps']) - int(c['tb_ramp']))
+        c['tb_decay_steps'] = max(0, min(int(c['tb_decay_steps']), int(c['tb_steps']) - int(c['tb_ramp'])))
     if 5 <= LEVEL <= 8:   # a decay window never longer than what the warm-up leaves, so every run ends at its end LR
         c['mle_decay_steps'] = min(int(c['mle_decay_steps']), BUDGET - int(c.get('mle_ramp', 200)))
     if diff.get('lr_width'):   # applied after the other knobs, so it scales whatever peak LR the config has
@@ -545,12 +575,14 @@ def run_cfg(diff, prob, seed):
         # blocks or 1024 fresh draws a step: more
         if c.get('fwd_per_cond', 256) > 256:
             c['mem_frac'] = 0.14
-        if LEVEL == 11 and (c['N'] >= 12 or c.get('hier')):   # 12-16 rows, or a hierarchical eval (level 6: a 16k-draw
+        if LEVEL in (11, 12) and (c['N'] >= 12 or c.get('hier')):   # 12-16 rows, or a hierarchical eval (level 6: a 16k-draw
             c['mem_frac'] = 0.25                               # one peaked ~2.2 GB); fewer jobs alongside them
-        elif LEVEL == 11 and c.get('eval_samples', 16384) > 16384:   # 65k-draw evals (footprint unmeasured)
+        elif LEVEL in (11, 12) and c.get('eval_samples', 16384) > 16384:   # 65k-draw evals (footprint unmeasured)
             c['mem_frac'] = 0.2
     if LEVEL in (6, 7, 8) and GPU_GB <= 0:   # local card: two runs at 0.2 each (the 40% share); a 16k-draw eval peaks ~2.2 GB
         c['mem_frac'] = 0.2
+    if FAST:
+        c.update(tf_ckpt=0, graph_mest=1)
     return c
 
 

@@ -21,13 +21,16 @@
 # i % n == k (each task prints the index's fingerprint: it must match across tasks). Bounds: no launch after ZOO_HOURS,
 # counted from the task's start (a wait for task 0's index counts against it); each run stops itself at its config's
 # max_minutes (120-240 min by problem; ZOO_MAX_MIN overrides). So every task ends by ZOO_HOURS + the longest
-# max_minutes (19.5 h + 4 h) inside --time. Resubmitting resumes: runs with a summary are skipped, including runs that
+# max_minutes (19.5 h + 4 h) inside --time; level 12's 18k-step H2 run (L1) is bounded at 7 h, so submit level 12
+# with ZOO_HOURS <= 16. Resubmitting resumes: runs with a summary are skipped, including runs that
 # stopped at their time bound (delete such a run's directory to rerun it).
 # Memory: per-run caps (mem_frac) from zoo.py's formula (2-block runs ~4.5 GB, 12-D / 16-D and hierarchical 6.4-9.1 GB);
 # ZOO_MEM_BUDGET = the fraction of the card the running runs' caps may sum to (in queue order: the next run waits
 # until its cap fits). Caps are limits, not use: each run's summary.json records peak_mem_gb; resize from it.
 # Outputs: ${TOY_ROOT}/zoo11/ (data.json from task 0 every 10 min).
 #   cd /scratch/mk8347/projects/gfn_cond/gfn-diffusion && git pull && sbatch energy_sampling/configs/mastery_dec05/run_mastery.sbatch
+# Level 12 (owner 2026-12-06; index ${TOY_ROOT}/zoo12/index.jsonl copied up first):
+#   cd /scratch/mk8347/projects/gfn_cond/gfn-diffusion && git pull && ZOO_LEVEL=12 ZOO_HOURS=10 sbatch energy_sampling/configs/mastery_dec05/run_mastery.sbatch
 module purge 2>/dev/null
 
 IMAGE=/share/apps/images/cuda12.6.3-cudnn9.5.1-ubuntu22.04.5.sif
@@ -42,18 +45,18 @@ WORKERS=${WORKERS:-16}
 ZOO_HOURS=${ZOO_HOURS:-19.5}
 ZOO_MEM_BUDGET=${ZOO_MEM_BUDGET:-0.95}
 ZOO_MAX_MIN=${ZOO_MAX_MIN:-}
-LEVEL=11
+LEVEL=${ZOO_LEVEL:-11}   # 12 (owner 2026-12-06): level 11's problems read on averaged weights, isolated evals
 A=${SLURM_ARRAY_TASK_ID:-0}
 N_TASKS=${SLURM_ARRAY_TASK_COUNT:-4}
 
 for F in analysis/toy_ladder/zoo.py analysis/toy_ladder/zoo_data.py analysis/toy_ladder/run.py analysis/toy_ladder/target.py analysis/toy_ladder/soap.py; do
     if [ ! -f ${WORKDIR}/${F} ]; then echo "FATAL: ${WORKDIR}/${F} is missing -- git pull gfn-diffusion" >&2; exit 1; fi
 done
-if ! grep -q "if LEVEL == 11:" ${WORKDIR}/analysis/toy_ladder/zoo.py || ! grep -q "ZOO_MEM_BUDGET" ${WORKDIR}/analysis/toy_ladder/zoo.py; then
-    echo "FATAL: zoo.py has no level 11 / shared array index -- git pull gfn-diffusion" >&2; exit 1
+if ! grep -q "if LEVEL in (11, 12):" ${WORKDIR}/analysis/toy_ladder/zoo.py || ! grep -q "ZOO_MEM_BUDGET" ${WORKDIR}/analysis/toy_ladder/zoo.py; then
+    echo "FATAL: zoo.py has no level 11/12 / shared array index -- git pull gfn-diffusion" >&2; exit 1
 fi
-if ! grep -q "peak_mem_gb" ${WORKDIR}/analysis/toy_ladder/run.py; then
-    echo "FATAL: run.py predates level 11 -- git pull gfn-diffusion" >&2; exit 1
+if ! grep -q "final_eval_samples" ${WORKDIR}/analysis/toy_ladder/run.py; then
+    echo "FATAL: run.py predates level 12 -- git pull gfn-diffusion" >&2; exit 1
 fi
 mkdir -p ${LOGS} ${TOY_ROOT}
 J=${LOGS}/mastery_${SLURM_ARRAY_JOB_ID:-${SLURM_JOB_ID}}_${A}

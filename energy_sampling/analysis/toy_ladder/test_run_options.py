@@ -243,3 +243,89 @@ def test_hier_readouts_on_exact_draws(tmp_path):
     xn = x.clone()
     xn[5] = float('nan')   # a diverged draw must not crash the eval (it reads non-finite, as on the argmax path)
     a._thermal(xn, rep, mass(x), mp, lp(x), lp(xp))
+
+
+def test_eval_iso_keeps_training_independent_of_evals(tmp_path):
+    """eval_iso 1: how often the run evaluates does not change its training (same TB loss trace at eval_every 3 and
+    1000); eval_iso 0 (the old behaviour) does, so the comparison can see a difference."""
+    tmp = str(tmp_path)
+    kw = dict(tb_steps=30, tb_noise=0.0)
+    for iso in (1, 0):
+        arm(tmp, f'often{iso}', eval_iso=iso, eval_every=3, **kw)
+        arm(tmp, f'rare{iso}', eval_iso=iso, eval_every=1000, **kw)
+    a, b = trace(tmp, 'often1'), trace(tmp, 'rare1')
+    assert len(a) == len(b) > 0 and a == b
+    assert trace(tmp, 'often0') != trace(tmp, 'rare0')
+
+
+def test_mid_level_sits_halfway(tmp_path):
+    """center 'mid': the level is (J_f + J_b) / 2 per condition; with equal stored rows per condition the step's
+    recorded level position between J_f and J_b is 0.5."""
+    tmp = str(tmp_path)
+    arm(tmp, 'mid', center='mid', loss='pooled', tb_noise=0.0, eval_every=6, tb_steps=12)
+    recs = [json.loads(l) for l in open(os.path.join(tmp, 'mid', 'metrics.jsonl'))]
+    pos = [r['lvl_pos'] for r in recs if r['phase'] == 'tb' and 'lvl_pos' in r]
+    assert pos and all(abs(p - 0.5) < 1e-3 for p in pos)
+
+
+def test_new_tb_terms_and_readouts(tmp_path):
+    """The level-12 knobs run together and leave their readouts: forward KL (fkl_ess), the pathwise term at its share
+    of the gradient norm and its rows counted as energy calls, the store multipliers, the bin floor (restored after),
+    the extra KL readouts and the final large-sample KL."""
+    import energies.prior_flow as pf
+    tmp, mb = str(tmp_path), pf._MIN_BIN
+    try:
+        a, s = arm(tmp, 'all', fkl_w=1.0, pw_frac=0.2, pw_rows=4, tb_rows='centres_kicked', tb_copies=3,
+                   tb_copies_mult=2.0, tb_reach_mult=0.5, tb_kick_law='loguni', tb_kick_lo=0.1, tb_kick_hi=1.0,
+                   min_bin_width=1e-4, tb_ema=0.99, ema_extra='0.9', kl_raw=1, final_eval_samples=1000,
+                   eval_every=6, tb_steps=12)
+        assert pf._MIN_BIN == 1e-4
+    finally:
+        pf._MIN_BIN = mb
+    assert a.Xtb.shape[0] == 6 * int(a.cov.sum())
+    tb = [json.loads(l) for l in open(os.path.join(tmp, 'all', 'metrics.jsonl'))]
+    tb = [r for r in tb if r['phase'] == 'tb']
+    last = tb[-1]
+    for k in ('kl_raw', 'kl_ema0.9'):
+        assert math.isfinite(last['train'][k])
+    assert 0 < last['fkl_ess'] <= 1 and abs(last['pw_share'] - 0.2) < 1e-3 and last['pw_bad'] == 0
+    assert last['calls'] == 12 * (4 * 8 + 4)
+    fk = s['final_kl']
+    assert fk['samples'] == 1000 and fk['weights'] == 'average' and all(
+        math.isfinite(fk[k]) for k in ('kl', 'kl_se', 'kl_raw', 'kl_raw_se'))
+
+
+def test_pathwise_gradient_matches_reparameterised_draw(tmp_path):
+    """_pathwise_grads on rows x equals autograd through the flow's differentiable draw (rsample) from the same base
+    points: d/dtheta of mean_i f_i . x_i(theta), f fixed."""
+    a, _ = arm(str(tmp_path), 'pw', tb_steps=0)
+    torch.manual_seed(0)
+    c = a.C[:1].repeat(16, 1)
+    z0 = a.flow.base_sample(16)
+    x = a.flow.rsample(z0, c.float())
+    gp, f, ok = a._pathwise_grads(x.detach(), c)
+    assert bool(ok.all())
+    ref = torch.autograd.grad((f * x).sum() / 16, a.flow_params, allow_unused=True)
+    num = sum(float((g - r).pow(2).sum()) for g, r in zip(gp, ref) if g is not None and r is not None)
+    den = sum(float(r.pow(2).sum()) for r in ref if r is not None)
+    assert den > 0 and num / den < 1e-6
+
+
+def test_sync_free_helpers_match():
+    """_count equals bincount; _host gives the same floats as float() per element; _mest_graphed equals _mest (on
+    CUDA from its captured graph, bit for bit; on CPU it is _mest)."""
+    g = torch.Generator().manual_seed(0)
+    idx = torch.randint(0, 5, (64,), generator=g)
+    assert torch.equal(run.Arm._count(idx, 7), torch.bincount(idx, minlength=7))
+    v = [torch.rand((), generator=g) for _ in range(9)]
+    assert run.Arm._host(v) == [float(x) for x in v]
+    assert run.Arm._host([0.5, torch.tensor(0.25)]) == [0.5, 0.25]
+    dev = 'cuda' if torch.cuda.is_available() else 'cpu'
+    a = run.Arm.__new__(run.Arm)
+    uf = torch.randn(2, 16, dtype=torch.float64, generator=g).to(dev)
+    ub = torch.randn(6, dtype=torch.float64, generator=g).to(dev)
+    gb = torch.tensor([0, 0, 1, 1, 1, 0], device=dev)
+    for _ in range(2):   # capture, then replay on new values
+        ref = a._mest(uf, ub, gb, 2.0, 10.0)
+        assert torch.equal(a._mest_graphed(uf, ub, gb, 2.0, 10.0), ref)
+        uf, ub = uf + 0.3, ub - 0.2
