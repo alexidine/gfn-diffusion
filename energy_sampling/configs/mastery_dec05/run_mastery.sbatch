@@ -77,7 +77,7 @@ INNER=${J}_inner.sh
 {
     echo 'source /ext3/env.sh'
     echo "export PYTHONPATH=${WORKDIR}:${PROJECT_ROOT}/gfn-diffusion:${PYLIBS}:\$PYTHONPATH"
-    echo "export TOY_ROOT=${TOY_ROOT} ZOO_LEVEL=${LEVEL} ZOO_ARRAY=${A} ZOO_ARRAY_N=${N_TASKS} ZOO_HOURS=${ZOO_HOURS} ZOO_GPU_GB=${GPU_GB} ZOO_MEM_BUDGET=${ZOO_MEM_BUDGET} ZOO_MAX_MIN=${ZOO_MAX_MIN} ZOO_OMP=1 PYTHONUNBUFFERED=1"
+    echo "export TOY_ROOT=${TOY_ROOT} ZOO_LEVEL=${LEVEL} ZOO_ARRAY=${A} ZOO_ARRAY_N=${N_TASKS} ZOO_HOURS=${ZOO_HOURS} ZOO_GPU_GB=${GPU_GB} ZOO_MEM_BUDGET=${ZOO_MEM_BUDGET} ZOO_MAX_MIN=${ZOO_MAX_MIN} ZOO_FAST=${ZOO_FAST:-0} ZOO_OMP=1 PYTHONUNBUFFERED=1"
     echo "cd ${WORKDIR}/analysis/toy_ladder"
     # every import the runs need, before any work: a missing package costs seconds and names itself
     echo "python -c 'import torch, numpy, zoo, zoo_data, run, soap; assert torch.cuda.is_available()' || { echo 'FATAL: an import fails in this container' >&2; exit 1; }"
