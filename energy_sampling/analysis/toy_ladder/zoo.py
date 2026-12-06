@@ -585,6 +585,9 @@ def run_cfg(diff, prob, seed):
         c['mem_frac'] = 0.2
     if FAST:
         c.update(tf_ckpt=0, graph_mest=1)
+        if GPU_GB <= 0:   # no recomputation keeps every layer's activations: more memory than the 0.1 GB seen on 2-block
+            # U-Base (b3_U-Dim8_s0, 3 blocks x 8 rows, ran out at the 0.14 cap = 2.2 GB, 2026-12-06): local caps doubled
+            c['mem_frac'] = min(0.45, 2.0 * float(c['mem_frac']))
     return c
 
 
