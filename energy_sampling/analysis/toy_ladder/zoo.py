@@ -839,8 +839,12 @@ def main(jobs):
             queue.pop(0)
             kv = [f'{k}={v}' for k, v in run_cfg(c['diff'], prob, seed).items()]
             log = open(f'{OUT}/{name}.log', 'w')
+            # local (Windows laptop, owner 2026-12-06 "big lag"): runs at below-normal CPU priority, so the desktop and
+            # the owner's programs win any contention for the host thread these launch-bound runs keep busy
+            pri = ({'creationflags': subprocess.BELOW_NORMAL_PRIORITY_CLASS}
+                   if sys.platform == 'win32' and GPU_GB <= 0 else {})
             p = subprocess.Popen([PY, '-u', os.path.join(HERE, 'run.py'), '--name', name, '--battery', os.path.basename(OUT), *kv],
-                                 stdout=log, stderr=subprocess.STDOUT, cwd=os.path.dirname(os.path.dirname(HERE)), env=env)
+                                 stdout=log, stderr=subprocess.STDOUT, cwd=os.path.dirname(os.path.dirname(HERE)), env=env, **pri)
             running.append((name, p, log))
             launched += 1
             print(f'started {name} (pid {p.pid})', flush=True)
