@@ -695,12 +695,14 @@ class Arm:
                 else:
                     raise ValueError(f"replay_select {sel!r}: uniform, recent, resid, resid_pos, resid_neg, lowR, highR, lowq")
             p = torch.nan_to_num(p, nan=0.0)
-            med = p.median()
+            pos = p[p > 0]   # the floor from the positive weights' median: the one-sided rules zero about half the pool,
+            med = pos.median() if pos.numel() else p.new_zeros(())   # whose plain median was 0 (a silent uniform draw)
             p = torch.maximum(p, 0.1 * med) if med > 0 else torch.ones_like(p)
             p = p / p.sum()
             j = torch.multinomial(p, n, replacement=True, generator=self.gen)
             idx_all.append(pool[j])
             w = (1.0 / (pool.shape[0] * p[j])) if int(c['replay_iw']) else torch.ones(n, device=self.dev)
+            w = torch.minimum(w, 10.0 * w.median())   # one rarely drawn row cannot carry the batch (truncated IS)
             w_all.append(w / w.mean())
         idx = torch.cat(idx_all)
         w = torch.cat(w_all)
