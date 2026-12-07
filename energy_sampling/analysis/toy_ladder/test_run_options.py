@@ -408,3 +408,24 @@ def test_pace_follows_smoothed_util_without_ratchet(monkeypatch):
     assert 0.4 < a._pace_s <= 0.5
     steps(20000, lambda: 20)
     assert a._pace_s == 0.0
+
+
+def test_graph_draws_equal_eager_draws(tmp_path):
+    """graph_draws: the draws replayed from the captured graph are the eager draws bit for bit, on the capture call and
+    on later replays after the weights move (CUDA only; on CPU _draw is flow.sample)."""
+    if not torch.cuda.is_available():
+        import pytest
+        pytest.skip('CUDA graphs need a GPU')
+    cfg = dict(run.DEFAULTS)
+    cfg.update(SMALL, device='cuda', conditioner='transformer', tf_width=32, tf_layers=1, tf_heads=2, graph_draws=1,
+               name='g', battery='test')
+    a = run.Arm(cfg)
+    c = a.C[torch.arange(64, device=a.dev) % a.C.shape[0]].float()
+    for _ in range(3):
+        torch.manual_seed(5)
+        ref = a.flow.sample(64, c)
+        torch.manual_seed(5)
+        assert torch.equal(a._draw(64, c), ref)
+        with torch.no_grad():
+            for p in a.flow_params:
+                p.add_(0.01 * torch.randn_like(p))

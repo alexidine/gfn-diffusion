@@ -265,6 +265,9 @@ DEFAULTS = dict(
     ratio=0.0,         # in (0, 1): pooled loss stored-row share target (subsamples a side)
     adam_eps=1e-8,     # TB optimiser's Adam eps
     head_prefit=0,     # > 0: steps fitting the level head alone (on q's draws) before TB
+    graph_draws=0,     # 1 (CUDA): q's draws of up to GRAPH_DRAW_MAX rows (TB's fresh draws; evaluation chunks when
+    #                    gpu_util_cap > 0) replayed from a CUDA graph captured once per shape (speed only: the same kernels
+    #                    and random stream, the same draws bit for bit; the decode is launch-bound, ~2,000 launches a draw)
     graph_mest=0,      # 1 (center mest, CUDA): the M-estimate's bisection replayed from a captured CUDA graph (speed
     #                    only: the same kernels, the same level bit for bit; ~600 kernel launches a step fewer)
     # MLE start reuse: save_mle=<path.pt> writes the MLE-end state; init_from=<path.pt> loads it and skips MLE (target,
@@ -768,6 +771,8 @@ class Arm:
             bad.append('ema_extra / kl_raw are TB readouts: no TB steps')
         if float(c['min_bin_width']) > 0 and not float(c['min_bin_width']) < 1.0 / int(c['bins']):
             bad.append(f"min_bin_width {c['min_bin_width']} must lie below 1/bins")
+        if int(c.get('graph_draws', 0)) and float(c['tf_dropout']) > 0:
+            raise ValueError('graph_draws with tf_dropout: the captured draw would fix dropout on or off')
         if bad:
             raise ValueError('knobs that would do nothing: ' + '; '.join(bad))
 
@@ -838,10 +843,42 @@ class Arm:
         return torch.cat([self._duty(lambda i=i: self.flow.log_prob(x[i:i + k], c[i:i + k]))
                           for i in range(0, x.shape[0], k)])
 
+    GRAPH_DRAW_MAX = 4096   # rows: larger draws stay eager (a graph keeps its own memory pool for the run's life)
+
+    @torch.no_grad()
+    def _draw(self, n, c):
+        """q's n draws at conditions c (flow.sample). graph_draws (CUDA, n <= GRAPH_DRAW_MAX): replayed from a graph
+        captured once per (n, condition shape); the weights are read in place, so optimiser steps and the evaluation's
+        weight swaps reach it. The warm-up draws are taken back off the CUDA random stream, so the replayed draws are
+        the ones flow.sample would have made."""
+        if not int(self.cfg['graph_draws']) or not c.is_cuda or n > self.GRAPH_DRAW_MAX:
+            return self.flow.sample(n, c)
+        key = (n, tuple(c.shape))
+        cache = self.__dict__.setdefault('_draw_graphs', {})
+        if key not in cache:
+            sc = c.clone()
+            rng = torch.cuda.get_rng_state(self.dev)
+            st = torch.cuda.Stream()
+            st.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(st):   # warm-up off the capture, as torch.cuda.graph asks
+                for _ in range(2):
+                    self.flow.sample(n, sc)
+            torch.cuda.current_stream().wait_stream(st)
+            torch.cuda.set_rng_state(rng, self.dev)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                out = self.flow.sample(n, sc)
+            torch.cuda.set_rng_state(rng, self.dev)   # capture draws nothing; each replay advances the stream itself
+            cache[key] = (g, sc, out)
+        g, sc, out = cache[key]
+        sc.copy_(c)
+        g.replay()
+        return out.clone()
+
     @torch.no_grad()
     def _sample_q(self, c, chunk=16384):
         k = self._eval_chunk(chunk)
-        return torch.cat([self._duty(lambda i=i: self.flow.sample(c[i:i + k].shape[0], c[i:i + k]))
+        return torch.cat([self._duty(lambda i=i: self._draw(c[i:i + k].shape[0], c[i:i + k]))
                           for i in range(0, c.shape[0], k)])
 
     @torch.no_grad()
@@ -1629,7 +1666,7 @@ class Arm:
             live = not int(c['replay']) or s % max(int(c['replay_live_every']), 1) == 0 or self._rb_n(ci) < nf
             w_f = None
             if live:
-                xf = self.flow.sample(cf.shape[0], self.C[cf].float())
+                xf = self._draw(cf.shape[0], self.C[cf].float())
             else:
                 ridx, w_f = self._rb_draw(ci, nf, s)
                 xf = self._rb['x'][ridx]

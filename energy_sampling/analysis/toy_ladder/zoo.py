@@ -59,7 +59,8 @@ GPU_GB = float(os.environ.get('ZOO_GPU_GB', '0'))   # > 0 (cluster): per-run mem
 MAX_MIN = os.environ.get('ZOO_MAX_MIN')
 MAX_MIN = None if MAX_MIN in (None, '') else float(MAX_MIN)
 # ZOO_FAST=1: every run gets the speed-only knobs (run.py tf_ckpt 0: no layer recomputation in backward; graph_mest 1:
-# the M-estimate replayed from a CUDA graph). Same training trajectory bit for bit (checked on z000 U-Base, 2026-12-06);
+# the M-estimate replayed from a CUDA graph; graph_draws 1: q's draws of <= 4,096 rows replayed from CUDA graphs). Same
+# training trajectory bit for bit (z000 U-Base 2026-12-06; graph_draws also level-14 U-Many256 + eval_iso, 2026-12-07);
 # ~0.1 GB more reserved memory. A run saved with tf_ckpt 1 (save_mle) cannot be loaded into a fast run (START_KEYS)
 # Default (owner 2026-12-06, "implement these for the toy"): on for local runs (no ZOO_GPU_GB), off on a cluster card;
 # ZOO_FAST=0 / 1 overrides either way
@@ -648,7 +649,7 @@ def run_cfg(diff, prob, seed):
     if UTIL_CAP > 0:
         c['gpu_util_cap'] = UTIL_CAP
     if FAST:
-        c.update(tf_ckpt=0, graph_mest=1)
+        c.update(tf_ckpt=0, graph_mest=1, graph_draws=1)
         if GPU_GB <= 0:   # no recomputation keeps every layer's activations: more memory than the 0.1 GB seen on 2-block
             # U-Base (b3_U-Dim8_s0, 3 blocks x 8 rows, ran out at the 0.14 cap = 2.2 GB, 2026-12-06): local caps doubled
             c['mem_frac'] = min(0.45, 2.0 * float(c['mem_frac']))

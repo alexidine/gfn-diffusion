@@ -214,6 +214,20 @@ class CausalTransformerConditioner(nn.Module):
             out = out + self.row_bias.to(out.dtype)
         return out.reshape(b, self.d * self.n_params)
 
+    def _host_index(self):
+        """decode's host-side copy of the order (a list) and, per row, the index of its feature columns (the same
+        columns, in the same order, as the mask feat_dim == row), rebuilt when either buffer is replaced or changed
+        in place. decode then reads nothing back from the device per step: no host sync, so a draw can be captured
+        and replayed as a CUDA graph (analysis/toy_ladder/run.py graph_draws), and the same arithmetic as the mask."""
+        key = (id(self.order), self.order._version, id(self.feat_dim), self.feat_dim._version, self.order.device)
+        if getattr(self, '_host_key', None) != key:
+            order = [int(v) for v in self.order.tolist()]
+            fd = self.feat_dim.tolist()
+            cols = {r: torch.tensor([i for i, f in enumerate(fd) if f == r], dtype=torch.long,
+                                    device=self.feat_dim.device) for r in range(self.d)}
+            self._host_cache, self._host_key = (order, cols), key
+        return self._host_cache
+
     @torch.no_grad()
     def decode(self, feats_of, solve_row, b, dtype, ctx=None, extra_of=None):
         """Autoregressive decoding with a key/value cache, one slot per step, for sampling.
@@ -245,24 +259,25 @@ class CausalTransformerConditioner(nn.Module):
             mem_kv = [layer.kv_x(mem) if mem is not None else None for layer in self.layers]
         cache = [None] * len(self.layers)
         value_emb, slot_emb = self._value_emb(), self._slot_emb()
+        order, cols_of = self._host_index()
         prev = None
         for j in range(self.d):
             if j == 0:
                 tok = self.start.to(dtype).expand(b, 1, width)
             else:
-                cols = self.feat_dim == prev
+                cols = cols_of[prev]
                 f = feats_of()[:, cols]                                           # [b, columns of row prev]
                 tok = ((f.unsqueeze(-1) * self.feat_w[cols]).sum(1) + value_emb[prev]).unsqueeze(1)
             tok = tok + slot_emb[j]
             if extra_of is not None:
-                tok = tok + self.extra(extra_of(int(self.order[j])).to(dtype)).unsqueeze(1)
+                tok = tok + self.extra(extra_of(order[j]).to(dtype)).unsqueeze(1)
             if add is not None:
                 tok = tok + add
             with torch.autocast('cuda', dtype=torch.bfloat16, enabled=on_cuda and self.bf16):
                 for li, layer in enumerate(self.layers):
                     tok, cache[li] = _layer_step(layer, tok, cache[li], mem_kv[li], mem_mask)
             params = self.head(self.ln(tok.to(dtype)))[:, 0]                      # [b, n_params]
-            prev = int(self.order[j])
+            prev = order[j]
             if self.row_bias is not None:
                 params = params + self.row_bias[prev].to(params.dtype)
             solve_row(prev, params)
