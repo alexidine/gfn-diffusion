@@ -643,6 +643,14 @@ class Arm:
         rb['size'] = min(rb['cap'], rb['size'] + k)
         rb['admitted'] += k
 
+    def _rb_draw_uniform(self, ci, n):
+        rb = self._rb
+        out = []
+        for i in ci:
+            rows = (rb['c'][:rb['size']] == int(i)).nonzero(as_tuple=True)[0]
+            out.append(rows[torch.randint(0, rows.shape[0], (n,), device=self.dev, generator=self.gen)])
+        return torch.cat(out)
+
     def _rb_n(self, ci):
         """Fewest stored rows over the conditions ci (0 when the store is empty or replay is off)."""
         rb = getattr(self, '_rb', None)
@@ -1617,6 +1625,18 @@ class Arm:
             if live:
                 lr_f = self.t.log_r(xf.double(), self.C[cf]).float()
                 if int(c['replay']):
+                    if self._rb_n(ci) >= 1:   # replay overfit sensor: q's fit on stored replay rows against fresh draws
+                        with torch.no_grad():    # (median |u - level|, level = the fresh draws' median u, same conditions)
+                            uf_ = (lr_f - lq_f.detach())
+                            ri_ = self._rb_draw_uniform(ci, nf)
+                            ur_ = self._rb['lr'][ri_] - self.flow.log_prob(self._rb['x'][ri_],
+                                                                           self.C[self._rb['c'][ri_]].float())
+                            lv_ = uf_.median()
+                            ef_, er_ = float((uf_ - lv_).abs().median()), float((ur_ - lv_).abs().median())
+                        acc.setdefault('fw_err', []).append(ef_)
+                        acc.setdefault('rp_err', []).append(er_)
+                        acc.setdefault('rp_gap', []).append(er_ - ef_)   # < 0: q fits replayed rows better than fresh
+                        # draws: memorising the replay store
                     self._rb_admit(xf, cf, lr_f, lq_f.detach(), s)
             else:
                 lr_f = self._rb['lr'][ridx]

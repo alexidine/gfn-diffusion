@@ -104,6 +104,8 @@ def one_run(c, prob, seed, H):
     m0, fw = int(cfg['mle_max']), int(cfg['fwd_per_cond']) * int(cfg['conds_per_step'])
     if float(cfg.get('pw_frac', 0.0)) > 0:   # the pathwise term's forces: one energy call per row (run.py counts them)
         fw += min(int(cfg.get('pw_rows', 64)), fw)   # (run.py DEFAULTS pw_rows 64)
+    if int(cfg.get('replay', 0)):   # replay steps call no energy: live draws every replay_live_every-th step (the axis
+        fw = fw / max(int(cfg.get('replay_live_every', 4)), 1)   # reads each eval's recorded calls; this sets the budget)
     extra = {}
     if LEVEL in TB_LEVELS:
         budget = m0 + int(cfg['tb_steps'])
@@ -122,7 +124,10 @@ def one_run(c, prob, seed, H):
     r['evals'] = {'step': es, 'wall': [rnd(w) for w in ew], 'kl': [rnd(e['train']['kl_mean']) for e in ev]}
     if LEVEL in TB_LEVELS:
         r['evals']['ph'] = [0 if e.get('phase') == 'mle' else 1 for e in ev]
-        r['evals']['calls'] = [(e['step'] - m0) * fw if e['step'] >= m0 else None for e in ev]
+        # each eval's own recorded energy calls where the run logged them (replay, pathwise and stored evaluation draws
+        # change the count per step); the step-based count otherwise
+        r['evals']['calls'] = [(e['calls'] if e.get('calls') is not None else (e['step'] - m0) * fw)
+                               if e['step'] >= m0 else None for e in ev]
     # populations and coverage: from the run's eval record, or (runs started before the readouts) from per_mode.jsonl
     pm = {e['step']: e for e in jl(f'{d}/per_mode.jsonl')}
     pop, lost, tlo, thi, hot, ok = [], [], [], [], [], []
@@ -155,6 +160,8 @@ def one_run(c, prob, seed, H):
         r['evals'].update({'score': g('score_err'), 'jf': g('rkl_med'), 'uncov': g('cover', lambda v: 1.0 - v),
                            'uncov_b': g('cover_basin', lambda v: 1.0 - v), 'ovf_tb': g('ovf_tb'), 'ovf_mle': g('ovf_mle'),
                            'kl_raw': g('kl_raw'), 'kl_e99': g('kl_ema0.99'), 'kl_e995': g('kl_ema0.995')})
+        top = lambda k: [None if e.get(k) is None else rnd(e[k]) for e in ev]   # step-level readouts (replay)
+        r['evals'].update({'rp_gap': top('rp_gap'), 'rp_frac': top('replay_frac')})
     tr = [e for e in jl(f'{d}/trace.jsonl') if 'loss' in e]
     if len(tr) >= K:
         st = np.array([e['step'] for e in tr], float)
@@ -337,7 +344,8 @@ def build():
             'x_label': 'step',
             'has_calls': LEVEL in TB_LEVELS,
             'extra_metrics': (['score', 'jf', 'uncov', 'uncov_b', 'ovf_tb', 'ovf_mle', 'tbloss', 'gn']
-                              + (['kl_raw', 'kl_e99', 'kl_e995'] if LEVEL >= 12 else [])) if LEVEL in TB_LEVELS else [],
+                              + (['kl_raw', 'kl_e99', 'kl_e995'] if LEVEL >= 12 else [])
+                              + (['rp_gap'] if LEVEL >= 14 else [])) if LEVEL in TB_LEVELS else [],
             # the run-details card: each config's stores and training on its first problem (levels 9-10: the first
             # main problem for every config, as before; level 11: the config's own first problem, so a config naming
             # only hard problems shows their rows and kicks)
