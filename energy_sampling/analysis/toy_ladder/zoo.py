@@ -826,10 +826,20 @@ def main(jobs):
             return False
         sp2 = start_path(cfg2)
         return sp2 in producing and not os.path.exists(sp2)
+
+    def adopt_start(name):   # an adopted run launched as a shared start's producer still produces it (a restarted sampler)
+        try:
+            sp_ = json.load(open(f'{OUT}/{name}/config.json')).get('save_mle')
+        except (OSError, ValueError):
+            return
+        if sp_ and not os.path.exists(sp_):
+            producing[sp_] = name
+            print(f"{name} is producing shared MLE start {os.path.basename(sp_)}: its group waits", flush=True)
     for c_, p_, s_ in queue:   # adopt, up front, every run an earlier sampler started and that is still live
         n_ = f'{c_["cid"]}_{p_}_s{s_}'
         if live(n_):
             ext.append(n_)
+            adopt_start(n_)
             print(f'adopted {n_}: live (an earlier sampler runs it); counted against jobs', flush=True)
     th = os.environ.get('ZOO_OMP', '2')   # CPU threads per run
     env = dict(os.environ, OMP_NUM_THREADS=th, MKL_NUM_THREADS=th)
@@ -844,6 +854,8 @@ def main(jobs):
         stopping = ctl.get('stop') or time.time() - t0 > MAX_HOURS * 3600 or launched >= MAX_RUNS
         # runs an earlier sampler launched and that are still live count against jobs and the budget (adopted)
         ext = [n for n in ext if live(n)]
+        for sp_ in [k for k, v in producing.items() if v not in ext and v not in [r[0] for r in running]]:
+            del producing[sp_]   # an adopted producer that ended: its start exists now, or the next run makes it
         while not stopping and len(running) + len(ext) < jobs:
             queue = [q for q in queue if allowed(q[0]['diff'], ctl)]
             if not queue and (ctl.get('sample', True) is False or FIXED is not None):
@@ -871,6 +883,7 @@ def main(jobs):
                 if name not in ext:
                     print(f'adopted {name}: live (an earlier sampler runs it); counted against jobs', flush=True)
                     ext.append(name)
+                    adopt_start(name)
                 continue
             if MEM_BUDGET > 0 and (running or ext):   # in queue order: wait until the head's cap fits beside the
                 # running caps (termination: every running run ends at its own max_minutes, an adopted one leaves
