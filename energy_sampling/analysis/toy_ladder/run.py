@@ -1455,9 +1455,10 @@ class Arm:
         g.replay()
         return out.clone()
 
-    def _mest(self, uf, ub, gb, kf, kb, iters=60):
+    def _mest(self, uf, ub, gb, kf, kb, iters=60, wf=None):
         """[B] the Huber M-estimate per group: the root in L of sum_f clamp(uf - L, +-kf) + sum_b clamp(ub - L, +-kb),
-        which is monotone decreasing in L; bisection on [min u - k, max u + k] (60 halvings)."""
+        which is monotone decreasing in L; bisection on [min u - k, max u + k] (60 halvings). wf [B, nf]: weights on
+        the forward rows (weighted replay draws: the level they imply is the one the uniform draw would give)."""
         B = uf.shape[0]
         z = torch.zeros(B, dtype=torch.float64, device=uf.device)
         k = max(kf, kb)
@@ -1465,7 +1466,8 @@ class Arm:
         hi = torch.maximum(uf.max(1).values, z.clone().fill_(-float('inf')).scatter_reduce(0, gb, ub, 'amax')) + k
         for _ in range(iters):
             mid = 0.5 * (lo + hi)
-            psi = (uf - mid[:, None]).clamp(-kf, kf).sum(1) + z.index_add(0, gb, (ub - mid[gb]).clamp(-kb, kb))
+            cf_ = (uf - mid[:, None]).clamp(-kf, kf)
+            psi = (cf_ if wf is None else wf * cf_).sum(1) + z.index_add(0, gb, (ub - mid[gb]).clamp(-kb, kb))
             lo, hi = torch.where(psi > 0, mid, lo), torch.where(psi > 0, hi, mid)
         return 0.5 * (lo + hi)
 
@@ -1687,11 +1689,14 @@ class Arm:
                             # sits between J_f and J_b and no single row moves it by more than its knee
                             ubd = u_b.detach().double()
                             nbg_ = self._count(gb, B).double()
-                            L = (uf.sum(1) + torch.zeros(B, dtype=torch.float64, device=self.dev).index_add_(0, gb, ubd)) / (nf + nbg_)
+                            wf2 = None if w_f is None else w_f.detach().double().view(B, nf)   # weighted replay rows
+                            L = ((uf.sum(1) if wf2 is None else (wf2 * uf).sum(1))
+                                 + torch.zeros(B, dtype=torch.float64, device=self.dev).index_add_(0, gb, ubd)) / (
+                                (nf if wf2 is None else wf2.sum(1)) + nbg_)
                             for _rnd in range(2 if c['knee_mad'] > 0 else 1):
                                 kf_, kb_ = self._knees(uf, ubd, L, gb)
-                                L = (self._mest_graphed(uf, ubd, gb, kf_, kb_) if c['graph_mest']
-                                     else self._mest(uf, ubd, gb, kf_, kb_))
+                                L = (self._mest_graphed(uf, ubd, gb, kf_, kb_) if c['graph_mest'] and wf2 is None
+                                     else self._mest(uf, ubd, gb, kf_, kb_, wf=wf2))
                             self._mest_knees = (kf_, kb_)
                         else:
                             L = uf.mean(1)
