@@ -70,6 +70,10 @@ FAST = os.environ.get('ZOO_FAST', '1' if GPU_GB <= 0 else '0') not in ('', '0')
 # item that fits goes first, so a large run waits while small ones proceed). Cluster: both off; 0 = off
 UTIL_CAP = float(os.environ.get('ZOO_UTIL_CAP', '65' if GPU_GB <= 0 else '0'))
 VRAM_MAX = float(os.environ.get('ZOO_VRAM_MAX', '0.8' if GPU_GB <= 0 else '0'))
+# ZOO_EVAL_LIGHT=1 (owner 2026-12-07, "pare some of the expensive eval"): evaluation-only settings cut for every run this
+# sampler launches (training unchanged: evaluations draw from their own streams under eval_iso): at most 16,384 draws
+# per evaluation, an evaluation every 500 TB steps, no extra averaged / raw KL readouts. The 262k final KL stays
+EVAL_LIGHT = os.environ.get('ZOO_EVAL_LIGHT', '0') not in ('', '0')
 # ZOO_MEM_BUDGET = b (fraction of the card, > 0): the summed memory caps (mem_frac, run_cfg) of this sampler's running
 # runs stay <= b. The queue is launched in order: the next run starts only when its cap fits beside the running ones
 # (or nothing runs), so a large-cap run is never starved by smaller ones behind it; --jobs still bounds the count.
@@ -635,6 +639,9 @@ def run_cfg(diff, prob, seed):
             c['mem_frac'] = 0.2
     if LEVEL in (6, 7, 8) and GPU_GB <= 0:   # local card: two runs at 0.2 each (the 40% share); a 16k-draw eval peaks ~2.2 GB
         c['mem_frac'] = 0.2
+    if EVAL_LIGHT:
+        c.update(eval_samples=min(int(c.get('eval_samples', 16384)), 16384), eval_every=max(int(c.get('eval_every', 250)), 500),
+                 ema_extra='', kl_raw=0)
     if UTIL_CAP > 0:
         c['gpu_util_cap'] = UTIL_CAP
     if FAST:
