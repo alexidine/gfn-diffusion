@@ -72,7 +72,8 @@ UTIL_CAP = float(os.environ.get('ZOO_UTIL_CAP', '65' if GPU_GB <= 0 else '0'))
 VRAM_MAX = float(os.environ.get('ZOO_VRAM_MAX', '0.8' if GPU_GB <= 0 else '0'))
 # ZOO_EVAL_LIGHT=1 (owner 2026-12-07, "pare some of the expensive eval"): evaluation-only settings cut for every run this
 # sampler launches (training unchanged: evaluations draw from their own streams under eval_iso): at most 16,384 draws
-# per evaluation, an evaluation every 500 TB steps, no extra averaged / raw KL readouts. The 262k final KL stays
+# per evaluation, an evaluation every 500 TB / MLE steps, no extra averaged / raw KL readouts, no held-out repeat on an
+# unconditional target. The 262k final KL stays
 EVAL_LIGHT = os.environ.get('ZOO_EVAL_LIGHT', '0') not in ('', '0')
 # ZOO_MEM_BUDGET = b (fraction of the card, > 0): the summed memory caps (mem_frac, run_cfg) of this sampler's running
 # runs stay <= b. The queue is launched in order: the next run starts only when its cap fits beside the running ones
@@ -611,7 +612,9 @@ def run_cfg(diff, prob, seed):
             c[k] = v
     if EVAL_LIGHT:   # before the memory caps, which read eval_samples
         c.update(eval_samples=min(int(c.get('eval_samples', 16384)), 16384), eval_every=max(int(c.get('eval_every', 250)), 500),
-                 ema_extra='', kl_raw=0)
+                 ema_extra='', kl_raw=0, mle_eval_every=max(int(c.get('mle_eval_every', 100)), 500),
+                 eval_held=0 if int(c.get('d_c', 1)) == 0 else 1)   # (profiled 2026-12-07: ~10 s per eval, half of it the
+        # held-out repeat of an unconditional target; 30 of a run's ~42 evals were MLE-phase curve points)
     if LEVEL in TB_LEVELS:   # the TB decay window never longer than what the TB warm-up leaves
         c['tb_decay_steps'] = max(0, min(int(c['tb_decay_steps']), int(c['tb_steps']) - int(c['tb_ramp'])))
     if 5 <= LEVEL <= 8:   # a decay window never longer than what the warm-up leaves, so every run ends at its end LR

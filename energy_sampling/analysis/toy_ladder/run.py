@@ -154,6 +154,9 @@ DEFAULTS = dict(
     # min_bin_width > 0: the spline bins' floor (fraction of the interval; the library's _MIN_BIN 1e-3), set in this
     # process only (energies/prior_flow._MIN_BIN); it floors the widths, and the heights where min_bin_height is 0
     min_bin_width=0.0,
+    # eval_held 0: evaluations skip the held-out conditions (on an unconditional target, d_c 0, they are the same
+    # target as the training conditions: a second readout with independent draws, ~half of every evaluation's cost)
+    eval_held=1,
     # gpu_util_cap > 0 (percent; owner 2026-12-06: keep the laptop's card below ~80% so the machine does not stutter):
     # after every training step (and between evaluation chunks) the run sleeps; every 5 steps the whole card's
     # utilisation (NVML, every process counted: gpu_load.py) moves the sleep up while above the cap, down while 10
@@ -1258,7 +1261,10 @@ class Arm:
                                             'q': [[round(v, 4) for v in r] for r in self._modes['q'].tolist()],
                                             'p': [[round(v, 4) for v in r] for r in self._modes['p'].tolist()],
                                             'anchors': self.ancnt[:self._modes['q'].shape[0]].tolist()}) + '\n')
-        rec['held'] = self.evaluate(self.Ch, self.covh, self.Xh, self.cidh)
+        if int(c['eval_held']):
+            rec['held'] = self.evaluate(self.Ch, self.covh, self.Xh, self.cidh)
+        else:   # eval_held 0: no held-out evaluation; 'held' repeats 'train' so every reader keeps working
+            rec['held'], rec['held_is_train'] = rec['train'], True
         self.flow.train()
         for k in ('train', 'held'):          # first eval with median KL(p||q) below each bar: '<set>' kl_bar, '<set>_loose'
             for key, bar in ((k, c['kl_bar']), (k + '_loose', c['kl_bar_loose'])):
