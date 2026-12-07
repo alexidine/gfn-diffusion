@@ -460,6 +460,7 @@ if LEVEL == 14:   # owner, 2026-12-07: replay ("a naive replay recipe to build a
     BASE = dict(BASE, **REC14)
     PROBLEMS = {k: dict(v, **REC14) for k, v in PROBLEMS.items()}
     EXTRA_PROBLEMS = {k: dict(v, **REC14) for k, v in EXTRA_PROBLEMS.items()}
+    QUIVER = dict(QUIVER, tb_lr=('TB peak learning rate', [1e-4, 2e-4, 3e-4, 1e-3]))   # (the base's 2e-4 listed)
 EXTRA_PROBLEMS = globals().get('EXTRA_PROBLEMS', {})
 EXTRA_DESC = globals().get('EXTRA_DESC', {})
 BASE_SEEDS = globals().get('BASE_SEEDS', [0, 1])
