@@ -158,9 +158,9 @@ DEFAULTS = dict(
     # target as the training conditions: a second readout with independent draws, ~half of every evaluation's cost)
     eval_held=1,
     # gpu_util_cap > 0 (percent; owner 2026-12-06: keep the laptop's card below ~80% so the machine does not stutter):
-    # after every training step (and between evaluation chunks) the run sleeps; every 5 steps the whole card's
-    # utilisation (NVML, every process counted: gpu_load.py) moves the sleep up while above the cap, down while 10
-    # points below it, within [0, 0.5] s. Speed only: the arithmetic is unchanged. 0 = off
+    # after every training step (and between evaluation chunks) the run sleeps; the step sleep follows the whole card's
+    # utilisation (NVML, every process counted: gpu_load.py) averaged over ~20 s, up while the average is above the
+    # cap, down while below it, within [0, 0.5] s (_pace). Speed only: the arithmetic is unchanged. 0 = off
     gpu_util_cap=0.0,
     # tb_from_ema 1 (with mle_ema > 0): TB starts from MLE's averaged weights (what MLE's evaluations read) instead of
     # its raw weights
@@ -1894,20 +1894,33 @@ class Arm:
             if self.out_of_time():
                 break
 
+    PACE_TAU = 20.0   # s: time constant of the smoothed card utilisation the pace follows
+
     def _pace(self, read=True):
-        """gpu_util_cap: sleep the current pace; with read, every 5th call first re-read the card's utilisation and move
-        the pace (x1.3 + 2 ms above the cap, x0.85 - 1 ms more than 10 points below it, within [0, 0.5] s)."""
+        """gpu_util_cap: sleep the current pace. With read, the card's utilisation (NVML, every process) is read each
+        call into an exponential average over ~PACE_TAU seconds of wall time, and every 5th call the pace moves by
+        20 ms x (average - cap) / cap when that relative error exceeds 5%, within [0, 0.5] s (bounded both ways: no
+        wait is unbounded). The average, not one reading: the card's reading swings 0-100% within seconds (other runs'
+        evaluation bursts), and the earlier rule on single readings (x1.3 above the cap, x0.85 only 10 points below)
+        ratcheted every run to its 0.5 s ceiling on a card averaging below the cap (zoo14, 2026-12-07: 40-60% of wall
+        time asleep; replayed on a recorded 5 Hz card trace averaging 46% against cap 55: 59% asleep, this rule 0%)."""
         cap = float(self.cfg['gpu_util_cap'])
         if cap <= 0 or self.dev.type != 'cuda':
             return
         s = getattr(self, '_pace_s', 0.0)
         if read:
-            self._pace_n = getattr(self, '_pace_n', 0) + 1
-            if self._pace_n % 5 == 0:
-                import gpu_load
-                u = gpu_load.util(self.dev.index or 0)
-                if u is not None:
-                    s = min(0.5, s * 1.3 + 0.002) if u > cap else (max(0.0, s * 0.85 - 0.001) if u < cap - 10 else s)
+            import gpu_load
+            u = gpu_load.util(self.dev.index or 0)
+            if u is not None:
+                now = time.time()
+                last, ema = getattr(self, '_util_t', None), getattr(self, '_util_ema', None)
+                a = 1.0 if last is None else 1.0 - math.exp(-(now - last) / self.PACE_TAU)
+                self._util_ema = float(u) if ema is None else ema + a * (u - ema)
+                self._util_t = now
+                self._pace_n = getattr(self, '_pace_n', 0) + 1
+                e = (self._util_ema - cap) / cap
+                if self._pace_n % 5 == 0 and abs(e) > 0.05:
+                    s = min(0.5, max(0.0, s + 0.02 * e))
                     self._pace_s = s
         if s > 0:
             time.sleep(s)
@@ -1940,6 +1953,8 @@ class Arm:
             rec = {'phase': self.phase, 'step': self.step, 'lr': lr, 'loss': loss.item()}
             if getattr(self, '_pace_s', 0.0) > 0:
                 rec['pace_s'] = round(self._pace_s, 4)
+            if getattr(self, '_util_ema', None) is not None:   # the smoothed card utilisation the pace follows
+                rec['util_ema'] = round(self._util_ema, 1)
             if gn is not None:
                 rec['gn'] = gn
             self.trace.write(json.dumps(rec) + '\n')

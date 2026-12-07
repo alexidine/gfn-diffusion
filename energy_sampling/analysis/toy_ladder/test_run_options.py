@@ -378,3 +378,33 @@ def test_time_split_in_summary(tmp_path):
     t = s['time_split']
     assert 0 <= t['train_share'] <= 1 and t['eval_s'] > 0 and t['gpu_busy'] is None
     assert abs(t['eval_s'] + t['step_sleep_s'] + t['train_s'] - t['wall_s']) < 0.5
+
+
+def test_pace_follows_smoothed_util_without_ratchet(monkeypatch):
+    """_pace (gpu_util_cap): a card reading that swings 0-100% around a mean below the cap leaves the pace at 0 (the
+    earlier single-reading rule ratcheted it to its 0.5 s ceiling); a card held above the cap raises it, bounded by
+    0.5 s; back below the cap it falls to 0."""
+    import random
+    import gpu_load
+    a = run.Arm.__new__(run.Arm)
+    a.cfg, a.dev = {'gpu_util_cap': 55.0}, torch.device('cuda')
+    clock = [0.0]
+    monkeypatch.setattr(run.time, 'time', lambda: clock[0])
+    monkeypatch.setattr(run.time, 'sleep', lambda s: clock.__setitem__(0, clock[0] + s))
+    rng = random.Random(0)
+    reading = [0]
+    monkeypatch.setattr(gpu_load, 'util', lambda index=0: reading[0])
+
+    def steps(n, draw):
+        for _ in range(n):
+            reading[0] = draw()
+            clock[0] += 0.1   # the step itself
+            a._pace()
+    # the 20 quantiles of a recorded 5 Hz card trace (zoo14, 3 runs, 2026-12-07): mean 46, 35% of readings above 55
+    trace = [1, 9, 15, 19, 25, 28, 31, 36, 41, 43, 48, 51, 54, 58, 61, 66, 71, 81, 88, 97]
+    steps(20000, lambda: rng.choice(trace))
+    assert getattr(a, '_pace_s', 0.0) < 0.01, a._pace_s
+    steps(5000, lambda: 90)
+    assert 0.4 < a._pace_s <= 0.5
+    steps(20000, lambda: 20)
+    assert a._pace_s == 0.0
