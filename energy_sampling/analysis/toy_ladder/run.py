@@ -221,6 +221,21 @@ DEFAULTS = dict(
     #                    sum_i f_i . x_i, f = grad_x(log q - log R) at fixed weights) added to the TB gradient at
     #                    pw_frac x its norm, before the clip; each row's force counts as an energy call
     pw_rows=64,
+    # replay (owner 2026-12-07, "a naive replay recipe to build around"): every live draw of q (x, condition, log R, log q at
+    # the draw) is stored; on all but every replay_live_every-th TB step the forward rows are drawn from the store instead
+    # of from q (no energy calls; log q recomputed under the current weights, so replay rows enter the loss and the step's
+    # level exactly as forward draws would). replay_live_every 1 = live draws every step (replay off in effect);
+    # replay_cap: store size, oldest rows dropped first; replay_eval 1: evaluation draws of q on the training conditions
+    # are stored too (and counted as energy calls). Draw rule replay_select: 'uniform'; 'recent' (weight exp(-age /
+    # replay_tau) steps); 'resid' (|u - level|^kappa on a uniform candidate pool of replay_pool x the rows, u = log R -
+    # log q now, level = the pool's median u), 'resid_pos' / 'resid_neg' (only rows above / below the level: q too low /
+    # too high there), 'lowR' / 'highR' (high- / low-energy rows, weight exp(-/+ kappa x standardised log R)), 'lowq'
+    # (rows rare under q now, weight exp(-kappa x standardised log q now): the regions q is abandoning); weights
+    # floored at 0.1 x their median. replay_iw 1: rows drawn by a non-uniform rule carry w = 1/(pool x p) (self-normalised),
+    # so the loss estimates the uniform-over-pool one; replay_stale 1: w x exp(clip(log q now - log q at the draw, +-2))
+    # (towards the current policy). replay 0 = off
+    replay=0, replay_live_every=4, replay_cap=65536, replay_eval=0, replay_select='uniform', replay_tau=1000.0,
+    replay_kappa=1.0, replay_pool=4, replay_iw=0, replay_stale=0,
     tb_live='off',     # TB's stored rows drawn afresh every step (owner 2026-12-07: is the fixed store too sparse to cover
     #                    the basins, or too easy to memorise?): 'kicks' = the store's own rows (same entries, so the same
     #                    equal copies per found basin) kicked anew from their minima by the store's law and width every
@@ -601,6 +616,102 @@ class Arm:
                 m.checkpoint_layers = w
         return gp, f, ok
 
+    # ---------------------------------------------------------------- replay store (knob replay)
+    def _rb_init(self, cap):
+        c, N = self.cfg, self.t.N
+        self._rb = {'x': torch.zeros(cap, N, device=self.dev), 'c': torch.zeros(cap, dtype=torch.long, device=self.dev),
+                    'lr': torch.zeros(cap, device=self.dev), 'lq0': torch.zeros(cap, device=self.dev),
+                    'birth': torch.zeros(cap, dtype=torch.long, device=self.dev),
+                    'n': torch.zeros(cap, dtype=torch.long, device=self.dev), 'size': 0, 'ptr': 0, 'cap': cap,
+                    'admitted': 0}
+        self._eval_calls = 0
+
+    def _rb_admit(self, x, cid, lr, lq0, step):
+        """Store rows (ring buffer: the oldest go first once full). Non-finite log R or log q is not stored."""
+        rb = self._rb
+        ok = torch.isfinite(lr) & torch.isfinite(lq0)
+        x, cid, lr, lq0 = x[ok], cid[ok], lr[ok], lq0[ok]
+        k = x.shape[0]
+        if k == 0:
+            return
+        if k > rb['cap']:
+            x, cid, lr, lq0, k = x[-rb['cap']:], cid[-rb['cap']:], lr[-rb['cap']:], lq0[-rb['cap']:], rb['cap']
+        pos = (rb['ptr'] + torch.arange(k, device=self.dev)) % rb['cap']
+        rb['x'][pos], rb['c'][pos], rb['lr'][pos], rb['lq0'][pos] = x.float(), cid, lr.float(), lq0.float()
+        rb['birth'][pos], rb['n'][pos] = int(step), 0
+        rb['ptr'] = int((rb['ptr'] + k) % rb['cap'])
+        rb['size'] = min(rb['cap'], rb['size'] + k)
+        rb['admitted'] += k
+
+    def _rb_n(self, ci):
+        """Fewest stored rows over the conditions ci (0 when the store is empty or replay is off)."""
+        rb = getattr(self, '_rb', None)
+        if rb is None or rb['size'] == 0:
+            return 0
+        cc = rb['c'][:rb['size']]
+        return min(int((cc == int(i)).sum()) for i in ci)
+
+    def _rb_draw(self, ci, n, step):
+        """n stored rows per condition in ci (replay_select, with replacement) and their loss weights (None = all 1)."""
+        c, rb = self.cfg, self._rb
+        sel, kap = c['replay_select'], float(c['replay_kappa'])
+        idx_all, w_all = [], []
+        for i in ci:
+            rows = (rb['c'][:rb['size']] == int(i)).nonzero(as_tuple=True)[0]
+            if sel == 'uniform':
+                pick = rows[torch.randint(0, rows.shape[0], (n,), device=self.dev, generator=self.gen)]
+                idx_all.append(pick)
+                w_all.append(torch.ones(n, device=self.dev))
+                continue
+            if sel == 'recent':
+                age = (step - rb['birth'][rows]).float()
+                p = torch.exp(-age / max(float(c['replay_tau']), 1e-9))
+                pool = rows
+            else:
+                K = max(n, int(c['replay_pool']) * n)
+                pool = rows[torch.randint(0, rows.shape[0], (K,), device=self.dev, generator=self.gen)]
+                if sel in ('resid', 'resid_pos', 'resid_neg'):
+                    with torch.no_grad():
+                        u = rb['lr'][pool] - self.flow.log_prob(rb['x'][pool], self.C[rb['c'][pool]].float())
+                    dl = u - u.median()
+                    p = {'resid': dl.abs(), 'resid_pos': dl.clamp_min(0), 'resid_neg': (-dl).clamp_min(0)}[sel] ** kap
+                elif sel == 'lowq':   # rows q now finds rare (low log q): the regions q is about to abandon
+                    with torch.no_grad():
+                        z = self.flow.log_prob(rb['x'][pool], self.C[rb['c'][pool]].float())
+                    z = (z - z.mean()) / z.std().clamp_min(1e-9)
+                    p = torch.exp(-kap * z)
+                elif sel in ('lowR', 'highR'):
+                    z = rb['lr'][pool]
+                    z = (z - z.mean()) / z.std().clamp_min(1e-9)
+                    p = torch.exp((-kap if sel == 'lowR' else kap) * z)
+                else:
+                    raise ValueError(f"replay_select {sel!r}: uniform, recent, resid, resid_pos, resid_neg, lowR, highR, lowq")
+            p = torch.nan_to_num(p, nan=0.0)
+            med = p.median()
+            p = torch.maximum(p, 0.1 * med) if med > 0 else torch.ones_like(p)
+            p = p / p.sum()
+            j = torch.multinomial(p, n, replacement=True, generator=self.gen)
+            idx_all.append(pool[j])
+            w = (1.0 / (pool.shape[0] * p[j])) if int(c['replay_iw']) else torch.ones(n, device=self.dev)
+            w_all.append(w / w.mean())
+        idx = torch.cat(idx_all)
+        w = torch.cat(w_all)
+        if int(c['replay_stale']):
+            with torch.no_grad():
+                lq_now = self.flow.log_prob(rb['x'][idx], self.C[rb['c'][idx]].float())
+            ws = torch.exp((lq_now - rb['lq0'][idx]).clamp(-2.0, 2.0))
+            w = w * ws / (w * ws).mean()
+        uniform = sel == 'uniform' and not int(c['replay_stale'])
+        return idx, (None if uniform or not (int(c['replay_iw']) or int(c['replay_stale'])) else w.float())
+
+    def _rb_stats(self, step):
+        rb = getattr(self, '_rb', None)
+        if rb is None or rb['size'] == 0:
+            return {}
+        k = rb['size']
+        return {'replay_size': k, 'replay_age': round(float((step - rb['birth'][:k]).float().mean()), 1),
+                'replay_draws_per_row': round(float(rb['n'][:k].float().mean()), 3)}
+
     @staticmethod
     def _anneal(kind, s, n):
         if kind == 'const':
@@ -628,6 +739,14 @@ class Arm:
         if c['tb_rows'] == 'anchors' and float(c['tb_noise']) > 0 and c['tb_kick_law'] != 'gauss':
             bad.append(f"tb_rows anchors kicks its stored rows 'gauss' at tb_noise; tb_kick_law {c['tb_kick_law']!r} "
                        f"acts only with tb_rows centres_kicked")
+        if int(c['replay']) and (int(c['replay_iw']) or int(c['replay_stale'])) and not (
+                c['loss'] == 'pooled' and c['center'] in OWN_CENTERS and float(c['tail_drop']) <= 0):
+            bad.append('replay weights (replay_iw / replay_stale) act only in the own-level pooled loss without tail_drop')
+        if not int(c['replay']) and (c['replay_select'] != 'uniform' or int(c['replay_iw']) or int(c['replay_stale'])
+                                      or int(c['replay_eval'])):
+            bad.append('replay_* knobs act only with replay 1')
+        if int(c['replay_iw']) and c['replay_select'] == 'uniform':
+            bad.append('replay_iw corrects a non-uniform replay_select; with uniform it does nothing')
         if c['tb_live'] == 'kicks' and c['tb_rows'] != 'centres_kicked':
             bad.append('tb_live kicks re-kicks the centres_kicked store: needs tb_rows centres_kicked')
         if (float(c['tb_copies_mult']), float(c['tb_reach_mult'])) != (1.0, 1.0) and c['tb_rows'] != 'centres_kicked':
@@ -731,6 +850,12 @@ class Arm:
         xq = self._sample_q(repf)
         lq = self._log_q(xq, repf).double().view(n, S)
         lr = t.log_r(xq.double(), rep).view(n, S)
+        if (int(c['replay_eval']) and self.phase == 'tb' and getattr(self, '_rb', None) is not None
+                and C.shape == self.C[:n].shape and bool((C == self.C[:n]).all())):   # replay_eval: keep the training
+            # conditions' evaluation draws (scored already) in the replay store, and count them as energy calls
+            self._rb_admit(xq.float(), torch.arange(n, device=self.dev).repeat_interleave(S), lr.flatten().float(),
+                           lq.flatten().float(), self.step - self.mle_steps)
+            self._eval_calls = getattr(self, '_eval_calls', 0) + n * S
         logw = lr - lq
         fin = torch.isfinite(logw)
         logw = torch.where(fin, logw, torch.full_like(logw, -1e30))
@@ -1438,6 +1563,9 @@ class Arm:
         ema_x = [(float(d_), [p.detach().clone() for p in self.flow_params])
                  for d_ in str(c['ema_extra']).split(',') if d_.strip()]
         s_tb = 0
+        self._rb = None
+        if int(c['replay']):
+            self._rb_init(int(c['replay_cap']))
         n_stored = int(torch.unique(Xtb, dim=0).shape[0])   # distinct stored rows (each one scored once)
         # stored rows grouped by condition, for the aligned draw
         order = torch.argsort(cidtb)
@@ -1465,7 +1593,13 @@ class Arm:
                 g['lr'] = c['tb_lr'] * mult
             ci = torch.randperm(self.C.shape[0], device=self.dev, generator=self.gen)[:B]
             cf = ci.repeat_interleave(nf)
-            xf = self.flow.sample(cf.shape[0], self.C[cf].float())
+            live = not int(c['replay']) or s % max(int(c['replay_live_every']), 1) == 0 or self._rb_n(ci) < nf
+            w_f = None
+            if live:
+                xf = self.flow.sample(cf.shape[0], self.C[cf].float())
+            else:
+                ridx, w_f = self._rb_draw(ci, nf, s)
+                xf = self._rb['x'][ridx]
             cb = ci.repeat_interleave(nb)
             j = starts[cb] + (torch.rand(cb.shape[0], device=self.dev, generator=self.gen) * counts[cb]).long()
             if c['tb_live'] == 'kicks':   # the same entries, kicked afresh from their minima
@@ -1480,7 +1614,13 @@ class Arm:
             else:
                 raise ValueError(f"tb_live {c['tb_live']!r}: off, kicks or exact")
             lq_f = self.flow.log_prob(xf, self.C[cf].float())
-            lr_f = self.t.log_r(xf.double(), self.C[cf]).float()
+            if live:
+                lr_f = self.t.log_r(xf.double(), self.C[cf]).float()
+                if int(c['replay']):
+                    self._rb_admit(xf, cf, lr_f, lq_f.detach(), s)
+            else:
+                lr_f = self._rb['lr'][ridx]
+                self._rb['n'][ridx] += 1
             stats = {}
             lq_fl, lr_fl, cf_l = lq_f, lr_f, cf   # the draws the loss sees (tail_drop removes the far-excess tail)
             if c['tail_drop'] > 0:
@@ -1551,7 +1691,12 @@ class Arm:
                     d = torch.cat([L.repeat_interleave(nf) - u_f, L[gb] - u_b])
                     knee = torch.cat([torch.full_like(u_f, kf), torch.full_like(u_b, kb)])
                     ad = d.abs()
-                    loss = torch.where(ad < knee, 0.5 * d ** 2, knee * (ad - 0.5 * knee)).mean()
+                    hub = torch.where(ad < knee, 0.5 * d ** 2, knee * (ad - 0.5 * knee))
+                    if w_f is not None:   # replay weights on the forward rows (stored rows weight 1)
+                        wv = torch.cat([w_f, torch.ones(hub.shape[0] - w_f.shape[0], device=self.dev)])
+                        loss = (wv * hub).sum() / wv.sum()
+                    else:
+                        loss = hub.mean()
                     stats['pooled_knee_frac'] = (ad.detach() > knee).float().mean()
                 elif c['loss'] == 'pooled':
                     f = {'log_r': lr_fl, 'log_pb': torch.zeros_like(lr_fl), 'log_pf': lq_fl, 'condition_id': cf_l}
@@ -1673,10 +1818,13 @@ class Arm:
                         e.mul_(bx).add_(p.detach(), alpha=1.0 - bx)
             s_tb += 1
             self.step += 1
-            calls += B * nf
+            calls += B * nf if live else 0   # replay steps call no energy
+            if int(c['replay']):
+                acc.setdefault('replay_frac', []).append(0.0 if live else 1.0)
             self.trace_line(loss, c['tb_lr'] * mult, gn=gn)
             if self.step % c['eval_every'] == 0 or s == c['tb_steps'] - 1:
-                extra = {'loss': loss.item(), 'lr': c['tb_lr'] * mult, 'calls': calls, 'stored_rows': n_stored,
+                extra = {'loss': loss.item(), 'lr': c['tb_lr'] * mult, 'calls': calls + getattr(self, '_eval_calls', 0),
+                         **self._rb_stats(s), 'stored_rows': n_stored,
                          'clipped_steps': n_clip}
                 for k in ('pooled_lambda_b', 'pooled_knee_frac', 'tail_dropped', 'pooled_mixed_frac', 'knee_f', 'knee_b',
                           'lvl_pos'):

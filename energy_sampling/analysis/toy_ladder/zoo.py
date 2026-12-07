@@ -32,7 +32,7 @@ from ladder import ROOT, PY, CONTROL, _U, _UP2, _M1B  # noqa: E402
 from run import DEFAULTS  # noqa: E402
 
 LEVEL = int(os.environ.get('ZOO_LEVEL', '1'))
-TB_LEVELS = (9, 10, 11, 12, 13)   # the TB zoos: TB phase read on energy calls
+TB_LEVELS = (9, 10, 11, 12, 13, 14)   # the TB zoos: TB phase read on energy calls
 ARRAY = os.environ.get('ZOO_ARRAY')   # multi-GPU: this sampler's array index (own index file, cid prefix, seed)
 ARRAY = None if ARRAY in (None, '') else int(ARRAY)
 # ZOO_ARRAY_N = n (with ZOO_ARRAY = k; designed levels only): n array tasks share ONE index.jsonl (task 0 writes the
@@ -49,7 +49,7 @@ if LEVEL == 9 and ARRAY == 1 and float(os.environ.get('ZOO_GPU_GB', '0')) > 0:
     print('zoo: level 9 / array 1 on a GPU node -> level 10 (recipe battery; tbzoo_dec03 remap)', flush=True)
 OUT = f'{ROOT}/zoo' if LEVEL == 1 else f'{ROOT}/zoo{LEVEL}'
 MAX_HOURS = float(os.environ.get('ZOO_HOURS', '6.0'))   # no launch after this; each run then stops itself
-MAX_RUNS, CONFIG_SEED = int(os.environ.get('ZOO_MAX_RUNS', '5000' if LEVEL in (11, 12, 13) else '200')), 20261202 + (LEVEL - 1)
+MAX_RUNS, CONFIG_SEED = int(os.environ.get('ZOO_MAX_RUNS', '5000' if LEVEL in (11, 12, 13, 14) else '200')), 20261202 + (LEVEL - 1)
 CONFIG_SEED += 1000 * (ARRAY or 0)
 SAMPLE_SEEDS = [0]   # seeds per sampled config
 REF = []             # reference configs run next to the baseline (2 seeds), never sampled
@@ -76,10 +76,10 @@ VRAM_MAX = float(os.environ.get('ZOO_VRAM_MAX', '0.8' if GPU_GB <= 0 else '0'))
 # Default: level 11 0.4 locally (the session's 40% share of the shared card) and 0.95 on a cluster card (ZOO_GPU_GB);
 # other levels 0 = off (count bound only, the old behaviour). The caps are per-process limits, not measured use:
 # summary.json's peak_mem_gb is the evidence to resize caps or b from.
-MEM_BUDGET = float(os.environ.get('ZOO_MEM_BUDGET', '') or ((0.95 if GPU_GB > 0 else 0.4) if LEVEL in (11, 12, 13) else 0.0))
+MEM_BUDGET = float(os.environ.get('ZOO_MEM_BUDGET', '') or ((0.95 if GPU_GB > 0 else 0.4) if LEVEL in (11, 12, 13, 14) else 0.0))
 LIVE_S = 900   # a run counts as live (an earlier sampler still runs it) while its log or trace.jsonl was written this
 # recently: trace.jsonl gets a line every 10 steps, the log one per eval (250 steps); 900 s covers a slow eval
-N_KNOBS = {9: ([1, 2], [0.6, 0.4]), 10: ([1], [1.0]), 11: ([1], [1.0]), 12: ([1], [1.0]), 13: ([1], [1.0]), 6: ([1], [1.0]), 7: ([1], [1.0]), 8: ([1], [1.0]), 1: ([1, 2, 3], [0.4, 0.35, 0.25]), 2: ([2, 3, 4], [0.4, 0.35, 0.25]),
+N_KNOBS = {9: ([1, 2], [0.6, 0.4]), 10: ([1], [1.0]), 11: ([1], [1.0]), 12: ([1], [1.0]), 13: ([1], [1.0]), 14: ([1], [1.0]), 6: ([1], [1.0]), 7: ([1], [1.0]), 8: ([1], [1.0]), 1: ([1, 2, 3], [0.4, 0.35, 0.25]), 2: ([2, 3, 4], [0.4, 0.35, 0.25]),
            3: ([2, 3, 4, 5], [0.3, 0.3, 0.25, 0.15]), 4: ([1], [1.0]),
            5: ([1, 2, 3, 4], [0.2, 0.35, 0.3, 0.15])}[LEVEL]
 FIXED = None   # a designed level: every config listed up front, none sampled
@@ -343,7 +343,7 @@ if LEVEL == 10:   # owner, 2026-12-04: designed battery around the level-9 recip
                   loss=('TB loss form', ['pooled', 'tb', 'vargrad']),
                   start_heat=('MLE start kick, x 2.5 basin widths', [0.2, 0.4, 1.0, 2.0]),
                   tb_kick_law=('stored-row kick law', ['loguni', 'gauss', 'hess']))
-if LEVEL in (11, 12, 13):   # owner, 2026-12-04: "unconditional mastery": a designed TB battery (configs queued by hand into
+if LEVEL in (11, 12, 13, 14):   # owner, 2026-12-04: "unconditional mastery": a designed TB battery (configs queued by hand into
     # index.jsonl; no random sampling) on the current best recipe = level 10's recipe (TB LR 1e-4: 500-step ramp, hold,
     # cosine to 0.1x over the last 1500 of 6000 TB steps; adaptive grad clip 2x; live MLE kicks) + 2 flow blocks + fast
     # SOAP (power step + QR refresh every 50 steps, 1-D params on Adam). Regular problems: the four round ones and
@@ -417,7 +417,7 @@ if LEVEL in (11, 12, 13):   # owner, 2026-12-04: "unconditional mastery": a desi
                   loss=('TB loss form', ['pooled', 'tb', 'vargrad']),
                   start_heat=('MLE start kick, x 2.5 basin widths', [0.2, 0.4, 1.0, 2.0]),
                   tb_kick_law=('stored-row kick law', ['loguni', 'gauss', 'hess']))
-if LEVEL in (12, 13):   # owner, 2026-12-06: level 11's problems and recipe, read without the LR-decay confound: every run
+if LEVEL in (12, 13, 14):   # owner, 2026-12-06: level 11's problems and recipe, read without the LR-decay confound: every run
     # evaluates TB's averaged weights (tb_ema 0.999; also logs the raw weights and averages at 0.99 / 0.995, KL only:
     # every decay d is capped at (1 + s) / (10 + s) at TB step s, so 0.999 averages ~s / 9 steps for the whole 6k-step run
     # and only decays reached by then differ: 0.99 from s ~ 900, 0.995 from s ~ 1800),
@@ -428,7 +428,7 @@ if LEVEL in (12, 13):   # owner, 2026-12-06: level 11's problems and recipe, rea
     BASE = dict(BASE, **REC12)
     PROBLEMS = {k: dict(v, **REC12) for k, v in PROBLEMS.items()}
     EXTRA_PROBLEMS = {k: dict(v, **REC12) for k, v in EXTRA_PROBLEMS.items()}
-if LEVEL == 13:   # owner, 2026-12-06: "go further afield. Harder problems, more extreme hypotheses" (local GPU, while the
+if LEVEL in (13, 14):   # owner, 2026-12-06: "go further afield. Harder problems, more extreme hypotheses" (local GPU, while the
     # cluster runs level 12): level 12's recipe and readouts on harder targets, one seed, extreme one-knob arms; every
     # config line names its problems
     _X13 = {
@@ -452,6 +452,14 @@ if LEVEL == 13:   # owner, 2026-12-06: "go further afield. Harder problems, more
                   'U-Narrow4': '4-D, 4 round basins of width 0.0025 (an eighth of the usual)',
                   'U-Many256': '4-D, 256 basins, masses over 4 decades',
                   'U-Dim32': '32-D, 4 equal round basins'}
+if LEVEL == 14:   # owner, 2026-12-07: replay ("a naive replay recipe to build around": store every live draw, replace
+    # forward draws by replay draws on most steps, live draws every N steps; then how, when and why to draw what replay
+    # rows and how to weight them). Level 13's problems; the base is the combination recipe from levels 12-13 (3 flow
+    # blocks, TB LR 2e-4, stored copies x4); runs are compared on energy calls (replay steps call none)
+    REC14 = dict(blocks=3, tb_lr=2e-4, tb_copies_mult=4.0)
+    BASE = dict(BASE, **REC14)
+    PROBLEMS = {k: dict(v, **REC14) for k, v in PROBLEMS.items()}
+    EXTRA_PROBLEMS = {k: dict(v, **REC14) for k, v in EXTRA_PROBLEMS.items()}
 EXTRA_PROBLEMS = globals().get('EXTRA_PROBLEMS', {})
 EXTRA_DESC = globals().get('EXTRA_DESC', {})
 BASE_SEEDS = globals().get('BASE_SEEDS', [0, 1])
@@ -558,6 +566,17 @@ TITLE = {
     'mle_fresh': lambda v: 'MLE on fresh exact draws of p' if v else 'MLE on kicked minima',
     'ema_extra': lambda v: f'extra averaged-weight readouts {v}' if v else 'no extra averaged-weight readouts',
     'kl_raw': lambda v: 'raw-weight KL readout' if v else 'no raw-weight KL readout',
+    'replay': lambda v: 'replay store on' if v else 'no replay',
+    'replay_live_every': lambda v: f'live draws every {v} steps (replay otherwise)',
+    'replay_select': lambda v: {'uniform': 'replay rows uniform', 'recent': 'replay rows weighted to recent',
+                                'resid': 'replay rows by |residual|', 'resid_pos': 'replay rows where q is too low',
+                                'resid_neg': 'replay rows where q is too high', 'lowR': 'replay rows at high energy',
+                                'highR': 'replay rows at low energy', 'lowq': 'replay rows rare under q'}.get(v, v),
+    'replay_iw': lambda v: 'replay draws importance-corrected' if v else 'no replay draw correction',
+    'replay_stale': lambda v: 'replay rows weighted towards current q' if v else 'no staleness weight',
+    'replay_eval': lambda v: 'evaluation draws stored for replay' if v else 'evaluation draws not stored',
+    'replay_tau': lambda v: f'replay recency scale {_g(v)} steps',
+    'replay_kappa': lambda v: f'replay weight exponent {_g(v)}',
     'tb_live': lambda v: {'off': 'fixed stored rows', 'kicks': 'stored rows kicked afresh every step',
                           'exact': 'stored rows = fresh exact draws of p (oracle)'}.get(v, v),
     'noise': lambda v: f'MLE kick width {_g(v)}' if v else 'MLE rows unkicked (exact)',
@@ -609,9 +628,9 @@ def run_cfg(diff, prob, seed):
         # blocks or 1024 fresh draws a step: more
         if c.get('fwd_per_cond', 256) > 256:
             c['mem_frac'] = 0.14
-        if LEVEL in (11, 12, 13) and (c['N'] >= 12 or c.get('hier')):   # 12-16 rows, or a hierarchical eval (level 6: a 16k-draw
+        if LEVEL in (11, 12, 13, 14) and (c['N'] >= 12 or c.get('hier')):   # 12-16 rows, or a hierarchical eval (level 6: a 16k-draw
             c['mem_frac'] = 0.25                               # one peaked ~2.2 GB); fewer jobs alongside them
-        elif LEVEL in (11, 12, 13) and c.get('eval_samples', 16384) > 16384:   # 65k-draw evals (footprint unmeasured)
+        elif LEVEL in (11, 12, 13, 14) and c.get('eval_samples', 16384) > 16384:   # 65k-draw evals (footprint unmeasured)
             c['mem_frac'] = 0.2
     if LEVEL in (6, 7, 8) and GPU_GB <= 0:   # local card: two runs at 0.2 each (the 40% share); a 16k-draw eval peaks ~2.2 GB
         c['mem_frac'] = 0.2

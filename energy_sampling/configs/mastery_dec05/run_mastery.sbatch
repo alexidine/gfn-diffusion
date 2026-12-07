@@ -52,7 +52,7 @@ N_TASKS=${SLURM_ARRAY_TASK_COUNT:-4}
 for F in analysis/toy_ladder/zoo.py analysis/toy_ladder/zoo_data.py analysis/toy_ladder/run.py analysis/toy_ladder/target.py analysis/toy_ladder/soap.py; do
     if [ ! -f ${WORKDIR}/${F} ]; then echo "FATAL: ${WORKDIR}/${F} is missing -- git pull gfn-diffusion" >&2; exit 1; fi
 done
-if ! grep -q "if LEVEL in (11, 12, 13):" ${WORKDIR}/analysis/toy_ladder/zoo.py || ! grep -q "ZOO_MEM_BUDGET" ${WORKDIR}/analysis/toy_ladder/zoo.py; then
+if ! grep -q "if LEVEL in (11, 12, 13, 14):" ${WORKDIR}/analysis/toy_ladder/zoo.py || ! grep -q "ZOO_MEM_BUDGET" ${WORKDIR}/analysis/toy_ladder/zoo.py; then
     echo "FATAL: zoo.py has no level 11/12 / shared array index -- git pull gfn-diffusion" >&2; exit 1
 fi
 if ! grep -q "final_eval_samples" ${WORKDIR}/analysis/toy_ladder/run.py; then

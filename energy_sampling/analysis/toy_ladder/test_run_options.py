@@ -346,3 +346,26 @@ def test_live_stored_rows(tmp_path):
     import pytest
     with pytest.raises(ValueError, match='tb_live kicks'):
         arm(tmp, 'bad', tb_live='kicks', tb_rows='anchors')
+
+
+def test_replay_store_and_draws(tmp_path):
+    """replay: live draws only every replay_live_every-th step (energy calls counted on those alone), the store fills
+    with every live draw, every draw rule runs (with IW and staleness weights), evaluation draws are stored and counted
+    under replay_eval, and the knobs are refused without replay or in a loss that cannot weight rows."""
+    tmp = str(tmp_path)
+    kw = dict(tb_steps=24, eval_every=12, center='mest', loss='pooled', tb_noise=0.0)
+    a, s = arm(tmp, 'rp4', replay=1, replay_live_every=4, **kw)
+    last = [json.loads(l) for l in open(os.path.join(tmp, 'rp4', 'metrics.jsonl'))][-1]
+    # every live draw is stored and counted; live at least every 4th step (more while a condition's store is short)
+    assert a._rb['admitted'] == last['calls'] and 6 * 4 * 8 <= last['calls'] < 24 * 4 * 8
+    assert 0.25 <= last['replay_frac'] <= 0.75
+    for sel in ('recent', 'resid', 'resid_pos', 'resid_neg', 'lowR', 'highR', 'lowq'):
+        arm(tmp, f'rp_{sel}', replay=1, replay_live_every=3, replay_select=sel, replay_iw=1, replay_stale=1, **kw)
+        assert all(math.isfinite(x) for x in trace(tmp, f'rp_{sel}'))
+    a, _ = arm(tmp, 'rpev', replay=1, replay_live_every=4, replay_eval=1, **kw)
+    assert a._rb['admitted'] > 6 * 4 * 8 and a._eval_calls > 0
+    import pytest
+    with pytest.raises(ValueError, match='knobs act only with replay 1'):
+        arm(tmp, 'bad1', replay_select='resid', **kw)
+    with pytest.raises(ValueError, match='replay weights'):
+        arm(tmp, 'bad2', replay=1, replay_select='resid', replay_iw=1, tb_steps=4, center='mean')
