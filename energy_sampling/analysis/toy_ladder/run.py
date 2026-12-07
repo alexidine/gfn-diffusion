@@ -221,6 +221,13 @@ DEFAULTS = dict(
     #                    sum_i f_i . x_i, f = grad_x(log q - log R) at fixed weights) added to the TB gradient at
     #                    pw_frac x its norm, before the clip; each row's force counts as an energy call
     pw_rows=64,
+    tb_live='off',     # TB's stored rows drawn afresh every step (owner 2026-12-07: is the fixed store too sparse to cover
+    #                    the basins, or too easy to memorise?): 'kicks' = the store's own rows (same entries, so the same
+    #                    equal copies per found basin) kicked anew from their minima by the store's law and width every
+    #                    step (needs tb_rows centres_kicked; no fixed point to memorise, the same information);
+    #                    'exact' = exact draws of p every step (an oracle store, the ceiling). Same rows per step and
+    #                    energy calls as the fixed store; the fixed store stays for the readouts (st_*, overfit sensor).
+    #                    'off' = the fixed store
     level_kappa=0.0,   # center 'exact': L(c) = exact log Z(c) + level_kappa (nats)
     head_nf=0,         # > 0: the level head's regression target uses only the first head_nf draws per condition
     knee_mad=0.0,      # > 0 (own-level pooled loss only): each side's knee = knee_mad x its residual scale this step,
@@ -621,6 +628,8 @@ class Arm:
         if c['tb_rows'] == 'anchors' and float(c['tb_noise']) > 0 and c['tb_kick_law'] != 'gauss':
             bad.append(f"tb_rows anchors kicks its stored rows 'gauss' at tb_noise; tb_kick_law {c['tb_kick_law']!r} "
                        f"acts only with tb_rows centres_kicked")
+        if c['tb_live'] == 'kicks' and c['tb_rows'] != 'centres_kicked':
+            bad.append('tb_live kicks re-kicks the centres_kicked store: needs tb_rows centres_kicked')
         if (float(c['tb_copies_mult']), float(c['tb_reach_mult'])) != (1.0, 1.0) and c['tb_rows'] != 'centres_kicked':
             bad.append('tb_copies_mult / tb_reach_mult act only with tb_rows centres_kicked')
         if (c['ema_extra'] or int(c['kl_raw'])) and int(c['tb_steps']) <= 0:
@@ -1401,6 +1410,7 @@ class Arm:
                 raise ValueError(f"tb_copies_by {c['tb_copies_by']!r}: equal or mass")
             Xc = self.t.mu(self.C)[cond, mode].repeat_interleave(reps, 0)
             rm = float(c['tb_reach_mult'])
+            self._tb_centres, self._tb_modes = Xc, mode.repeat_interleave(reps, 0)   # for tb_live 'kicks'
             Xtb = self.kick_rows(Xc, c['tb_kick_law'], c['tb_noise'] * rm, c['tb_kick_lo'] * rm, c['tb_kick_hi'] * rm,
                                  g, modes=mode.repeat_interleave(reps, 0)).float()
             cidtb = cond.repeat_interleave(reps, 0)
@@ -1458,7 +1468,17 @@ class Arm:
             xf = self.flow.sample(cf.shape[0], self.C[cf].float())
             cb = ci.repeat_interleave(nb)
             j = starts[cb] + (torch.rand(cb.shape[0], device=self.dev, generator=self.gen) * counts[cb]).long()
-            xb = Xtb[order[j]]
+            if c['tb_live'] == 'kicks':   # the same entries, kicked afresh from their minima
+                e = order[j]
+                rm_ = float(c['tb_reach_mult'])
+                xb = self.kick_rows(self._tb_centres[e], c['tb_kick_law'], c['tb_noise'] * rm_, c['tb_kick_lo'] * rm_,
+                                    c['tb_kick_hi'] * rm_, self.gen, modes=self._tb_modes[e]).float()
+            elif c['tb_live'] == 'exact':   # oracle: exact draws of p at the same rows' conditions
+                xb = self.t.sample(self.C[cb], gen=self.gen)[0].float()
+            elif c['tb_live'] == 'off':
+                xb = Xtb[order[j]]
+            else:
+                raise ValueError(f"tb_live {c['tb_live']!r}: off, kicks or exact")
             lq_f = self.flow.log_prob(xf, self.C[cf].float())
             lr_f = self.t.log_r(xf.double(), self.C[cf]).float()
             stats = {}

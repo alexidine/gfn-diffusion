@@ -558,6 +558,8 @@ TITLE = {
     'mle_fresh': lambda v: 'MLE on fresh exact draws of p' if v else 'MLE on kicked minima',
     'ema_extra': lambda v: f'extra averaged-weight readouts {v}' if v else 'no extra averaged-weight readouts',
     'kl_raw': lambda v: 'raw-weight KL readout' if v else 'no raw-weight KL readout',
+    'tb_live': lambda v: {'off': 'fixed stored rows', 'kicks': 'stored rows kicked afresh every step',
+                          'exact': 'stored rows = fresh exact draws of p (oracle)'}.get(v, v),
     'noise': lambda v: f'MLE kick width {_g(v)}' if v else 'MLE rows unkicked (exact)',
     'tb_steps': lambda v: f'{v} TB steps' if v else 'MLE only (no TB)',
     'mle_max': lambda v: f'{v} MLE steps',

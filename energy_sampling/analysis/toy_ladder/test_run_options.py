@@ -329,3 +329,20 @@ def test_sync_free_helpers_match():
         ref = a._mest(uf, ub, gb, 2.0, 10.0)
         assert torch.equal(a._mest_graphed(uf, ub, gb, 2.0, 10.0), ref)
         uf, ub = uf + 0.3, ub - 0.2
+
+
+def test_live_stored_rows(tmp_path):
+    """tb_live: 'kicks' re-kicks the centres_kicked store's entries every step (training differs from the fixed store,
+    stays finite) and is refused without that store; 'exact' trains on fresh exact draws of p."""
+    tmp = str(tmp_path)
+    kw = dict(tb_rows='centres_kicked', tb_copies=4, tb_kick_law='gauss', tb_noise=0.02, tb_steps=20, eval_iso=1)
+    arm(tmp, 'off', **kw)
+    a, _ = arm(tmp, 'kicks', tb_live='kicks', **kw)
+    arm(tmp, 'exact', tb_live='exact', **kw)
+    t0, t1, t2 = trace(tmp, 'off'), trace(tmp, 'kicks'), trace(tmp, 'exact')
+    assert len(t0) == len(t1) == len(t2) > 0 and t1 != t0 and t2 != t0
+    assert all(math.isfinite(x) for x in t1 + t2)
+    assert a._tb_centres.shape == a.Xtb.shape and a._tb_modes.shape[0] == a.Xtb.shape[0]
+    import pytest
+    with pytest.raises(ValueError, match='tb_live kicks'):
+        arm(tmp, 'bad', tb_live='kicks', tb_rows='anchors')
