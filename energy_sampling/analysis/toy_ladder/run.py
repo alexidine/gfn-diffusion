@@ -1201,6 +1201,13 @@ class Arm:
         """One evaluation (_record). eval_iso: on its own random streams, seeded by the step (p's draws: a fresh
         generator in place of self.gen; q's draws and anything else on the global RNG: forked and restored), so the
         training streams come out exactly as they went in."""
+        t_ = time.time()
+        try:
+            return self._record_iso(extra)
+        finally:
+            self._eval_s = getattr(self, '_eval_s', 0.0) + time.time() - t_
+
+    def _record_iso(self, extra):
         if not int(self.cfg['eval_iso']):
             return self._record(extra)
         g_train = self.gen
@@ -1218,7 +1225,15 @@ class Arm:
     def _kl_p(self, S, seed, chunk=32768):
         """KL(p||q) = E_p[log p - log q] on S exact draws of p per eval condition (generator seeded `seed`, drawn in
         chunks), median over the eval conditions, with its standard error (the conditions' median of sd / sqrt S).
-        Touches no training stream."""
+        Touches no training stream. Its time counts as evaluation time (summary time_split)."""
+        t_ = time.time()
+        try:
+            return self._kl_p_inner(S, seed, chunk)
+        finally:
+            self._eval_s = getattr(self, '_eval_s', 0.0) + time.time() - t_
+
+    @torch.no_grad()
+    def _kl_p_inner(self, S, seed, chunk):
         c = self.cfg
         n = min(self.C.shape[0], c['eval_conds'])
         C = self.C[:n]
@@ -1896,11 +1911,31 @@ class Arm:
                     self._pace_s = s
         if s > 0:
             time.sleep(s)
+            self._step_sleep_s = getattr(self, '_step_sleep_s', 0.0) + s
+
+    def _time_split(self):
+        wall = time.time() - self.t0
+        ev, sl = getattr(self, '_eval_s', 0.0), getattr(self, '_step_sleep_s', 0.0)
+        n = getattr(self, '_gpu_n', 0)
+        return {'wall_s': round(wall, 1), 'eval_s': round(ev, 1), 'step_sleep_s': round(sl, 1),
+                'train_s': round(max(wall - ev - sl, 0.0), 1), 'train_share': round(max(wall - ev - sl, 0.0) / max(wall, 1e-9), 3),
+                'gpu_busy': round(getattr(self, '_gpu_sum', 0.0) / n, 1) if n else None}
+
+    def _gpu_sample(self):
+        """Every 10th training step: the whole card's utilisation (NVML), for summary gpu_busy (None off CUDA)."""
+        if self.dev.type != 'cuda' or self.step % 10:
+            return
+        import gpu_load
+        u = gpu_load.util(self.dev.index or 0)
+        if u is not None:
+            self._gpu_n = getattr(self, '_gpu_n', 0) + 1
+            self._gpu_sum = getattr(self, '_gpu_sum', 0.0) + u
 
     def trace_line(self, loss, lr, every=10, gn=None):
         """trace.jsonl: phase, step, LR and training loss every `every` steps (the evals are every eval_every); in TB
         also the flow's grad norm before any clip ('gn')."""
         self._pace()   # once per training step (gpu_util_cap)
+        self._gpu_sample()
         if self.step % every == 0:
             rec = {'phase': self.phase, 'step': self.step, 'lr': lr, 'loss': loss.item()}
             if getattr(self, '_pace_s', 0.0) > 0:
@@ -1980,6 +2015,11 @@ class Arm:
                 'steps': self.step, 'tb_steps_done': self.step - self.mle_steps, 'last_lr': end.get('lr'),
                 'window4': win, 'hold': hold, 'hold_evals': len(hold_recs), 'first_below_kl_bar': self.first_bar, 'mle_end': mle_end, 'end': end,
                 'final_kl': final_kl,
+                # where the wall time went (owner 2026-12-07: training share and GPU recruitment are topline speed
+                # targets): evaluation (all readouts, the final KL and their pacing), the training steps' pacing
+                # sleeps, and the rest (training: MLE + TB steps and host overhead); gpu_busy = the whole card's mean
+                # utilisation (%, NVML, every 10th step; other processes counted), None off CUDA
+                'time_split': self._time_split(),
                 'params': sum(p.numel() for p in self.flow.parameters()),
                 # peak GPU memory over the run (GB = 2^30 bytes; None on CPU): sizes the per-run memory caps
                 'peak_mem_gb': (round(torch.cuda.max_memory_allocated(self.dev) / 2 ** 30, 3)

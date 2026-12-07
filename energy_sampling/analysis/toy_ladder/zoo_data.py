@@ -189,6 +189,8 @@ def one_run(c, prob, seed, H):
     if os.path.exists(summ) and json.load(open(summ)).get('stopped') == 'done':
         r['status'] = 'done'
         r['kl_end'] = rnd(ev[-1]['train']['kl_mean']) if ev else None
+        ts_ = json.load(open(summ)).get('time_split') or {}   # where the wall time went (training share, GPU busy)
+        r['train_share'], r['gpu_busy'] = ts_.get('train_share'), ts_.get('gpu_busy')
         fk = json.load(open(summ)).get('final_kl')   # level 12: the 262k-draw end KL (evaluated and raw weights)
         if fk:
             r['kl_final'], r['kl_final_se'], r['kl_final_raw'] = rnd(fk['kl']), rnd(fk['kl_se']), rnd(fk['kl_raw'])

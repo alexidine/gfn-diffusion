@@ -369,3 +369,12 @@ def test_replay_store_and_draws(tmp_path):
         arm(tmp, 'bad1', replay_select='resid', **kw)
     with pytest.raises(ValueError, match='replay weights'):
         arm(tmp, 'bad2', replay=1, replay_select='resid', replay_iw=1, tb_steps=4, center='mean')
+
+
+def test_time_split_in_summary(tmp_path):
+    """summary time_split: evaluation, pacing and training seconds add to the wall time; the training share is in
+    [0, 1]; gpu_busy is None off CUDA."""
+    _, s = arm(str(tmp_path), 'ts', eval_every=6, tb_steps=12, final_eval_samples=500)
+    t = s['time_split']
+    assert 0 <= t['train_share'] <= 1 and t['eval_s'] > 0 and t['gpu_busy'] is None
+    assert abs(t['eval_s'] + t['step_sleep_s'] + t['train_s'] - t['wall_s']) < 0.5
