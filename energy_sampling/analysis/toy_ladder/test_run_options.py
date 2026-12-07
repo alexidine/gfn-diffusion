@@ -429,3 +429,19 @@ def test_graph_draws_equal_eager_draws(tmp_path):
         with torch.no_grad():
             for p in a.flow_params:
                 p.add_(0.01 * torch.randn_like(p))
+
+
+def test_shared_mle_start_gives_tb_the_producers_starting_weights(tmp_path, monkeypatch):
+    """save_mle with tb_from_ema stores the averaged weights; a run loading it (init_from, zoo.py ZOO_SHARE_MLE) starts TB
+    from exactly the weights the producing run started TB from."""
+    tmp, seen = str(tmp_path), []
+
+    def snap(self):
+        seen.append([p.detach().clone() for p in self.flow_params])
+    monkeypatch.setattr(run.Arm, 'run_tb', snap)
+    path = os.path.join(tmp, 'starts', 's.pt')
+    arm(tmp, 'producer', tb_from_ema=1, mle_ema=0.9, save_mle=path)
+    assert os.path.exists(path) and not os.path.exists(path + '.part')
+    arm(tmp, 'consumer', tb_from_ema=1, mle_ema=0.9, init_from=path)
+    assert len(seen) == 2
+    assert all(torch.equal(a, b) for a, b in zip(*seen))

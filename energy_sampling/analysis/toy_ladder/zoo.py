@@ -76,6 +76,22 @@ VRAM_MAX = float(os.environ.get('ZOO_VRAM_MAX', '0.8' if GPU_GB <= 0 else '0'))
 # per evaluation, an evaluation every 500 TB / MLE steps, no extra averaged / raw KL readouts, no held-out repeat on an
 # unconditional target. The 262k final KL stays
 EVAL_LIGHT = os.environ.get('ZOO_EVAL_LIGHT', '0') not in ('', '0')
+# ZOO_SHARE_MLE=1 (owner 2026-12-07, "a great idea, we already do it in production"): runs whose MLE phase is identical
+# (same problem, seed and every MLE-side setting) share one MLE start: the first launched runs MLE and saves it
+# (run.py save_mle), the others load it (init_from) and run only TB; while the first is still in MLE, the rest of that
+# group wait and other queue items go first (termination: when the producer ends without a start, the next one in the
+# group produces it). Runs with no TB phase (MLE-only gates) never share
+SHARE_MLE = os.environ.get('ZOO_SHARE_MLE', '0') not in ('', '0')
+_MLE_SIDE = ('adam_b2', 'lr_from', 'weight_decay', 'grad_clip', 'force_w_mle', 'force_norm', 'force_anneal', 'force_n',
+             'tb_from_ema', 'eval_iso', 'device')
+
+
+def start_path(cfg):
+    """The shared MLE start's file for this run config: a hash of every setting the MLE phase reads."""
+    from run import START_KEYS
+    keys = set(START_KEYS) | set(_MLE_SIDE) | {k for k in cfg if k.startswith('mle_')}
+    h = hashlib.sha1(json.dumps({k: cfg.get(k) for k in sorted(keys)}, sort_keys=True, default=str).encode()).hexdigest()
+    return f'{OUT}/starts/{h[:12]}.pt'
 # ZOO_MEM_BUDGET = b (fraction of the card, > 0): the summed memory caps (mem_frac, run_cfg) of this sampler's running
 # runs stay <= b. The queue is launched in order: the next run starts only when its cap fits beside the running ones
 # (or nothing runs), so a large-cap run is never starved by smaller ones behind it; --jobs still bounds the count.
@@ -798,6 +814,16 @@ def main(jobs):
         return cap_of[name]
     items = {f'{c_["cid"]}_{p_}_s{s_}': (c_, p_, s_) for c_, p_, s_ in queue}
     launched, running, ext = 0, [], []
+    producing = {}   # ZOO_SHARE_MLE: start file -> the run producing it
+
+    def blocked(c2, p2, s2):
+        if not SHARE_MLE:
+            return False
+        cfg2 = run_cfg(c2['diff'], p2, s2)
+        if int(cfg2.get('tb_steps', 0)) <= 0:
+            return False
+        sp2 = start_path(cfg2)
+        return sp2 in producing and not os.path.exists(sp2)
     for c_, p_, s_ in queue:   # adopt, up front, every run an earlier sampler started and that is still live
         n_ = f'{c_["cid"]}_{p_}_s{s_}'
         if live(n_):
@@ -810,6 +836,8 @@ def main(jobs):
         for name, p, log in [r for r in running if r[1].poll() is not None]:
             log.close()
             running.remove((name, p, log))
+            for sp_ in [k for k, v in producing.items() if v == name]:   # its start exists now, or the next run makes it
+                del producing[sp_]
             print(f'finished {name}: exit {p.returncode}', flush=True)
         stopping = ctl.get('stop') or time.time() - t0 > MAX_HOURS * 3600 or launched >= MAX_RUNS
         # runs an earlier sampler launched and that are still live count against jobs and the budget (adopted)
@@ -848,29 +876,39 @@ def main(jobs):
                 used = sum(cap(n, *items[n]) for n in [r[0] for r in running] + ext if n in items)
                 if used + cap(name, c, prob, seed) > MEM_BUDGET + 1e-9:
                     break
+            vm = None
             if VRAM_MAX > 0:   # the card's memory in use (every process) plus this run's cap must stay under VRAM_MAX;
                 # if the head does not fit, the first later item that does goes first (termination: no launch after the
                 # MAX_HOURS cutoff, so a run that never fits ends the wait there)
                 import gpu_load
                 vm = gpu_load.mem_frac()
-                if vm is not None:
-                    fit = next((i for i, (c2, p2, s2) in enumerate(queue)
-                                if not done(f'{c2["cid"]}_{p2}_s{s2}') and not live(f'{c2["cid"]}_{p2}_s{s2}')
-                                and vm + cap(f'{c2["cid"]}_{p2}_s{s2}', c2, p2, s2) <= VRAM_MAX + 1e-9), None)
-                    if fit is None:
-                        if not getattr(main, '_vram_wait', False):
-                            print(f'waiting: card memory {vm:.0%} in use, no queued run fits under {VRAM_MAX:.0%}',
-                                  flush=True)
-                            main._vram_wait = True
-                        break
-                    main._vram_wait = False
-                    if fit > 0:
-                        queue.insert(0, queue.pop(fit))
-                        c, prob, seed = queue[0]
-                        name = f'{c["cid"]}_{prob}_s{seed}'
-                        items[name] = (c, prob, seed)
+            if vm is not None or SHARE_MLE:   # (ZOO_SHARE_MLE: also skip items whose shared start is still in MLE)
+                fit = next((i for i, (c2, p2, s2) in enumerate(queue)
+                            if not done(f'{c2["cid"]}_{p2}_s{s2}') and not live(f'{c2["cid"]}_{p2}_s{s2}')
+                            and (vm is None or vm + cap(f'{c2["cid"]}_{p2}_s{s2}', c2, p2, s2) <= VRAM_MAX + 1e-9)
+                            and not blocked(c2, p2, s2)), None)
+                if fit is None:
+                    if not getattr(main, '_vram_wait', False):
+                        print(f'waiting: card memory {vm:.0%} in use or shared MLE starts still running; no queued run '
+                              f'can start' if vm is not None else 'waiting: shared MLE starts still running', flush=True)
+                        main._vram_wait = True
+                    break
+                main._vram_wait = False
+                if fit > 0:
+                    queue.insert(0, queue.pop(fit))
+                    c, prob, seed = queue[0]
+                    name = f'{c["cid"]}_{prob}_s{seed}'
+                    items[name] = (c, prob, seed)
             queue.pop(0)
-            kv = [f'{k}={v}' for k, v in run_cfg(c['diff'], prob, seed).items()]
+            cfg_ = run_cfg(c['diff'], prob, seed)
+            if SHARE_MLE and int(cfg_.get('tb_steps', 0)) > 0 and not cfg_.get('init_from') and not cfg_.get('save_mle'):
+                sp_ = start_path(cfg_)
+                if os.path.exists(sp_):
+                    cfg_['init_from'] = sp_
+                else:
+                    cfg_['save_mle'] = sp_
+                    producing[sp_] = name
+            kv = [f'{k}={v}' for k, v in cfg_.items()]
             log = open(f'{OUT}/{name}.log', 'w')
             # local (Windows laptop, owner 2026-12-06 "big lag"): runs at below-normal CPU priority, so the desktop and
             # the owner's programs win any contention for the host thread these launch-bound runs keep busy

@@ -805,7 +805,8 @@ class Arm:
                     'X': self.X, 'cid': self.cid, 'X0': self.X0, 'cid0': self.cid0, 'Xh': self.Xh, 'cidh': self.cidh,
                     'cov': self.cov, 'covh': self.covh, 'ancnt': self.ancnt, 'ancnth': self.ancnth,
                     'mle_steps': self.mle_steps, 'mle_lr_end': self.mle_lr_end, 'mle_trigger': self.mle_trigger,
-                    'mle_records': self.records}, path)
+                    'mle_records': self.records}, path + '.part')
+        os.replace(path + '.part', path)   # appears whole: zoo.py ZOO_SHARE_MLE reads 'the file exists' as 'the start is ready'
 
     def _load_start(self, path):
         s = torch.load(path, map_location=self.dev, weights_only=False)
@@ -2016,8 +2017,10 @@ class Arm:
         else:
             self.record({'event': 'init'})
             self.run_mle()
-            if self.cfg['save_mle']:
-                self._save_start(self.cfg['save_mle'])
+            if self.cfg['save_mle']:   # with tb_from_ema the start saved is the averaged weights TB starts from (a run
+                # loading it has no MLE average to copy, so it must find TB's starting weights in the start itself)
+                ema_ = getattr(self, 'mle_ema', None) if self.cfg['tb_from_ema'] else None
+                _swapped(self.flow_params, ema_, lambda: self._save_start(self.cfg['save_mle']))
         mle_end = self.records[-1]
         if self.cfg['tb_steps'] > 0 and not self.out_of_time():
             if self.cfg['tb_from_ema'] and getattr(self, 'mle_ema', None) is not None:
