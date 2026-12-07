@@ -609,6 +609,9 @@ def run_cfg(diff, prob, seed):
             c['kick_hi'] = 2.15 * v      # the same scale for the log-uniform law (radius 0.05 - 2.15 widths at 1)
         elif k != 'lr_width':
             c[k] = v
+    if EVAL_LIGHT:   # before the memory caps, which read eval_samples
+        c.update(eval_samples=min(int(c.get('eval_samples', 16384)), 16384), eval_every=max(int(c.get('eval_every', 250)), 500),
+                 ema_extra='', kl_raw=0)
     if LEVEL in TB_LEVELS:   # the TB decay window never longer than what the TB warm-up leaves
         c['tb_decay_steps'] = max(0, min(int(c['tb_decay_steps']), int(c['tb_steps']) - int(c['tb_ramp'])))
     if 5 <= LEVEL <= 8:   # a decay window never longer than what the warm-up leaves, so every run ends at its end LR
@@ -639,9 +642,6 @@ def run_cfg(diff, prob, seed):
             c['mem_frac'] = 0.2
     if LEVEL in (6, 7, 8) and GPU_GB <= 0:   # local card: two runs at 0.2 each (the 40% share); a 16k-draw eval peaks ~2.2 GB
         c['mem_frac'] = 0.2
-    if EVAL_LIGHT:
-        c.update(eval_samples=min(int(c.get('eval_samples', 16384)), 16384), eval_every=max(int(c.get('eval_every', 250)), 500),
-                 ema_extra='', kl_raw=0)
     if UTIL_CAP > 0:
         c['gpu_util_cap'] = UTIL_CAP
     if FAST:
