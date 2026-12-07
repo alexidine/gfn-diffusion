@@ -1097,7 +1097,7 @@ class ConditionalLatentFlow(nn.Module):
         live = f.live_rows(x.shape[0])
         z = _pin(torch.where(f.is_wrap, _wrap(x), (x - f.mu) / f.sd), live)
         if live is None:
-            ld = x.new_zeros(x.shape[0]) - torch.log(f.sd[~f.is_wrap]).sum()
+            ld = x.new_zeros(x.shape[0]) - torch.log(f.sd[self._row_index()[0]]).sum()
         else:
             ld = -_pin(torch.where(f.is_wrap, torch.zeros_like(f.sd), torch.log(f.sd)).expand_as(z), live).sum(-1)
         extra = f.row_extra(z, c)   # typed rows: one block, reading the data rows (no standardisation)
@@ -1117,6 +1117,20 @@ class ConditionalLatentFlow(nn.Module):
             ld = ld + lj_frame
         return (z, ld, lr, lj_frame) if per_row else (z, ld)
 
+    def _row_index(self):
+        """Host-side copies of the row masks to_base and log_prob read: the index of the unwrapped rows (~is_wrap),
+        of the Gaussian-base rows (~unit_base), and the number of unit-base rows, rebuilt when either buffer is replaced
+        or changed in place. Indexing by them selects the same rows in the same order as the boolean masks did, without
+        reading the device (no host sync), so a density pass can be captured as a CUDA graph
+        (analysis/toy_ladder/run.py)."""
+        f = self.flow
+        key = (id(f.is_wrap), f.is_wrap._version, id(f.unit_base), f.unit_base._version, f.is_wrap.device)
+        if getattr(self, '_row_key', None) != key:
+            w, u = f.is_wrap.tolist(), f.unit_base.tolist()
+            idx = lambda m: torch.tensor([i for i, v in enumerate(m) if not v], dtype=torch.long, device=f.is_wrap.device)
+            self._row_cache, self._row_key = (idx(w), idx(u), int(sum(bool(v) for v in u))), key
+        return self._row_cache
+
     def log_prob(self, x, c, detach_context: bool = False, rows=None):
         """log q(x | c); on a mixed-group FD state (_ContextFlow.set_row_live) the density of each row's live slots
         alone. rows (flow positions, a list): (log q, [n] the part of log q on those rows: their base terms,
@@ -1130,8 +1144,9 @@ class ConditionalLatentFlow(nn.Module):
             z, ld, lr, lj_frame = self.to_base(x, c, detach_context=detach_context, per_row=True)
         live = f.live_rows(z.shape[0])
         if live is None:
-            zl = z[:, ~f.unit_base]
-            base = (-math.log(2.0) * int(f.unit_base.sum())
+            _, gauss_idx, n_unit = self._row_index()
+            zl = z[:, gauss_idx]
+            base = (-math.log(2.0) * n_unit
                     - 0.5 * (zl * zl).sum(-1) - 0.5 * math.log(2 * math.pi) * zl.shape[1])
         else:
             unit, gauss = f.unit_base & live, ~f.unit_base & live

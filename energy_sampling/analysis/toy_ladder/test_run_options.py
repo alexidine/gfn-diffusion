@@ -445,3 +445,34 @@ def test_shared_mle_start_gives_tb_the_producers_starting_weights(tmp_path, monk
     arm(tmp, 'consumer', tb_from_ema=1, mle_ema=0.9, init_from=path)
     assert len(seen) == 2
     assert all(torch.equal(a, b) for a, b in zip(*seen))
+
+
+def test_graph_density_equals_eager_density_and_grads():
+    """graph_density: the replayed pair of density passes gives the eager values and, through its replayed backward,
+    the eager gradients bit for bit, across weight changes (CUDA only)."""
+    if not torch.cuda.is_available():
+        import pytest
+        pytest.skip('CUDA graphs need a GPU')
+    cfg = dict(run.DEFAULTS)
+    cfg.update(SMALL, device='cuda', conditioner='transformer', tf_width=32, tf_layers=1, tf_heads=2, tf_ckpt=0,
+               graph_density=1, name='g', battery='test')
+    a = run.Arm(cfg)
+    g = torch.Generator(device='cuda').manual_seed(0)
+    for _ in range(3):
+        xf, xb = a.flow.sample(32, a.C[:4].repeat_interleave(8, 0).float()), a.X[:8]
+        cf, cb = a.C[:4].repeat_interleave(8, 0).float(), a.C[a.cid[:8]].float()
+        w = torch.rand(40, device='cuda', generator=g)
+        out = []   # graphed first: a capture needs no eager density output (with its graph) alive
+        for fn in (lambda: a._density(xf, cf, xb, cb), lambda: (a.flow.log_prob(xf, cf), a.flow.log_prob(xb, cb))):
+            for p in a.flow_params:
+                p.grad = None
+            lf, lb = fn()
+            (torch.cat([lf, lb]) * w).sum().backward()
+            out.append((torch.cat([lf, lb]).detach().clone(),
+                        [None if p.grad is None else p.grad.clone() for p in a.flow_params]))
+            del lf, lb
+        assert torch.equal(out[0][0], out[1][0])
+        assert all((u is None and v is None) or torch.equal(u, v) for u, v in zip(out[0][1], out[1][1]))
+        with torch.no_grad():
+            for p in a.flow_params:
+                p.add_(0.01 * torch.randn_like(p))

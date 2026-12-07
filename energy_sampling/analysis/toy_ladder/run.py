@@ -268,6 +268,10 @@ DEFAULTS = dict(
     graph_draws=0,     # 1 (CUDA): q's draws of up to GRAPH_DRAW_MAX rows (TB's fresh draws; evaluation chunks when
     #                    gpu_util_cap > 0) replayed from a CUDA graph captured once per shape (speed only: the same kernels
     #                    and random stream, the same draws bit for bit; the decode is launch-bound, ~2,000 launches a draw)
+    graph_density=0,   # 1 (CUDA): the TB step's two density passes (q's draws, the stored rows) and their backward replayed
+    #                    from CUDA graphs captured once per shape (torch.cuda.make_graphed_callables; speed only, the same
+    #                    kernels: ~4,500 launches a step fewer). Eager where the step subsamples the stored side (ratio)
+    #                    or the loss reads no stored row (vargrad)
     graph_mest=0,      # 1 (center mest, CUDA): the M-estimate's bisection replayed from a captured CUDA graph (speed
     #                    only: the same kernels, the same level bit for bit; ~600 kernel launches a step fewer)
     # MLE start reuse: save_mle=<path.pt> writes the MLE-end state; init_from=<path.pt> loads it and skips MLE (target,
@@ -771,8 +775,10 @@ class Arm:
             bad.append('ema_extra / kl_raw are TB readouts: no TB steps')
         if float(c['min_bin_width']) > 0 and not float(c['min_bin_width']) < 1.0 / int(c['bins']):
             bad.append(f"min_bin_width {c['min_bin_width']} must lie below 1/bins")
-        if int(c.get('graph_draws', 0)) and float(c['tf_dropout']) > 0:
-            raise ValueError('graph_draws with tf_dropout: the captured draw would fix dropout on or off')
+        if (int(c.get('graph_draws', 0)) or int(c.get('graph_density', 0))) and float(c['tf_dropout']) > 0:
+            raise ValueError('graph_draws / graph_density with tf_dropout: the captured pass would fix dropout on or off')
+        if int(c.get('graph_density', 0)) and int(c['tf_ckpt']) and c['conditioner'] == 'transformer':
+            raise ValueError('graph_density needs tf_ckpt 0 (layer recomputation inside a captured backward is untested)')
         if bad:
             raise ValueError('knobs that would do nothing: ' + '; '.join(bad))
 
@@ -875,6 +881,26 @@ class Arm:
         sc.copy_(c)
         g.replay()
         return out.clone()
+
+    def _density(self, xf, cf, xb, cb):
+        """(log q(xf | cf), log q(xb | cb)) with autograd, from a forward graph and a backward graph captured once per
+        shape set (torch.cuda.make_graphed_callables); the weights are read in place. graph_density. The capture (the
+        first TB step) needs no eager output of the flow with its autograd graph alive: one alive makes the capture
+        fail (CUDA 'operation would make the legacy stream depend on a capturing blocking stream')."""
+        key = (tuple(xf.shape), tuple(cf.shape), tuple(xb.shape), tuple(cb.shape))
+        cache = self.__dict__.setdefault('_dens_graphs', {})
+        if key not in cache:
+            class _Pair(torch.nn.Module):
+                def __init__(self_, flow):
+                    super().__init__()
+                    self_.flow = flow
+
+                def forward(self_, a, b, x2, c2):
+                    return self_.flow.log_prob(a, b), self_.flow.log_prob(x2, c2)
+            cache[key] = torch.cuda.make_graphed_callables(
+                _Pair(self.flow), (xf.detach().clone(), cf.clone(), xb.detach().clone(), cb.clone()),
+                allow_unused_input=True)
+        return cache[key](xf, cf, xb, cb)
 
     @torch.no_grad()
     def _sample_q(self, c, chunk=16384):
@@ -1684,7 +1710,11 @@ class Arm:
                 xb = Xtb[order[j]]
             else:
                 raise ValueError(f"tb_live {c['tb_live']!r}: off, kicks or exact")
-            lq_f = self.flow.log_prob(xf, self.C[cf].float())
+            pre_b = None   # graph_density: the stored rows' density computed with the draws', in one replayed pass
+            if int(c['graph_density']) and xf.is_cuda and c['loss'] != 'vargrad' and not 0 < c['ratio'] < 1:
+                lq_f, pre_b = self._density(xf, self.C[cf].float(), xb, self.C[cb].float())
+            else:
+                lq_f = self.flow.log_prob(xf, self.C[cf].float())
             if live:
                 lr_f = self.t.log_r(xf.double(), self.C[cf]).float()
                 if int(c['replay']):
@@ -1726,7 +1756,7 @@ class Arm:
                 pos = torch.full((self.C.shape[0],), -1, dtype=torch.long, device=self.dev)
                 pos[ci] = torch.arange(B, device=self.dev)
                 gb = pos[cb]                                   # each stored row's group (its condition's slot in ci)
-                lq_b = self.flow.log_prob(xb, self.C[cb].float())
+                lq_b = pre_b if pre_b is not None else self.flow.log_prob(xb, self.C[cb].float())
                 lr_b = self.t.log_r(xb.double(), self.C[cb]).float()
                 if c['loss'] == 'pooled' and own:   # the detached-centre formula against a level computed here
                     u_f, u_b = lr_fl - lq_fl, lr_b - lq_b
