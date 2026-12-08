@@ -259,8 +259,9 @@ DEFAULTS = dict(
     #                    of a row's misfit that reuse has fitted away (dimensionless, both stores): replay rp_memo (with
     #                    its standard error rp_memo_se), stored rows ctl_anchor_memo (ovf on held-out kicks, on the raw
     #                    weights, over each row's misfit). A store CUTS (two grid steps toward fresher rows) when its
-    #                    reading exceeds ctl_memo_max by 2 standard errors or, replay only, the relative gap
-    #                    rp_gap / fw_err exceeds ctl_stale_max; it RAISES one grid step when every reading is under half
+    #                    reading exceeds ctl_memo_max by 2 standard errors or, replay only, the staleness rp_stale (the
+    #                    stored rows' misfit without reuse's fit, rp_err / (1 - rp_memo), over the fresh misfit, minus 1)
+    #                    exceeds ctl_stale_max; it RAISES one grid step when every reading is under half
     #                    its bar (replay: by 2 standard errors); after any move it holds for one store turnover, at most
     #                    ctl_hold_max TB steps. Termination: one decision per eval, the knobs bounded on their grids,
     #                    every hold a fixed count of TB steps
@@ -2098,6 +2099,11 @@ class Arm:
                         extra['rp_memo_pi'] = round(float(beta[2]), 6)
                         extra['rp_memo'] = round(float(beta[2]) * nbar, 4)
                         extra['rp_memo_se'] = round(math.sqrt(s2 * float(inv[2, 2])) * nbar, 4)
+                if 'rp_gap' in extra and extra.get('fw_err'):   # staleness with reuse's fit removed: the stored rows'
+                    # misfit as it would be without replays, rp_err / (1 - rp_memo), against the fresh draws' misfit
+                    # (the raw gap rp_gap / fw_err is staleness minus memorisation; the two can cancel)
+                    fw_, mm_ = extra['fw_err'], min(extra.get('rp_memo', 0.0), 0.9)
+                    extra['rp_stale'] = round(((fw_ + extra['rp_gap']) / (1.0 - mm_) - fw_) / fw_, 4)
                 if int(c['kl_raw']) or ema_x:   # KL(p||q) of the raw weights and the extra averages, one shared draw set
                     self.flow.eval()
                     S_, sd_ = int(c['eval_samples']), 700_000 + self.step
@@ -2113,7 +2119,7 @@ class Arm:
                 if ctl and s >= int(c['ctl_start']) and not in_decay:   # the refresh controller: one decision per eval
                     bar = float(c['ctl_memo_max'])
                     if int(c['replay']) and s >= hold_k and 'rp_memo' in extra and extra.get('fw_err'):
-                        rel, memo, se = extra['rp_gap'] / extra['fw_err'], extra['rp_memo'], extra['rp_memo_se']
+                        rel, memo, se = extra['rp_stale'], extra['rp_memo'], extra['rp_memo_se']
                         cut = memo - 2 * se > bar or rel > float(c['ctl_stale_max'])
                         up = memo + 2 * se < bar / 2 and rel < float(c['ctl_stale_max']) / 2
                         i = CTL_K_GRID.index(k_live)

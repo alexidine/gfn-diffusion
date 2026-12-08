@@ -541,6 +541,11 @@ def test_replay_memo_sensor_is_logged(tmp_path):
     rows = [json.loads(l) for l in open(os.path.join(str(tmp_path), 'memo', 'metrics.jsonl'))]
     vals = [(r['rp_memo'], r['rp_memo_se']) for r in rows if 'rp_memo' in r]
     assert vals and all(math.isfinite(v) and se >= 0 for v, se in vals)
+    for r in rows:   # staleness with reuse's fit removed: equals the raw relative gap when rp_memo is 0
+        if 'rp_stale' in r:
+            m_ = min(r.get('rp_memo', 0.0), 0.9)
+            assert abs(r['rp_stale'] - (((r['fw_err'] + r['rp_gap']) / (1 - m_) - r['fw_err']) / r['fw_err'])) < 1e-3
+    assert any('rp_stale' in r for r in rows)
 
 
 def test_refresh_controller_moves_both_knobs_within_their_grids(tmp_path):
