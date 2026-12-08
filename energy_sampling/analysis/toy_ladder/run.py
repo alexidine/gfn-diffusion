@@ -98,6 +98,8 @@ condition_grouped_empirical_z, pooled_condition_vargrad = _lift(
     os.path.join(ES, 'gflownet_losses.py'), ['condition_grouped_empirical_z', 'pooled_condition_vargrad'],
     dict(math=math, np=np, torch=torch, F=F, POOLED_CENTERS=POOLED_CENTERS, HEAD_CENTERS=HEAD_CENTERS))
 
+CTL_K_GRID = [2, 3, 4, 6, 8, 12, 16, 24, 32]   # refresh_ctl: the replay cadences k it moves between
+CTL_R_GRID = [1, 2, 4, 8, 16, 32, 64, 0]       # refresh_ctl: the stored-row reuse caps R (0 = never refreshed)
 DEFAULTS = dict(
     seed=0,
     # target (target.py)
@@ -250,6 +252,19 @@ DEFAULTS = dict(
     #                    own minimum (same law and width) once TB has used it this many times; each new row costs one
     #                    energy call (counted in stored_calls). 0 = never (the fixed store). 1 = a new kick per use, as
     #                    tb_live kicks. The held-out kicks (ovf_tb_ho) and mirrors (ovf_tb) follow the store
+    refresh_ctl=0,     # 1: one rule sets each store's refresh rate from its overfit sensor, at each eval from TB step
+    #                    ctl_start on (held during the LR decay): the replay store's fresh-draw cadence k (on
+    #                    CTL_K_GRID, from replay_live_every) and the stored rows' reuse cap R (on CTL_R_GRID, from
+    #                    tb_reuse_cap; needs tb_rows centres_kicked, tb_live off). Memorisation is read as the share
+    #                    of a row's misfit that reuse has fitted away (dimensionless, both stores): replay rp_memo (with
+    #                    its standard error rp_memo_se), stored rows ctl_anchor_memo (ovf on held-out kicks, on the raw
+    #                    weights, over each row's misfit). A store CUTS (two grid steps toward fresher rows) when its
+    #                    reading exceeds ctl_memo_max by 2 standard errors or, replay only, the relative gap
+    #                    rp_gap / fw_err exceeds ctl_stale_max; it RAISES one grid step when every reading is under half
+    #                    its bar (replay: by 2 standard errors); after any move it holds for one store turnover, at most
+    #                    ctl_hold_max TB steps. Termination: one decision per eval, the knobs bounded on their grids,
+    #                    every hold a fixed count of TB steps
+    ctl_start=3000, ctl_memo_max=0.1, ctl_stale_max=0.25, ctl_hold_max=2000,
     level_kappa=0.0,   # center 'exact': L(c) = exact log Z(c) + level_kappa (nats)
     head_nf=0,         # > 0: the level head's regression target uses only the first head_nf draws per condition
     knee_mad=0.0,      # > 0 (own-level pooled loss only): each side's knee = knee_mad x its residual scale this step,
@@ -483,6 +498,26 @@ class Arm:
         return self._mirror(self.X, ctr), idx
 
     @torch.no_grad()
+    def _anchor_memo(self, k=4096):
+        """The stored rows' memorisation as a share of their misfit (the refresh controller's reading, on the current
+        weights): median over rows of (u_row - u_heldout) / median |u_heldout - median u_heldout|, u = log q - log p,
+        each row against an independent held-out kick of its own minimum. 0 = no memorisation; None without the store."""
+        xs, cs, xh = getattr(self, 'Xtb', None), getattr(self, 'cidtb', None), getattr(self, 'Xho2_tb', None)
+        if xs is None or xh is None:
+            return None
+        g = torch.Generator(device=self.dev).manual_seed(50_000)
+        i = torch.randperm(xs.shape[0], device=self.dev, generator=g)[:k]
+        lz = self.t.log_z(self.C)
+        res = lambda x: (self._log_q(x[i], self.C[cs[i]].float()).double()
+                         - (self.t.log_r(x[i].double(), self.C[cs[i]]) - lz[cs[i]]))
+        r, h = res(xs), res(xh)
+        ok = torch.isfinite(r) & torch.isfinite(h)
+        if int(ok.sum()) < 16:
+            return None
+        spread = float((h[ok] - h[ok].median()).abs().median())
+        return round(float((r[ok] - h[ok]).median()) / max(spread, 1e-9), 4)
+
+    @torch.no_grad()
     def overfit_stats(self):
         """Overfit sensors: residual u = log q - log p on each row of a store minus u on the row's mirror through its
         basin centre (held out, same target density), median over rows (ovf_mle: MLE's rows; ovf_tb: TB's stored rows). 0 = the flow treats its rows like any other
@@ -499,8 +534,9 @@ class Arm:
                                  getattr(self, 'Xho2_tb', None))):
             if xs is None or xh is None:
                 continue
-            k = min(xs.shape[0], 4096)
-            d = res(xs[:k], cs[:k]) - res(xh[:k], cs[:k])   # row i and its own mirror
+            sub = torch.randperm(xs.shape[0], device=self.dev,   # a fixed random subset (the store is grouped
+                                 generator=torch.Generator(device=self.dev).manual_seed(50_000))[:4096]   # by condition)
+            d = res(xs[sub], cs[sub]) - res(xh[sub], cs[sub])   # row i and its own mirror
             d = d[torch.isfinite(d)]
             out[key] = float(d.median()) if d.numel() >= 16 else None
         return out
@@ -637,23 +673,31 @@ class Arm:
         c, N = self.cfg, self.t.N
         self._rb = {'x': torch.zeros(cap, N, device=self.dev), 'c': torch.zeros(cap, dtype=torch.long, device=self.dev),
                     'lr': torch.zeros(cap, device=self.dev), 'lq0': torch.zeros(cap, device=self.dev),
+                    'lv0': torch.zeros(cap, device=self.dev),   # the admitting step's level (median u, its condition)
                     'birth': torch.zeros(cap, dtype=torch.long, device=self.dev),
                     'n': torch.zeros(cap, dtype=torch.long, device=self.dev), 'size': 0, 'ptr': 0, 'cap': cap,
                     'admitted': 0}
         self._eval_calls = 0
 
-    def _rb_admit(self, x, cid, lr, lq0, step):
-        """Store rows (ring buffer: the oldest go first once full). Non-finite log R or log q is not stored."""
+    def _rb_admit(self, x, cid, lr, lq0, step, lv0=None):
+        """Store rows (ring buffer: the oldest go first once full). Non-finite log R or log q is not stored. lv0: each
+        row's level at admission (the admitting step's median u = log R - log q over its condition's draws; default the
+        median over the rows passed), for the replay memorisation sensor."""
         rb = self._rb
+        if lv0 is None:
+            u0 = (lr - lq0).float()
+            lv0 = u0[torch.isfinite(u0)].median().expand(lr.shape[0]) if bool(torch.isfinite(u0).any()) else u0
         ok = torch.isfinite(lr) & torch.isfinite(lq0)
-        x, cid, lr, lq0 = x[ok], cid[ok], lr[ok], lq0[ok]
+        x, cid, lr, lq0, lv0 = x[ok], cid[ok], lr[ok], lq0[ok], lv0[ok]
         k = x.shape[0]
         if k == 0:
             return
         if k > rb['cap']:
-            x, cid, lr, lq0, k = x[-rb['cap']:], cid[-rb['cap']:], lr[-rb['cap']:], lq0[-rb['cap']:], rb['cap']
+            x, cid, lr, lq0, lv0 = x[-rb['cap']:], cid[-rb['cap']:], lr[-rb['cap']:], lq0[-rb['cap']:], lv0[-rb['cap']:]
+            k = rb['cap']
         pos = (rb['ptr'] + torch.arange(k, device=self.dev)) % rb['cap']
         rb['x'][pos], rb['c'][pos], rb['lr'][pos], rb['lq0'][pos] = x.float(), cid, lr.float(), lq0.float()
+        rb['lv0'][pos] = lv0.float()
         rb['birth'][pos], rb['n'][pos] = int(step), 0
         rb['ptr'] = int((rb['ptr'] + k) % rb['cap'])
         rb['size'] = min(rb['cap'], rb['size'] + k)
@@ -775,6 +819,21 @@ class Arm:
             bad.append('replay_iw corrects a non-uniform replay_select; with uniform it does nothing')
         if c['tb_live'] == 'kicks' and c['tb_rows'] != 'centres_kicked':
             bad.append('tb_live kicks re-kicks the centres_kicked store: needs tb_rows centres_kicked')
+        ctl_keys = ('ctl_start', 'ctl_memo_max', 'ctl_stale_max', 'ctl_hold_max')
+        if not int(c['refresh_ctl']) and any(c[k] != DEFAULTS[k] for k in ctl_keys):
+            bad.append('ctl_* knobs act only with refresh_ctl 1')
+        if int(c['refresh_ctl']):   # the controller starts on its grids and must get to decide
+            if int(c['replay']) and int(c['replay_live_every']) not in CTL_K_GRID:
+                bad.append(f"refresh_ctl: replay_live_every must be on CTL_K_GRID {CTL_K_GRID}")
+            if c['tb_rows'] == 'centres_kicked' and c['tb_live'] == 'off' and int(c['tb_reuse_cap']) not in CTL_R_GRID:
+                bad.append(f"refresh_ctl: tb_reuse_cap must be on CTL_R_GRID {CTL_R_GRID}")
+            if not int(c['tb_ramp']) <= int(c['ctl_start']) < int(c['tb_steps']) - int(c['tb_decay_steps']):
+                bad.append('refresh_ctl: ctl_start must lie between tb_ramp and the start of the LR decay')
+        if int(c['refresh_ctl']) and not int(c['replay']) and not (c['tb_rows'] == 'centres_kicked'
+                                                                    and c['tb_live'] == 'off'):
+            bad.append('refresh_ctl needs a store to refresh: replay 1, or tb_rows centres_kicked with tb_live off')
+        if int(c['refresh_ctl']) and int(c['replay']) and c['replay_select'] != 'uniform':
+            bad.append('refresh_ctl reads rp_memo, which needs replay_select uniform')
         if int(c['tb_reuse_cap']) > 0 and (c['tb_rows'] != 'centres_kicked' or c['tb_live'] != 'off'):
             bad.append('tb_reuse_cap refreshes the fixed centres_kicked store: needs tb_rows centres_kicked, tb_live off')
         if (float(c['tb_copies_mult']), float(c['tb_reach_mult'])) != (1.0, 1.0) and c['tb_rows'] != 'centres_kicked':
@@ -1679,7 +1738,11 @@ class Arm:
             self._rb_init(int(c['replay_cap']))
         n_stored = int(torch.unique(Xtb, dim=0).shape[0])   # distinct stored rows (each one scored once)
         R_cap = int(c['tb_reuse_cap'])
-        uses = torch.zeros(Xtb.shape[0], dtype=torch.long, device=self.dev) if R_cap > 0 else None
+        ctl = int(c['refresh_ctl'])
+        anchor_ctl = ctl and c['tb_rows'] == 'centres_kicked' and c['tb_live'] == 'off'
+        uses = torch.zeros(Xtb.shape[0], dtype=torch.long, device=self.dev) if (R_cap > 0 or anchor_ctl) else None
+        k_live = int(c['replay_live_every'])
+        last_sched, hold_k, hold_R, n_moves = -k_live, int(c['ctl_start']), int(c['ctl_start']), 0
         n_refresh = torch.zeros((), dtype=torch.long, device=self.dev)   # stored rows replaced (one call each), on device
         # stored rows grouped by condition, for the aligned draw
         order = torch.argsort(cidtb)
@@ -1707,7 +1770,14 @@ class Arm:
                 g['lr'] = c['tb_lr'] * mult
             ci = torch.randperm(self.C.shape[0], device=self.dev, generator=self.gen)[:B]
             cf = ci.repeat_interleave(nf)
-            live = not int(c['replay']) or s % max(int(c['replay_live_every']), 1) == 0 or self._rb_n(ci) < nf
+            if ctl:   # a cadence that can change mid-run: a scheduled clock (s modulo k while k is constant) that
+                # forced-live steps (a condition short of rows) do not move; a new k counts from the last scheduled step
+                sched = s - last_sched >= k_live
+                if sched:
+                    last_sched = s
+                live = not int(c['replay']) or sched or self._rb_n(ci) < nf
+            else:
+                live = not int(c['replay']) or s % max(int(c['replay_live_every']), 1) == 0 or self._rb_n(ci) < nf
             w_f = None
             if live:
                 xf = self._draw(cf.shape[0], self.C[cf].float())
@@ -1726,8 +1796,9 @@ class Arm:
             elif c['tb_live'] == 'off':
                 e = order[j]
                 xb = Xtb[e]   # a copy: the refresh below does not touch this step's rows
-                if uses is not None:   # tb_reuse_cap: a row used R_cap times is re-kicked from its own minimum
+                if uses is not None:
                     uses.index_add_(0, e, torch.ones_like(e))
+                if uses is not None and R_cap > 0:   # tb_reuse_cap: a row used R_cap times is re-kicked from its minimum
                     spent = uses[e] >= R_cap
                     rm_ = float(c['tb_reach_mult'])
                     new = self.kick_rows(self._tb_centres[e].double(), c['tb_kick_law'], c['tb_noise'] * rm_,
@@ -1752,18 +1823,46 @@ class Arm:
                         with torch.no_grad():    # (median |u - level|, level = the fresh draws' median u, same conditions)
                             uf_ = (lr_f - lq_f.detach())
                             ri_ = self._rb_draw_uniform(ci, nf)
-                            ur_ = self._rb['lr'][ri_] - self.flow.log_prob(self._rb['x'][ri_],
-                                                                           self.C[self._rb['c'][ri_]].float())
+                            lqr_ = self.flow.log_prob(self._rb['x'][ri_], self.C[self._rb['c'][ri_]].float())
+                            ur_ = self._rb['lr'][ri_] - lqr_
                             lv_ = uf_.median()
                             ef_, er_ = float((uf_ - lv_).abs().median()), float((ur_ - lv_).abs().median())
+                            # replay memorisation sensor (no extra calls). Training on a row pulls its misfit
+                            # e0 = u0 - L0 (u = log R - log q, L = the level, both at admission) toward 0, so its log q
+                            # moves by ~ pi x (replays) x e0 beyond what rows of its own live step (same birth, same
+                            # condition) moved: pi = the share of a row's misfit each replay fits away. Uniform draws make
+                            # the replay count independent of the row within its group, so pi is reuse's own effect.
+                            # Within-group (birth x condition) regression of dlog q on [e0, n, n e0]; the normal
+                            # equations are summed over the eval interval (device, no sync) and solved at the eval
+                            if c['replay_select'] == 'uniform':
+                                rb_ = self._rb
+                                dq_ = (lqr_ - rb_['lq0'][ri_]).double()
+                                e0_ = (rb_['lr'][ri_] - rb_['lq0'][ri_] - rb_['lv0'][ri_]).double()
+                                n_ = rb_['n'][ri_].double()
+                                ok_ = torch.isfinite(dq_) & torch.isfinite(e0_)
+                                g_ = (rb_['birth'][ri_] * self.C.shape[0] + rb_['c'][ri_])[ok_]
+                                Z_ = torch.stack([dq_[ok_], e0_[ok_], n_[ok_], (n_ * e0_)[ok_]], 1)
+                                ug_, gi_ = torch.unique(g_, return_inverse=True)
+                                cg_ = torch.zeros(ug_.shape[0], dtype=torch.double, device=self.dev).index_add_(
+                                    0, gi_, torch.ones_like(gi_, dtype=torch.double))
+                                mg_ = torch.zeros(ug_.shape[0], 4, dtype=torch.double, device=self.dev).index_add_(
+                                    0, gi_, Z_) / cg_[:, None]
+                                Z_ = Z_ - mg_[gi_]
+                                X_, y_ = Z_[:, 1:], Z_[:, 0]
+                                blk = torch.cat([(X_.T @ X_).flatten(), X_.T @ y_, (y_ @ y_)[None],
+                                                 torch.tensor([float(Z_.shape[0])], dtype=torch.double,
+                                                              device=self.dev), (ug_.shape[0] + 0 * y_.sum())[None]])
+                                self._memo_acc = blk if getattr(self, '_memo_acc', None) is None else self._memo_acc + blk
                         acc.setdefault('fw_err', []).append(ef_)
                         acc.setdefault('rp_err', []).append(er_)
                         acc.setdefault('rp_gap', []).append(er_ - ef_)   # < 0: q fits replayed rows better than fresh
                         # draws: memorising the replay store
-                    self._rb_admit(xf, cf, lr_f, lq_f.detach(), s)
+                    with torch.no_grad():
+                        lvc_ = (lr_f - lq_f.detach()).view(B, nf).median(1).values   # each condition's level
+                    self._rb_admit(xf, cf, lr_f, lq_f.detach(), s, lv0=lvc_.repeat_interleave(nf))
             else:
                 lr_f = self._rb['lr'][ridx]
-                self._rb['n'][ridx] += 1
+                self._rb['n'].index_add_(0, ridx, torch.ones_like(ridx))   # a row drawn twice counts twice
             stats = {}
             lq_fl, lr_fl, cf_l = lq_f, lr_f, cf   # the draws the loss sees (tail_drop removes the far-excess tail)
             if c['tail_drop'] > 0:
@@ -1975,13 +2074,30 @@ class Arm:
                 extra = {'loss': loss.item(), 'lr': c['tb_lr'] * mult, 'calls': calls + getattr(self, '_eval_calls', 0),
                          **self._rb_stats(s), 'stored_rows': n_stored,
                          'stored_calls': n_stored + int(n_refresh) + (s + 1) * B * nb * (c['tb_live'] == 'kicks'),
-                         'clipped_steps': n_clip, 'nonfinite_steps': n_nonfinite}
+                         'clipped_steps': n_clip, 'nonfinite_steps': n_nonfinite,
+                         **({'replay_k': k_live, 'reuse_R': R_cap, 'ctl_moves': n_moves,
+                             'ctl_anchor_memo': getattr(self, '_ctl_anchor_memo', None)} if ctl else {})}
                 for k in ('pooled_lambda_b', 'pooled_knee_frac', 'tail_dropped', 'pooled_mixed_frac', 'knee_f', 'knee_b',
                           'lvl_pos'):
                     if k in stats:
                         extra[k] = float(stats[k])
                 extra.update({k: round(sum(self._host(v)) / len(v), 4) for k, v in acc.items()})   # interval means
                 acc = {}
+                ma_ = getattr(self, '_memo_acc', None)
+                self._memo_acc = None
+                if ma_ is not None and 'replay_draws_per_row' in extra:   # the replay memorisation sensor: pi (share of
+                    # a row's misfit fitted away per replay), rp_memo = pi x the store's mean replays per row (the share
+                    # reuse has fitted away), and its standard error from the interval's residuals
+                    m_ = ma_.cpu()
+                    XtX, Xty, yty, N_, G_ = m_[:9].view(3, 3), m_[9:12], float(m_[12]), float(m_[13]), float(m_[14])
+                    if N_ - G_ > 6 and float(torch.linalg.det(XtX)) > 0:
+                        inv = torch.linalg.inv(XtX)
+                        beta = inv @ Xty
+                        s2 = max(yty - float(beta @ Xty), 0.0) / (N_ - G_ - 3)
+                        nbar = extra['replay_draws_per_row']
+                        extra['rp_memo_pi'] = round(float(beta[2]), 6)
+                        extra['rp_memo'] = round(float(beta[2]) * nbar, 4)
+                        extra['rp_memo_se'] = round(math.sqrt(s2 * float(inv[2, 2])) * nbar, 4)
                 if int(c['kl_raw']) or ema_x:   # KL(p||q) of the raw weights and the extra averages, one shared draw set
                     self.flow.eval()
                     S_, sd_ = int(c['eval_samples']), 700_000 + self.step
@@ -1993,6 +2109,29 @@ class Arm:
                     self.flow.train()
                     self._quick = q_
                 _swapped(self.flow_params, ema, lambda: self.record(extra))
+                in_decay = s >= int(c['tb_steps']) - int(c['tb_decay_steps'])
+                if ctl and s >= int(c['ctl_start']) and not in_decay:   # the refresh controller: one decision per eval
+                    bar = float(c['ctl_memo_max'])
+                    if int(c['replay']) and s >= hold_k and 'rp_memo' in extra and extra.get('fw_err'):
+                        rel, memo, se = extra['rp_gap'] / extra['fw_err'], extra['rp_memo'], extra['rp_memo_se']
+                        cut = memo - 2 * se > bar or rel > float(c['ctl_stale_max'])
+                        up = memo + 2 * se < bar / 2 and rel < float(c['ctl_stale_max']) / 2
+                        i = CTL_K_GRID.index(k_live)
+                        j = max(i - 2, 0) if cut else (min(i + 1, len(CTL_K_GRID) - 1) if up else i)
+                        if j != i:
+                            k_live, n_moves = CTL_K_GRID[j], n_moves + 1
+                            hold_k = s + min(int(c['replay_cap']) // max(B * nf, 1) * k_live, int(c['ctl_hold_max']))
+                    if anchor_ctl and s >= hold_R:
+                        memo_a = self._anchor_memo()   # on the raw weights the store trains
+                        if memo_a is not None:
+                            i = CTL_R_GRID.index(R_cap)
+                            j = (max(i - 2, 0) if memo_a > bar else
+                                 (min(i + 1, len(CTL_R_GRID) - 1) if memo_a < bar / 2 else i))
+                            if j != i:
+                                R_cap, n_moves = CTL_R_GRID[j], n_moves + 1
+                                turn = Xtb.shape[0] * (R_cap or 10 ** 9) // max(B * nb, 1)
+                                hold_R = s + min(turn, int(c['ctl_hold_max']))
+                            self._ctl_anchor_memo = memo_a
             if self.out_of_time():
                 break
 

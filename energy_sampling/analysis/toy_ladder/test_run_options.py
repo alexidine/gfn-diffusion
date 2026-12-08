@@ -533,3 +533,40 @@ def test_reuse_cap_refreshes_spent_stored_rows(tmp_path):
     assert abs(float(d1 / d0) - 1.0) < 0.25
     assert not torch.equal(a0.Xtb, a1.Xtb)
     assert 'ovf_tb_ho' in json.dumps(rows('cap1'))
+
+
+def test_replay_memo_sensor_is_logged(tmp_path):
+    """replay on, uniform draws: the replay memorisation sensor (rp_memo, its standard error) is in the eval records."""
+    arm(str(tmp_path), 'memo', replay=1, replay_live_every=4, tb_steps=60, eval_every=20)
+    rows = [json.loads(l) for l in open(os.path.join(str(tmp_path), 'memo', 'metrics.jsonl'))]
+    vals = [(r['rp_memo'], r['rp_memo_se']) for r in rows if 'rp_memo' in r]
+    assert vals and all(math.isfinite(v) and se >= 0 for v, se in vals)
+
+
+def test_refresh_controller_moves_both_knobs_within_their_grids(tmp_path):
+    """refresh_ctl: with every reading over its bar each eval cuts k (replay) and R (stored rows) toward fresher rows,
+    down to the grids' ends; with every bar out of reach each eval raises them; holds and grids bound every move."""
+    kw = dict(replay=1, replay_live_every=8, tb_rows='centres_kicked', tb_noise=0.05, tb_copies=4,
+              tb_kick_law='gauss', tb_reuse_cap=16, tb_steps=80, eval_every=4, refresh_ctl=1, ctl_start=4,
+              ctl_hold_max=1)
+    arm(str(tmp_path), 'cut', ctl_memo_max=-1e6, **kw)
+    arm(str(tmp_path), 'raise', ctl_memo_max=1e6, ctl_stale_max=1e6, **kw)
+    get = lambda n, k: [r[k] for r in (json.loads(l) for l in open(os.path.join(str(tmp_path), n, 'metrics.jsonl')))
+                        if k in r]
+    kc, Rc, kr, Rr = get('cut', 'replay_k'), get('cut', 'reuse_R'), get('raise', 'replay_k'), get('raise', 'reuse_R')
+    assert kc[0] == 8 and kc[-1] == run.CTL_K_GRID[0] and all(b <= a for a, b in zip(kc, kc[1:]))
+    assert Rc[0] == 16 and Rc[-1] == run.CTL_R_GRID[0] and all(b <= a for a, b in zip(Rc, Rc[1:]))
+    assert kr[-1] > 8 and all(b >= a for a, b in zip(kr, kr[1:])) and set(kr) <= set(run.CTL_K_GRID)
+    assert Rr[-1] in (0, 64) and set(Rr) <= set(run.CTL_R_GRID)
+    assert get('cut', 'ctl_moves')[-1] > 0
+
+
+def test_ctl_knobs_need_the_controller():
+    cfg = dict(run.DEFAULTS)
+    cfg.update(SMALL, name='x', battery='test', ctl_memo_max=0.3)
+    try:
+        run.Arm(cfg)
+    except ValueError as e:
+        assert 'refresh_ctl' in str(e)
+    else:
+        raise AssertionError('ctl_memo_max without refresh_ctl was accepted')
