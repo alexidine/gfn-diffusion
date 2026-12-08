@@ -15,7 +15,8 @@ a read-out under the pointer, and Esc closes it with focus back on its button (a
 desk light, drives every control: each metric on each x axis (checking that no two svg texts
 of a panel overprint), colour by each knob, each status chip, one 'only' chip and one knob-filter chip, the
 points/line toggles, every table header (sort), selection via the legend and via a table row, the x zoom (a drag on the
-first panel, double-click reset, a typed range, the full button), a hover over each panel, Esc, the drawer toggle and
+first panel, double-click reset, a typed range, the full button), the y zoom (a typed range marks every panel, the
+auto button, a shift-drag sets the first panel's own window, double-click reset), a hover over each panel, Esc, the drawer toggle and
 Reset, and checks the visible effect of the selection, hover, Esc and Reset; with call-outs present, also that Esc
 closes one without clearing the selection, a click outside and the close button close it, Enter opens it and an arrow
 key moves a focused figure's read-out, and opening a second panel's replaces the first.  On first open the
@@ -481,6 +482,43 @@ def main():
             step('x zoom: full', lambda: pg.click('#xfull'))
             if any(xr()):
                 problems.append(f'x zoom: the full button left the window {xr()}')
+        # y zoom: a typed range applies to every panel ('y zoomed' in every caption); auto clears it; a shift-drag down
+        # panel 1 sets that panel's own window (its caption only, no x window); double-click clears it
+        if pg.query_selector('#yrange') and pg.is_visible('#yrange') and pg.query_selector('.panel .fig'):
+            yz = lambda: pg.evaluate("() => [...document.querySelectorAll('.panel .pn')].map(t => t.textContent.includes('y zoomed'))")
+            step('y zoom: typed range', lambda: (pg.fill('#ylo', '0.01'), pg.fill('#yhi', '100'), pg.press('#yhi', 'Enter')))
+            z = yz()
+            if not (z and all(z)):
+                problems.append(f'y zoom: a typed range 0.01 to 100 did not mark every panel y zoomed ({sum(z)} of {len(z)})')
+            overlaps.extend(f'y zoom: {o}' for o in pg.evaluate(OVERLAP))
+            step('y zoom: auto', lambda: pg.click('#yfull'))
+            if any(yz()) or pg.input_value('#ylo') or pg.input_value('#yhi'):
+                problems.append(f'y zoom: the auto button left a window (y-zoomed captions {yz()})')
+
+            def ydrag():
+                f = pg.query_selector('.panel .fig')
+                f.evaluate('e => e.scrollIntoView({block: "center"})')
+                pg.wait_for_timeout(50)
+                bb = f.bounding_box()
+                x, ih = bb['x'] + bb['width'] * 0.5, bb['height'] - 52
+                pg.keyboard.down('Shift')
+                pg.mouse.move(x, bb['y'] + 26 + ih * 0.3)
+                pg.mouse.down()
+                pg.mouse.move(x, bb['y'] + 26 + ih * 0.7, steps=6)
+                pg.mouse.up()
+                pg.keyboard.up('Shift')
+                pg.wait_for_timeout(60)
+            step('y zoom: shift-drag on panel 1', ydrag)
+            z = yz()
+            if not (z and z[0] and not any(z[1:])):
+                problems.append(f'y zoom: a shift-drag down panel 1 did not set its own window only (y-zoomed captions {z})')
+            xw = pg.evaluate("() => [document.getElementById('xlo').value, document.getElementById('xhi').value]")
+            if any(xw):
+                problems.append(f'y zoom: the shift-drag also set an x window {xw}')
+            overlaps.extend(f'y zoom: {o}' for o in pg.evaluate(OVERLAP))
+            step('y zoom: double-click resets', lambda: pg.dblclick('.panel .fig'))
+            if any(yz()):
+                problems.append(f'y zoom: double-click left a window (y-zoomed captions {yz()})')
         shown = 0
         figs = pg.query_selector_all('.panel .fig')
         drawn = pg.eval_on_selector_all('.panel .fig svg', 'es => es.map(s => [...s.querySelectorAll("path")].some(q => !q.classList.contains("hl") && !q.classList.contains("hd") && q.getAttribute("d")))')

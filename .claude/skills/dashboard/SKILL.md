@@ -1,6 +1,6 @@
 ---
 name: dashboard
-description: Build or refresh an interactive run dashboard for a battery of runs (the toy-ladder zoo page's format, generalized), with one chart per panel against a grey baseline, a metric menu, an x zoom (drag or typed range), knob filters, multi-select, a run-details drawer and a sortable table of end values, then check it and publish it as a private page. Use when the user invokes /dashboard, optionally with a battery or run directory, or asks to "make a dashboard / zoo page for these runs" or to "refresh the dashboard". Not for training-protocol cards (/protocol) or code-workflow diagrams (/workvis).
+description: Build or refresh an interactive run dashboard for a battery of runs (the toy-ladder zoo page's format, generalized), with one chart per panel against a grey baseline, a metric menu, an x zoom (drag or typed range), a y range (typed for every panel, shift-drag for one), knob filters, multi-select, a run-details drawer and a sortable table of end values, then check it and publish it as a private page. Use when the user invokes /dashboard, optionally with a battery or run directory, or asks to "make a dashboard / zoo page for these runs" or to "refresh the dashboard". Not for training-protocol cards (/protocol) or code-workflow diagrams (/workvis).
 ---
 
 # dashboard — one page per battery, in the zoo format

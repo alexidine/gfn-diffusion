@@ -45,7 +45,7 @@ button:focus-visible,select:focus-visible,summary:focus-visible{outline:2px soli
 .chip{font-size:13px;padding:2px 8px;min-height:26px;white-space:nowrap}
 .chip.off{color:var(--ink2);text-decoration:line-through;background:transparent}
 .xr{font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--edge);border-radius:6px;padding:4px 7px;width:76px;min-height:30px;font-variant-numeric:tabular-nums}
-#xfull[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+#xfull[aria-pressed=true],#yfull[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
 svg .zsel{fill:var(--ink);opacity:.08;stroke:var(--ink);stroke-opacity:.35}
 .chk{display:flex;gap:5px;align-items:center;color:var(--ink);font-size:13px;cursor:pointer}
 .chk input{margin:0;width:15px;height:15px;flex:none}
@@ -183,7 +183,7 @@ td.fail{color:var(--bad);text-align:right;text-decoration:underline dotted;curso
 <div class="band stick"><div class="row">
     <div class="grp"><label for="metric">metric</label><select id="metric"></select></div>
     <div class="grp seg" id="xmode"><span class="lab">x axis</span></div>
-    <div class="grp" id="xrange"><span class="lab">x range</span><input id="xlo" class="xr" inputmode="decimal" placeholder="start" aria-label="x range from" title="from (k / M suffixes accepted; empty = the data's start)"><span class="lab">to</span><input id="xhi" class="xr" inputmode="decimal" placeholder="end" aria-label="x range to" title="to (k / M suffixes accepted; empty = the data's end)"><button id="xfull" title="show the whole x range">full</button><span class="lab" id="xhint">drag on a panel to zoom, double-click to reset</span></div>
+    <div class="grp" id="xrange"><span class="lab">x range</span><input id="xlo" class="xr" inputmode="decimal" placeholder="start" aria-label="x range from" title="from (k / M suffixes accepted; empty = the data's start)"><span class="lab">to</span><input id="xhi" class="xr" inputmode="decimal" placeholder="end" aria-label="x range to" title="to (k / M suffixes accepted; empty = the data's end)"><button id="xfull" title="show the whole x range">full</button><span class="lab" id="xhint">drag on a panel to zoom x, shift-drag to zoom y (that panel), double-click to reset</span></div><div class="grp" id="yrange"><span class="lab">y range</span><input id="ylo" class="xr" inputmode="decimal" placeholder="auto" aria-label="y range from, all panels" title="from (all panels; k / M suffixes accepted; blank = automatic)"><span class="lab">to</span><input id="yhi" class="xr" inputmode="decimal" placeholder="auto" aria-label="y range to, all panels" title="to (all panels; k / M suffixes accepted; blank = automatic)"><button id="yfull" title="automatic y range on every panel">auto</button></div>
     <span class="lab" id="missing"></span>
   </div></div>
 <section class="band" style="padding-top:0">
@@ -338,7 +338,7 @@ function applyMetric() {
 
 // ---- state (per-viewer convenience only) ----
 const CB0 = knobs.some(k => k.name === D.color_by) ? String(D.color_by) : 'config';
-const DEF = { x: X0, metric: MS[0].id, colorBy: CB0, off: {}, only: [], status: STATUSES.slice(), evals: true, line: true, xr: {} };
+const DEF = { x: X0, metric: MS[0].id, colorBy: CB0, off: {}, only: [], status: STATUSES.slice(), evals: true, line: true, xr: {}, yr: {} };
 const fresh = () => { const s = JSON.parse(JSON.stringify(DEF)); s.off = Object.create(null); return s; };
 let S = fresh();
 try { const s = JSON.parse(localStorage.getItem(SK) || 'null'); if (s && typeof s === 'object') for (const k of Object.keys(DEF)) if (has(s, k)) S[k] = s[k]; } catch (e) {}
@@ -354,6 +354,15 @@ S.evals = S.evals !== false; S.line = S.line !== false;
   for (const k of Object.keys(src)) { const w = src[k]; if (XAX.has(k) && Array.isArray(w) && w.length === 2 && w.every(v => v === null || fin(v)) && (w[0] !== null || w[1] !== null) && !(w[0] !== null && w[1] !== null && !(w[1] > w[0]))) o[k] = w; }
   S.xr = o; }
 const xrOf = x => has(S.xr, x) ? S.xr[x] : null;
+// y windows (zoom), per metric: key '*' = every panel (the typed range), a panel id = that panel (shift-drag);
+// [from, to], null = automatic; a log metric's ends must be positive
+const okYW = (w, LG) => Array.isArray(w) && w.length === 2 && w.every(v => v === null || (fin(v) && (!LG || v > 0))) && (w[0] !== null || w[1] !== null) && !(w[0] !== null && w[1] !== null && !(w[1] > w[0]));
+{ const src = obj(S.yr), o = Object.create(null);
+  for (const m of Object.keys(src)) { if (!MET.has(m)) continue; const ws = obj(src[m]), q = Object.create(null);
+    for (const k of Object.keys(ws)) if (okYW(ws[k], isLog(MET.get(m)))) q[k] = ws[k];
+    if (Object.keys(q).length) o[m] = q; }
+  S.yr = o; }
+const yrsOf = m => has(S.yr, m) ? S.yr[m] : null;   // the metric's windows by key, or none
 let SEL = [], sortK = 'age', sortDir = 1, SHOWBASE = false, LGOPEN = false;   // selected configs, in click order (several at once); table sort: 'age' = the default order
 const save = () => { try { localStorage.setItem(SK, JSON.stringify(S)); } catch (e) {} };
 
@@ -491,6 +500,10 @@ function syncControls() {
   if (document.activeElement !== $('xlo')) $('xlo').value = w ? fx(w[0]) : '';
   if (document.activeElement !== $('xhi')) $('xhi').value = w ? fx(w[1]) : '';
   $('xfull').setAttribute('aria-pressed', !w);
+  const yo = yrsOf(S.metric), yw = yo && has(yo, '*') ? yo['*'] : null, fy = v => v === null ? '' : String(+v.toPrecision(4));
+  if (document.activeElement !== $('ylo')) $('ylo').value = yw ? fy(yw[0]) : '';
+  if (document.activeElement !== $('yhi')) $('yhi').value = yw ? fy(yw[1]) : '';
+  $('yfull').setAttribute('aria-pressed', !yo);
 }
 // x window (zoom): one per x axis; typed values accept k / M suffixes (1.5M, 300k), empty = the data's own end
 const parseX = t => { t = String(t).trim().toLowerCase().replace(/,/g, ''); if (!t) return null; const mm = t.match(/^(-?[0-9.]+(?:e-?[0-9]+)?)\s*([km]?)$/); if (!mm) return NaN; const v = +mm[1] * (mm[2] === 'k' ? 1e3 : mm[2] === 'm' ? 1e6 : 1); return fin(v) ? v : NaN; };
@@ -507,6 +520,22 @@ function applyXRInputs() {
 }
 for (const id of ['xlo', 'xhi']) { $(id).addEventListener('change', applyXRInputs); $(id).addEventListener('keydown', e => { if (e.key === 'Enter') { applyXRInputs(); e.target.blur(); } }); }
 $('xfull').addEventListener('click', () => { $('xlo').style.borderColor = $('xhi').style.borderColor = ''; setXR(null, null); });
+// y window: key '*' (typed: every panel; clears the panels' own) or a panel id (shift-drag on that panel)
+function setYR(key, lo, hi) {
+  const m = S.metric;
+  if (lo === null && hi === null) { if (key === '*') delete S.yr[m]; else if (yrsOf(m)) { delete S.yr[m][key]; if (!Object.keys(S.yr[m]).length) delete S.yr[m]; } }
+  else { if (!okYW([lo, hi], isLog(MET.get(m)))) return false;
+         if (key === '*' || !yrsOf(m)) S.yr[m] = Object.create(null);
+         S.yr[m][key] = [lo, hi]; }
+  update(); return true;
+}
+function applyYRInputs() {
+  const lo = parseX($('ylo').value), hi = parseX($('yhi').value);
+  const bad = Number.isNaN(lo) || Number.isNaN(hi) || setYR('*', lo, hi) === false;
+  $('ylo').style.borderColor = $('yhi').style.borderColor = bad ? 'var(--bad)' : '';
+}
+for (const id of ['ylo', 'yhi']) { $(id).addEventListener('change', applyYRInputs); $(id).addEventListener('keydown', e => { if (e.key === 'Enter') { applyYRInputs(); e.target.blur(); } }); }
+$('yfull').addEventListener('click', () => { $('ylo').style.borderColor = $('yhi').style.borderColor = ''; setYR('*', null, null); });
 $('xmode').addEventListener('click', e => { const b = e.target.closest('button'); if (b) { S.x = b.dataset.v; update(); } });
 $('colorBy').addEventListener('change', e => { S.colorBy = e.target.value; update(); });
 $('metric').addEventListener('change', e => { S.metric = e.target.value; update(); });
@@ -588,21 +617,26 @@ const panels = PANELS.map((p, pi) => {
   fig.innerHTML = `<figcaption><b>${esc(p.name)}</b>${infoOf(p) ? aboutBtn(p, pi) : ''}<span>${esc(p.desc || '')}</span><span class="pn"></span></figcaption><div class="fig"><svg role="img"></svg><div class="tip" hidden></div></div>`;
   grid.appendChild(fig);
   const P = { p, fig, box: fig.querySelector('.fig'), svg: fig.querySelector('.fig>svg'), tip: fig.querySelector('.tip'), pn: fig.querySelector('.pn'), hp: [], hov: null, idx: pi };
-  // drag-zoom: P.m, P.iw, P.xinv (pixel -> x) and P.zoomable come from the panel's last draw
+  // drag-zoom: P.m, P.iw, P.ih, P.xinv / P.yinv (pixel -> value) and P.zoomable come from the panel's last draw;
+  // a plain drag zooms x (every panel), a shift-drag zooms y (this panel; end-value metrics too)
   const zsel = () => P.svg.querySelector('.zsel');
   P.box.addEventListener('pointerdown', e => {
     P.dragged = false;
-    if (e.button !== 0 || !P.zoomable || e.pointerType === 'touch') return;
-    const px = e.clientX - P.box.getBoundingClientRect().left;
+    if (e.button !== 0 || !P.m || (!P.zoomable && !e.shiftKey) || e.pointerType === 'touch') return;
+    const bb = P.box.getBoundingClientRect(), px = e.clientX - bb.left, py = e.clientY - bb.top;
     if (px < P.m.l || px > P.m.l + P.iw) return;
-    P.drag = { x0: px, x1: px, id: e.pointerId };
+    P.drag = { x0: px, x1: px, y0: py, y1: py, ym: e.shiftKey, id: e.pointerId };
   });
   P.box.addEventListener('pointermove', e => {
     if (P.drag && e.pointerId === P.drag.id) {
-      const px = Math.min(Math.max(e.clientX - P.box.getBoundingClientRect().left, P.m.l), P.m.l + P.iw);
-      P.drag.x1 = px;
-      if (!P.dragged && Math.abs(px - P.drag.x0) > 6) { P.dragged = true; try { P.box.setPointerCapture(e.pointerId); } catch (_) {} unhover(P); }
-      if (P.dragged) { const z = zsel(); if (z) { const a = Math.min(P.drag.x0, px), b = Math.max(P.drag.x0, px); z.setAttribute('x', a.toFixed(1)); z.setAttribute('width', (b - a).toFixed(1)); z.style.display = ''; } return; }
+      const bb = P.box.getBoundingClientRect();
+      const px = Math.min(Math.max(e.clientX - bb.left, P.m.l), P.m.l + P.iw), py = Math.min(Math.max(e.clientY - bb.top, P.m.t), P.m.t + P.ih);
+      P.drag.x1 = px; P.drag.y1 = py;
+      if (!P.dragged && (P.drag.ym ? Math.abs(py - P.drag.y0) : Math.abs(px - P.drag.x0)) > 6) { P.dragged = true; try { P.box.setPointerCapture(e.pointerId); } catch (_) {} unhover(P); }
+      if (P.dragged) { const z = zsel(); if (z) {
+        if (P.drag.ym) { const a = Math.min(P.drag.y0, py), b = Math.max(P.drag.y0, py); z.setAttribute('x', P.m.l); z.setAttribute('width', P.iw); z.setAttribute('y', a.toFixed(1)); z.setAttribute('height', (b - a).toFixed(1)); }
+        else { const a = Math.min(P.drag.x0, px), b = Math.max(P.drag.x0, px); z.setAttribute('x', a.toFixed(1)); z.setAttribute('width', (b - a).toFixed(1)); z.setAttribute('y', P.m.t); z.setAttribute('height', P.ih); }
+        z.style.display = ''; } return; }
     }
     hover(P, e);
   });
@@ -611,15 +645,27 @@ const panels = PANELS.map((p, pi) => {
     const d = P.drag; P.drag = null;
     const z = zsel(); if (z) z.style.display = 'none';
     if (!P.dragged) return;
+    if (d.ym) {   // y: the lower pixel is the smaller value
+      const r3y = v => +v.toPrecision(3), a = r3y(P.yinv(Math.max(d.y0, d.y1))), b = r3y(P.yinv(Math.min(d.y0, d.y1)));
+      if (b > a) setYR(P.p.id, a, b);
+      return;
+    }
     const r3 = v => +v.toPrecision(3);   // window ends to 3 significant figures
     const a = r3(P.xinv(Math.min(d.x0, d.x1))), b = r3(P.xinv(Math.max(d.x0, d.x1)));
     if (b > a) setXR(a, b);
   });
   P.box.addEventListener('pointercancel', e => { if (P.drag && e.pointerId === P.drag.id) { P.drag = null; P.dragged = false; const z = zsel(); if (z) z.style.display = 'none'; } });
   P.box.addEventListener('pointerleave', () => { if (!P.drag) unhover(P); });
-  // a double-click resets the zoom.  Read from the second click too: a click that selects a line redraws the panel,
-  // and the dblclick that follows it then goes to the removed element and never reaches the panel
-  const unzoom = e => { if (P.zoomable && xrOf(S.x)) { e.preventDefault(); setXR(null, null); } };
+  // a double-click resets the zoom (x, and this panel's own y window).  Read from the second click too: a click that
+  // selects a line redraws the panel, and the dblclick that follows it then goes to the removed element and never
+  // reaches the panel
+  const unzoom = e => {
+    const yo = yrsOf(S.metric), yown = !!yo && has(yo, P.p.id), xz = P.zoomable && !!xrOf(S.x);
+    if (!yown && !xz) return;
+    e.preventDefault();
+    if (yown) { delete yo[P.p.id]; if (!Object.keys(yo).length) delete S.yr[S.metric]; }
+    if (xz) setXR(null, null); else update();
+  };
   P.box.addEventListener('click', e => { if (P.dragged) { P.dragged = false; return; } hover(P, e); if (P.hov && P.hovD <= 24) select(P.hov.r.cid); if (e.detail === 2) unzoom(e); });
   P.box.addEventListener('dblclick', unzoom);
   if (window.ResizeObserver) new ResizeObserver(() => drawPanel(P)).observe(P.box);
@@ -673,6 +719,8 @@ function drawPanel(P) {
   let y0 = Math.max(F, 10 ** Math.floor(Math.log10(Math.max(ymin, F)))), y1 = Math.min(C, 10 ** Math.ceil(Math.log10(Math.max(ymax, F))));
   if (!(y1 / y0 >= 10)) y1 = Math.min(C, y0 * 10);
   y0 = Math.max(F, Math.min(y0, 10 ** (Math.floor(Math.log10(y1) + 1e-9) - 1)));  // at least two decade ticks
+  const YO = yrsOf(S.metric), YW = YO ? (has(YO, P.p.id) ? YO[P.p.id] : has(YO, '*') ? YO['*'] : null) : null;   // the panel's own y window, else every panel's
+  if (YW && LOG) { if (YW[0] !== null) y0 = YW[0]; if (YW[1] !== null) y1 = YW[1]; if (!(y1 > y0)) { if (YW[1] === null) y1 = y0 * 10; else y0 = y1 / 10; } }
   const narrow = W < 520;
   const m = { l: 44, r: narrow ? 40 : 58, t: 26, b: 26 }, iw = W - m.l - m.r, ih = H - m.t - m.b;
   const ly0 = Math.log10(y0), ly1 = Math.log10(y1);
@@ -683,8 +731,14 @@ function drawPanel(P) {
   if (!LOG && fin(M.floor)) lo = Math.max(lo, M.floor);
   if (!LOG && fin(M.ceil)) hi = Math.min(hi, M.ceil);
   let yl0 = fT(lo), yl1 = fT(hi); if (!(yl1 > yl0)) { yl0 = -1; yl1 = 1; } const pad = (yl1 - yl0) * 0.06; yl0 -= pad; yl1 += pad;
-  const Y = !LOG ? (v => m.t + (1 - (Math.min(Math.max(fT(v), yl0), yl1) - yl0) / (yl1 - yl0)) * ih)
-                 : (v => { const t = (Math.log10(Math.min(Math.max(v, y0), y1)) - ly0) / (ly1 - ly0); return m.t + (1 - t) * ih; });
+  if (YW && !LOG) { if (YW[0] !== null) yl0 = fT(YW[0]); if (YW[1] !== null) yl1 = fT(YW[1]); if (!(yl1 > yl0)) { if (YW[1] === null) yl1 = yl0 + 1; else yl0 = yl1 - 1; } }
+  // a chosen y window does not pin values to its edges: they leave the plot (the series are clipped to it)
+  const cl = (v, a, b) => YW ? v : Math.min(Math.max(v, a), b);
+  const Y = !LOG ? (v => m.t + (1 - (cl(fT(v), yl0, yl1) - yl0) / (yl1 - yl0)) * ih)
+                 : (v => { const t = (Math.log10(cl(v, y0, y1)) - ly0) / (ly1 - ly0); return m.t + (1 - t) * ih; });
+  const fTi = SYM ? (t => Math.sign(t) * (10 ** Math.abs(t) - 1)) : (t => t);
+  P.ih = ih; P.yinv = !LOG ? (py => fTi(yl0 + (1 - (py - m.t) / ih) * (yl1 - yl0))) : (py => 10 ** (ly0 + (1 - (py - m.t) / ih) * (ly1 - ly0)));
+  const inPY = y => !YW || (y >= m.t - 1 && y <= m.t + ih + 1);   // with a chosen y window: hover and labels inside it only
   const inY = v => fin(v) && (LOG ? v >= y0 * (1 - 1e-9) && v <= y1 * (1 + 1e-9) : fT(v) >= yl0 && fT(v) <= yl1);
   const onAx = (r, k) => arr(r[k]).some(b => b && b.x === S.x);
   let h = '', lab = '';   // lab: text drawn above the series
@@ -700,10 +754,14 @@ function drawPanel(P) {
         if (k.label) { topLabs.push(m.t + 11); const rw = m.l + iw - xx - 4, lw = xx - 4 - m.l, right = textW(k.label) <= rw || rw >= lw; lab += `<text x="${(right ? xx + 4 : xx - 4).toFixed(1)}" y="${m.t + 11}" text-anchor="${right ? 'start' : 'end'}">${esc(fit(k.label, right ? rw : lw))}</text>`; } } }
   }
   // grid + axes
-  if (LOG) {
-    const dec = []; for (let e = Math.ceil(ly0 - 1e-9); e <= ly1 + 1e-9; e++) dec.push(e);
-    const expo = dec.some(e => e >= 5 || e < -3);   // one number form per axis
-    for (const e of dec) { const v = 10 ** e, y = Y(v).toFixed(1); h += `<line x1="${m.l}" x2="${m.l + iw}" y1="${y}" y2="${y}" stroke="var(--grid)"/><text x="${m.l - 6}" y="${y}" dy="4" text-anchor="end">${expo ? '1e' + e : v >= 1 ? String(v) : String(+v.toPrecision(1))}</text>`; }
+  if (LOG) {   // decade ticks; under two decades (a chosen y window) also 2 and 5; under half a decade plain linear ticks
+    const sp = ly1 - ly0, tk = [];   // [value, mantissa, exponent]; mantissa null = a linear tick
+    if (sp < 0.5) for (const v of niceTicks(y0, y1, 4)) { if (v > 0) tk.push([v, null, 0]); }
+    else for (let e = Math.floor(ly0); e <= Math.ceil(ly1); e++) for (const f of (sp < 2 ? [1, 2, 5] : [1])) tk.push([+(f * 10 ** e).toPrecision(6), f, e]);
+    const shown = tk.filter(([v]) => v >= y0 * (1 - 1e-9) && v <= y1 * (1 + 1e-9));
+    const expo = shown.some(([, f, e]) => f !== null && (e >= 5 || e < -3));   // one number form per axis
+    const yl = ([v, f, e]) => f === null ? String(+v.toPrecision(3)) : expo ? f + 'e' + e : v >= 1 ? String(v) : String(+v.toPrecision(1));
+    for (const t of shown) { const y = Y(t[0]).toFixed(1); h += `<line x1="${m.l}" x2="${m.l + iw}" y1="${y}" y2="${y}" stroke="var(--grid)"/><text x="${m.l - 6}" y="${y}" dy="4" text-anchor="end">${yl(t)}</text>`; }
   } else { const big = Math.max(1, Math.ceil(Math.log10(Math.max(Math.abs(lo), Math.abs(hi), 1)))); const pw = []; for (let e = 0; e <= big; e++) pw.push(10 ** e, -(10 ** e));
     const tk0 = SYM ? [0].concat(pw).filter(v => fT(v) >= yl0 && fT(v) <= yl1) : niceTicks(yl0, yl1, 5), tk = [];
     for (const v of tk0.sort((a, b) => Math.abs(a) - Math.abs(b))) if (tk.every(k => Math.abs(Y(v) - Y(k)) >= 12)) tk.push(v);   // outward from 0, no overlapping labels
@@ -728,13 +786,16 @@ function drawPanel(P) {
     h += `<g><title>${esc(yt)}</title><text x="${m.l}" y="${m.t - 12}" text-anchor="start">${esc(fit(yt, yw))}</text></g><g><title>${esc(xt)}</title><text x="${m.l + iw}" y="${m.t - 12}" text-anchor="end">${esc(fit(xt, xw))}</text></g>`; }
   // series
   const hp = [];
-  // line segments cut at the plot's x edges (a margin outside): a zoomed window would otherwise draw paths millions
-  // of px long, and dashing those stalls the browser
-  const XC0 = m.l - 4, XC1 = m.l + iw + 4, f1 = v => v.toFixed(1);
+  // line segments cut at the plot's edges (a margin outside): a zoomed window (x, or y, whose values are not pinned to
+  // its edges) would otherwise draw paths millions of px long, and dashing those stalls the browser
+  const XC0 = m.l - 4, XC1 = m.l + iw + 4, YC0 = m.t - 4, YC1 = m.t + ih + 4, f1 = v => v.toFixed(1);
   const segTo = (o, x1, y1, x2, y2) => {   // o = {s, last}: appends the cut segment (M only where the pen moved)
-    if ((x1 < XC0 && x2 < XC0) || (x1 > XC1 && x2 > XC1)) return;
-    const cut = (x, y, xo, yo) => { if (x >= XC0 && x <= XC1) return [x, y]; const xe = x < XC0 ? XC0 : XC1; return [xe, y + (xe - x) / (xo - x) * (yo - y)]; };
-    const a = cut(x1, y1, x2, y2), b = cut(x2, y2, x1, y1), as = f1(a[0]) + ' ' + f1(a[1]), bs = f1(b[0]) + ' ' + f1(b[1]);
+    let t0 = 0, t1 = 1; const dx = x2 - x1, dy = y2 - y1;   // Liang-Barsky: the part of the segment inside the box
+    for (const [p, q] of [[-dx, x1 - XC0], [dx, XC1 - x1], [-dy, y1 - YC0], [dy, YC1 - y1]]) {
+      if (p === 0) { if (q < 0) return; continue; }
+      const t = q / p; if (p < 0) { if (t > t1) return; if (t > t0) t0 = t; } else { if (t < t0) return; if (t < t1) t1 = t; }
+    }
+    const a = [x1 + t0 * dx, y1 + t0 * dy], b = [x1 + t1 * dx, y1 + t1 * dy], as = f1(a[0]) + ' ' + f1(a[1]), bs = f1(b[0]) + ' ' + f1(b[1]);
     if (o.last !== as) o.s += 'M' + as;
     o.s += 'L' + bs; o.last = bs;
   };
@@ -747,13 +808,14 @@ function drawPanel(P) {
       const e = ends.get(r); if (!e) { hp.push({ r, col, L, E, d: '', dd: '' }); return ''; }
       const ci = cats.indexOf(r.cid), sib = drawn.filter(q => q.cid === r.cid && ends.has(q)), j = sib.indexOf(r), n = sib.length;
       const x = X(ci + (n > 1 ? (j - (n - 1) / 2) * Math.min(0.12, 0.6 / n) : 0)), y = Y(e.v), rr = layer === 'sel' ? 5.5 : 4;
+      if (!inPY(y)) { hp.push({ r, col, L, E, d: '', dd: '' }); return ''; }   // outside the chosen y window
       E.x.push(x); E.y.push(y); E.i.push(e.i); E.sorted = true;
       const c = `M${(x - rr).toFixed(1)} ${y.toFixed(1)}a${rr} ${rr} 0 1 0 ${2 * rr} 0a${rr} ${rr} 0 1 0 ${-2 * rr} 0`;
       hp.push({ r, col, L, E, d: '', dd: c, vals: [e.v], fin: e.fin });
       return `<path d="${c}" style="fill:${col}" stroke="var(--bg)" stroke-width="2" opacity="${op}"/>`;
     }
     // the line is drawn faint and dashed when the run also has points for the metric (it may read other weights)
-    if (showL(r)) for (let i = 0; i < r.lv.length; i++) { const v = r.lv[i], xv = r.lx[i]; if (!ok(v) || !fin(xv)) { pen = false; continue; } const x = X(xv), y = Y(v); if (pen) segTo(LD, pl[0], pl[1], x, y); pl = [x, y]; pen = true; if (inP(x)) { L.x.push(x); L.y.push(y); L.i.push(i); } }
+    if (showL(r)) for (let i = 0; i < r.lv.length; i++) { const v = r.lv[i], xv = r.lx[i]; if (!ok(v) || !fin(xv)) { pen = false; continue; } const x = X(xv), y = Y(v); if (pen) segTo(LD, pl[0], pl[1], x, y); pl = [x, y]; pen = true; if (inP(x) && inPY(y)) { L.x.push(x); L.y.push(y); L.i.push(i); } }
     d = LD.s;
     const rr = layer === 'grey' ? 1.2 : 1.5, ph = r.phase;  // 3px dots
     // points: each segment is drawn in the style of the point it enters (dotted into phase 0 points, solid otherwise)
@@ -761,9 +823,9 @@ function drawPanel(P) {
     if (S.evals) for (let i = 0; i < r.pv.length; i++) {
       const v = r.pv[i], xv = r.px[i]; if (!ok(v) || !fin(xv)) continue;   // skipped: the line joins the finite neighbours
       const x = X(xv), y = Y(v), kd = ph.length && ph[i] === 0 ? 'm' : 'e';
-      if (inP(x)) dd += `M${(x - rr).toFixed(1)} ${y.toFixed(1)}a${rr} ${rr} 0 1 0 ${2 * rr} 0a${rr} ${rr} 0 1 0 ${-2 * rr} 0`;
+      if (inP(x) && inPY(y)) dd += `M${(x - rr).toFixed(1)} ${y.toFixed(1)}a${rr} ${rr} 0 1 0 ${2 * rr} 0a${rr} ${rr} 0 1 0 ${-2 * rr} 0`;
       if (prev) segTo(kd === 'm' ? EM : ED, prev[0], prev[1], x, y);
-      prev = [x, y]; if (inP(x)) { E.x.push(x); E.y.push(y); E.i.push(i); }
+      prev = [x, y]; if (inP(x) && inPY(y)) { E.x.push(x); E.y.push(y); E.i.push(i); }
     }
     const em = EM.s, ed = ED.s;
     L.sorted = sorted(L.x); E.sorted = sorted(E.x);
@@ -813,13 +875,13 @@ function drawPanel(P) {
   else if (!drawn.length) h += msg('no runs match the filters');
   else if (!hp.some(q => q.L.x.length || q.E.x.length)) {
     const rec = drawn.some(r => r.hasP || r.hasL), onX = drawn.some(r => r.pv.some((v, i) => ok(v) && fin(r.px[i])) || r.lv.some((v, i) => ok(v) && fin(r.lx[i])));
-    h += msg(!rec ? 'these runs record no values of this metric' + (LOG ? ' above 0' : '') : END || !onX ? 'no values of this metric on this x axis' : XW ? 'no values inside the x range (full shows all)' : 'values hidden by the ' + plain(TERMS.points) + ' / ' + plain(TERMS.line) + ' toggles');
+    h += msg(!rec ? 'these runs record no values of this metric' + (LOG ? ' above 0' : '') : END || !onX ? 'no values of this metric on this x axis' : XW ? 'no values inside the x range (full shows all)' : YW ? 'no values inside the y range (auto shows all)' : 'values hidden by the ' + plain(TERMS.points) + ' / ' + plain(TERMS.line) + ' toggles');
   }
   svg.innerHTML = h;
   svg.setAttribute('aria-label', plain(M.label || M.id) + ' on ' + plain(P.p.name));
   P.hp = hp; P.hov = null; P.tip.hidden = true;
   const nv = new Set(vis.map(r => r.cid)).size, baseDrawn = hp.some(q => q.r.cid === BASE && (q.L.x.length || q.E.x.length));
-  P.pn.textContent = nv + ' config' + (nv === 1 ? '' : 's') + (baseDrawn ? ' + baseline' : '') + (XW ? ' · x zoomed' : '');
+  P.pn.textContent = nv + ' config' + (nv === 1 ? '' : 's') + (baseDrawn ? ' + baseline' : '') + (XW ? ' · x zoomed' : '') + (YW ? ' · y zoomed' : '');
 }
 
 function bs(a, x) { let lo = 0, hi = a.length - 1; while (lo < hi) { const mid = (lo + hi) >> 1; if (a[mid] < x) lo = mid + 1; else hi = mid; } return lo; }
