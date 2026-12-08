@@ -951,7 +951,7 @@ class Arm:
         # within-mode KL: KL(p||q) minus its between-mode part sum_m p_m log(p_m / q_m) (mean over conditions)
         width['within_kl'] = float(kl_pq.mean() - (mass_p * (mass_p.clamp_min(1e-12).log()
                                                              - mass_q.clamp_min(1e-12).log())).sum(1).mean())
-        q = lambda v, a: float(torch.quantile(v.float(), a))
+        q = lambda v, a: float(torch.quantile(v.float(), a)) if v.numel() else math.nan   # no finite values: NaN
         # kl_mean_se: the standard error of kl_mean from the draws (the estimator's resolution)
         out = {'kl_med': q(kl_pq, 0.5), 'kl_mean': float(kl_pq.mean()),
                'kl_mean_se': float((log_p - lq_p).var(1).mean().sqrt() / math.sqrt(n * S)), 'kl_p90': q(kl_pq, 0.9),
@@ -1253,7 +1253,7 @@ class Arm:
         cnt = torch.zeros(nC, dtype=torch.float64, device=self.dev).index_add_(0, cs[ok], torch.ones_like(res[ok]))
         off = torch.zeros(nC, dtype=torch.float64, device=self.dev).index_add_(0, cs[ok], -res[ok].clamp(-50, 50))
         self._st_off = (off / cnt.clamp_min(1)).float()
-        q = lambda v, a: float(torch.quantile(v.float(), a))
+        q = lambda v, a: float(torch.quantile(v.float(), a)) if v.numel() else math.nan   # no finite values: NaN
         top = torch.full((nC,), -math.inf, dtype=lp.dtype, device=self.dev).scatter_reduce(0, cs, lp, reduce='amax')
         core = (lp > top[cs] - 5) & ok
         return {'tst_res_p10': q(res[ok], 0.1), 'tst_res_p50': q(res[ok], 0.5), 'tst_res_p90': q(res[ok], 0.9),
@@ -1653,7 +1653,8 @@ class Arm:
             self.stored_stats()
             self.flow.train()
         acc, calls = {}, 0   # per-step loss statistics averaged over each eval interval; energy calls on q's draws
-        gn_ref, n_clip = None, 0   # adaptive grad clip (tb_clip_rel): reference norm, steps clipped
+        gn_ref, n_clip, n_nonfinite = None, 0, 0   # adaptive grad clip (tb_clip_rel): reference norm, steps clipped;
+        # steps skipped because the flow's gradient norm was not finite
         tb_ema = float(c['tb_ema'])
         ema = [p.detach().clone() for p in self.flow_params] if tb_ema > 0 else None
         self._tb_ema_w = ema
@@ -1920,8 +1921,11 @@ class Arm:
                 cd_ = float(c['tb_clip_decay'])
                 cw_ = 0.01 if cd_ == 0.99 else 1.0 - cd_   # (1 - 0.99 is not 0.01 in floating point: the default
                 gn_ref = gn_used if gn_ref is None else cd_ * gn_ref + cw_ * gn_used   # keeps its old arithmetic)
-            opt.step()
-            hopt.step()
+            if math.isfinite(gn):
+                opt.step()
+                hopt.step()
+            else:   # a non-finite gradient: no update (an optimiser step would make every weight NaN)
+                n_nonfinite += 1
             if ema is not None:
                 bt = min(tb_ema, (1.0 + s_tb) / (10.0 + s_tb))
                 with torch.no_grad():
@@ -1941,7 +1945,7 @@ class Arm:
             if self.step % c['eval_every'] == 0 or s == c['tb_steps'] - 1:
                 extra = {'loss': loss.item(), 'lr': c['tb_lr'] * mult, 'calls': calls + getattr(self, '_eval_calls', 0),
                          **self._rb_stats(s), 'stored_rows': n_stored,
-                         'clipped_steps': n_clip}
+                         'clipped_steps': n_clip, 'nonfinite_steps': n_nonfinite}
                 for k in ('pooled_lambda_b', 'pooled_knee_frac', 'tail_dropped', 'pooled_mixed_frac', 'knee_f', 'knee_b',
                           'lvl_pos'):
                     if k in stats:

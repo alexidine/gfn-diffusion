@@ -476,3 +476,39 @@ def test_graph_density_equals_eager_density_and_grads():
         with torch.no_grad():
             for p in a.flow_params:
                 p.add_(0.01 * torch.randn_like(p))
+
+
+def test_nonfinite_gradient_skips_the_update(tmp_path, monkeypatch):
+    """A TB step whose flow gradient norm is not finite takes no optimiser step (it is counted in nonfinite_steps):
+    the weights stay finite. Before this guard one NaN step made every weight NaN and the next evaluation crashed."""
+    real, n = torch.nn.utils.clip_grad_norm_, [0]
+
+    def poisoned(params, max_norm, *a, **k):   # TB reads the unclipped norm with max_norm=inf: poison TB calls 3 and 7
+        if max_norm != float('inf'):
+            return real(params, max_norm, *a, **k)
+        n[0] += 1
+        if n[0] in (3, 7):
+            for p in params:
+                if p.grad is not None:
+                    p.grad.fill_(float('nan'))
+            return torch.tensor(float('nan'))
+        return real(params, max_norm, *a, **k)
+
+    monkeypatch.setattr(torch.nn.utils, 'clip_grad_norm_', poisoned)
+    a, s = arm(str(tmp_path), 'nan')
+    assert n[0] >= 7
+    assert all(bool(torch.isfinite(p).all()) for p in a.flow_params)
+    rows = [json.loads(l) for l in open(os.path.join(str(tmp_path), 'nan', 'metrics.jsonl'))]
+    assert rows[-1]['nonfinite_steps'] == 2
+    assert math.isfinite(rows[-1]['train']['kl_med'])
+
+
+def test_evaluate_survives_nonfinite_weights(tmp_path):
+    """An evaluation of a flow whose weights are NaN (every draw non-finite) returns a record instead of raising
+    (torch.quantile on an empty tensor used to crash it and lose the run's record)."""
+    a, _ = arm(str(tmp_path), 'ok')
+    with torch.no_grad():
+        for p in a.flow_params:
+            p.fill_(float('nan'))
+    out = a.evaluate(a.C, a.cov, a.X, a.cid)
+    assert out['nonfinite_q'] == 1.0
