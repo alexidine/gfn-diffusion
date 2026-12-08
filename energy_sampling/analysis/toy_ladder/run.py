@@ -246,6 +246,10 @@ DEFAULTS = dict(
     #                    'exact' = exact draws of p every step (an oracle store, the ceiling). Same rows per step and
     #                    energy calls as the fixed store; the fixed store stays for the readouts (st_*, overfit sensor).
     #                    'off' = the fixed store
+    tb_reuse_cap=0,    # > 0 (with tb_rows centres_kicked, tb_live off): a stored row is replaced by a fresh kick from its
+    #                    own minimum (same law and width) once TB has used it this many times; each new row costs one
+    #                    energy call (counted in stored_calls). 0 = never (the fixed store). 1 = a new kick per use, as
+    #                    tb_live kicks. The held-out kicks (ovf_tb_ho) and mirrors (ovf_tb) follow the store
     level_kappa=0.0,   # center 'exact': L(c) = exact log Z(c) + level_kappa (nats)
     head_nf=0,         # > 0: the level head's regression target uses only the first head_nf draws per condition
     knee_mad=0.0,      # > 0 (own-level pooled loss only): each side's knee = knee_mad x its residual scale this step,
@@ -490,7 +494,9 @@ class Arm:
             lp = t.log_r(x.double(), C[cs]) - log_z[cs]
             return self._log_q(x, C[cs].float()).double() - lp
         for key, xs, cs, xh in (('ovf_mle', self.X, self.cid, self.Xho_mle),
-                                ('ovf_tb', getattr(self, 'Xtb', None), getattr(self, 'cidtb', None), self.Xho_tb)):
+                                ('ovf_tb', getattr(self, 'Xtb', None), getattr(self, 'cidtb', None), self.Xho_tb),
+                                ('ovf_tb_ho', getattr(self, 'Xtb', None), getattr(self, 'cidtb', None),
+                                 getattr(self, 'Xho2_tb', None))):
             if xs is None or xh is None:
                 continue
             k = min(xs.shape[0], 4096)
@@ -769,6 +775,8 @@ class Arm:
             bad.append('replay_iw corrects a non-uniform replay_select; with uniform it does nothing')
         if c['tb_live'] == 'kicks' and c['tb_rows'] != 'centres_kicked':
             bad.append('tb_live kicks re-kicks the centres_kicked store: needs tb_rows centres_kicked')
+        if int(c['tb_reuse_cap']) > 0 and (c['tb_rows'] != 'centres_kicked' or c['tb_live'] != 'off'):
+            bad.append('tb_reuse_cap refreshes the fixed centres_kicked store: needs tb_rows centres_kicked, tb_live off')
         if (float(c['tb_copies_mult']), float(c['tb_reach_mult'])) != (1.0, 1.0) and c['tb_rows'] != 'centres_kicked':
             bad.append('tb_copies_mult / tb_reach_mult act only with tb_rows centres_kicked')
         if (c['ema_extra'] or int(c['kl_raw'])) and int(c['tb_steps']) <= 0:
@@ -1638,6 +1646,11 @@ class Arm:
             cidtb = cond.repeat_interleave(reps, 0)
             self.Xho_tb = self._mirror(Xtb, Xc)   # overfit sensor: each stored row's mirror through its minimum
             self.cidho_tb = cidtb
+            # held-out overfit sensor: an independent kick of each stored row's minimum by the same law, never trained
+            # on (needs no symmetry of the basin or the kick law, unlike the mirror)
+            gh = torch.Generator(device=self.dev).manual_seed(40_000 + max(c['tb_seed'], 0))
+            self.Xho2_tb = self.kick_rows(Xc, c['tb_kick_law'], c['tb_noise'] * rm, c['tb_kick_lo'] * rm,
+                                          c['tb_kick_hi'] * rm, gh, modes=self._tb_modes).float()
         elif c['tb_rows'] != 'anchors':
             raise ValueError(f"tb_rows {c['tb_rows']!r}: anchors, centres or centres_kicked")
         self.Xtb, self.cidtb = Xtb, cidtb
@@ -1665,6 +1678,9 @@ class Arm:
         if int(c['replay']):
             self._rb_init(int(c['replay_cap']))
         n_stored = int(torch.unique(Xtb, dim=0).shape[0])   # distinct stored rows (each one scored once)
+        R_cap = int(c['tb_reuse_cap'])
+        uses = torch.zeros(Xtb.shape[0], dtype=torch.long, device=self.dev) if R_cap > 0 else None
+        n_refresh = torch.zeros((), dtype=torch.long, device=self.dev)   # stored rows replaced (one call each), on device
         # stored rows grouped by condition, for the aligned draw
         order = torch.argsort(cidtb)
         counts = torch.bincount(cidtb, minlength=self.C.shape[0])
@@ -1708,7 +1724,20 @@ class Arm:
             elif c['tb_live'] == 'exact':   # oracle: exact draws of p at the same rows' conditions
                 xb = self.t.sample(self.C[cb], gen=self.gen)[0].float()
             elif c['tb_live'] == 'off':
-                xb = Xtb[order[j]]
+                e = order[j]
+                xb = Xtb[e]   # a copy: the refresh below does not touch this step's rows
+                if uses is not None:   # tb_reuse_cap: a row used R_cap times is re-kicked from its own minimum
+                    uses.index_add_(0, e, torch.ones_like(e))
+                    spent = uses[e] >= R_cap
+                    rm_ = float(c['tb_reach_mult'])
+                    new = self.kick_rows(self._tb_centres[e].double(), c['tb_kick_law'], c['tb_noise'] * rm_,
+                                         c['tb_kick_lo'] * rm_, c['tb_kick_hi'] * rm_, self.gen,
+                                         modes=self._tb_modes[e]).float()
+                    sp = spent[:, None]
+                    Xtb.index_copy_(0, e, torch.where(sp, new, Xtb[e]))   # (a row drawn twice: either kick lands)
+                    self.Xho_tb.index_copy_(0, e, torch.where(sp, self._mirror(new, self._tb_centres[e]), self.Xho_tb[e]))
+                    uses.index_copy_(0, e, torch.where(spent, torch.zeros_like(e), uses[e]))
+                    n_refresh += spent.sum()
             else:
                 raise ValueError(f"tb_live {c['tb_live']!r}: off, kicks or exact")
             pre_b = None   # graph_density: the stored rows' density computed with the draws', in one replayed pass
@@ -1945,6 +1974,7 @@ class Arm:
             if self.step % c['eval_every'] == 0 or s == c['tb_steps'] - 1:
                 extra = {'loss': loss.item(), 'lr': c['tb_lr'] * mult, 'calls': calls + getattr(self, '_eval_calls', 0),
                          **self._rb_stats(s), 'stored_rows': n_stored,
+                         'stored_calls': n_stored + int(n_refresh) + (s + 1) * B * nb * (c['tb_live'] == 'kicks'),
                          'clipped_steps': n_clip, 'nonfinite_steps': n_nonfinite}
                 for k in ('pooled_lambda_b', 'pooled_knee_frac', 'tail_dropped', 'pooled_mixed_frac', 'knee_f', 'knee_b',
                           'lvl_pos'):

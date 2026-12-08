@@ -512,3 +512,24 @@ def test_evaluate_survives_nonfinite_weights(tmp_path):
             p.fill_(float('nan'))
     out = a.evaluate(a.C, a.cov, a.X, a.cid)
     assert out['nonfinite_q'] == 1.0
+
+
+def test_reuse_cap_refreshes_spent_stored_rows(tmp_path):
+    """tb_reuse_cap R: a stored row is re-kicked from its own minimum once TB has used it R times, each refresh counted
+    in stored_calls; R 0 leaves the store fixed. The held-out-kick overfit sensor (ovf_tb_ho) is logged."""
+    kw = dict(tb_rows='centres_kicked', tb_noise=0.05, tb_copies=4, tb_kick_law='gauss', tb_steps=40, eval_every=20)
+    a0, _ = arm(str(tmp_path), 'fixed', **kw)
+    a1, _ = arm(str(tmp_path), 'cap1', tb_reuse_cap=1, **kw)
+    rows = lambda n: [json.loads(l) for l in open(os.path.join(str(tmp_path), n, 'metrics.jsonl'))]
+    r0, r1 = rows('fixed')[-1], rows('cap1')[-1]
+    n0 = r0['stored_rows']
+    assert r0['stored_calls'] == n0                       # fixed store: each row scored once
+    used = 40 * 4 * 2                                     # TB steps x conditions per step x stored rows per condition
+    assert n0 < r1['stored_calls'] <= n0 + used           # R 1: every use (distinct rows per step) is replaced
+    assert r1['stored_calls'] - n0 >= used // 2
+    # the refreshed rows stay kicks of their own minima: same distance scale from the centres as the fixed store
+    d0 = (a0.Xtb.double() - a0._tb_centres).norm(dim=1).mean()
+    d1 = (a1.Xtb.double() - a1._tb_centres).norm(dim=1).mean()
+    assert abs(float(d1 / d0) - 1.0) < 0.25
+    assert not torch.equal(a0.Xtb, a1.Xtb)
+    assert 'ovf_tb_ho' in json.dumps(rows('cap1'))
