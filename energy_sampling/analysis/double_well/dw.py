@@ -25,6 +25,9 @@ barrier); KL(p||q).
   python dw.py exact  [--h 4] [--steps 3000]      expected-gradient trajectories, every start x every loss arm
   python dw.py mc     [--h 4] [--seeds 3]          minibatch trajectories
   python dw.py snr    [--hs 2,4,8]                 minibatch gradient signal / noise on the mass and width directions
+  python dw.py snrd   [--dims 1,2,4,8,16,32]       the same per coordinate in a product of d wells
+  python dw.py mcd    [--dims 1,4,16] [--lrs 3e-3,3e-4]   minibatch TRAINING in a product of d wells, factorized flow
+  python dw.py checkd                              checks of mcd's flow, gradients, and per-step time
 """
 import argparse
 import json
@@ -217,7 +220,12 @@ class Flow(torch.nn.Module):
 
 def readouts(t, flow):
     with torch.no_grad():
-        lq = flow.log_q(t.x)
+        return readouts_lq(t, flow.log_q(t.x))
+
+
+def readouts_lq(t, lq):
+    """readouts from a 1-D log q on t's x grid (also one coordinate of the factorized d-dim flow)."""
+    with torch.no_grad():
         q = torch.exp(lq)
         mass = float(q.sum() * t.dx)
         mL = float((q * t.left).sum() * t.dx)
@@ -658,11 +666,393 @@ def cmd_snrd(args):
 def statistics_mean(v):
     return sum(v) / max(len(v), 1)
 
+# ------------------------------------------------------------------ d dimensions: training (mcd)
+# Target: a product of d identical wells, log R(x) = sum_k -E(x_k). Model: a factorized flow, coordinate k its own 1-D
+# RQ spline + affine (parameters shaped [d, ...]), so q's marginal on each coordinate is a 1-D flow and every readout
+# is exact per coordinate on t's x grid. Rows as in cmd_snrd: 256 fresh draws of q, 64 stored rows (a random minimum
+# per coordinate, kicked jointly at radius sigma_k x 10^U(log10 kick_lo, log10 kick_hi) along a uniform direction).
+
+
+def _knots_d(W, H, D, B):
+    """_knots per coordinate: W, H [d, K], D [d, K - 1] -> knot x, knot y, knot slopes, each [d, K + 1]."""
+    d, K = W.shape
+    w = MIN_W + (1 - MIN_W * K) * F.softmax(W, 1)
+    h = MIN_H + (1 - MIN_H * K) * F.softmax(H, 1)
+    cw = F.pad(torch.cumsum(w, 1), (1, 0)) * 2 * B - B
+    ch = F.pad(torch.cumsum(h, 1), (1, 0)) * 2 * B - B
+    edge = lambda v: torch.cat([v.new_full((d, 1), -B), v[:, 1:-1], v.new_full((d, 1), B)], 1)
+    sl = torch.cat([D.new_ones(d, 1), MIN_D + F.softplus(D), D.new_ones(d, 1)], 1)
+    return edge(cw), edge(ch), sl
+
+
+def rqs_d(v, W, H, D, B, inverse=False):
+    """rqs per coordinate: v [n, d], column k through spline (W[k], H[k], D[k]). Returns (output, log |d out / d in|),
+    each [n, d]."""
+    cw, ch, sl = _knots_d(W, H, D, B)
+    K = W.shape[1]
+    vt = v.t()
+    inside = (vt > -B) & (vt < B)
+    vi = vt.clamp(-B + 1e-12, B - 1e-12)
+    knots = ch if inverse else cw
+    k = (torch.searchsorted(knots.detach().contiguous(), vi.detach().contiguous()) - 1).clamp(0, K - 1)
+    g = lambda a, j: torch.gather(a, 1, j)
+    xk, xk1, yk, yk1 = g(cw, k), g(cw, k + 1), g(ch, k), g(ch, k + 1)
+    dk, dk1 = g(sl, k), g(sl, k + 1)
+    wk, hk = xk1 - xk, yk1 - yk
+    s = hk / wk
+    if not inverse:
+        th = (vi - xk) / wk
+        t1 = th * (1 - th)
+        num = hk * (s * th * th + dk * t1)
+        den = s + (dk1 + dk - 2 * s) * t1
+        out = yk + num / den
+        dn = s * s * (dk1 * th * th + 2 * s * t1 + dk * (1 - th) ** 2)
+        lad = torch.log(dn) - 2 * torch.log(den)
+    else:
+        dy = vi - yk
+        A = hk * (s - dk) + dy * (dk1 + dk - 2 * s)
+        Bq = hk * dk - dy * (dk1 + dk - 2 * s)
+        C = -s * dy
+        disc = (Bq * Bq - 4 * A * C).clamp_min(0)
+        th = (2 * C) / (-Bq - torch.sqrt(disc))
+        out = th * wk + xk
+        t1 = th * (1 - th)
+        den = s + (dk1 + dk - 2 * s) * t1
+        dn = s * s * (dk1 * th * th + 2 * s * t1 + dk * (1 - th) ** 2)
+        lad = -(torch.log(dn) - 2 * torch.log(den))
+    out = torch.where(inside, out, vt)
+    lad = torch.where(inside, lad, torch.zeros_like(lad))
+    return out.t(), lad.t()
+
+
+class FlowD(torch.nn.Module):
+    """d independent copies of Flow's family: x_k = a_k g_k(z_k) + b_k, z ~ N(0, I_d)."""
+
+    def __init__(self, d, K=32, B=6.0):
+        super().__init__()
+        self.d, self.K, self.B = d, K, B
+        self.W = torch.nn.Parameter(torch.zeros(d, K))
+        self.H = torch.nn.Parameter(torch.zeros(d, K))
+        self.D = torch.nn.Parameter(torch.full((d, K - 1), math.log(math.e - 1)))
+        self.log_a = torch.nn.Parameter(torch.zeros(d))
+        self.b = torch.nn.Parameter(torch.zeros(d))
+
+    @classmethod
+    def from_flows(cls, flows):
+        """Coordinate k copies flows[k]'s parameters."""
+        f0 = flows[0]
+        fd = cls(len(flows), f0.K, f0.B)
+        with torch.no_grad():
+            for name in ('W', 'H', 'D', 'log_a', 'b'):
+                getattr(fd, name).copy_(torch.stack([getattr(f, name).detach() for f in flows]))
+        return fd
+
+    def forward_x(self, z):
+        g, lad = rqs_d(z, self.W, self.H, self.D, self.B)
+        return torch.exp(self.log_a) * g + self.b, lad + self.log_a
+
+    def z_of(self, x):
+        y = (x - self.b) / torch.exp(self.log_a)
+        z, lad = rqs_d(y, self.W, self.H, self.D, self.B, inverse=True)
+        return z, lad - self.log_a
+
+    def log_q(self, x):
+        """Per-coordinate log q_k(x_k), [n, d]; the joint log q is the row sum."""
+        z, lad = self.z_of(x)
+        return -0.5 * z * z - 0.5 * math.log(2 * math.pi) + lad
+
+
+def rows_d(t, flow, cfg, gen, d):
+    """One step's rows, drawn in cmd_snrd's order: fresh base points zf [nf, d] and their draws xf (detached), stored
+    rows xb [nb, d]."""
+    nf, nb = cfg['n_fresh'], cfg['n_stored']
+    mu, sg = torch.tensor(t.mu), torch.tensor(t.sig)
+    zf = torch.randn(nf, d, generator=gen)
+    with torch.no_grad():
+        xf, _ = flow.forward_x(zf)
+    k = torch.randint(0, 2, (nb, d), generator=gen)
+    dirn = torch.randn(nb, d, generator=gen)
+    dirn = dirn / dirn.norm(dim=1, keepdim=True)
+    r = 10 ** (math.log10(cfg['kick_lo']) + torch.rand(nb, 1, generator=gen) *
+               (math.log10(cfg['kick_hi']) - math.log10(cfg['kick_lo'])))
+    return zf, xf, mu[k] + sg[k] * r * dirn
+
+
+def tb_loss_d(t, flow, xf, xb, cfg):
+    """Pooled Huber TB on the summed residual U = sum_k (log R_k - log q_k) against the d-dim M-estimate level; fresh
+    rows held fixed (no reparameterisation), row shares n_f / (n_f + n_b) and n_b / (n_f + n_b)."""
+    nf, nb = cfg['n_fresh'], cfg['n_stored']
+    sf, sb = nf / (nf + nb), nb / (nf + nb)
+    Uf = (t.log_r(xf) - flow.log_q(xf)).sum(1)
+    Ub = (t.log_r(xb) - flow.log_q(xb)).sum(1)
+    L = mest_level(Uf.detach(), torch.full((nf,), 1.0 / nf), Ub.detach(), torch.full((nb,), 1.0 / nb), sf, sb,
+                   cfg['beta_f'], cfg['beta_b'])
+    return sf * huber(Uf - L, cfg['beta_f']).mean() + sb * huber(Ub - L, cfg['beta_b']).mean()
+
+
+def pw_loss_d(t, flow, zf):
+    """Pathwise reverse KL (STL): mean over rows of sum_k f_ik x_ik(theta), f = d/dx_k (log q_k - log R_k) at the
+    draw, held fixed."""
+    with torch.no_grad():
+        x0, _ = flow.forward_x(zf)
+    xr = x0.clone().requires_grad_(True)
+    with torch.enable_grad():
+        gq = torch.autograd.grad(flow.log_q(xr).sum(), xr)[0]
+    f = (gq - t.dlog_r(x0)).detach()
+    f = torch.where(torch.isfinite(f), f, torch.zeros_like(f))
+    xt, _ = flow.forward_x(zf)
+    return (f * xt).sum(1).mean()
+
+
+def arm_grad_d(t, flow, arm, rows, cfg):
+    """arm_grad for the d-dim flow: 'tb', 'pw', or 'tb+pw' (g_tb + pw_frac |g_tb| / |g_pw| g_pw, global norms)."""
+    params = list(flow.parameters())
+    zf, xf, xb = rows
+    kind, wgt = arm
+
+    def grad_of(loss):
+        g = torch.autograd.grad(loss, params, allow_unused=True)
+        return [torch.zeros_like(p) if gi is None else gi for p, gi in zip(params, g)]
+
+    def norm(g):
+        return math.sqrt(sum(float((gi * gi).sum()) for gi in g))
+
+    if kind == 'pw':
+        return grad_of(pw_loss_d(t, flow, zf))
+    g = grad_of(tb_loss_d(t, flow, xf, xb, cfg))
+    if kind == 'tb':
+        return g
+    if kind == 'tb+pw':
+        gp = grad_of(pw_loss_d(t, flow, zf))
+        gn, pn = norm(g), norm(gp)
+        s = wgt * gn / pn if pn > 0 and gn > 0 else 0.0
+        return [a + s * b for a, b in zip(g, gp)]
+    raise ValueError(kind)
+
+
+def readouts_d(t, flow):
+    """Per-coordinate exact readouts (each coordinate's marginal is a 1-D flow on t's x grid), summarised as the mean
+    and the WORST coordinate of |T_eff,L - 1|, |T_eff,R - 1|, |dm|, |m_L - p's m_L|; joint KL(p||q) = sum_k KL_k."""
+    with torch.no_grad():
+        lq = flow.log_q(t.x[:, None].expand(-1, flow.d).contiguous())
+    per = [readouts_lq(t, lq[:, k]) for k in range(flow.d)]
+    out = {'kl': sum(r['kl'] for r in per), 'kl_max': max(r['kl'] for r in per),
+           'mL_mean': statistics_mean([r['mL'] for r in per])}
+    for key, f in (('aTL', lambda r: abs(r['TeL'] - 1)), ('aTR', lambda r: abs(r['TeR'] - 1)),
+                   ('adm', lambda r: abs(r['dm'])), ('amL', lambda r: abs(r['mL'] - t.mL))):
+        v = [f(r) for r in per]
+        out[key + '_mean'] = statistics_mean(v)
+        out[key + '_max'] = max(v)
+    return out, per
+
+
+def train_d(t, flow, arm, cfg, gen, lr, steps, every):
+    """Adam (0.9, 0.99) at constant LR; non-finite steps skipped and counted (as train())."""
+    opt = torch.optim.Adam(flow.parameters(), lr=lr, betas=(0.9, 0.99))
+    r0, per = readouts_d(t, flow)
+    traj = [dict(step=0, skipped=0, **r0)]
+    params = list(flow.parameters())
+    n_skip = 0
+    for s in range(1, steps + 1):
+        g = arm_grad_d(t, flow, arm, rows_d(t, flow, cfg, gen, flow.d), cfg)
+        if all(torch.isfinite(gi).all() for gi in g):
+            for p, gi in zip(params, g):
+                p.grad = gi.clone()
+            opt.step()
+        else:
+            n_skip += 1
+        if s % every == 0 or s == steps:
+            r, per = readouts_d(t, flow)
+            traj.append(dict(step=s, skipped=n_skip, **r))
+            if not math.isfinite(r['kl']):
+                break
+    end = {k: [r[k] for r in per] for k in ('mL', 'dm', 'TeL', 'TeR', 'kl')}
+    return traj, end
+
+
+ARMS_D = {'tb': ('tb', 0), 'pw': ('pw', 0)}
+
+
+def parse_arm_d(name):
+    if name in ARMS_D:
+        return ARMS_D[name]
+    kind, w = name.split()
+    assert kind == 'tb+pw', name
+    return ('tb+pw', float(w))
+
+
+def cmd_mcd(args):
+    """Minibatch training in a product of d wells: every (start, d, LR, arm, seed), trajectories of readouts_d."""
+    t = Target(args.h, args.c)
+    cfg = default_cfg(args, t)
+    cfg.update(lr=None, steps=None)
+    st = stored_exact(t, cfg['kick_lo'], cfg['kick_hi'])
+    dims = [int(v) for v in (args.dims or '1,4,16').split(',')]
+    lrs = [float(v) for v in args.lrs.split(',')]
+    steps_by = {float(a): int(b) for a, b in (kv.split(':') for kv in args.steps_by_lr.split(','))}
+    starts = (args.starts or 'toy,hot').split(',')
+    arms = [parse_arm_d(a) for a in (args.arms or 'tb;pw;tb+pw 0.3;tb+pw 1').split(';')]
+    for lr in lrs:
+        assert any(abs(lr - k) <= 1e-9 * k for k in steps_by), f'no step count for LR {lr:g} in --steps_by_lr'
+    n_steps = lambda lr: next(v for k, v in steps_by.items() if abs(lr - k) <= 1e-9 * k)
+    os.makedirs(OUT, exist_ok=True)
+    fn = os.path.join(OUT, f"mcd_h{args.h:g}{args.tag}.json")
+    out = {'target': dict(h=args.h, c=args.c, logZ=t.logZ, xb=t.xb, mu=t.mu, sig=t.sig, mL=t.mL), 'cfg': cfg,
+           'mode': 'mcd', 'every': args.every, 'runs': []}
+    t0 = time.time()
+    for sname in starts:
+        f0 = start_flow(t, sname, cfg, st)
+        r0 = readouts(t, f0)
+        print(f"start {sname}: m_L {r0['mL']:.3f} (p {t.mL:.3f}), T_eff {r0['TeL']:.2f} / {r0['TeR']:.2f}, "
+              f"KL per coordinate {r0['kl']:.3f}  [{time.time() - t0:.0f} s]", flush=True)
+        for d in dims:
+            for lr in lrs:
+                for arm in arms:
+                    for sd in range(args.seeds):
+                        flow = FlowD.from_flows([f0] * d)
+                        gen = torch.Generator().manual_seed(1000 + sd)
+                        traj, end = train_d(t, flow, arm, cfg, gen, lr, n_steps(lr), args.every)
+                        out['runs'].append({'start': sname, 'd': d, 'lr': lr, 'steps': n_steps(lr),
+                                            'arm': arm_name(arm), 'seed': sd, 'traj': traj, 'end_per_coord': end})
+                        e = traj[-1]
+                        print(f"  d={d:3} lr {lr:g} {arm_name(arm):10} s{sd}: worst |T_eff-1| "
+                              f"{max(e['aTL_max'], e['aTR_max']):.3f}, worst |m_L-p| {e['amL_max']:.3f}, joint KL "
+                              f"{e['kl']:.4f}, skipped {e['skipped']}  [{time.time() - t0:.0f} s]", flush=True)
+                        with open(fn + '.tmp', 'w') as fh:   # after every run, atomically: a partial battery is readable
+                            json.dump(out, fh)
+                        os.replace(fn + '.tmp', fn)
+    print('wrote', fn)
+
+
+def cmd_checkd(args):
+    """Checks of mcd: (a) FlowD at d = 1 equals Flow; per-coordinate independence at d = 3; (c) the d-dim TB gradient
+    on coordinate 1 equals cmd_snrd's construction on the same rows, and the pathwise minibatch mean matches the exact
+    reverse-KL gradient (quadrature per coordinate) at d = 4; (d) seconds per step and per readout at d = 16."""
+    t = Target(args.h, args.c)
+    cfg = default_cfg(args, t)
+    st = stored_exact(t, cfg['kick_lo'], cfg['kick_hi'])
+    t0 = time.time()
+    f1 = start_flow(t, args.starts or 'hot', cfg, st)
+    print(f"start {args.starts or 'hot'} fitted in {time.time() - t0:.1f} s", flush=True)
+    # (a) d = 1 equality, on the x grid, beyond it, and through forward_x on the z grid
+    fd = FlowD.from_flows([f1])
+    xs = torch.cat([t.x, torch.linspace(-60, 60, 2001)])
+    with torch.no_grad():
+        e_lq = float((fd.log_q(xs[:, None])[:, 0] - f1.log_q(xs)).abs().max())
+        x1, l1 = f1.forward_x(Z_GRID)
+        xd, ld = fd.forward_x(Z_GRID[:, None])
+        e_fx = float((xd[:, 0] - x1).abs().max())
+        e_fl = float((ld[:, 0] - l1).abs().max())
+    print(f"(a) d=1 vs Flow: max |log q diff| {e_lq:.2e}, max |forward x diff| {e_fx:.2e}, max |log det diff| "
+          f"{e_fl:.2e}  -> {'PASS' if max(e_lq, e_fx, e_fl) < 1e-10 else 'FAIL'}")
+    # independence: three different flows (perturbed copies) in one FlowD, each column against its own Flow
+    gen = torch.Generator().manual_seed(3)
+    fl = []
+    for _ in range(3):
+        f = restore(Flow(cfg['K'], cfg['B']), snapshot(f1))
+        with torch.no_grad():
+            for p in f.parameters():
+                p.add_(0.3 * torch.randn(p.shape, generator=gen))
+        fl.append(f)
+    fd3 = FlowD.from_flows(fl)
+    with torch.no_grad():
+        lq3 = fd3.log_q(xs[:, None].expand(-1, 3).contiguous())
+        e3 = max(float((lq3[:, k] - fl[k].log_q(xs)).abs().max()) for k in range(3))
+        x3, _ = fd3.forward_x(Z_GRID[:, None].expand(-1, 3).contiguous())
+        e3f = max(float((x3[:, k] - fl[k].forward_x(Z_GRID)[0]).abs().max()) for k in range(3))
+    print(f"(a) d=3, three different flows: max |log q diff| {e3:.2e}, max |forward x diff| {e3f:.2e}  -> "
+          f"{'PASS' if max(e3, e3f) < 1e-10 else 'FAIL'}")
+    # (c1) TB gradient on coordinate 1 vs cmd_snrd's construction, same rows (generator seed 11, snrd's draw order)
+    d = 4
+    nf, nb = cfg['n_fresh'], cfg['n_stored']
+    sf, sb = nf / (nf + nb), nb / (nf + nb)
+    params = list(f1.parameters())
+    flat = lambda g: torch.cat([(torch.zeros_like(p) if gi is None else gi).reshape(-1) for p, gi in zip(params, g)])
+    mu, sg = torch.tensor(t.mu), torch.tensor(t.sig)
+    fd4 = FlowD.from_flows([f1] * d)
+    worst = 0.0
+    for rep in range(3):
+        gen = torch.Generator().manual_seed(11 + rep)
+        zf = torch.randn(nf, d, generator=gen)          # --- cmd_snrd's lines
+        with torch.no_grad():
+            xf, _ = f1.forward_x(zf.reshape(-1))
+            xf = xf.reshape(nf, d)
+            lqf = f1.log_q(xf.reshape(-1)).reshape(nf, d)
+        k = torch.randint(0, 2, (nb, d), generator=gen)
+        dirn = torch.randn(nb, d, generator=gen)
+        dirn = dirn / dirn.norm(dim=1, keepdim=True)
+        r = 10 ** (math.log10(cfg['kick_lo']) + torch.rand(nb, 1, generator=gen) *
+                   (math.log10(cfg['kick_hi']) - math.log10(cfg['kick_lo'])))
+        xb = mu[k] + sg[k] * r * dirn
+        with torch.no_grad():
+            lqb = f1.log_q(xb.reshape(-1)).reshape(nb, d)
+        Uf0 = (t.log_r(xf) - lqf).sum(1)
+        Ub0 = (t.log_r(xb) - lqb).sum(1)
+        wf_, wb_ = torch.full((nf,), 1.0 / nf), torch.full((nb,), 1.0 / nb)
+        L = mest_level(Uf0, wf_, Ub0, wb_, sf, sb, cfg['beta_f'], cfg['beta_b'])
+        Uf = Uf0 + (lqf[:, 0] - f1.log_q(xf[:, 0]))
+        Ub = Ub0 + (lqb[:, 0] - f1.log_q(xb[:, 0]))
+        lf = sf * huber(Uf - L, cfg['beta_f']).mean()
+        lb = sb * huber(Ub - L, cfg['beta_b']).mean()
+        g_snrd = flat(torch.autograd.grad(lf + lb, params, allow_unused=True))   # --- end
+        gen = torch.Generator().manual_seed(11 + rep)
+        rows = rows_d(t, fd4, cfg, gen, d)
+        e_rows = max(float((rows[1] - xf).abs().max()), float((rows[2] - xb).abs().max()))
+        g = arm_grad_d(t, fd4, ('tb', 0), rows, cfg)
+        g1 = torch.cat([gi[0].reshape(-1) for gi in g])
+        rel = float((g1 - g_snrd).norm() / g_snrd.norm())
+        worst = max(worst, rel)
+        print(f"(c) TB grad on coordinate 1, batch {rep}: rows max diff {e_rows:.1e}, |g - g_snrd| / |g_snrd| "
+              f"{rel:.2e}, |g_snrd| {float(g_snrd.norm()):.3g}")
+    print(f"(c) TB gradient vs cmd_snrd -> {'PASS' if worst < 1e-8 else 'FAIL'}")
+    # (c2) pathwise: mean of n minibatch gradients vs the exact reverse-KL gradient by quadrature on the z grid
+    for pert in (False, True):
+        fdx = FlowD.from_flows([fl[0], fl[1], fl[2], f1] if pert else [f1] * d)
+        params_d = list(fdx.parameters())
+        zg = Z_GRID[:, None].expand(-1, d).contiguous()
+        x, lad = fdx.forward_x(zg)
+        lqg = -0.5 * zg * zg - 0.5 * math.log(2 * math.pi) - lad
+        rkl = (Z_W[:, None] * (lqg - t.log_r(x))).sum()
+        ge = list(torch.autograd.grad(rkl, params_d))
+        gen = torch.Generator().manual_seed(5)
+        acc = [torch.zeros_like(gi) for gi in ge]
+        nbat = args.n_batches
+        for _ in range(nbat):
+            gm = arm_grad_d(t, fdx, ('pw', 0), rows_d(t, fdx, cfg, gen, d), cfg)
+            acc = [a + gi / nbat for a, gi in zip(acc, gm)]
+        cosf = lambda a, b: float(a @ b / (a.norm() * b.norm()))
+        whole = lambda g: torch.cat([gi.reshape(-1) for gi in g])
+        coord = lambda g, k: torch.cat([gi[k].reshape(-1) for gi in g])
+        cos = cosf(whole(acc), whole(ge))
+        cos_k = min(cosf(coord(acc, k), coord(ge, k)) for k in range(d))
+        print(f"(c) pathwise, d={d}, {'four different coordinates' if pert else 'identical coordinates'}: mean of "
+              f"{nbat} minibatch gradients vs exact reverse-KL gradient: cos {cos:.4f} (worst coordinate {cos_k:.4f}), "
+              f"|mean| / |exact| {float(whole(acc).norm() / whole(ge).norm()):.3f}  -> "
+              f"{'PASS' if cos > 0.98 else 'FAIL'}", flush=True)
+    # (d) time per step at d = 16, each arm, and per readout
+    d = 16
+    fd16 = FlowD.from_flows([f1] * d)
+    gen = torch.Generator().manual_seed(0)
+    for arm in (('tb', 0), ('pw', 0), ('tb+pw', 0.3)):
+        opt = torch.optim.Adam(fd16.parameters(), lr=0.0)
+        n = 60
+        ts = time.time()
+        for _ in range(n):
+            g = arm_grad_d(t, fd16, arm, rows_d(t, fd16, cfg, gen, d), cfg)
+            for p, gi in zip(fd16.parameters(), g):
+                p.grad = gi.clone()
+            opt.step()
+        print(f"(d) d={d} {arm_name(arm):10}: {1e3 * (time.time() - ts) / n:.1f} ms per step", flush=True)
+    ts = time.time()
+    for _ in range(5):
+        readouts_d(t, fd16)
+    print(f"(d) d={d} readout: {1e3 * (time.time() - ts) / 5:.0f} ms each")
+
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('cmd', choices=['floor', 'exact', 'mc', 'snr', 'snrd'])
-    ap.add_argument('--dims', default='1,2,4,8,16,32')
+    ap.add_argument('cmd', choices=['floor', 'exact', 'mc', 'snr', 'snrd', 'mcd', 'checkd'])
+    ap.add_argument('--dims', default='', help="snrd: default 1,2,4,8,16,32; mcd: default 1,4,16")
     ap.add_argument('--h', type=float, default=4.0)
     ap.add_argument('--hs', default='2,4,8')
     ap.add_argument('--c', type=float, default=0.5)
@@ -679,13 +1069,20 @@ def main():
     ap.add_argument('--arms', default='')
     ap.add_argument('--n_batches', type=int, default=200)
     ap.add_argument('--tag', default='')
+    ap.add_argument('--lrs', default='3e-3,3e-4', help='mcd: constant Adam LRs')
+    ap.add_argument('--steps_by_lr', default='3e-3:3000,3e-4:6000', help='mcd: steps per LR, lr:steps pairs')
     args = ap.parse_args()
     if args.cmd == 'floor':
         cmd_floor(args)
     elif args.cmd == 'snr':
         cmd_snr(args)
     elif args.cmd == 'snrd':
+        args.dims = args.dims or '1,2,4,8,16,32'
         cmd_snrd(args)
+    elif args.cmd == 'mcd':
+        cmd_mcd(args)
+    elif args.cmd == 'checkd':
+        cmd_checkd(args)
     else:
         run_battery(args, args.cmd)
 
