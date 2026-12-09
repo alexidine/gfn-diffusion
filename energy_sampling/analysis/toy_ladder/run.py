@@ -290,7 +290,13 @@ DEFAULTS = dict(
     #                    per basin per eval condition (no energy calls); reports the worst |ln q_m/p_m| overall and on
     #                    basins under 5% of p, and basins with q_m < 0.1 p_m at any mass
     head_target='lme',  # the head's regression target per condition: 'lme' = log-mean-exp of the draws' log R - log q
-    #                    (importance estimate of log Z); 'mean' = their plain mean (Jensen bound; the live emp_z target)
+    #                    (importance estimate of log Z); 'mean' = their plain mean (Jensen bound; the live emp_z target);
+    #                    with the pooled loss's stored rows (owner 2026-12-09, level bracket): 'rlme' = the reverse
+    #                    log-mean-exp over the condition's stored rows, -lme(log q - log R) (harmonic-mean estimate,
+    #                    consistent for draws of p; ours are kicks); 'bridge' = the Meng-Wong bridge estimate from both
+    #                    sides (bridge_log_z); 'mix' = head_bwd_w x rlme + (1 - head_bwd_w) x lme. A condition with no
+    #                    stored row this step falls back to 'lme'
+    head_bwd_w=0.7,    # head_target mix: the reverse estimate's weight
     tail_drop=0.0,     # > 0: q's draws whose log R - log q is more than this many nats below their condition's median
     #                    over the step's draws leave the TB loss (not the head's target)
     mle_mix=0.0,       # > 0: TB loss + mle_mix x NLL of mle_batch of TB's stored rows
@@ -334,6 +340,37 @@ OWN_CENTERS = ('exact', 'exact_nolift', 'fwd_median', 'fwd_lme', 'fwd_mean_h', '
 
 def lme(v, dim=-1):
     return torch.logsumexp(v, dim) - math.log(v.shape[dim])
+
+
+def group_lme(v, g, n):
+    """[n] log-mean-exp of v over the rows of each group (g[i] = row i's group, 0 <= g < n); -inf for an empty group."""
+    m = torch.full((n,), -float('inf'), dtype=v.dtype, device=v.device).scatter_reduce(0, g, v, 'amax')
+    mf = torch.where(torch.isfinite(m), m, torch.zeros_like(m))
+    s = torch.zeros(n, dtype=v.dtype, device=v.device).index_add_(0, g, torch.exp(v - mf[g]))
+    k = torch.zeros(n, dtype=v.dtype, device=v.device).index_add_(0, g, torch.ones_like(v))
+    return torch.where(k > 0, mf + torch.log(s) - torch.log(k.clamp_min(1)), torch.full_like(mf, -float('inf')))
+
+
+def bridge_log_z(lf, lb, gb, iters=40):
+    """[B] Meng-Wong optimal bridge-sampling estimate of log Z per group, from log w = log R - log q on q's draws
+    (lf [B, nf]) and on the stored rows (lb [n_b], group gb), the stored rows standing in for draws of p = R / Z.
+    The fixed-point iteration r <- mean_q[w / (s_b w + s_f r)] / mean_p[1 / (s_b w + s_f r)], s = each side's share
+    of the group's rows, in log space from the midpoint of the two one-sided estimates. Exact (= log Z) whenever
+    w is constant; for exact p draws it lies between the forward log-mean-exp and the reverse one. A group with no
+    stored row gets the forward log-mean-exp."""
+    B, nf = lf.shape
+    nb = torch.zeros(B, dtype=lf.dtype, device=lf.device).index_add_(0, gb, torch.ones_like(lb))
+    fwd = lme(lf, 1)
+    rev = -group_lme(-lb, gb, B)
+    has = nb > 0
+    ls_b = torch.log(nb.clamp_min(1) / (nb + nf))
+    ls_f = torch.log(nf / (nb + nf))
+    rho = torch.where(has, 0.5 * (fwd + rev), fwd)
+    for _ in range(iters):
+        num = lme(lf - torch.logaddexp(ls_b[:, None] + lf, (ls_f + rho)[:, None]), 1)
+        den = group_lme(-torch.logaddexp(ls_b[gb] + lb, (ls_f + rho)[gb]), gb, B)
+        rho = torch.where(has, num - den, fwd)
+    return rho
 
 
 def schedule(lr, ramp, lr_from, hold_steps=None, decay_steps=0, lr_end=1.0):
@@ -813,6 +850,16 @@ class Arm:
         label): optimiser betas for an optimiser the TB phase does not build, clip-reference knobs with the adaptive
         clip off, and a stored-row kick law on the path that does not read it."""
         bad = []
+        if c['head_target'] not in ('lme', 'mean', 'rlme', 'bridge', 'mix'):
+            bad.append(f"head_target {c['head_target']!r}: lme, mean, rlme, bridge or mix")
+        if c['head_target'] in ('rlme', 'bridge', 'mix') and not (
+                c['loss'] == 'zc' or (c['loss'] == 'pooled' and c['center'] in ('head', 'head_stored'))):
+            bad.append(f"head_target {c['head_target']!r} reads the stored rows and acts only through the head: needs "
+                       f"loss zc, or loss pooled with center head / head_stored")
+        if c['head_target'] == 'mix' and not 0.0 < float(c['head_bwd_w']) < 1.0:
+            bad.append('head_target mix needs 0 < head_bwd_w < 1 (0 or 1 is lme or rlme)')
+        if float(c['head_bwd_w']) != 0.7 and c['head_target'] != 'mix':
+            bad.append('head_bwd_w acts only with head_target mix')
         if (c['tb_b1'] is not None or c['tb_b2'] is not None) and not (c['tb_opt'] == 'adam' and c['switch'] == 'fresh'):
             bad.append(f"tb_b1 / tb_b2 act only with tb_opt adam and switch fresh (got {c['tb_opt']}, {c['switch']})")
         if ((float(c['soap_b1']), float(c['soap_b2'])) != (0.95, 0.95)
@@ -2041,10 +2088,38 @@ class Arm:
                 i = torch.randint(0, Xtb.shape[0], (c['mle_batch'],), device=self.dev, generator=self.gen)
                 loss = loss - c['mle_mix'] * self.flow.log_prob(Xtb[i], Cf[cidtb[i]]).mean()
             if c['loss'] != 'tb':   # the head regressed onto each condition's log-mean-exp of the draws' log w
-                lw = (lr_f - lq_f).detach().view(B, nf)
-                lw = lw[:, :c['head_nf']] if c['head_nf'] > 0 else lw
-                tgt = lme(lw, 1) if c['head_target'] == 'lme' else lw.mean(1)
-                hl = torch.nn.functional.smooth_l1_loss(self.flow.level(self.C[ci].float()), tgt)
+                # The target is computed on steps whose forward rows are live draws of the current q only: a replayed
+                # row is an old draw rescored under today's q, so an importance estimate over it is not one of log Z
+                # (2026-12-09: a bridge head fed replayed rows sat 3-139 nats off log Z and the H2 run diverged).
+                # Each condition's last live target is cached and the head regressed onto it on every step.
+                hc = getattr(self, '_head_cache', None)
+                if hc is None:
+                    hc = self._head_cache = torch.full((self.C.shape[0],), float('nan'), device=self.dev)
+                if live:
+                    lw = (lr_f - lq_f).detach().view(B, nf)
+                    lw = lw[:, :c['head_nf']] if c['head_nf'] > 0 else lw
+                    ht = c['head_target']
+                    if ht in ('rlme', 'bridge', 'mix'):   # the level bracket: stored rows enter the target
+                        lwb = (lr_b - lq_b).detach()
+                        fwd_t = lme(lw, 1)
+                        nbg_t = self._count(gb, B)
+                        if ht == 'bridge':
+                            tgt = bridge_log_z(lw.double(), lwb.double(), gb).float()
+                        else:
+                            rev_t = -group_lme(-lwb, gb, B)
+                            tgt = rev_t if ht == 'rlme' else c['head_bwd_w'] * rev_t + (1 - c['head_bwd_w']) * fwd_t
+                        tgt = torch.where(nbg_t > 0, tgt, fwd_t)
+                        lz_t = self.t.log_z(self.C[ci]).float()   # readouts only: each target's offset from log Z
+                        acc.setdefault('head_tgt_fwd', []).append((fwd_t - lz_t).mean())
+                        acc.setdefault('head_tgt_err', []).append((tgt - lz_t).mean())
+                    else:
+                        tgt = lme(lw, 1) if ht == 'lme' else lw.mean(1)
+                    hc[ci] = tgt.float()
+                tgt = hc[ci]
+                ok = torch.isfinite(tgt)   # a condition with no live target yet adds nothing (no host sync)
+                lv = self.flow.level(self.C[ci].float())
+                hl = (torch.nn.functional.smooth_l1_loss(lv, torch.where(ok, tgt, lv.detach()), reduction='none')
+                      * ok).sum() / ok.sum().clamp_min(1)
                 loss = loss + hl
             opt.zero_grad(set_to_none=True)
             hopt.zero_grad(set_to_none=True)

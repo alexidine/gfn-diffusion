@@ -597,3 +597,55 @@ def test_ctl_knobs_need_the_controller():
         assert 'refresh_ctl' in str(e)
     else:
         raise AssertionError('ctl_memo_max without refresh_ctl was accepted')
+
+
+def test_bridge_and_reverse_level_estimators():
+    """bridge_log_z: exact when log w is constant on both sides; on draws of a known pair (q = N(0, 1), p = N(0, 2^2),
+    log Z = log 2 for R = 2 N(0, 2^2)) it lands near log Z and between the forward log-mean-exp (low) and the reverse
+    one (high), with groups handled independently and a group without stored rows falling back to the forward one."""
+    g = torch.Generator().manual_seed(0)
+    lf = torch.full((2, 50), 1.3, dtype=torch.float64)
+    lb = torch.full((30,), 1.3, dtype=torch.float64)
+    gb = torch.cat([torch.zeros(10, dtype=torch.long), torch.ones(20, dtype=torch.long)])
+    assert torch.allclose(run.bridge_log_z(lf, lb, gb), torch.full((2,), 1.3, dtype=torch.float64), atol=1e-10)
+    nq = torch.distributions.Normal(0.0, 1.0)
+    npp = torch.distributions.Normal(0.0, 2.0)
+
+    def logw(x):
+        return (math.log(2.0) + npp.log_prob(x) - nq.log_prob(x)).double()
+    xf = torch.randn(3, 4000, generator=g, dtype=torch.float64)
+    xb = 2.0 * torch.randn(2 * 4000, generator=g, dtype=torch.float64)
+    gb = torch.cat([torch.zeros(4000, dtype=torch.long), torch.ones(4000, dtype=torch.long)])
+    lf, lb = logw(xf), logw(xb)
+    br = run.bridge_log_z(lf, lb, gb)
+    fwd = run.lme(lf, 1)
+    rev = -run.group_lme(-lb, gb, 3)
+    assert abs(float(br[0]) - math.log(2.0)) < 0.05 and abs(float(br[1]) - math.log(2.0)) < 0.05
+    assert float(br[2]) == float(fwd[2])                                  # no stored rows: forward fallback
+    assert float(run.group_lme(-lb, gb, 3)[2]) == -float('inf')          # an empty group's log-mean-exp
+    for i in (0, 1):
+        assert float(fwd[i]) - 0.02 <= float(br[i]) <= float(rev[i]) + 0.02
+
+
+def test_bracket_head_targets_run_and_log(tmp_path):
+    """Each new head target trains the level head under the pooled loss with center head, logs the target's offset
+    from log Z, and a stored-row target on a loss without stored rows is refused."""
+    tmp = str(tmp_path)
+    for ht in ('rlme', 'bridge', 'mix'):
+        _, s = arm(tmp, ht, loss='pooled', center='head', head_target=ht, eval_every=6)
+        m = [json.loads(l) for l in open(os.path.join(tmp, ht, 'metrics.jsonl'))]
+        assert any('head_tgt_err' in r and math.isfinite(r['head_tgt_err']) for r in m), ht
+    cfg = dict(run.DEFAULTS)
+    # with replay, the target is read on live steps only (12 TB steps, live every 4: 3 live steps logged)
+    a, _ = arm(tmp, 'replay_bridge', loss='pooled', center='head', head_target='bridge', replay=1,
+               replay_live_every=4, eval_every=1000)
+    assert torch.isfinite(a._head_cache).any()
+    for kw in (dict(loss='vargrad'), dict(loss='pooled', center='mean')):   # no stored rows / head not in the loss
+        cfg = dict(run.DEFAULTS)
+        cfg.update(SMALL, name='x', battery='test', head_target='bridge', **kw)
+        try:
+            run.Arm(cfg)
+        except ValueError as e:
+            assert 'head_target' in str(e)
+        else:
+            raise AssertionError(f'head_target bridge accepted with {kw}')
