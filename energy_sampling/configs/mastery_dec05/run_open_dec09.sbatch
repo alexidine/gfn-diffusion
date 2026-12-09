@@ -10,15 +10,15 @@
 #SBATCH --output=/scratch/mk8347/projects/gfn_cond/gfn-diffusion/energy_sampling/configs/mastery_dec05/%x_%A_%a.out
 
 # open_dec09 (owner 2026-12-09, "let's whip up a battery"): zoo level 13, recipe cA (3 flow blocks, SOAP, TB LR 2e-4,
-# stored store 4x each problem's default, replay every 8 steps, 9k TB steps) unless an arm says otherwise. 18 configs,
-# 170 runs, index ${TOY_ROOT}/zoo13/index.jsonl (generator: D:/crystal_datasets/local_runs/toy_ladder_open_dec09/make_index.py):
+# stored store 4x each problem's default, replay every 8 steps, 9k TB steps) unless an arm says otherwise. 15 configs,
+# 146 runs, index ${TOY_ROOT}/zoo13/index.jsonl (generator: D:/crystal_datasets/local_runs/toy_ladder_open_dec09/make_index.py):
 #   A  controller v2 (median of 3 readings) at bars 0.3 / 0.1 vs fixed every 8, H2 U-Many256 H5 H3-24 H3, seeds 0-3;
 #      fixed every 4 / 16 on the same problems, seeds 0-1 (the per-call curve)
-#   B  fixed anchor reuse cap R = 8 / 4 / 2, H2 H5 H3-24, seeds 0-3
-#   C  stored rows per step 128 / 256 (base 64, fresh 256), H2 H5 U-Many256, seeds 0-1
+#   B  the reference the controller must match on R: fixed anchor reuse cap R = 8, H2 H5 H3-24, seeds 0-3
+#   C  rows per step N and stored share f as two knobs (loss share = row share): f 0.35 / 0.5 at N 320, N 160 / 640
+#      at f 0.2 (base N 320, f 0.2), H2 H5 U-Many256, seeds 0-1
 #   D  TB level: learned head on forward log-mean-exp / reverse log-mean-exp / Meng-Wong bridge / 0.7-0.3 mix, and the
 #      exact log Z; H2 U-Many256 H5, seeds 0-1 (base: M-estimate, = A's fixed every 8)
-#   E  Adam 1 block / Adam 3 blocks / SOAP 1 block, H2 H5, seeds 0-1
 # Termination: a task launches nothing after ZOO_HOURS (3.5 h) and every run stops at max_minutes 150, so every task
 # ends by 6 h inside --time 6.5 h. Resubmitting resumes (runs with a summary are skipped).
 #   cd /scratch/mk8347/projects/gfn_cond/gfn-diffusion && git pull && sbatch energy_sampling/configs/mastery_dec05/run_open_dec09.sbatch
@@ -53,7 +53,7 @@ PROJECT_ROOT=/scratch/mk8347/projects/gfn_cond
 PYLIBS=/scratch/mk8347/pylibs
 WORKDIR=${PROJECT_ROOT}/gfn-diffusion/energy_sampling
 BATTERY=${WORKDIR}/configs/mastery_dec05
-TOY_ROOT=/scratch/mk8347/data/toy_ladder_open_dec09   # open_dec09 (owner 2026-12-09): 170 runs, blocks A-E below; ZOO_LEVEL=13; own root; index copied up by globus BEFORE submitting
+TOY_ROOT=/scratch/mk8347/data/toy_ladder_open_dec09   # open_dec09 (owner 2026-12-09): 146 runs, blocks A-D below; ZOO_LEVEL=13; own root; index copied up by globus BEFORE submitting
 LOGS=${BATTERY}/joblogs
 WORKERS=${WORKERS:-16}
 ZOO_HOURS=${ZOO_HOURS:-3.5}   # no launch after 3.5 h; each run bounded at 150 min -> every task ends by 6 h < --time 6.5 h
