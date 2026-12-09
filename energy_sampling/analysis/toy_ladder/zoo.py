@@ -73,6 +73,7 @@ FAST = os.environ.get('ZOO_FAST', '1' if GPU_GB <= 0 else '0') not in ('', '0')
 # item that fits goes first, so a large run waits while small ones proceed). Cluster: both off; 0 = off
 UTIL_CAP = float(os.environ.get('ZOO_UTIL_CAP', '65' if GPU_GB <= 0 else '0'))
 VRAM_MAX = float(os.environ.get('ZOO_VRAM_MAX', '0.8' if GPU_GB <= 0 else '0'))
+RUN_CAP = float(os.environ.get('ZOO_RUN_CAP', '0'))   # > 0: every run's mem_frac (a fraction of the card), overriding run_cfg's rules
 # ZOO_EVAL_LIGHT=1 (owner 2026-12-07, "pare some of the expensive eval"): evaluation-only settings cut for every run this
 # sampler launches (training unchanged: evaluations draw from their own streams under eval_iso): at most 16,384 draws
 # per evaluation, an evaluation every 500 TB / MLE steps, no extra averaged / raw KL readouts, no held-out repeat on an
@@ -674,6 +675,8 @@ def run_cfg(diff, prob, seed):
     if VRAM_MAX > 0 and GPU_GB <= 0:   # under the card-memory limit, one run's cap at most 0.35 of the card (the owner's
         # other programs hold ~0.4; an H3-24 run peaked at 4.3 GB allocated = 0.26)
         c['mem_frac'] = min(0.35, float(c['mem_frac']))
+    if RUN_CAP > 0:   # ZOO_RUN_CAP: every run's memory cap, whatever the rules above (2026-12-09: H5 / H3-24 runs at the
+        c['mem_frac'] = RUN_CAP   # local 0.35 cap ran out on the Windows allocator's fragmentation, 4.1 GB in use)
     return c
 
 
