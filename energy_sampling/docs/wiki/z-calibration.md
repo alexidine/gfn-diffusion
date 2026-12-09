@@ -86,7 +86,7 @@ What places Z(c) instead: `buffer.py::ConditionLogZTracker` keeps `ema_logw`, `e
 
 ## Owner choices
 
-*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
+- **Design choice (owner decision, 2026-12-09): a learned log Z takes its forward information from live draws only.** Owner's words: when log Z is learned, its forward part should ideally be informed only by live draws; the owner described fitting the forward part of the level on fresh draws only as the usual rule. For an unweighted replay draw the owner does not expect the instantaneous (per-step) level to be much worse, so the rule as given binds the learned level, not the per-step one. The toy level head already follows it (`analysis/toy_ladder/run.py`, head target computed on live steps and cached); the toy's per-step M-estimate level does not, and is not covered by the rule.
 
 ## Config keys
 
