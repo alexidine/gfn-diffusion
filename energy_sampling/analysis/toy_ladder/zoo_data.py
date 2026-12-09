@@ -161,7 +161,30 @@ def one_run(c, prob, seed, H):
                            'uncov_b': g('cover_basin', lambda v: 1.0 - v), 'ovf_tb': g('ovf_tb'), 'ovf_mle': g('ovf_mle'),
                            'kl_raw': g('kl_raw'), 'kl_e99': g('kl_ema0.99'), 'kl_e995': g('kl_ema0.995')})
         top = lambda k: [None if e.get(k) is None else rnd(e[k]) for e in ev]   # step-level readouts (replay)
-        r['evals'].update({'rp_gap': top('rp_gap'), 'rp_frac': top('replay_frac')})
+
+        # rp_memo as committed in b02582bb (logged with rp_memo_pi); an earlier uncommitted sensor of the same name
+        # (logged with rp_memo_slope, local stage-1 runs of 2026-12-08) measured something else and is not shown
+        memo_ok = lambda e: e.get('rp_memo') is not None and 'rp_memo_pi' in e
+
+        def rp_stale(e):   # run.py's formula, recomputed for runs logged before it (b02582bb: rp_memo but no rp_stale)
+            if e.get('rp_stale') is not None:
+                return rnd(e['rp_stale'])
+            fw_, gap, mm_ = e.get('fw_err'), e.get('rp_gap'), e.get('rp_memo')
+            if not fw_ or gap is None or not memo_ok(e):
+                return None
+            mm_ = min(mm_, 0.9)
+            return rnd(((fw_ + gap) / (1.0 - mm_) - fw_) / fw_)
+        r['evals'].update({'rp_gap': top('rp_gap'), 'rp_frac': top('replay_frac'),
+                           # replay memorisation / staleness sensors and the refresh controller's knobs (dec08 runs)
+                           'rp_memo': [rnd(e['rp_memo']) if memo_ok(e) else None for e in ev], 'rp_stale': [rp_stale(e) for e in ev], 'replay_k': top('replay_k'),
+                           # anchor reuse cap R: 0 = never re-kick, shown as 128 (above the grid's 64) on a log axis
+                           'reuse_R': [None if e.get('reuse_R') is None else (128 if e['reuse_R'] == 0 else e['reuse_R'])
+                                       for e in ev],
+                           'ctl_anchor_memo': top('ctl_anchor_memo'), 'ovf_tb_ho': g('ovf_tb_ho')})
+        # every energy call: the sampler's fresh draws plus the stored rows' scoring and re-kicks (runs that log it)
+        if any(e.get('stored_calls') is not None for e in ev):
+            r['evals']['calls_all'] = [None if c_ is None or e.get('stored_calls') is None else c_ + e['stored_calls']
+                                       for c_, e in zip(r['evals']['calls'], ev)]
     tr = [e for e in jl(f'{d}/trace.jsonl') if 'loss' in e]
     if len(tr) >= K:
         st = np.array([e['step'] for e in tr], float)
@@ -347,7 +370,12 @@ def build():
             'has_calls': LEVEL in TB_LEVELS,
             'extra_metrics': (['score', 'jf', 'uncov', 'uncov_b', 'ovf_tb', 'ovf_mle', 'tbloss', 'gn']
                               + (['kl_raw', 'kl_e99', 'kl_e995'] if LEVEL >= 12 else [])
-                              + (['rp_gap'] if LEVEL >= 14 else [])) if LEVEL in TB_LEVELS else [],
+                              + (['rp_gap'] if LEVEL >= 14 else [])
+                              # the dec08 sensors and controller knobs: listed only where some run logged them
+                              + [k for k in ((('rp_gap',) if LEVEL < 14 else ()) + ('rp_memo', 'rp_stale', 'replay_k', 'reuse_R', 'ctl_anchor_memo', 'ovf_tb_ho'))
+                                 if any(v is not None for r_ in runs for v in (r_.get('evals') or {}).get(k) or ())])
+                             if LEVEL in TB_LEVELS else [],
+            'has_calls_all': any((r_.get('evals') or {}).get('calls_all') for r_ in runs),
             # the run-details card: each config's stores and training on its first problem (levels 9-10: the first
             # main problem for every config, as before; level 11: the config's own first problem, so a config naming
             # only hard problems shows their rows and kicks)
