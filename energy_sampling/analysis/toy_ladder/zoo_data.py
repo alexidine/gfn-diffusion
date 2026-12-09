@@ -180,7 +180,10 @@ def one_run(c, prob, seed, H):
                            # anchor reuse cap R: 0 = never re-kick, shown as 128 (above the grid's 64) on a log axis
                            'reuse_R': [None if e.get('reuse_R') is None else (128 if e['reuse_R'] == 0 else e['reuse_R'])
                                        for e in ev],
-                           'ctl_anchor_memo': top('ctl_anchor_memo'), 'ovf_tb_ho': g('ovf_tb_ho')})
+                           'ctl_anchor_memo': top('ctl_anchor_memo'), 'ovf_tb_ho': g('ovf_tb_ho'),
+                           # controller ctl_window >= 2: the window medians the last decision used
+                           'ctl_k_memo': top('ctl_k_memo'), 'ctl_k_stale': top('ctl_k_stale'),
+                           'ctl_R_memo': top('ctl_R_memo')})
         # every energy call: the sampler's fresh draws plus the stored rows' scoring and re-kicks (runs that log it)
         if any(e.get('stored_calls') is not None for e in ev):
             r['evals']['calls_all'] = [None if c_ is None or e.get('stored_calls') is None else c_ + e['stored_calls']
@@ -372,7 +375,8 @@ def build():
                               + (['kl_raw', 'kl_e99', 'kl_e995'] if LEVEL >= 12 else [])
                               + (['rp_gap'] if LEVEL >= 14 else [])
                               # the dec08 sensors and controller knobs: listed only where some run logged them
-                              + [k for k in ((('rp_gap',) if LEVEL < 14 else ()) + ('rp_memo', 'rp_stale', 'replay_k', 'reuse_R', 'ctl_anchor_memo', 'ovf_tb_ho'))
+                              + [k for k in ((('rp_gap',) if LEVEL < 14 else ()) + ('rp_memo', 'rp_stale', 'replay_k', 'reuse_R', 'ctl_anchor_memo', 'ovf_tb_ho',
+                                                                         'ctl_k_memo', 'ctl_k_stale', 'ctl_R_memo'))
                                  if any(v is not None for r_ in runs for v in (r_.get('evals') or {}).get(k) or ())])
                              if LEVEL in TB_LEVELS else [],
             'has_calls_all': any((r_.get('evals') or {}).get('calls_all') for r_ in runs),

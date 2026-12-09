@@ -36,6 +36,7 @@ D:/crystal_datasets/local_runs/toy_ladder/<battery>/<name>/. No checkpoints."""
 import argparse
 import json
 import math
+import statistics
 import os
 import sys
 import time
@@ -266,6 +267,18 @@ DEFAULTS = dict(
     #                    ctl_hold_max TB steps. Termination: one decision per eval, the knobs bounded on their grids,
     #                    every hold a fixed count of TB steps
     ctl_start=3000, ctl_memo_max=0.1, ctl_stale_max=0.25, ctl_hold_max=2000,
+    ctl_window=1,      # refresh_ctl: 1 = decide on each eval's own readings (above, with rp_memo_se). W >= 2: decide on
+    #                    the MEDIAN of the last W readings taken since that knob's last move (replay: rp_memo and the raw
+    #                    gap rp_gap / fw_err, staleness recomputed from the two medians; stored rows: ctl_anchor_memo),
+    #                    without the standard-error margins: on H2 (2026-12-08) rp_memo swung -0.54 to +1.02 between
+    #                    successive evals while rp_memo_se read 0.001-0.04, and those swings, through 1 / (1 - rp_memo),
+    #                    made the single-eval staleness spikes (1.4, 10.0) that moved k. A knob decides only once its
+    #                    window holds W readings since its last move (an eval without a reading does not count; with
+    #                    no readings the knob stays, as at W = 1; the run's end bounds every wait). Logged: ctl_k_memo /
+    #                    ctl_k_stale and ctl_R_memo = the window medians the LAST decision used (one eval behind the
+    #                    row's own readings). Review 2026-12-08: the medians carry no margin, and a cut is 2 grid steps
+    #                    against 1 for a raise, so sensor noise wider than the bar's band still drifts k toward fresh
+    #                    rows; rp_memo_se understates the eval-to-eval spread (it omits between-interval variance)
     level_kappa=0.0,   # center 'exact': L(c) = exact log Z(c) + level_kappa (nats)
     head_nf=0,         # > 0: the level head's regression target uses only the first head_nf draws per condition
     knee_mad=0.0,      # > 0 (own-level pooled loss only): each side's knee = knee_mad x its residual scale this step,
@@ -820,7 +833,9 @@ class Arm:
             bad.append('replay_iw corrects a non-uniform replay_select; with uniform it does nothing')
         if c['tb_live'] == 'kicks' and c['tb_rows'] != 'centres_kicked':
             bad.append('tb_live kicks re-kicks the centres_kicked store: needs tb_rows centres_kicked')
-        ctl_keys = ('ctl_start', 'ctl_memo_max', 'ctl_stale_max', 'ctl_hold_max')
+        ctl_keys = ('ctl_start', 'ctl_memo_max', 'ctl_stale_max', 'ctl_hold_max', 'ctl_window')
+        if int(c['ctl_window']) < 1:
+            bad.append('ctl_window must be >= 1')
         if not int(c['refresh_ctl']) and any(c[k] != DEFAULTS[k] for k in ctl_keys):
             bad.append('ctl_* knobs act only with refresh_ctl 1')
         if int(c['refresh_ctl']):   # the controller starts on its grids and must get to decide
@@ -1744,6 +1759,7 @@ class Arm:
         uses = torch.zeros(Xtb.shape[0], dtype=torch.long, device=self.dev) if (R_cap > 0 or anchor_ctl) else None
         k_live = int(c['replay_live_every'])
         last_sched, hold_k, hold_R, n_moves = -k_live, int(c['ctl_start']), int(c['ctl_start']), 0
+        W_ctl, win_k, win_R = int(c['ctl_window']), [], []   # ctl_window >= 2: readings since each knob's last move
         n_refresh = torch.zeros((), dtype=torch.long, device=self.dev)   # stored rows replaced (one call each), on device
         # stored rows grouped by condition, for the aligned draw
         order = torch.argsort(cidtb)
@@ -2077,7 +2093,11 @@ class Arm:
                          'stored_calls': n_stored + int(n_refresh) + (s + 1) * B * nb * (c['tb_live'] == 'kicks'),
                          'clipped_steps': n_clip, 'nonfinite_steps': n_nonfinite,
                          **({'replay_k': k_live, 'reuse_R': R_cap, 'ctl_moves': n_moves,
-                             'ctl_anchor_memo': getattr(self, '_ctl_anchor_memo', None)} if ctl else {})}
+                             'ctl_anchor_memo': getattr(self, '_ctl_anchor_memo', None),
+                             **({'ctl_k_memo': self._ctl_k_read[0], 'ctl_k_stale': self._ctl_k_read[1]}
+                                if getattr(self, '_ctl_k_read', None) else {}),
+                             **({'ctl_R_memo': self._ctl_R_read} if getattr(self, '_ctl_R_read', None) is not None
+                                else {})} if ctl else {})}
                 for k in ('pooled_lambda_b', 'pooled_knee_frac', 'tail_dropped', 'pooled_mixed_frac', 'knee_f', 'knee_b',
                           'lvl_pos'):
                     if k in stats:
@@ -2119,16 +2139,36 @@ class Arm:
                 if ctl and s >= int(c['ctl_start']) and not in_decay:   # the refresh controller: one decision per eval
                     bar = float(c['ctl_memo_max'])
                     if int(c['replay']) and s >= hold_k and 'rp_memo' in extra and extra.get('fw_err'):
-                        rel, memo, se = extra['rp_stale'], extra['rp_memo'], extra['rp_memo_se']
-                        cut = memo - 2 * se > bar or rel > float(c['ctl_stale_max'])
-                        up = memo + 2 * se < bar / 2 and rel < float(c['ctl_stale_max']) / 2
+                        smax = float(c['ctl_stale_max'])
+                        if W_ctl <= 1:
+                            rel, memo, se = extra['rp_stale'], extra['rp_memo'], extra['rp_memo_se']
+                            cut = memo - 2 * se > bar or rel > smax
+                            up = memo + 2 * se < bar / 2 and rel < smax / 2
+                        else:   # the window's medians; no decision until W readings since the last move
+                            win_k.append((extra['rp_memo'], extra['rp_gap'] / extra['fw_err']))
+                            cut = up = False
+                            if len(win_k) >= W_ctl:
+                                memo = statistics.median(v[0] for v in win_k[-W_ctl:])
+                                gap_ = statistics.median(v[1] for v in win_k[-W_ctl:])
+                                rel = (1.0 + gap_) / (1.0 - min(memo, 0.9)) - 1.0
+                                self._ctl_k_read = (round(memo, 4), round(rel, 4))
+                                cut = memo > bar or rel > smax
+                                up = memo < bar / 2 and rel < smax / 2
                         i = CTL_K_GRID.index(k_live)
                         j = max(i - 2, 0) if cut else (min(i + 1, len(CTL_K_GRID) - 1) if up else i)
                         if j != i:
                             k_live, n_moves = CTL_K_GRID[j], n_moves + 1
                             hold_k = s + min(int(c['replay_cap']) // max(B * nf, 1) * k_live, int(c['ctl_hold_max']))
+                            win_k = []
                     if anchor_ctl and s >= hold_R:
                         memo_a = self._anchor_memo()   # on the raw weights the store trains
+                        if memo_a is not None:
+                            self._ctl_anchor_memo = memo_a
+                            if W_ctl >= 2:   # the window's median, once W readings since the last move
+                                win_R.append(memo_a)
+                                memo_a = statistics.median(win_R[-W_ctl:]) if len(win_R) >= W_ctl else None
+                                if memo_a is not None:
+                                    self._ctl_R_read = round(memo_a, 4)
                         if memo_a is not None:
                             i = CTL_R_GRID.index(R_cap)
                             j = (max(i - 2, 0) if memo_a > bar else
@@ -2137,7 +2177,7 @@ class Arm:
                                 R_cap, n_moves = CTL_R_GRID[j], n_moves + 1
                                 turn = Xtb.shape[0] * (R_cap or 10 ** 9) // max(B * nb, 1)
                                 hold_R = s + min(turn, int(c['ctl_hold_max']))
-                            self._ctl_anchor_memo = memo_a
+                                win_R = []
             if self.out_of_time():
                 break
 

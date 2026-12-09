@@ -566,6 +566,28 @@ def test_refresh_controller_moves_both_knobs_within_their_grids(tmp_path):
     assert get('cut', 'ctl_moves')[-1] > 0
 
 
+def test_refresh_controller_window_waits_for_full_window(tmp_path):
+    """ctl_window W: a knob decides on the median of W readings taken since its last move, so with every reading
+    over its bar the first move comes only at the W-th eval from ctl_start, and moves stay on the grids."""
+    kw = dict(replay=1, replay_live_every=8, tb_rows='centres_kicked', tb_noise=0.05, tb_copies=4,
+              tb_kick_law='gauss', tb_reuse_cap=16, tb_steps=80, eval_every=4, refresh_ctl=1, ctl_start=4,
+              ctl_hold_max=1, ctl_memo_max=-1e6)
+    arm(str(tmp_path), 'w1', ctl_window=1, **kw)
+    arm(str(tmp_path), 'w3', ctl_window=3, **kw)
+    rows = lambda n: [r for r in (json.loads(l) for l in open(os.path.join(str(tmp_path), n, 'metrics.jsonl')))
+                      if 'replay_k' in r]
+    first_move = lambda n: next(r['step'] for r in rows(n) if r['replay_k'] != 8)
+    assert first_move('w3') > first_move('w1')
+    k3 = [r['replay_k'] for r in rows('w3')]
+    assert k3[-1] == run.CTL_K_GRID[0] and set(k3) <= set(run.CTL_K_GRID)
+    assert any('ctl_k_memo' in r for r in rows('w3')) and any('ctl_R_memo' in r for r in rows('w3'))
+    # the window restarts after each move: successive k moves are at least W = 3 readings (rows with rp_memo) apart
+    rw = rows('w3')
+    moves = [i for i in range(1, len(rw)) if rw[i]['replay_k'] != rw[i - 1]['replay_k']]
+    for a, b in zip(moves, moves[1:]):
+        assert sum('rp_memo' in rw[j] for j in range(a, b)) >= 3
+
+
 def test_ctl_knobs_need_the_controller():
     cfg = dict(run.DEFAULTS)
     cfg.update(SMALL, name='x', battery='test', ctl_memo_max=0.3)
