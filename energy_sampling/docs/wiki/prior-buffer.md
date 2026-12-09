@@ -100,7 +100,7 @@ Under `cfg:buffers.store.enabled` on `model.kind nf`, `draw_bwd_sample` returns 
 
 ## Owner choices
 
-*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
+- **Design choice (owner decision, 2026-12-09): the size law for MLE start kicks.** Owner's words: something like n·kT mean or median isotropic Gaussian or lognormal noise, in the FD metric basis, is defensible, and n is picked empirically or by reason. Context given: the toy's start-heat results (heat 1.5 best end, 2.0 worse on one seed). Not yet implemented: the live kernels above set kick length in Ångström (`cfg:noised_prior.live_log_range`), not in kT.
 
 ## Config keys
 
