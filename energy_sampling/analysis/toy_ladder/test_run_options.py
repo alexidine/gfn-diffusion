@@ -537,7 +537,7 @@ def test_reuse_cap_refreshes_spent_stored_rows(tmp_path):
 
 def test_replay_memo_sensor_is_logged(tmp_path):
     """replay on, uniform draws: the replay memorisation sensor (rp_memo, its standard error) is in the eval records."""
-    arm(str(tmp_path), 'memo', replay=1, replay_live_every=4, tb_steps=60, eval_every=20)
+    arm(str(tmp_path), 'memo', replay=1, center='mest', replay_live_every=4, tb_steps=60, eval_every=20)
     rows = [json.loads(l) for l in open(os.path.join(str(tmp_path), 'memo', 'metrics.jsonl'))]
     vals = [(r['rp_memo'], r['rp_memo_se']) for r in rows if 'rp_memo' in r]
     assert vals and all(math.isfinite(v) and se >= 0 for v, se in vals)
@@ -551,7 +551,7 @@ def test_replay_memo_sensor_is_logged(tmp_path):
 def test_refresh_controller_moves_both_knobs_within_their_grids(tmp_path):
     """refresh_ctl: with every reading over its bar each eval cuts k (replay) and R (stored rows) toward fresher rows,
     down to the grids' ends; with every bar out of reach each eval raises them; holds and grids bound every move."""
-    kw = dict(replay=1, replay_live_every=8, tb_rows='centres_kicked', tb_noise=0.05, tb_copies=4,
+    kw = dict(replay=1, center='mest', replay_live_every=8, tb_rows='centres_kicked', tb_noise=0.05, tb_copies=4,
               tb_kick_law='gauss', tb_reuse_cap=16, tb_steps=80, eval_every=4, refresh_ctl=1, ctl_start=4,
               ctl_hold_max=1)
     arm(str(tmp_path), 'cut', ctl_memo_max=-1e6, **kw)
@@ -569,7 +569,7 @@ def test_refresh_controller_moves_both_knobs_within_their_grids(tmp_path):
 def test_refresh_controller_window_waits_for_full_window(tmp_path):
     """ctl_window W: a knob decides on the median of W readings taken since its last move, so with every reading
     over its bar the first move comes only at the W-th eval from ctl_start, and moves stay on the grids."""
-    kw = dict(replay=1, replay_live_every=8, tb_rows='centres_kicked', tb_noise=0.05, tb_copies=4,
+    kw = dict(replay=1, center='mest', replay_live_every=8, tb_rows='centres_kicked', tb_noise=0.05, tb_copies=4,
               tb_kick_law='gauss', tb_reuse_cap=16, tb_steps=80, eval_every=4, refresh_ctl=1, ctl_start=4,
               ctl_hold_max=1, ctl_memo_max=-1e6)
     arm(str(tmp_path), 'w1', ctl_window=1, **kw)
@@ -649,3 +649,48 @@ def test_bracket_head_targets_run_and_log(tmp_path):
             assert 'head_target' in str(e)
         else:
             raise AssertionError(f'head_target bridge accepted with {kw}')
+
+
+def test_replay_never_sets_the_level(tmp_path):
+    """Owner rule 2026-12-09: the level's forward part comes from fresh draws only. Under replay, every per-step
+    level a replay step uses is the one its conditions' last live step computed; a level computed inside the loss from
+    its own rows is refused with replay."""
+    tmp = str(tmp_path)
+    for center in ('mest', 'fwd_median'):
+        cfg = dict(run.DEFAULTS)
+        cfg.update(SMALL, name=center, battery='test', loss='pooled', center=center, replay=1, replay_live_every=4,
+                   conds_per_step=8)   # every condition every step: each replay step's conditions all have a live level
+        a = run.Arm(cfg)
+        calls, orig = [], a._fresh_level
+
+        def rec(L, ci, live, orig=orig, calls=calls):
+            before = a._lvl_cache.clone()
+            out = orig(L, ci, live)
+            calls.append((live, ci.clone(), L.clone(), out.clone(), before))
+            return out
+        a._fresh_level = rec
+        a.run(os.path.join(tmp, center))
+        lives = [x for x in calls if x[0]]
+        reps = [x for x in calls if not x[0]]
+        assert lives and reps, (center, len(lives), len(reps))
+        for live, ci, L, out, before in lives:
+            assert torch.equal(out, L)
+        last = {}
+        for live, ci, L, out, before in calls:
+            if live:
+                for k, j in enumerate(ci.tolist()):
+                    last[j] = float(L[k])
+            else:
+                assert torch.equal(out, before[ci])   # the cached live level, not this step's
+                for k, j in enumerate(ci.tolist()):
+                    assert float(out[k]) == last[j]
+                assert not torch.equal(out, L), center   # the replay rows' own level differs: the rule acted
+    for kw in (dict(loss='vargrad'), dict(loss='pooled', center='mean'), dict(loss='pooled', center='fwd_mean')):
+        cfg = dict(run.DEFAULTS)
+        cfg.update(SMALL, name='x', battery='test', replay=1, **kw)
+        try:
+            run.Arm(cfg)
+        except ValueError as e:
+            assert 'fresh draws only' in str(e)
+        else:
+            raise AssertionError(f'replay accepted with {kw}')

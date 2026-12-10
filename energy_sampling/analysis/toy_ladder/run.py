@@ -229,8 +229,11 @@ DEFAULTS = dict(
     pw_rows=64,
     # replay (owner 2026-12-07, "a naive replay recipe to build around"): every live draw of q (x, condition, log R, log q at
     # the draw) is stored; on all but every replay_live_every-th TB step the forward rows are drawn from the store instead
-    # of from q (no energy calls; log q recomputed under the current weights, so replay rows enter the loss and the step's
-    # level exactly as forward draws would). replay_live_every 1 = live draws every step (replay off in effect);
+    # of from q (no energy calls; log q recomputed under the current weights, so replay rows enter the loss as forward
+    # draws would). They never set the level (owner 2026-12-09, a rule: the level's forward part comes from fresh
+    # draws only): a per-step level is computed on live steps and cached per condition, and a replay step uses the
+    # cached one; a level computed inside the loss from its own rows (loss vargrad, center mean / mean_detached /
+    # fwd_mean) is refused with replay. replay_live_every 1 = live draws every step (replay off in effect);
     # replay_cap: store size, oldest rows dropped first; replay_eval 1: evaluation draws of q on the training conditions
     # are stored too (and counted as energy calls). Draw rule replay_select: 'uniform'; 'recent' (weight exp(-age /
     # replay_tau) steps); 'resid' (|u - level|^kappa on a uniform candidate pool of replay_pool x the rows, u = log R -
@@ -856,6 +859,11 @@ class Arm:
                 c['loss'] == 'zc' or (c['loss'] == 'pooled' and c['center'] in ('head', 'head_stored'))):
             bad.append(f"head_target {c['head_target']!r} reads the stored rows and acts only through the head: needs "
                        f"loss zc, or loss pooled with center head / head_stored")
+        if int(c['replay']) and (c['loss'] == 'vargrad' or (
+                c['loss'] == 'pooled' and c['center'] in ('mean', 'mean_detached', 'fwd_mean'))):
+            bad.append(f"replay with loss {c['loss']!r} / center {c['center']!r}: that level is computed inside the loss "
+                       f"from the step's own forward rows, so replayed rows would set it (owner rule 2026-12-09: the "
+                       f"level's forward part from fresh draws only); use a center in {OWN_CENTERS} or head")
         if c['head_target'] == 'mix' and not 0.0 < float(c['head_bwd_w']) < 1.0:
             bad.append('head_target mix needs 0 < head_bwd_w < 1 (0 or 1 is lme or rlme)')
         if float(c['head_bwd_w']) != 0.7 and c['head_target'] != 'mix':
@@ -1688,6 +1696,17 @@ class Arm:
             lo, hi = torch.where(psi > 0, mid, lo), torch.where(psi > 0, hi, mid)
         return 0.5 * (lo + hi)
 
+    def _fresh_level(self, L, ci, live):
+        """The level's forward part from fresh draws only (owner rule 2026-12-09), for a per-step level under replay:
+        a live step caches each condition's level L [B] and returns it; a replay step returns the cached level of
+        conditions ci (one with no live level yet keeps this step's L; forced-live steps make that rare). On device,
+        no host sync."""
+        if live:
+            self._lvl_cache[ci] = L
+            return L
+        Lc = self._lvl_cache[ci]
+        return torch.where(torch.isfinite(Lc), Lc, L)
+
     def _knees(self, uf, ub, L, gb):
         """(fresh knee, stored knee) for the own-level pooled loss: beta_fwd (or beta) and beta, or with knee_mad > 0
         knee_mad x 1.4826 x median |u - L| per side (floored at 0.1 nat). uf [B, nf], ub [n_b], L [B]."""
@@ -1808,6 +1827,8 @@ class Arm:
         last_sched, hold_k, hold_R, n_moves = -k_live, int(c['ctl_start']), int(c['ctl_start']), 0
         W_ctl, win_k, win_R = int(c['ctl_window']), [], []   # ctl_window >= 2: readings since each knob's last move
         n_refresh = torch.zeros((), dtype=torch.long, device=self.dev)   # stored rows replaced (one call each), on device
+        self._lvl_cache = torch.full((self.C.shape[0],), float('nan'), device=self.dev)   # each condition's last
+        # live-step level (replay: the level's forward part from fresh draws only)
         # stored rows grouped by condition, for the aligned draw
         order = torch.argsort(cidtb)
         counts = torch.bincount(cidtb, minlength=self.C.shape[0])
@@ -1985,6 +2006,10 @@ class Arm:
                         else:
                             L = uf.mean(1)
                         L = L.float()
+                        if int(c['replay']) and c['center'] not in ('exact', 'exact_nolift'):
+                            L = self._fresh_level(L, ci, live)
+                            if not live and c['center'] == 'mest':   # the loss's knees around the level it uses
+                                self._mest_knees = self._knees(uf, ubd, L.double(), gb)
                     if c['center'] == 'mest':
                         kf, kb = self._mest_knees
                     else:
