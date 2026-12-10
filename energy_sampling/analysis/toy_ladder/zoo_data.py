@@ -183,7 +183,12 @@ def one_run(c, prob, seed, H):
                            'ctl_anchor_memo': top('ctl_anchor_memo'), 'ovf_tb_ho': g('ovf_tb_ho'),
                            # controller ctl_window >= 2: the window medians the last decision used
                            'ctl_k_memo': top('ctl_k_memo'), 'ctl_k_stale': top('ctl_k_stale'),
-                           'ctl_R_memo': top('ctl_R_memo')})
+                           'ctl_R_memo': top('ctl_R_memo'),
+                           # replay readings by row age and the step statistics split by step kind (run.py 2026-12-10,
+                           # replacing rp_memo, rp_stale): age bins a0..a4 = <32, 32-128, 128-512, 512-2048, >=2048 steps
+                           'rp_drift': top('rp_drift'), 'rp_drift_tail': top('rp_drift_tail'),
+                           **{f'rp_{q}_a{j}': top(f'rp_{q}_a{j}') for q in ('gap', 'drift') for j in range(5)},
+                           **{f'{q}_f_{t}': top(f'{q}_f_{t}') for q in ('sat', 'coef') for t in ('live', 'rp')}})
         # every energy call: the sampler's fresh draws plus the stored rows' scoring and re-kicks (runs that log it)
         if any(e.get('stored_calls') is not None for e in ev):
             r['evals']['calls_all'] = [None if c_ is None or e.get('stored_calls') is None else c_ + e['stored_calls']
@@ -376,7 +381,10 @@ def build():
                               + (['rp_gap'] if LEVEL >= 14 else [])
                               # the dec08 sensors and controller knobs: listed only where some run logged them
                               + [k for k in ((('rp_gap',) if LEVEL < 14 else ()) + ('rp_memo', 'rp_stale', 'replay_k', 'reuse_R', 'ctl_anchor_memo', 'ovf_tb_ho',
-                                                                         'ctl_k_memo', 'ctl_k_stale', 'ctl_R_memo'))
+                                                                         'ctl_k_memo', 'ctl_k_stale', 'ctl_R_memo',
+                                                                         'rp_drift', 'rp_drift_tail')
+                                                                        + tuple(f'rp_{q}_a{j}' for q in ('gap', 'drift') for j in range(5))
+                                                                        + tuple(f'{q}_f_{t}' for q in ('sat', 'coef') for t in ('live', 'rp')))
                                  if any(v is not None for r_ in runs for v in (r_.get('evals') or {}).get(k) or ())])
                              if LEVEL in TB_LEVELS else [],
             'has_calls_all': any((r_.get('evals') or {}).get('calls_all') for r_ in runs),

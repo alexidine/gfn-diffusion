@@ -535,68 +535,45 @@ def test_reuse_cap_refreshes_spent_stored_rows(tmp_path):
     assert 'ovf_tb_ho' in json.dumps(rows('cap1'))
 
 
-def test_replay_memo_sensor_is_logged(tmp_path):
-    """replay on, uniform draws: the replay memorisation sensor (rp_memo, its standard error) is in the eval records."""
-    arm(str(tmp_path), 'memo', replay=1, center='mest', replay_live_every=4, tb_steps=60, eval_every=20)
-    rows = [json.loads(l) for l in open(os.path.join(str(tmp_path), 'memo', 'metrics.jsonl'))]
-    vals = [(r['rp_memo'], r['rp_memo_se']) for r in rows if 'rp_memo' in r]
-    assert vals and all(math.isfinite(v) and se >= 0 for v, se in vals)
-    for r in rows:   # staleness with reuse's fit removed: equals the raw relative gap when rp_memo is 0
-        if 'rp_stale' in r:
-            m_ = min(r.get('rp_memo', 0.0), 0.9)
-            assert abs(r['rp_stale'] - (((r['fw_err'] + r['rp_gap']) / (1 - m_) - r['fw_err']) / r['fw_err'])) < 1e-3
-    assert any('rp_stale' in r for r in rows)
+def test_replay_age_binned_readings(tmp_path):
+    """replay on: the age-binned misfit gap and drift (log q0 - log q_now) on the sensor's replay rows are logged, with
+    counts that cover every row, and the forward-row step statistics split by live / replay step; with the TB learning
+    rate at 0 q never moves, so every drift reads 0 (it measures q's movement on the stored rows, nothing else)."""
+    kw = dict(replay=1, center='mest', replay_live_every=4, tb_steps=60, eval_every=20)
+    arm(str(tmp_path), 'move', **kw)
+    arm(str(tmp_path), 'still', tb_lr=0.0, **kw)
+    rows = lambda n: [json.loads(l) for l in open(os.path.join(str(tmp_path), n, 'metrics.jsonl'))]
+    nb = len(run.REPLAY_AGE_EDGES) + 1
+    mv = [r for r in rows('move') if 'rp_drift' in r]
+    assert mv and all(math.isfinite(r['rp_drift']) and 0 <= r['rp_drift_tail'] <= 1 for r in mv)
+    for r in mv:
+        bins = [j for j in range(nb) if f'rp_n_a{j}' in r]
+        assert bins and all(math.isfinite(r[f'rp_gap_a{j}']) and math.isfinite(r[f'rp_drift_a{j}']) for j in bins)
+    assert any('sat_f_live' in r and 'sat_f_rp' in r and 'coef_f_live' in r and 'coef_f_rp' in r for r in rows('move'))
+    assert not any(k in r for r in rows('move') for k in ('rp_memo', 'rp_stale', 'replay_k', 'reuse_R', 'rp_shift'))
+    st = [r for r in rows('still') if 'rp_drift' in r]
+    assert st and all(abs(r['rp_drift']) < 1e-3 and all(abs(r[f'rp_drift_a{j}']) < 1e-3 for j in range(nb)
+                                                         if f'rp_drift_a{j}' in r) for r in st)
 
 
-def test_refresh_controller_moves_both_knobs_within_their_grids(tmp_path):
-    """refresh_ctl: with every reading over its bar each eval cuts k (replay) and R (stored rows) toward fresher rows,
-    down to the grids' ends; with every bar out of reach each eval raises them; holds and grids bound every move."""
-    kw = dict(replay=1, center='mest', replay_live_every=8, tb_rows='centres_kicked', tb_noise=0.05, tb_copies=4,
-              tb_kick_law='gauss', tb_reuse_cap=16, tb_steps=80, eval_every=4, refresh_ctl=1, ctl_start=4,
-              ctl_hold_max=1)
-    arm(str(tmp_path), 'cut', ctl_memo_max=-1e6, **kw)
-    arm(str(tmp_path), 'raise', ctl_memo_max=1e6, ctl_stale_max=1e6, **kw)
-    get = lambda n, k: [r[k] for r in (json.loads(l) for l in open(os.path.join(str(tmp_path), n, 'metrics.jsonl')))
-                        if k in r]
-    kc, Rc, kr, Rr = get('cut', 'replay_k'), get('cut', 'reuse_R'), get('raise', 'replay_k'), get('raise', 'reuse_R')
-    assert kc[0] == 8 and kc[-1] == run.CTL_K_GRID[0] and all(b <= a for a, b in zip(kc, kc[1:]))
-    assert Rc[0] == 16 and Rc[-1] == run.CTL_R_GRID[0] and all(b <= a for a, b in zip(Rc, Rc[1:]))
-    assert kr[-1] > 8 and all(b >= a for a, b in zip(kr, kr[1:])) and set(kr) <= set(run.CTL_K_GRID)
-    assert Rr[-1] in (0, 64) and set(Rr) <= set(run.CTL_R_GRID)
-    assert get('cut', 'ctl_moves')[-1] > 0
-
-
-def test_refresh_controller_window_waits_for_full_window(tmp_path):
-    """ctl_window W: a knob decides on the median of W readings taken since its last move, so with every reading
-    over its bar the first move comes only at the W-th eval from ctl_start, and moves stay on the grids."""
-    kw = dict(replay=1, center='mest', replay_live_every=8, tb_rows='centres_kicked', tb_noise=0.05, tb_copies=4,
-              tb_kick_law='gauss', tb_reuse_cap=16, tb_steps=80, eval_every=4, refresh_ctl=1, ctl_start=4,
-              ctl_hold_max=1, ctl_memo_max=-1e6)
-    arm(str(tmp_path), 'w1', ctl_window=1, **kw)
-    arm(str(tmp_path), 'w3', ctl_window=3, **kw)
-    rows = lambda n: [r for r in (json.loads(l) for l in open(os.path.join(str(tmp_path), n, 'metrics.jsonl')))
-                      if 'replay_k' in r]
-    first_move = lambda n: next(r['step'] for r in rows(n) if r['replay_k'] != 8)
-    assert first_move('w3') > first_move('w1')
-    k3 = [r['replay_k'] for r in rows('w3')]
-    assert k3[-1] == run.CTL_K_GRID[0] and set(k3) <= set(run.CTL_K_GRID)
-    assert any('ctl_k_memo' in r for r in rows('w3')) and any('ctl_R_memo' in r for r in rows('w3'))
-    # the window restarts after each move: successive k moves are at least W = 3 readings (rows with rp_memo) apart
-    rw = rows('w3')
-    moves = [i for i in range(1, len(rw)) if rw[i]['replay_k'] != rw[i - 1]['replay_k']]
-    for a, b in zip(moves, moves[1:]):
-        assert sum('rp_memo' in rw[j] for j in range(a, b)) >= 3
-
-
-def test_ctl_knobs_need_the_controller():
+def test_retired_controller_keys_are_refused():
+    """the refresh controller's keys are retired: a config naming one is refused, in run.Arm and on the command line."""
     cfg = dict(run.DEFAULTS)
-    cfg.update(SMALL, name='x', battery='test', ctl_memo_max=0.3)
+    cfg.update(SMALL, name='x', battery='test', refresh_ctl=1)
     try:
         run.Arm(cfg)
     except ValueError as e:
-        assert 'refresh_ctl' in str(e)
+        assert 'retired' in str(e)
     else:
-        raise AssertionError('ctl_memo_max without refresh_ctl was accepted')
+        raise AssertionError('refresh_ctl was accepted')
+    for k in run.RETIRED:
+        assert k not in run.DEFAULTS
+    try:
+        run.parse(['--name', 'x', 'ctl_window=3'])
+    except SystemExit as e:
+        assert 'retired' in str(e)
+    else:
+        raise AssertionError('ctl_window on the command line was accepted')
 
 
 def test_bridge_and_reverse_level_estimators():
