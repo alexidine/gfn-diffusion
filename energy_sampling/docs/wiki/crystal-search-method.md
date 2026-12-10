@@ -117,7 +117,7 @@ gfn_diffusion `eval/campaign_compack.py` measures, on a campaign's own shard sta
 
 ## Owner choices
 
-*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
+- **Design choice (owner decision, 2026-12-10): mode discovery comes from classical search, not from the trained sampler as its own walker.** Owner's words, on a CV-biased diffusion sampler (WT-ASBS, arXiv 2510.11923): using the model itself as the walker is a dead end for mode discovery; classical search is simply more efficient. As a way to get the PMF landscape and the total free-energy landscape, the owner finds such a sampler interesting.
 
 ## Config keys
 
