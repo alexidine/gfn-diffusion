@@ -49,7 +49,10 @@ condition vector's discrete columns (cond_in): the one-hot ('onehot'), [vec(P_k)
 Continuous molecule axis (cc, hier with d_c >= 1): every property of metastable basin j is a multi-octave random-feature
 field of the real condition c, G(c) = sum_l rho^l Phi_l(c) A_l / sqrt(sum_l rho^2l), Phi_l = sqrt(2/F) cos(c W_l + u_l),
 W_l ~ N(0, (freq lac^l)^2), so E[G^2] = 1 and rho (the property's roughness) weights the higher octaves. Position:
-z_j = pos_amp G / sqrt(N) whitened, centre wrap(mu0 + R_m (s_m * z_j)). Weight: log w += w_amp G + gate + step. Width:
+z_j = pos_amp G / sqrt(N) whitened, centre wrap(mu0 + R_m (s_m * z_j)). Major position (pos_major_amp): one field per
+major basin A, a chart displacement d_A = pos_major_amp w_geo G_A / sqrt(N) (w_geo = the geometric mean of the layout's
+axis widths) added to every component of A (as z_j += s_j^-1 R_j^T d_A), so a major's basins move together and keep
+their relative placement. Weight: log w += w_amp G + gate + step. Width:
 s_m exp(width_amp (tanh G - 1)) (only shrinks). Level: level_amp G. Gates (split / merge): sibling pairs (a, b) whose
 weights fall by `off` nats on opposite signs of G (sharpness gate_sharp, threshold gate_thr). Step (a harsh condition
 step, h = sigmoid(step_sharp c_0)): step_n basins appear (even list positions) or vanish (odd) across c_0 = 0, and every
@@ -66,7 +69,8 @@ _LOG2PI = math.log(2.0 * math.pi)
 # continuous-condition (cc) settings: run.py's cc_<key> knobs; every amplitude 0 = no dependence on c
 CC_DEFAULTS = dict(pos_amp=0.0, pos_rough=0.0, w_amp=0.0, w_rough=0.0, width_amp=0.0, width_rough=0.0,
                    level_amp=0.0, level_rough=0.0, gates=0, gate_thr=0.0, gate_sharp=4.0, gate_rough=0.0, off=12.0,
-                   step_n=0, step_shift=0.0, step_w=0.0, step_sharp=50.0, freq=2.0, oct=3, lac=3.0, feat=32)
+                   step_n=0, step_shift=0.0, step_w=0.0, step_sharp=50.0, freq=2.0, oct=3, lac=3.0, feat=32,
+                   pos_major_amp=0.0, pos_major_rough=0.0)
 DISC_OPS = ('', 'sperm', 'sperm_t')
 COND_INS = ('onehot', 'op', 'both')
 DRAWS = ('uniform', 'grid', 'sobol', 'mid')
@@ -531,9 +535,9 @@ class MixtureTarget:
         self.groups_k = {'major': maj, 'meta': self.meta.expand(K, M).clone()}
 
     def _build_cc(self, cc, seed, lay):
-        """The cc fields (generator seed + 6060: every octave's W_l, u_l, then A_l per property) and structure
-        (generator seed + 6363: sibling pairs, the gated pairs, the step set, unit shift directions e and weight shifts
-        eps). Every draw happens whatever the amplitudes."""
+        """The cc fields (generator seed + 6060: every octave's W_l, u_l, then A_l per property, then the major
+        position field's A_l) and structure (generator seed + 6363: sibling pairs, the gated pairs, the step set, unit
+        shift directions e and weight shifts eps). Every draw happens whatever the amplitudes."""
         bad = set(cc) - set(CC_DEFAULTS)
         if bad:
             raise ValueError(f'cc: unknown keys {sorted(bad)}')
@@ -568,11 +572,18 @@ class MixtureTarget:
         A = {}
         for name, D in (('pos', J * N), ('w', J), ('width', J), ('level', 1), ('gate', len(pairs))):
             A[name] = [torch.randn(F, D, generator=gf, dtype=f64).to(self.dev) for _ in range(L)]
+        n_maj = int(major.max()) + 1
+        A['pos_major'] = [torch.randn(F, n_maj * N, generator=gf, dtype=f64).to(self.dev) for _ in range(L)]
         step = free[:n_step]
         other = torch.ones(J, dtype=torch.bool)
         other[step] = False
+        # per metastable basin j: its major, frame R_j and widths s_j (its components share them); w_geo
+        first = torch.tensor([int((meta == j).nonzero()[0]) for j in range(J)])
+        s_j = lay['s'][first]
         self.cc = dict(p=p, J=J, W=[w.to(self.dev) for w in W], U=[u.to(self.dev) for u in U], A=A, pairs=pairs,
-                       gated=gated, step=step, other=other.to(self.dev), e=e.to(self.dev), eps=eps.to(self.dev))
+                       gated=gated, step=step, other=other.to(self.dev), e=e.to(self.dev), eps=eps.to(self.dev),
+                       n_maj=n_maj, maj_j=major[first].to(self.dev), R_j=lay['R'][first].to(self.dev),
+                       s_j=s_j.to(self.dev), w_geo=float(torch.exp(torch.log(s_j).mean())))
         self.cc_width = float(p['width_amp']) != 0.0
 
     def _cc_field(self, feats, name, rough):
@@ -594,6 +605,10 @@ class MixtureTarget:
         b = torch.zeros(n, **dd)
         if float(p['pos_amp']):
             z = float(p['pos_amp']) * self._cc_field(feats, 'pos', p['pos_rough']).view(n, J, N) / math.sqrt(N)
+        if float(p['pos_major_amp']):   # chart displacement d_A per major, whitened in each basin's frame
+            dA = (float(p['pos_major_amp']) * q['w_geo'] / math.sqrt(N)
+                  * self._cc_field(feats, 'pos_major', p['pos_major_rough']).view(n, q['n_maj'], N))
+            z = z + torch.einsum('njd,jde->nje', dA[:, q['maj_j']], q['R_j']) / q['s_j'][None]
         if float(p['w_amp']):
             dlw = dlw + float(p['w_amp']) * self._cc_field(feats, 'w', p['w_rough'])
         if float(p['width_amp']):
@@ -630,11 +645,12 @@ class MixtureTarget:
     def _cc_guard(self, pts):
         """Separation guard on cc motion: at every point of pts [n, d_c] (and every discrete condition), the straight-path
         barrier between every pair of metastable heads whose centres lie within 8 x (sum of their widest axes) is
-        >= 0.9 x b_meta[0] (the layout's sibling rule), with the layout's weights (a gate or step is a designed weight
-        change, not a collision). Pairs farther apart hold each other's density below exp(-32) and are not scored.
-        ValueError naming the pair and point; the minimum is self.cc_sep_min."""
+        >= b_nest[0] (the smallest barrier the layout puts inside one basin: below it two heads have merged into one
+        basin), with the layout's weights (a gate or step is a designed weight change, not a collision). Pairs farther
+        apart hold each other's density below exp(-32) and are not scored. ValueError naming the pair and point; the
+        minimum is self.cc_sep_min."""
         lay = self.hier
-        thr = 0.9 * float(lay['params']['b_meta'][0])
+        thr = float(lay['params']['b_nest'][0])
         lw = lay['logw'].to(self.dev)
         J = self.cc['J']
         heads = torch.tensor([int((self.meta == j).nonzero().flatten()[lw[self.meta == j].argmax()]) for j in range(J)],
@@ -663,7 +679,7 @@ class MixtureTarget:
         self.cc_sep_min = best[0]
         if best[0] < thr:
             raise ValueError(f'cc: heads {best[1]} at condition (c, k) {best[2]} sit behind a {best[0]:.2f} kT barrier, '
-                             f'below 0.9 x b_meta[0] = {thr:.2f} (basins collide); lower cc_pos_amp')
+                             f'below b_nest[0] = {thr:.2f} (two basins merge); lower cc_pos_amp / cc_pos_major_amp')
 
     def _cond_rows(self, k, cr):
         """Condition vectors [n, cond_dim] of discrete conditions k [n] at real points cr [n, d_c]."""

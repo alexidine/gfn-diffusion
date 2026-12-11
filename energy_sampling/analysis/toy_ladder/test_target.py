@@ -294,9 +294,12 @@ def test_cc_fields_roughness_step_and_gates():
     """The cc fields: mean G^2 over c and outputs in [0.8, 1.25] (E[G^2] = 1 by construction); roughness 1 makes the
     field's change over dc = 0.02 > 4x larger than roughness 0 (derived: sqrt((2^2 + 6^2 + 18^2) / 3) / 2 = 5.5 at the
     default 3 octaves, frequency 2, ratio 3). The step: S+ / S- basins' log w moves by +12 / -12 nats between c_0 = -1
-    and +1 relative to an untouched basin (1e-6), the other basins' whitened shift has norm cc_step_shift. Gates (zoo
-    H2-CC settings): the two basins of a gated pair are co-present (each within 6 nats of its ungated weight) on < 20% of
-    c, and each is present somewhere and absent somewhere."""
+    and +1 relative to an untouched basin (1e-6), the other basins' whitened shift has norm cc_step_shift. Gates at
+    threshold 0 hand mass from one sibling to the other: the two are co-present (each within 6 nats of its ungated
+    weight) on < 20% of c, and each is present somewhere and absent somewhere. Gates at the zoo's threshold -0.5 (H2-CC)
+    split / merge: on > 10% of c both siblings are within 4 nats of the heavier of the two (full log-weights), and each
+    is still absent (> 6 nats below its ungated weight) somewhere. c: 2,001 points on [-1, 1] (the zoo's 16 + 15 points
+    are a subset of this resolution's range; test_zoo_family_problems_build reads the zoo problems themselves)."""
     c = torch.linspace(-1, 1, 2001, dtype=torch.float64)[:, None]
     mk = lambda check_c=None, **kw: MixtureTarget(N=12, kinds='c' * 12, d_c=1, M=1, sigma=0.006, hier=H2, cc=kw,
                                                   check_c=check_c)
@@ -321,19 +324,28 @@ def test_cc_fields_roughness_step_and_gates():
         m = int((ts.meta == j).nonzero()[0])
         dz = torch.einsum('de,d->e', ts.R[m], _wrap_t(mu[1, m] - mu[0, m])) / ts.sig[m]
         assert abs(float(dz.norm()) - 2.0) < 1e-6, j
-    tg = mk(pos_amp=0.5, pos_rough=0.5, w_amp=1.0, w_rough=0.5, width_amp=0.3, level_amp=2.0, gates=3)
+    zoo = dict(pos_amp=0.5, pos_rough=0.5, w_amp=1.0, w_rough=0.5, width_amp=0.3, level_amp=2.0, gates=3)
+    tg = mk(**zoo)
     q = tg._cc_eval(c)
     for a, b in tg.cc['gated']:
         on_a, on_b = q['dlw'][:, a] > -6.0, q['dlw'][:, b] > -6.0
         both = float((on_a & on_b).double().mean())
         assert both < 0.2 and bool(on_a.any()) and bool((~on_a).any()) and bool(on_b.any()) and bool((~on_b).any())
+    ts = mk(**zoo, gate_thr=-0.5)
+    q, lw = ts._cc_eval(c), ts.log_w(c)
+    for a, b in ts.cc['gated']:
+        wa, wb = lw[:, ts.meta == a][:, 0], lw[:, ts.meta == b][:, 0]
+        top = torch.maximum(wa, wb)
+        co = float(((wa > top - 4.0) & (wb > top - 4.0)).double().mean())
+        assert co > 0.1, (a, b, co)
+        assert bool((q['dlw'][:, a] < -6.0).any()) and bool((q['dlw'][:, b] < -6.0).any())
 
 
 def test_cc_separation_guard():
-    """The cc separation guard refuses a position amplitude of 2 widths (two sibling heads merge: 0 kT at c = -0.69)
-    and accepts the zoo's H2-CC settings (0.5 widths) on its training grid and held-out midpoints, recording the
-    smallest barrier (>= 1.8 kT). (At 8 widths the basins scatter apart and the guard passes: it scores collisions,
-    not motion size.)"""
+    """The cc separation guard refuses a position amplitude of 2 widths (two sibling heads merge: 0 kT at c = -0.69,
+    below b_nest[0] = 0.5 kT) and accepts the zoo's H2-CC settings (0.5 widths per basin, 4 widths per major) on its
+    training grid and held-out midpoints, recording the smallest barrier (>= 0.5 kT). (At 8 widths the basins scatter
+    apart and the guard passes: it scores collisions, not motion size.)"""
     from target import real_conditions
     pts = torch.cat([real_conditions(16, 1, 1000, 'grid'), real_conditions(15, 1, 2000, 'mid')])
     try:
@@ -343,8 +355,34 @@ def test_cc_separation_guard():
     else:
         raise AssertionError('amplitude 2 accepted')
     t = MixtureTarget(N=12, kinds='c' * 12, d_c=1, M=1, sigma=0.006, hier=H2, check_c=pts,
-                      cc=dict(pos_amp=0.5, pos_rough=0.5, w_amp=1.0, w_rough=0.5, width_amp=0.3, level_amp=2.0, gates=3))
-    assert t.cc_sep_min >= 1.8
+                      cc=dict(pos_amp=0.5, pos_rough=0.5, w_amp=1.0, w_rough=0.5, width_amp=0.3, level_amp=2.0, gates=3,
+                              gate_thr=-0.5, pos_major_amp=4.0, pos_major_rough=0.5))
+    assert t.cc_sep_min >= 0.5
+
+
+def test_cc_major_motion_is_rigid():
+    """cc_pos_major_amp 4 alone on H2 (d_c 1, 401 points of c): every pair of basins in one major keeps its wrapped
+    offset (1e-12), basins of different majors move differently, and a major's displacement over c spans > 4
+    geometric-mean widths; the major field's draws come after every other field's, so adding it leaves the other
+    fields' amplitudes bit for bit."""
+    c = torch.linspace(-1, 1, 401, dtype=torch.float64)[:, None]
+    t = MixtureTarget(N=12, kinds='c' * 12, d_c=1, M=1, sigma=0.006, hier=H2, cc=dict(pos_major_amp=4.0),
+                      check_c=c[::40])
+    mu = t.mu(c)
+    maj = t.groups['major']
+    rel = _wrap_t(mu[:, :, None] - mu[:, None])                              # [n, M, M, N]
+    same = maj[:, None] == maj[None]
+    assert float((rel - rel[:1]).abs().amax(-1)[:, same].max()) < 1e-12
+    assert float((rel - rel[:1]).abs().amax(-1)[:, ~same].max()) > 1e-3
+    span = float(_wrap_t(mu[::10, None] - mu[None, ::10]).norm(dim=-1).max())   # [41, 41, M] pairs of c
+    assert span > 4.0 * t.cc['w_geo'], span / t.cc['w_geo']
+    t0 = MixtureTarget(N=12, kinds='c' * 12, d_c=1, M=1, sigma=0.006, hier=H2, cc=dict(pos_amp=0.5), check_c=c[::40])
+    t1 = MixtureTarget(N=12, kinds='c' * 12, d_c=1, M=1, sigma=0.006, hier=H2, cc=dict(pos_amp=0.5, pos_major_amp=4.0),
+                       check_c=c[::40])
+    for name in ('pos', 'w', 'width', 'level', 'gate'):
+        assert all(torch.equal(a, b) for a, b in zip(t0.cc['A'][name], t1.cc['A'][name])), name
+    assert all(torch.equal(a, b) for a, b in zip(t0.cc['W'] + t0.cc['U'], t1.cc['W'] + t1.cc['U']))
+    assert torch.equal(t0.log_w(c), t1.log_w(c)) and not torch.equal(t0.mu(c), t1.mu(c))
 
 
 def test_mixed_rows_and_pushforward():
