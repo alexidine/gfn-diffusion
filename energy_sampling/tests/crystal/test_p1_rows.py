@@ -85,6 +85,56 @@ def _store(crystals):
     return data
 
 
+NETS = Path('D:/crystal_datasets/conditional/pool8x6_dec03_pull/net02')
+EXP6_PARAMS = Path(__file__).resolve().parents[2] / 'energies' / 'exp6_params' / 'tuned_v2.json'
+
+
+def _real_store(sg, n_conditions=2, rows_per_condition=3):
+    """A store of real exp-6 search rows (tuned_v2, MMFF charges from SMILES): the first rows of the first conditions
+    of a local pool8x6_dec03 net file, through data_processing/net_to_store.py::shard (skipped when absent)."""
+    from data_processing import net_to_store as NS
+    files = sorted((NETS / f'sg{sg}').glob('*_net.pt'))
+    if not files:
+        pytest.skip(f'no net file under {NETS / f"sg{sg}"}')
+    net = torch.load(files[0], weights_only=False)
+    cond = net['condition'].long()
+    pick = [int(c) for c in torch.unique(cond)[:n_conditions]]
+    rows = torch.cat([torch.nonzero(cond == c).flatten()[:rows_per_condition] for c in pick])
+    remap = torch.full((len(net['keys']),), -1, dtype=torch.long)
+    remap[torch.tensor(pick)] = torch.arange(len(pick))
+    keys = [net['keys'][c] for c in pick]
+    ids = {k[0] for k in keys}
+    tiny = dict(net, keys=keys, molecules=[m for m in net['molecules'] if m.identifier in ids],
+                condition=remap[cond[rows]].to(torch.int32))
+    for k in ('x', 'hand', 'f_kT', 'E', 'E_min', 'group', 'start_index', 'stage', 'step'):
+        if k in net:
+            tiny[k] = net[k][rows]
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / 'net.pt'
+        torch.save(tiny, path)
+        split = {m.identifier: ('train', str(m.smiles)) for m in tiny['molecules']}
+        parts, _ = NS.shard(str(path), split, radius=None, window_kT=1e9)
+    return parts['train']
+
+
+@pytest.mark.parametrize('sg, N, boxes', [(14, 8, 'all'), (2, 8, 'random'), (61, 8, 'all')])
+def test_real_exp6_rows_score_their_stored_energy_in_p1_boxes(sg, N, boxes):
+    """The trainer's exp6 currency: stored search energies (tuned_v2, kJ/mol per molecule) against the exp6 energy of
+    the P1 boxes, built in the trainer's frame (std_orientation False) with each molecule's SMILES for the charges."""
+    if not EXP6_PARAMS.exists():
+        pytest.skip(f'{EXP6_PARAMS} absent')
+    data = _real_store(sg)
+    p1 = P1.store_to_p1(data, N, boxes=boxes, generator=torch.Generator().manual_seed(0))
+    b = P1.crystals_from_rows(p1)
+    smiles = {m.identifier: str(m.smiles) for m in data['molecules']}
+    b.smiles = ['|'.join([smiles[p1['keys'][int(c)][0]]] * N) for c in p1['condition'].tolist()]
+    with torch.no_grad():
+        e = b.analyze(['exp6'], cutoff=10, supercell_size=10, std_orientation=False,
+                      exp6_params=str(EXP6_PARAMS), exp6_charges='mmff')['exp6'].double()
+    assert torch.allclose(e, p1['E'].double(), atol=2e-2), (sg, (e - p1['E'].double()).abs().max(), e, p1['E'])
+
+
 def test_bytes_per_row():
     # cell 24 + N (centroid 12 + rotvec 12 + hand 1) + condition 4 + E 4 + source 8 + box 2
     assert P1.bytes_per_row(8) == 24 + 8 * 25 + 4 + 4 + 8 + 2 == 242
