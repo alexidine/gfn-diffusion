@@ -73,9 +73,8 @@ def agg(rows):
 
 
 def toys():
-    import inspect
     os.environ.setdefault('ZOO_LEVEL', '5')
-    from target import MixtureTarget
+    import run
     from ladder import _U, _UP2
     probs = {'U-Base': _U, 'U-Many': _UP2['UM'], 'U-Str': _UP2['US'], 'U-Dim8': _UP2['U8'],
              'U-Rot': dict(_U, kinds='cccc', aniso=10.0, rot=1),
@@ -84,10 +83,9 @@ def toys():
              'U-RotMany': dict(_U, N=8, kinds='c' * 8, M=16, weight_spread=1.0, anchor_mode='equal', aniso=10.0,
                                rot=1),
              'U-Dim16': dict(_U, N=16, kinds='bc' * 8)}
-    keys = set(inspect.signature(MixtureTarget.__init__).parameters) - {'self'}
     out = {}
     for name, p in probs.items():
-        t = MixtureTarget(**{k: v for k, v in p.items() if k in keys})
+        t = run.make_target({**run.DEFAULTS, **p}, 'cpu')   # the run's own target (target_seed, families)
         c = torch.zeros(1, t.d_c, dtype=torch.float64)
         mass = t.mode_mass(c)[0].numpy()
         rows = []

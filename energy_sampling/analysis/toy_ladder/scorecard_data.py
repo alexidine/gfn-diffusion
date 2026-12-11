@@ -21,7 +21,8 @@ import torch
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import ladder  # noqa: E402
-from target import MixtureTarget, _wrap  # noqa: E402
+import run  # noqa: E402
+from target import _wrap  # noqa: E402
 
 R = ladder.ROOT
 
@@ -155,10 +156,9 @@ DIMS = [  # key, how it is read from a run
 # --------------------------------------------------------------------------- target descriptors (measured)
 @torch.no_grad()
 def describe(c):
-    t = MixtureTarget(N=c['N'], kinds=c['kinds'], d_c=c['d_c'], M=c['M'], sigma=c['sigma'], smooth=c['smooth'],
-                      mode_amp=c['mode_amp'], weight_spread=c['weight_spread'], level_amp=c['level_amp'],
-                      n_feat=c['n_feat'], seed=c['target_seed'], aniso=c.get('aniso', 1.0))
-    C = t.sample_conditions(c['n_cond'], seed=1000 + c['target_seed'])
+    c = {**run.DEFAULTS, **c}   # a config saved before a key existed: its default
+    t = run.make_target(c, 'cpu')   # the run's own target (condition families included)
+    C = t.sample_conditions(c['n_cond'], seed=1000 + c['target_seed'], draw=c['cond_draw'])
     g = torch.Generator().manual_seed(0)
     mass = t.mode_mass(C)                                                     # [n, M]
     mu = t.mu(C)                                                              # [n, M, N]
@@ -170,8 +170,8 @@ def describe(c):
         H = -(t.log_r(x, ci.expand(4096, -1)) - t.log_z(ci)).mean()
         fill.append(float(H) - c['N'] * math.log(2.0))                      # log(share of the space the basins fill)
         best = math.inf
-        for a in range(c['M']):
-            for b in range(a + 1, c['M']):
+        for a in range(t.M):
+            for b in range(a + 1, t.M):
                 d = mu[i, b] - mu[i, a]
                 d = torch.where(t.circ, _wrap(d), d)
                 path = t.fold(mu[i, a][None] + ts[:, None] * d[None])
@@ -192,8 +192,11 @@ def describe(c):
     def step(m):   # [k, M, N] consecutive centre differences, wrapped on circular rows -> [k-1, M] lengths in sigma
         dm = m[1:] - m[:-1]
         return torch.where(t.circ, _wrap(dm), dm).norm(dim=-1) / c['sigma']
+    if t.k_cols:   # discrete columns in front: discrete condition 0 along the real axis
+        grid = t._cond_rows(torch.zeros(grid.shape[0], dtype=torch.long), grid)
     travel = step(t.mu(grid)).sum(0)                                          # [M]
-    Cs = C[C[:, 0].argsort()]
+    C0 = C[t.cond_index(C) == 0]   # neighbours along the real axis within one discrete condition
+    Cs = C0[C0[:, t.k_cols].argsort()]
     neigh = step(t.mu(Cs))                                                    # [n-1, M]
     return dict(fill_1_in=float(torch.exp(-fill.median())), barrier_med_kT=float(barrier.median()),
                 barrier_p10_kT=float(barrier.quantile(0.1)), smallest_share_med=float(small.median()),
