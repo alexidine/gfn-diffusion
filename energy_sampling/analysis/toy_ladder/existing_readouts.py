@@ -40,7 +40,7 @@ import torch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from target import MixtureTarget  # noqa: E402
+import run  # noqa: E402
 
 ROOT = 'D:/crystal_datasets/local_runs/toy_ladder'
 BATTERIES = [f'dx{i}' for i in range(1, 10)]
@@ -59,18 +59,16 @@ _EXACT = {}
 
 def exact_ref(cfg, n_draw=4096):
     """(peak, median log p of exact draws, analytic median, peak with box truncation) on the run's training conditions."""
-    key = tuple(cfg[k] for k in ('N', 'kinds', 'd_c', 'M', 'sigma', 'smooth', 'mode_amp', 'weight_spread', 'level_amp',
-                                 'n_feat', 'target_seed', 'n_cond'))
+    cfg = {**run.DEFAULTS, **cfg}   # a config saved before a key existed: its default
+    key = json.dumps({k: cfg[k] for k in run.START_KEYS}, sort_keys=True, default=str)
     if key in _EXACT:
         return _EXACT[key]
-    t = MixtureTarget(N=cfg['N'], kinds=cfg['kinds'], d_c=cfg['d_c'], M=cfg['M'], sigma=cfg['sigma'],
-                      smooth=cfg['smooth'], mode_amp=cfg['mode_amp'], weight_spread=cfg['weight_spread'],
-                      level_amp=cfg['level_amp'], n_feat=cfg['n_feat'], seed=cfg['target_seed'])
-    C = t.sample_conditions(cfg['n_cond'], seed=1000 + cfg['target_seed'])
+    t = run.make_target(cfg, 'cpu')   # the run's own target (condition families included)
+    C = t.sample_conditions(cfg['n_cond'], seed=1000 + cfg['target_seed'], draw=cfg['cond_draw'])
     rep = C.repeat_interleave(n_draw, 0)
     x, _ = t.sample(rep, gen=torch.Generator().manual_seed(12345))
     lp = (t.log_r(x, rep) - t.log_z(C).repeat_interleave(n_draw)).numpy()
-    N, M, s = cfg['N'], cfg['M'], cfg['sigma']
+    N, M, s = cfg['N'], t.M, cfg['sigma']
     peak = math.log(1.0 / M) - 0.5 * N * math.log(2 * math.pi * s * s)
     chi2_med = float(np.median(np.random.default_rng(0).chisquare(N, 2_000_000)))
     # peak relative to log Z with the box truncation kept: log p(mu_m) = log w_m + log n(mu_m) - log Z
