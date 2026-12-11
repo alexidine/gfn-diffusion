@@ -511,6 +511,8 @@ class MixtureTarget:
                                 hd.append(cc_[h2i:h2i + 1])
                             else:
                                 a = cc_[h2i]
+                        if not hd:   # the condition's first head when every unit is its own (disc_rho 1): no other
+                            break    # head to keep apart from, so the candidate is accepted
                         E = line_energy_batch(torch.cat(mus), torch.cat(Rs), torch.cat(ss), torch.cat(ws), a,
                                               torch.cat(hd))
                         if min(line_barrier(e) for e in E) < b_major:

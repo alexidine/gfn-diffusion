@@ -238,6 +238,25 @@ def test_own_basins():
             assert float((t.resp(x, rep).argmax(1) == m).double().mean()) >= 0.99, (k, m)
 
 
+def test_fully_disjoint_conditions():
+    """disc_rho 1 on H2 x 4 conditions (every basin of every condition its own: totally disjoint surfaces) builds: every
+    cell is own, slot masses equal the rho-0 target's, and each own head sits behind >= b_major (10 kT) from every
+    other own head of its condition."""
+    t0 = _h2(n_disc=4, disc_op='sperm_t')
+    t = _h2(n_disc=4, disc_op='sperm_t', disc_rho=1.0)
+    assert bool(t.own.all())
+    C = t.sample_conditions(4, 1)
+    assert torch.allclose(t.mode_mass(C), t0.mode_mass(C), atol=1e-14, rtol=0)
+    lw, meta = t.hier['logw'], t.hier['meta']
+    heads = [int(cm[lw[cm].argmax()]) for cm in ((meta == j).nonzero().flatten() for j in range(int(meta.max()) + 1))]
+    for k in range(4):
+        mu = t.mu(C[k:k + 1])[0]
+        for i, h in enumerate(heads):
+            others = torch.tensor([g for g in heads if g != h])
+            E = line_energy_batch(mu, t.Rk[k], t.sig, lw, mu[h], mu[others], G=401)
+            assert min(line_barrier(e) for e in E) >= 10.0 - 1e-9, (k, h)
+
+
 def test_condition_input_columns():
     """cond_in: the discrete columns are the one-hot (K), the operation [vec(P_k) | t_k] (144 + 12 with 'sperm_t',
     144 with 'sperm') or both; cond_index reads each back as 0..K-1."""
