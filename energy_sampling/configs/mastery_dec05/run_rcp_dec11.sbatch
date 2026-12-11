@@ -9,16 +9,16 @@
 #SBATCH --job-name=rcp11
 #SBATCH --output=/scratch/mk8347/projects/gfn_cond/gfn-diffusion/energy_sampling/configs/mastery_dec05/%x_%A_%a.out
 
-# rcp_dec11 (owner 2026-12-11): the open-knob battery on the provisional unconditional recipe. Baseline B: Hessian-shaped
-# kicks as dec11 (MLE 2.5x each basin axis's width, stored rows 1x), fresh draws every 8 TB steps, replay rows at most 512
-# TB steps old (replay store sized from it: replay_cap_auto), replay-gap floor -0.1 nats, store-overfit target 1.0 nat,
-# re-kick start 32, overfit sensor on every 8th store slot. One change per config: B-long (27k TB steps), isotropic MLE
-# kicks at log-uniform radii 1-100 sigma (isoMLE), the same plus stored rows at 0.5-10 sigma (isoAll), relative overfit
-# target max(0.1, 1.0 x fresh misfit), relative gap floor -max(0.1, 0.3 x fresh misfit), no final LR decay, store growth
-# to 2x, 2 / 8 copies per anchor, stored-row kicks 0.5x / 2x, k16, age 128, 512 fresh draws at LR 2.8e-4, re-kick start
-# 128. H3-24 and H5, seeds 0-1: 16 configs, 64 runs, index ${TOY_ROOT}/zoo13/index.jsonl (generator:
-# D:/crystal_datasets/local_runs/toy_ladder_rcp_dec11/make_index.py). Queue order = importance (B-long first, so it
-# starts at once on every task).
+# rcp_dec11 (owner 2026-12-11): the open-knob battery on the provisional unconditional recipe. Baseline B: crystal-like
+# kicks (isotropic, log-uniform radius 0.195-7.75 sigma for MLE draws and stored rows alike: top cost ~6 nats, 1.6
+# decades, as the crystal's Å law), fresh draws every 8 TB steps, replay rows at most 512 TB steps old (replay store
+# sized from it), replay-gap floor -0.1 nats, store-overfit target 1.0 nat, re-kick start 32, overfit sensor on every
+# 8th store slot. One change per config: B-long (27k TB steps); kicks: Hessian (dec11), top cost 1.5 / 24 nats, span
+# 0.8 / 2.4 decades; relative overfit target max(0.1, 1.0 x fresh misfit); relative gap floor -max(0.1, 0.3 x fresh
+# misfit); no final LR decay; store growth to 2x; 2 / 8 copies per anchor; stored-row kicks 0.5x / 2x; k16; age 128;
+# 512 fresh draws at LR 2.8e-4; re-kick start 128. H3-24 and H5, seeds 0-1: 19 configs, 76 runs, index
+# ${TOY_ROOT}/zoo13/index.jsonl (generator: D:/crystal_datasets/local_runs/toy_ladder_rcp_dec11/make_index.py). Queue
+# order = importance (B-long first, so it starts at once on every task).
 # Termination: a task launches nothing after ZOO_HOURS (4 h); every run stops at its max_minutes (300; B-long 540,
 # launched first), so every task ends by 4 h + 5 h = 9 h, and B-long by 9 h, inside --time 10 h. Resubmitting resumes.
 #   cd /scratch/mk8347/projects/gfn_cond/gfn-diffusion && git pull && sbatch energy_sampling/configs/mastery_dec05/run_rcp_dec11.sbatch
@@ -53,7 +53,7 @@ PROJECT_ROOT=/scratch/mk8347/projects/gfn_cond
 PYLIBS=/scratch/mk8347/pylibs
 WORKDIR=${PROJECT_ROOT}/gfn-diffusion/energy_sampling
 BATTERY=${WORKDIR}/configs/mastery_dec05
-TOY_ROOT=/scratch/mk8347/data/toy_ladder_rcp_dec11   # rcp_dec11: 64 runs, open-knob battery above; ZOO_LEVEL=13; own root; index copied up by globus BEFORE submitting
+TOY_ROOT=/scratch/mk8347/data/toy_ladder_rcp_dec11   # rcp_dec11: 76 runs, open-knob battery above; ZOO_LEVEL=13; own root; index copied up by globus BEFORE submitting
 LOGS=${BATTERY}/joblogs
 WORKERS=${WORKERS:-16}
 ZOO_HOURS=${ZOO_HOURS:-4}   # no launch after 4 h; runs bounded at 300 min (B-long 540, launched first) -> every task ends by 9 h < --time 10 h
