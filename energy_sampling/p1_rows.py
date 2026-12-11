@@ -235,6 +235,42 @@ def crystals_from_rows(data, rows=None):
     return collate_data_list(out, max_z_prime=N)
 
 
+def principal_frames(molecules) -> dict:
+    """identifier -> Ip [3, 3] float64, the matrix MXtalTools' std_orientation True build applies to each molecule
+    (crystal_building/utils.py::align_mol_batch_to_standard_axes at hand +1, computed on the CPU): rows the heavy-atom
+    principal axes with that function's sign conventions. det Ip = -1 where those axes form a left-handed frame on the
+    stored coordinates."""
+    from mxtaltools.crystal_building.utils import align_mol_batch_to_standard_axes
+    from mxtaltools.dataset_utils.utils import collate_data_list
+    mols = list(molecules)
+    b = collate_data_list([m.clone().cpu() for m in mols])
+    _, rot = align_mol_batch_to_standard_axes(b, handedness=torch.ones(len(mols), 1), return_rot=True)
+    return {str(m.identifier): rot[i].double() for i, m in enumerate(mols)}
+
+
+def convert_frame(data, std_orientation: bool) -> dict:
+    """The same rows posed for the other frame. With P = R diag(hand, 1, 1) a row's pose and Ip the molecule's
+    principal_frames matrix, the two builds put the same atoms where P_stored = P_standard Ip (std_orientation False
+    and True), so P_standard = P_stored Ip^T; each new pose is split by proper_rotvecs, and a hand flips where
+    det Ip = -1, which can move a row to another (identifier, N+, N-) key. Every other column is kept."""
+    from mxtaltools.crystal_building.zp_doubling import proper_rotvecs
+    from mxtaltools.common.geometry_utils import rotvec2rotmat
+    if bool(data['std_orientation']) == bool(std_orientation):
+        return data
+    n, N = int(data['cell'].shape[0]), int(data['n_molecules'])
+    frames = principal_frames(data['molecules'])
+    ident = [str(data['keys'][int(c)][0]) for c in data['condition'].tolist()]
+    Ip = torch.stack([frames[i] for i in ident])  # [n, 3, 3]
+    M = Ip if not std_orientation else Ip.transpose(1, 2)  # to stored: P Ip; to standard: P Ip^T
+    flip = torch.ones(n, N, 3, dtype=torch.float64)
+    flip[..., 0] = data['hand'].double()
+    P = rotvec2rotmat(data['rotvec'].double().reshape(-1, 3)).double().reshape(n, N, 3, 3) * flip[:, :, None, :]
+    rv, h = proper_rotvecs((P @ M[:, None]).reshape(-1, 3, 3))
+    return build(data['cell'], data['centroid'], rv.reshape(n, N, 3), h.reshape(n, N).round().to(torch.int8), ident,
+                 data['molecules'], std_orientation, E=data['E'], source=data['source'], box=data['box'],
+                 record=dict(data.get('record', {}), converted_from_std_orientation=bool(data['std_orientation'])))
+
+
 def rdfs(crystals, std_orientation: bool, batch_size: int = 32) -> torch.Tensor:
     """[n, channels, bins] envwise RDFs of crystals (a collated batch or a list of MolCrystalData), the fingerprint of
     MXtalTools' crystal_search/coordinator.py (RDF_KW) read in the frame the crystals' poses act on. It does not

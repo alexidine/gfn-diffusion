@@ -135,6 +135,34 @@ def test_real_exp6_rows_score_their_stored_energy_in_p1_boxes(sg, N, boxes):
     assert torch.allclose(e, p1['E'].double(), atol=2e-2), (sg, (e - p1['E'].double()).abs().max(), e, p1['E'])
 
 
+@pytest.mark.parametrize('mirror', [False, True])
+def test_frame_conversion_keeps_the_crystal(mirror):
+    """store rows (trainer's frame) re-posed for MXtalTools' default frame and back: same energy per molecule in
+    each frame, same poses after the round trip. mirror=True stores each molecule's mirror image, so its principal
+    frame has the other handedness and the conversion flips hands."""
+    crystals = _crystals('mini_new_csd.pt', 14, 2)
+    data = _store(crystals)
+    if mirror:
+        data = dict(data, molecules=[P1.mirrored(m) for m in data['molecules']])
+        for m, m0 in zip(data['molecules'], _store(crystals)['molecules']):
+            m.identifier = m0.identifier
+    p1 = P1.store_to_p1(data, 8, boxes='all')
+    std = P1.convert_frame(p1, True)
+    assert std['std_orientation'] and not p1['std_orientation']
+    dets = torch.stack([torch.linalg.det(f) for f in P1.principal_frames(data['molecules']).values()])
+    with torch.no_grad():
+        e0 = P1.crystals_from_rows(p1).analyze(['elj'], cutoff=10.0, std_orientation=False)['elj']
+        e1 = P1.crystals_from_rows(std).analyze(['elj'], cutoff=10.0, std_orientation=True)['elj']
+    assert torch.allclose(e0, e1, rtol=1e-4, atol=1e-3), (e0, e1)
+    flipped = bool((std['hand'] != p1['hand']).any())
+    assert flipped == bool((dets < 0).any()), (dets, flipped)
+    back = P1.convert_frame(std, False)
+    assert torch.equal(back['hand'], p1['hand'])
+    R0 = torch.as_tensor(p1['rotvec']).double()
+    R1 = torch.as_tensor(back['rotvec']).double()
+    assert torch.allclose(R0, R1, atol=1e-4), (R0 - R1).abs().max()
+
+
 def test_bytes_per_row():
     # cell 24 + N (centroid 12 + rotvec 12 + hand 1) + condition 4 + E 4 + source 8 + box 2
     assert P1.bytes_per_row(8) == 24 + 8 * 25 + 4 + 4 + 8 + 2 == 242
