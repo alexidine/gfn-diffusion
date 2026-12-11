@@ -479,7 +479,7 @@ if LEVEL in (13, 14):   # owner, 2026-12-06: "go further afield. Harder problems
     # is H2 itself (target.py: a single condition has no shift and no one-hot column)
     def _hc(K):
         return _merge(_H11, hier=_hj(majors=6, metas=4, nests=1), m_s=64, mle_copies=128, tb_copies=128,
-                      n_disc=K, disc_w=2.0, disc_level=2.0, n_cond=K, n_held=K, conds_per_step=K, eval_conds=K,
+                      n_disc=K, disc_w=1.0, disc_level=2.0, n_cond=K, n_held=K, conds_per_step=K, eval_conds=K,
                       eval_held=0, mle_batch=512 * K, eval_samples=16384, strat_samples=1024,
                       max_minutes=240.0 if K == 1 else 480.0)
     _X13.update({'H2-C4': _hc(4), 'H2-C1': _hc(1)})
@@ -491,7 +491,7 @@ if LEVEL in (13, 14):   # owner, 2026-12-06: "go further afield. Harder problems
                   'U-Narrow4': '4-D, 4 round basins of width 0.0025 (an eighth of the usual)',
                   'U-Many256': '4-D, 256 basins, masses over 4 decades',
                   'U-Dim32': '32-D, 4 equal round basins',
-                  'H2-C4': 'H2 under 4 discrete conditions (one-hot), basin weights shifted ~2 nats per condition',
+                  'H2-C4': 'H2 under 4 discrete conditions (one-hot), basin weights shifted by up to 2 nats between conditions',
                   'H2-C1': 'H2 through the conditional code path with one condition (= H2)'}
 if LEVEL == 14:   # owner, 2026-12-07: replay ("a naive replay recipe to build around": store every live draw, replace
     # forward draws by replay draws on most steps, live draws every N steps; then how, when and why to draw what replay

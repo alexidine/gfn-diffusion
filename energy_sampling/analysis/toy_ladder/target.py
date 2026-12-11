@@ -30,9 +30,9 @@ R^{d_c}], and condition k shifts every basin's log-weight by D[k, m] and the lev
     log w(k, c) = log_softmax(phi(c) B + D[k]),   b(k, c) = phi(c) L + b[k]
 
 Basin centres and shapes are the same in every condition (delta = 0) and every basin is present in every condition.
-D ~ N(0, disc_w^2) per (k, m) and b ~ N(0, disc_level^2) per k, from their own generator (seed + 4242), each centred
-over k and rescaled by sqrt(K / (K - 1)) so a cell's shift keeps sd disc_w (resp. disc_level) and the average
-condition is the base target. K = 1: no shift (a centred single row is zero) and no one-hot column (a one-hot over one
+D ~ U(-disc_w, disc_w) per (k, m), centred over k (owner 2026-12-10: weights shift by up to 2 nats between
+conditions, i.e. disc_w 1), and b ~ N(0, disc_level^2) per k centred over k and rescaled by sqrt(K / (K - 1)), from
+their own generator (seed + 4242); the average condition is the base target. K = 1: no shift (a centred single row is zero) and no one-hot column (a one-hot over one
 condition carries no information), so n_disc 1 is the base target bit for bit. log Z(k, c), mode masses and exact
 draws go through log_w / level, so they stay exact per condition."""
 import math
@@ -304,9 +304,9 @@ class MixtureTarget:
             gd = torch.Generator().manual_seed(int(seed) + 4242)
             Kd = self.n_disc
             sc = math.sqrt(Kd / (Kd - 1.0))
-            D = torch.randn(Kd, self.M, generator=gd, dtype=torch.float64) * float(disc_w)
+            D = (2.0 * torch.rand(Kd, self.M, generator=gd, dtype=torch.float64) - 1.0) * float(disc_w)
             b = torch.randn(Kd, generator=gd, dtype=torch.float64) * float(disc_level)
-            self.D = ((D - D.mean(0, keepdim=True)) * sc).to(self.dev)
+            self.D = (D - D.mean(0, keepdim=True)).to(self.dev)
             self.b_k = ((b - b.mean()) * sc).to(self.dev)
 
     # ---------------------------------------------------------------- condition functions

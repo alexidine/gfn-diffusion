@@ -115,7 +115,7 @@ DEFAULTS = dict(
       # sets M itself (majors x metas x nests); needs d_c 0, every row circular; '' = off
       # aniso r > 1: stretched basins (target.py: stiff/soft width ratio r)
     # discrete conditions (target.py, 2026-12-11): n_disc K >= 2 one-hot conditions, each shifting the basin log-weights
-    # by N(0, disc_w^2) per (condition, basin) and the level by N(0, disc_level^2) (centred over conditions); basin
+    # by U(-disc_w, disc_w) per (condition, basin) and the level by N(0, disc_level^2) (centred over conditions); basin
     # positions shared. n_cond must be K (each condition once). n_disc 1 = the base target (no shift, no one-hot column)
     n_disc=0, disc_w=0.0, disc_level=0.0,
     # prior_holes (needs n_disc >= 2, anchor_mode equal): the prior (anchors, so the MLE and TB stored rows built from
