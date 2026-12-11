@@ -72,6 +72,8 @@ def mle(store, smiles, batch=uni.BATCH, mle_steps=MLE_STEPS, ram_gb=RAM_GB):
     first = stages[0]
     first['on_exit'] = ['snapshot:phase1_exit', 'stop']
     cfg['protocols'][cfg['protocol']]['stages'] = [first]
+    assert cfg.get('ema_decay') is None, cfg.get('ema_decay')
+    cfg['ema_decay'] = 0.999    # the MLE weight average the TB arms start from (toy mle_ema, tb_from_ema)
     cfg.update(tag=TAG, run_name=ARM, epochs=mle_steps + uni.LOOP_MARGIN)
     return cfg
 
@@ -113,7 +115,6 @@ def tb(store, smiles, name, peak, source, batch=uni.BATCH, tb_steps=TB_STEPS, ra
     t['fracs'] = dict(TB_FRACS)
     for branch, knee in TB_KNEES.items():
         t['loss_coeffs'][branch]['beta'] = knee
-    assert cfg.get('ema_decay') is None, cfg.get('ema_decay')
     cfg['ema_decay'] = 0.999
     assert cfg['grad_clip_guard']['enabled'] is True, cfg['grad_clip_guard']
     cfg['grad_clip_guard']['mode'] = 'rel'

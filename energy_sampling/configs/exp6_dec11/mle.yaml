@@ -543,3 +543,4 @@ energy_config:
 zsg_panel:
   enabled: true
   molecules: 64
+ema_decay: 0.999
