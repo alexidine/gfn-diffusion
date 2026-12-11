@@ -861,8 +861,14 @@ function drawPanel(P) {
     const ys = []; let xe = 0;
     for (const r of rs) { const t = hp.find(q => q.r === r); if (!t) continue; const A = t.L.x.length ? t.L : t.E; if (A.x.length) { ys.push(A.y[A.y.length - 1]); xe = Math.max(xe, A.x[A.x.length - 1]); } }
     if (!ys.length) return '';
-    let y = mean(ys);
-    for (const o of labs) if (Math.abs(o - y) < 14) y = o + (y >= o ? 14 : -14);
+    // the nearest slot (14 px steps, nearer side first) at least 14 px from every earlier label; each earlier label
+    // blocks at most 2 slots, so one of the first 2n + 1 slots is free and the search ends
+    const y0 = mean(ys);
+    let y = y0;
+    for (let k = 0; k <= 2 * labs.length; k++) {
+      const c = y0 + (k % 2 ? 1 : -1) * Math.ceil(k / 2) * 14;
+      if (labs.every(o => Math.abs(o - c) >= 14)) { y = c; break; }
+    }
     labs.push(y);
     const x = Math.max(m.l, Math.min(xe + 5, m.l + iw + 4, W - textW(txt)));
     return `<text class="${cls}" x="${x.toFixed(1)}" y="${y.toFixed(1)}" dy="4">${esc(fit(txt, W - x))}</text>`;
