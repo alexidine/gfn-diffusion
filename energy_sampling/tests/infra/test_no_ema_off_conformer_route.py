@@ -1,10 +1,12 @@
-"""Only ConformerModeller keeps an EMA model; for every other modeller `ema_model` IS `gfn_model`.
+"""Only ConformerModeller keeps an EMA model; for every other modeller `ema_model` IS `gfn_model`
+(model.kind nf keeps a weight average instead, utils.WeightAverage, pinned by
+tests/infra/test_nf_weight_average.py).
 
 Pinned here:
-  * mk_dev carries no ema_decay and config_invariants.ema_decay_is_conformer_only is silent
+  * mk_dev carries no ema_decay and config_invariants.ema_decay_route_and_value is silent
     on it (the rule's mutation tests are in tests/config/test_config_invariants.py);
-  * Modeller.init_gfn raises on a non-null ema_decay before building anything, unless the
-    modeller is a ConformerModeller (utils.keeps_ema_copy);
+  * Modeller.init_gfn raises on a non-null ema_decay before building anything on the SDE
+    policy, unless the modeller is a ConformerModeller (utils.keeps_ema_copy);
   * Modeller.update_ema_model is a no-op on an aliased model even with a decay set (an EMA
     step of a module onto itself rescales its weights);
   * Checkpointer.save writes no `model_eval` for any other modeller, and load_full /
@@ -30,7 +32,7 @@ from energy_sampling.train import Modeller
 
 pytestmark = pytest.mark.fast
 
-RULE = 'ema_decay_is_conformer_only'
+RULE = 'ema_decay_route_and_value'
 MK_DEV = Path(__file__).resolve().parents[2] / 'configs' / 'mk_dev.yaml'
 
 

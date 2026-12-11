@@ -36,9 +36,13 @@ declares:
                     set_traj_checkpoint:<0|1>; freeze_pb[:full|head] /
                     unfreeze_pb (P_B snapshot, Modeller.set_pb_freeze --
                     on_enter of the stage after the MLE warm-start is the
-                    measured place, configs/local_pb_freeze); ACTIONS below is the authoritative
+                    measured place, configs/local_pb_freeze); start_from_ema
+                    (first on_enter action only: the live weights become the outgoing
+                    stage's weight average, model.kind nf with ema_decay);
+                    ACTIONS below is the authoritative
                     list) -- the route-specific physics; everything generic
-                    (optimizer rebuild, monitor cooldown, LR re-warm) happens
+                    (optimizer rebuild, monitor cooldown, LR re-warm, the
+                    weight average's restart) happens
                     automatically at EVERY transition.
                     NB the first stage is never ENTERED via a transition, so its
                     on_enter does not fire -- put entry actions on the stage
@@ -56,6 +60,11 @@ declares:
                     step metric, so this is the only OR a stage can express --
                     and progress_gate reads 0 below its min_history, so an exit
                     on it alone is an unbounded wait. Absent = no bound.
+  grad_clip         how step_loss clips the policy gradient in this stage
+                    (STAGE_GRAD_CLIPS): 'guard' (absent; the grad_clip_guard
+                    block decides, static gradient_norm_clip when it is off),
+                    'static' (the whole model at gradient_norm_clip, the guard
+                    not fed) or 'none' (no clip, the guard not fed)
 
 Balance rules (kind: lexicographic) walk in order; the FIRST violated rule's
 `boost` (a mode name, or a {mode: weight} mix -- same form as default_boost)
@@ -179,6 +188,10 @@ ROLLOUT_CONDITION_DRAWS = ('iid', 'cycle', 'under_drawn')
 #: (models/group_draw.py), mixed with rollout_group_draw_uniform_frac of the uniform draw
 ROLLOUT_GROUP_DRAWS = ('uniform', 'level')
 ROLLOUT_GROUP_UNIFORM_FRAC = 0.1
+#: stage `grad_clip`: the policy-gradient clip train.py::Modeller.step_loss applies in the stage. 'guard' (the code
+#: default) = what the grad_clip_guard block says; 'static' = the whole model at gradient_norm_clip; 'none' = no clip.
+#: Under 'static' and 'none' the guard is not fed. Not 'off': YAML reads a bare off as false.
+STAGE_GRAD_CLIPS = ('guard', 'static', 'none')
 STAGE_FLAGS =('update_log_z', 'scramble_conditions', 'weighted_condition_sampling',
                'buffers_active', 'weighted_bwd_sampling', 'z_calibration')
 
@@ -194,7 +207,7 @@ MLE_GATE_DEFAULTS = {
 ACTIONS = ('snapshot', 'snapshot_prior', 'bootstrap_z', 'seed_prior_from_anchors',
            'reseed_prior_from_dataset', 'rebuild_prior_by_churn', 'set_lr_flow',
            'set_lr_policy', 'set_max_batch_size', 'set_traj_checkpoint', 'stop',
-           'freeze_pb', 'unfreeze_pb')
+           'freeze_pb', 'unfreeze_pb', 'start_from_ema')
 #: `weights_loaded` holds iff THIS process loaded checkpoint_name with load_weights_only
 #: (Checkpointer.load_weights_only sets modeller.weights_only_loaded). `prior_loaded` never
 #: holds -- no route builds a prior model -- and is kept only because conformer configs
@@ -366,7 +379,7 @@ class Stage:
                                'mle_gate', 'hot_lr_sensor', 'fwd_rollout_every',
                                'fwd_rollout_triggers', 'z_pin_rollout_every',
                                'fwd_z_sidecar', 'replay_warmup_rows',
-                               'condition_draw', 'temperatures',
+                               'condition_draw', 'temperatures', 'grad_clip',
                                # accepted here ONLY so Stage.__init__'s own check
                                # reports the rename; the generic unknown-key error
                                # would otherwise fire first and say nothing useful
@@ -383,6 +396,10 @@ class Stage:
         self.bwd_sampling_mode = spec.get('bwd_sampling_mode', 'prior')
         if self.bwd_sampling_mode not in BWD_SAMPLING_MODES:
             raise ValueError(f"stage '{self.name}': bwd_sampling_mode must be one of {BWD_SAMPLING_MODES}")
+        self.grad_clip = 'guard' if spec.get('grad_clip') is None else spec.get('grad_clip')
+        if self.grad_clip not in STAGE_GRAD_CLIPS:
+            raise ValueError(f"stage '{self.name}': grad_clip must be one of {STAGE_GRAD_CLIPS}, "
+                             f"got {self.grad_clip!r}")
 
         self.flags = dict(spec.get('flags') or {})
         bad = set(self.flags) - set(STAGE_FLAGS)
@@ -1707,6 +1724,13 @@ class Stage:
                         or (len(parts) == 2 and parts[1] != 'flush')):
                     raise ValueError(f"stage '{self.name}' {where}: '{a}' -- expected "
                                      f"seed_prior_from_anchors:<int> or seed_prior_from_anchors:<int>:flush")
+            if name == 'start_from_ema' and (arg or where != 'on_enter' or actions):
+                # the incoming stage starts from the outgoing stage's weight average (train.py::
+                # Modeller.start_from_weight_average); advance() then restarts the average from those weights.
+                # First, so every later on_enter action (a bootstrap_z rollout, a prior rebuild) reads the weights
+                # the stage trains from.
+                raise ValueError(f"stage '{self.name}' {where}: '{a}' -- start_from_ema takes no argument "
+                                 f"and is the first on_enter action")
             if name == 'reseed_prior_from_dataset' and arg and arg != 'flush':
                 raise ValueError(f"stage '{self.name}' {where}: '{a}' -- expected "
                                  f"reseed_prior_from_dataset or reseed_prior_from_dataset:flush")
@@ -2406,6 +2430,12 @@ class StageProtocol:
 
         for name, arg in new.on_enter:
             self._run_action(name, arg, eval_metrics)
+        # the weight average (model.kind nf, ema_decay) restarts from the weights the stage starts with, s = 0,
+        # after the on_enter actions (start_from_ema has made them the outgoing average by now); a no-op without one.
+        # Before the stage_start snapshot, so a rewind to it restores the fresh average.
+        restart = getattr(m, 'restart_weight_average', None)   # absent on test stubs of the modeller
+        if restart is not None:
+            restart(f"stage {old.name} -> {new.name}")
         # freeze this stage's healthy turnover point AFTER on_enter's buffer
         # surgery has run, for fire_loss_spike to rewind to instead of reversing
         # a phase. modeller_state.stage is already the NEW stage here (unlike the
@@ -2476,6 +2506,8 @@ class StageProtocol:
             self.m.set_pb_freeze(arg or 'full')
         elif name == 'unfreeze_pb':
             self.m.set_pb_freeze(None)
+        elif name == 'start_from_ema':
+            self.m.start_from_weight_average()
         elif name == 'stop':
             # consumed by advance() and the host loop; a snapshot-less stop is
             # legal (the config decides what to keep)

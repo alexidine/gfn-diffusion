@@ -1,6 +1,6 @@
 # Z calibration
 
-*Drift: **M** (mixed). Verified against commit `78de930`, 2026-10-04; the per-temperature bootstrap roots 2026-11-26 against commit `f29801ab` plus the change that adds them. Sources at the end.*
+*Drift: **M** (mixed). Verified against commit `78de930`, 2026-10-04; the per-temperature bootstrap roots 2026-11-26 against commit `f29801ab` plus the change that adds them; the `weight_average` eval-fill refusal 2026-12-11 against `db67d8e5` plus the working-tree change that adds it. Sources at the end.*
 
 The learned log Z is a parameter, or conditionally a head, that TB's gradient moves like any other. This page is about every *other* mechanism that places or moves it: the closed-form estimators, the level fill, the Z-only servo, and the stage-entry bootstrap. The TB residual and the identities these estimators estimate are on [trajectory-balance](trajectory-balance.md).
 
@@ -48,7 +48,7 @@ A fill moves the numeraire, so it re-signs every residual at once. It shifts the
 
 **Where it runs.** `train.py::Modeller.fused_train_step` stashes after the forward rollout and, when the forward loss is neither active nor a `fwd_z_sidecar`, fills there, before the backward and replay losses are built; the post-step call in `train.py::Modeller.train` then finds the stash consumed. With a live forward loss, log Z is already in the forward graph and the post-step call acts instead. Either site precedes `z_calibration_tick`.
 
-`train.py::Modeller._eval_z_fill` routes the eval rollout's $\log w$ through the same actuator under `cfg:z_calibration.fill_from_eval` (`off`, `report`, `fill`), refusing on an unfillable head or under `cfg:temperature_conditioning`, each counted as `z_fill/eval_refused_{head,temperature}`. The eval rollout runs on the training grid (`utils.py::trajectory_T`), so there is no grid to refuse.
+`train.py::Modeller._eval_z_fill` routes the eval rollout's $\log w$ through the same actuator under `cfg:z_calibration.fill_from_eval` (`off`, `report`, `fill`), refusing on an unfillable head, under `cfg:temperature_conditioning`, or under the flow policy's weight average (`cfg:ema_decay` on `cfg:model.kind` `nf`, `utils.py::WeightAverage`: the eval draws from the averaged weights, not the trained ones), checked in that order and each counted as `z_fill/eval_refused_{head,temperature,weight_average}`. The conditional flow policy's level head (`models/nf_policy.py::_LevelHead`) is never fillable, so there the refusal is `head` whatever `cfg:ema_decay` says; `weight_average` is reached only on a fillable head. The eval rollout runs on the training grid (`utils.py::trajectory_T`), so there is no grid to refuse.
 
 ## The Z-only calibration servo
 

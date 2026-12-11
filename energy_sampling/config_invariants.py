@@ -914,24 +914,53 @@ def step_cadence_keys_are_retired(cfg: dict) -> list[Violation]:
         for key in retired_step_cadence_keys(cfg)]
 
 
-def ema_decay_is_conformer_only(cfg: dict) -> list[Violation]:
-    """A non-null `ema_decay` is refused off the conformer route (2026-10-28).
+def ema_decay_route_and_value(cfg: dict) -> list[Violation]:
+    """`ema_decay`: null/absent (off), or a number in (0, 1) on the conformer route or on model.kind nf; refused on the
+    SDE crystal policy.
 
-    There `ema_model` IS `gfn_model` (utils.keeps_ema_copy): no EMA copy is
-    built, saved or loaded, so a decay would configure nothing.
-    `Modeller.init_gfn` raises on the same condition at startup.
-
-    A crystal-route rule rather than an entry in utils._RETIRED_KEYS: the
-    conformer route keeps its EMA copy and its configs and tests still set the
-    key, and `preflight_config` is shared with that route. On
-    `conformer_torsions` the rule returns []."""
+    The conformer route keeps its EMA copy (utils.keeps_ema_copy, ConformerModeller) and this rule leaves its value to
+    that route (on `conformer_torsions` it returns []). Under model.kind nf the decay sets the weight average
+    (utils.WeightAverage: evaluations read it, training draws the raw weights). On the SDE crystal policy
+    `ema_model` IS `gfn_model` and nothing is averaged, so a decay would configure nothing; `Modeller.init_gfn`
+    raises on the same conditions at startup."""
     decay = _get(cfg, 'ema_decay')
     if decay is None or _get(cfg, 'energy_function') in _CONFORMER_ENERGY_FUNCTIONS:
         return []
-    return [Violation(
-        ERROR, 'ema_decay_is_conformer_only',
-        f'ema_decay={decay!r}: this route has no EMA model (ema_model is gfn_model) '
-        f'and Modeller.init_gfn refuses a non-null decay. Remove the key.')]
+    kind = _get(canonical_model_section(cfg), 'policy.kind', 'sde')
+    if kind != 'nf':
+        return [Violation(
+            ERROR, 'ema_decay_route_and_value',
+            f'ema_decay={decay!r}: model.kind {kind!r} has no weight average and no EMA model (ema_model is '
+            f'gfn_model); only model.kind nf (utils.WeightAverage) and the conformer route read it. Remove the key.')]
+    if isinstance(decay, bool) or not isinstance(decay, (int, float)) or not 0.0 < float(decay) < 1.0:
+        return [Violation(
+            ERROR, 'ema_decay_route_and_value',
+            f'ema_decay={decay!r}: the weight average\'s decay must be a number in (0, 1), or null for off')]
+    return []
+
+
+def start_from_ema_needs_weight_average(cfg: dict) -> list[Violation]:
+    """The stage action `start_from_ema` (protocol.ACTIONS: the live weights become the outgoing stage's weight
+    average, train.py::Modeller.start_from_weight_average) needs that average: model.kind nf with a non-null
+    `ema_decay`. Without it the action would raise at the transition, hours into a run; refused here at load.
+    Placement (the first on_enter action only, no argument) is refused by protocol.Stage._parse_actions."""
+    on = (_get(cfg, 'ema_decay') is not None
+          and _get(canonical_model_section(cfg), 'policy.kind', 'sde') == 'nf'
+          and _get(cfg, 'energy_function') not in _CONFORMER_ENERGY_FUNCTIONS)
+    if on:
+        return []
+    out = []
+    for st in active_stages(cfg) or []:
+        if not isinstance(st, dict):
+            continue
+        for where in ('on_enter', 'on_exit'):
+            for action in (st.get(where) or []):
+                if str(action).partition(':')[0].strip() == 'start_from_ema':
+                    out.append(Violation(
+                        ERROR, 'start_from_ema_needs_weight_average',
+                        f"stage {st.get('name')!r} {where} names start_from_ema, which loads the weight average: "
+                        f"it needs model.kind nf with ema_decay set"))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -3216,6 +3245,82 @@ def weight_decay_is_well_formed(cfg: dict) -> list[Violation]:
                              f"use_weight_decay true needs a finite weight_decay >= 0, got {wd!r}"))
     return out
 
+
+#: The `optimizer` values: 'adam' (the code default; torch Adam / AdamW on every optimizer) or 'soap'
+#: (soap_optim.SOAP on the policy groups of optimizers fwd / bwd / replay / fused, torch Adam on the fused optimizer's
+#: Z head group and on optimizers['flow']); read by train.py::Modeller.init_schedulers_optimizers.
+OPTIMIZER_KINDS = ('adam', 'soap')
+
+#: The `soap` block's keys and code defaults: the toy ladder's recipe (analysis/toy_ladder/run.py tb_opt soap with
+#: soap_freq 50, soap_refresh qr, soap_1d 0, soap_b1 / soap_b2 0.95, adam_eps 1e-8, SOAP's max_precond_dim 2048).
+#: Keyword arguments of soap_optim.SOAP.
+SOAP_DEFAULTS = dict(precondition_frequency=50, refresh='qr', precondition_1d=False, betas=(0.95, 0.95), eps=1e-8,
+                     max_precond_dim=2048)
+
+
+def soap_settings(block) -> dict:
+    """The `soap` block (a mapping, a Namespace or None) resolved against SOAP_DEFAULTS; ValueError on an unknown key
+    or an invalid value. The one parser for config_invariants.optimizer_is_well_formed and
+    Modeller.init_schedulers_optimizers."""
+    if block is None:
+        block = {}
+    elif not isinstance(block, dict):
+        block = dict(vars(block)) if hasattr(block, '__dict__') else block
+    if not isinstance(block, dict):
+        raise ValueError(f"soap must be a mapping, got {block!r}")
+    unknown = sorted(set(block) - set(SOAP_DEFAULTS))
+    if unknown:
+        raise ValueError(f"soap: unknown keys {unknown} (known: {sorted(SOAP_DEFAULTS)})")
+    s = {**SOAP_DEFAULTS, **block}
+    f = s['precondition_frequency']
+    if not (_whole(f) and f >= 1):
+        raise ValueError(f"soap.precondition_frequency {f!r} must be a whole number >= 1")
+    if s['refresh'] not in ('eigh', 'qr'):
+        raise ValueError(f"soap.refresh {s['refresh']!r} is not one of ('eigh', 'qr')")
+    if not isinstance(s['precondition_1d'], bool):
+        raise ValueError(f"soap.precondition_1d {s['precondition_1d']!r} must be true or false")
+    b = s['betas']
+    if not (isinstance(b, (list, tuple)) and len(b) == 2 and all(_real(x) and 0 <= x < 1 for x in b)):
+        raise ValueError(f"soap.betas {b!r} must be two numbers in [0, 1)")
+    if not (_real(s['eps']) and s['eps'] > 0):
+        raise ValueError(f"soap.eps {s['eps']!r} must be a finite number > 0")
+    d = s['max_precond_dim']
+    if not (_whole(d) and d >= 1):
+        raise ValueError(f"soap.max_precond_dim {d!r} must be a whole number >= 1")
+    return dict(precondition_frequency=int(f), refresh=s['refresh'], precondition_1d=s['precondition_1d'],
+                betas=(float(b[0]), float(b[1])), eps=float(s['eps']), max_precond_dim=int(d))
+
+
+def optimizer_is_well_formed(cfg: dict) -> list[Violation]:
+    """`optimizer` is one of OPTIMIZER_KINDS (absent = 'adam'); the `soap` block parses through soap_settings. Refused
+    as well: a `soap` block set away from SOAP_DEFAULTS under optimizer adam (inert); optimizer soap with
+    use_weight_decay true and weight_decay_kind l2 (SOAP has no L2 term; its decay is the decoupled one, so
+    weight_decay_kind decoupled is accepted); optimizer soap on the conformer route (not ported:
+    train_conformer.py builds its own Adam optimizers, and ConformerModeller would take the crystal factory).
+    Modeller.init_schedulers_optimizers raises on the same conditions."""
+    kind = _get(cfg, 'optimizer', 'adam')
+    if kind not in OPTIMIZER_KINDS:
+        return [Violation(ERROR, 'optimizer_is_well_formed', f"optimizer {kind!r} is not one of {OPTIMIZER_KINDS}")]
+    block = _get(cfg, 'soap')
+    try:
+        s = soap_settings(block)
+    except ValueError as e:
+        return [Violation(ERROR, 'optimizer_is_well_formed', str(e))]
+    out = []
+    if kind == 'adam' and s != soap_settings(None):
+        out.append(Violation(ERROR, 'optimizer_is_well_formed',
+                             'a soap block set away from its defaults under optimizer adam is read by nothing'))
+    if kind == 'soap':
+        if _get(cfg, 'use_weight_decay', False) is True and _get(cfg, 'weight_decay_kind', 'l2') == 'l2':
+            out.append(Violation(ERROR, 'optimizer_is_well_formed',
+                                 "optimizer soap has no L2 weight decay: use weight_decay_kind decoupled or "
+                                 "use_weight_decay false"))
+        if _get(cfg, 'energy_function') in _CONFORMER_ENERGY_FUNCTIONS:
+            out.append(Violation(ERROR, 'optimizer_is_well_formed',
+                                 'optimizer soap is not ported to the conformer route'))
+    return out
+
+
 def heldout_gate_is_well_formed(cfg: dict) -> list[Violation]:
     """`heldout_gate` parses through progress_metrics.parse_heldout_gate, the parser
     Modeller.__init__ runs (absent = the code defaults, progress_metrics._HELDOUT_GATE)."""
@@ -3224,6 +3329,37 @@ def heldout_gate_is_well_formed(cfg: dict) -> list[Violation]:
         parse_heldout_gate(_get(cfg, 'heldout_gate'))
     except (TypeError, ValueError) as e:
         return [Violation(ERROR, 'heldout_gate_is_well_formed', str(e))]
+    return []
+
+
+def grad_clip_guard_is_well_formed(cfg: dict) -> list[Violation]:
+    """The `grad_clip_guard` block builds through grad_clip_guard.py::GradClipGuard.from_config, the constructor
+    Modeller.__init__ runs: unknown keys, a `mode` outside grad_clip_guard.MODES, out-of-range values, a key the
+    chosen mode does not read set away from its default (inert), and mode 'rel' with enabled false are refused.
+    Absent block = disabled (the static gradient_norm_clip); absent keys = grad_clip_guard.DEFAULTS. The static
+    clip is judged elsewhere (utils.resolve_derived_config), so a non-numeric one is replaced by 1.0 here. Mode 'rel'
+    on the conformer route is an ERROR here, not a refusal at launch: utils.preflight_config prints violations and
+    the run proceeds (the production-config generators treat ERROR as fatal). Neither conformer clip site was
+    ported: train_conformer.py::run clips every parameter at the guard's bar, and conformer_modeller.ConformerModeller
+    inherits Modeller.step_loss, so it would take Modeller._relative_clip."""
+    import argparse
+    from grad_clip_guard import GradClipGuard
+    block = _get(cfg, 'grad_clip_guard')
+    if block is None:
+        return []
+    if not isinstance(block, dict):
+        return [Violation(ERROR, 'grad_clip_guard_is_well_formed',
+                          f'grad_clip_guard must be a mapping, got {block!r}')]
+    static = _get(cfg, 'gradient_norm_clip')
+    static = float(static) if _real(static) and static > 0 else 1.0
+    try:
+        GradClipGuard.from_config(static, argparse.Namespace(**block))
+    except (TypeError, ValueError) as e:
+        return [Violation(ERROR, 'grad_clip_guard_is_well_formed', str(e))]
+    if block.get('mode', 'quantile') == 'rel' and _get(cfg, 'energy_function') in _CONFORMER_ENERGY_FUNCTIONS:
+        return [Violation(ERROR, 'grad_clip_guard_is_well_formed',
+                          "grad_clip_guard.mode 'rel' is built for the crystal trainer (train.py::Modeller."
+                          "_relative_clip); the conformer route's clip site does not implement it")]
     return []
 
 
@@ -3284,7 +3420,9 @@ RULES = (
     energy_reference_is_consistent,
     z_feed_is_well_formed,
     weight_decay_is_well_formed,
+    optimizer_is_well_formed,
     heldout_gate_is_well_formed,
+    grad_clip_guard_is_well_formed,
     zsg_panel_is_well_formed,
     auto_lr_requires_lr_control,
     lr_control_is_well_formed,
@@ -3302,7 +3440,8 @@ RULES = (
     trajectory_length_is_model_T,
     # every route but the conformer one; returns [] on energy_function conformer_torsions
     step_cadence_keys_are_retired,
-    ema_decay_is_conformer_only,
+    ema_decay_route_and_value,
+    start_from_ema_needs_weight_average,
     exit_patience_is_reachable,
     exit_bar_is_within_measured_range,
     util_target_actuable,

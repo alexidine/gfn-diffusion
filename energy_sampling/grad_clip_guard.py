@@ -93,6 +93,34 @@ SCOPE. This governs the policy clip in `train_step` only. The three
 much smaller parameter set, and keep the static `gradient_norm_clip`. Extending
 the guard there is a separate question with its own distribution to characterise;
 it is deliberately not smuggled in here.
+
+MODE 'rel' (`grad_clip_guard.mode: rel`): the toy ladder's relative clip
+(analysis/toy_ladder/run.py, knobs tb_clip_rel / tb_clip_decay / tb_clip_warm),
+ported. Everything above describes mode 'quantile', the default, which is
+unchanged. In 'rel' mode:
+
+    bar_t = rel * R_t        R = EMA (decay rel_decay) of the CLIPPED norms
+    R_0   = the first observed finite positive norm (the toy's `gn_ref = gn_used
+            if gn_ref is None`); then R <- decay*R + (1-decay)*min(||g||, bar)
+    no clip while fewer than rel_warm steps have been observed since the
+            stage entry (the reference still accumulates)
+
+ONE reference shared by every channel (the toy has one over its live and replay
+steps), with fire counters still kept per channel. The step counter counts every
+observation, finite or not (the toy's s_tb); a non-finite norm does not feed R,
+and neither does a norm <= 0 (counted in gradclip/nonpositive; fed, an opening
+run of zero norms would pin R and the bar at 0 for the whole stage -- the one
+place this differs from the toy, which never meets a zero norm).
+R and the step counter reset at every stage entry (`refresh`), whatever
+`refresh_on_stage` says: the optimizers are rebuilt there and the gradient scale
+differs between stages. The caller (train.py::Modeller.step_loss) clips the
+policy parameters EXCLUDING the level head (`gfn_model.flow_model`), as the toy
+clips its flow and not its level head, and feeds this guard that set's norm.
+`static_clip` is not read in this mode (a stage with `grad_clip: static`
+bypasses the guard and reads it in train.py), and the quantile-only keys (p, eta,
+warmup_steps, warmup_clip, max_ratio, refresh_on_stage) must sit at their
+defaults (a non-default value would be inert, so it is refused); the rel keys
+likewise must sit at their defaults in mode 'quantile'.
 """
 import math
 import statistics
@@ -101,6 +129,17 @@ from typing import Dict, Optional
 #: The step types that reach `step_loss`. Mirrors LRController.CHANNELS -- same
 #: closed set, same source (train.py train_step's `step_type`).
 CHANNELS = ('fwd', 'bwd', 'replay', 'fused')
+
+#: `grad_clip_guard.mode` values. 'quantile' is the default.
+MODES = ('quantile', 'rel')
+
+#: Code defaults of every `grad_clip_guard:` key, and the keys each mode reads.
+#: A key a mode does not read must sit at its default (GradClipGuard.__init__).
+DEFAULTS = {'enabled': False, 'mode': 'quantile', 'p': 0.99, 'eta': 0.01, 'warmup_steps': 100,
+            'warmup_clip': 'static', 'max_ratio': 100.0, 'refresh_on_stage': True,
+            'rel': 2.0, 'rel_decay': 0.99, 'rel_warm': 50}
+QUANTILE_ONLY_KEYS = ('p', 'eta', 'warmup_steps', 'warmup_clip', 'max_ratio', 'refresh_on_stage')
+REL_ONLY_KEYS = ('rel', 'rel_decay', 'rel_warm')
 
 
 class _Branch:
@@ -158,8 +197,8 @@ class GradClipGuard:
     _STATE_VER = 1
 
     #: every key the `grad_clip_guard:` config block may carry
-    _KEYS = ('enabled', 'p', 'eta', 'warmup_steps', 'warmup_clip', 'max_ratio',
-             'refresh_on_stage')
+    _KEYS = ('enabled', 'mode', 'p', 'eta', 'warmup_steps', 'warmup_clip', 'max_ratio',
+             'refresh_on_stage', 'rel', 'rel_decay', 'rel_warm')
 
     @classmethod
     def from_config(cls, static_clip, cfg):
@@ -195,9 +234,34 @@ class GradClipGuard:
                  warmup_steps: int = 100,
                  warmup_clip: str = 'static',
                  max_ratio: float = 100.0,
-                 refresh_on_stage: bool = True):
+                 refresh_on_stage: bool = True,
+                 mode: str = 'quantile',
+                 rel: float = 2.0,
+                 rel_decay: float = 0.99,
+                 rel_warm: int = 50):
         # Validation is at construction, i.e. at load: a clip bar that is wrong
         # is not visible from its outputs until it has already shaped a run.
+        if mode not in MODES:
+            raise ValueError(f'grad_clip_guard.mode must be one of {MODES}, got {mode!r}')
+        if isinstance(rel, bool) or not (math.isfinite(float(rel)) and float(rel) > 0.0):
+            raise ValueError(f'grad_clip_guard.rel must be a finite number > 0, got {rel!r}')
+        if isinstance(rel_decay, bool) or not (0.0 <= float(rel_decay) < 1.0):
+            raise ValueError(f'grad_clip_guard.rel_decay must lie in [0, 1), got {rel_decay!r}')
+        if isinstance(rel_warm, bool) or int(rel_warm) != rel_warm or int(rel_warm) < 0:
+            raise ValueError(f'grad_clip_guard.rel_warm must be a whole number >= 0, got {rel_warm!r}')
+        given = {'p': float(p), 'eta': float(eta), 'warmup_steps': int(warmup_steps),
+                 'warmup_clip': warmup_clip, 'max_ratio': float(max_ratio),
+                 'refresh_on_stage': bool(refresh_on_stage), 'rel': float(rel),
+                 'rel_decay': float(rel_decay), 'rel_warm': int(rel_warm)}
+        unread = REL_ONLY_KEYS if mode == 'quantile' else QUANTILE_ONLY_KEYS
+        inert = [k for k in unread if given[k] != DEFAULTS[k]]
+        if inert:
+            raise ValueError(
+                f'grad_clip_guard: {inert} are not read in mode {mode!r} and are set away from their '
+                f'defaults ({ {k: DEFAULTS[k] for k in inert} }); remove them or change the mode.')
+        if mode == 'rel' and not enabled:
+            raise ValueError("grad_clip_guard.mode 'rel' with enabled false clips at the static "
+                             "gradient_norm_clip and never reads the mode; set enabled true.")
         if not (0.0 < float(p) < 1.0):
             raise ValueError(f'grad_clip_guard.p must lie in (0, 1), got {p}')
         if float(eta) <= 0.0:
@@ -214,7 +278,8 @@ class GradClipGuard:
                 f"at all while warming), got {warmup_clip!r}")
         if float(max_ratio) <= 1.0:
             raise ValueError(f'grad_clip_guard.max_ratio must be > 1, got {max_ratio}')
-        if enabled and not (math.isfinite(float(static_clip)) and float(static_clip) > 0):
+        if enabled and mode == 'quantile' and not (
+                math.isfinite(float(static_clip)) and float(static_clip) > 0):
             raise ValueError(
                 f'gradient_norm_clip must be a finite positive number for the guard to '
                 f'have a warmup fallback, got {static_clip}')
@@ -234,12 +299,34 @@ class GradClipGuard:
         self._refreshes = 0
         self._nonfinite = 0   # drained at report
         self._nonpositive = 0  # drained at report; a zero norm has no log
+        # mode 'rel' (module docstring): one reference shared by every channel
+        self.mode = mode
+        self.rel = float(rel)
+        self.rel_decay = float(rel_decay)
+        self.rel_warm = int(rel_warm)
+        #: the toy's EMA weight: 1 - 0.99 is not 0.01 in floating point, and the toy writes 0.01 for its default
+        self._rel_w = 0.01 if self.rel_decay == 0.99 else 1.0 - self.rel_decay
+        self._rel_ref: Optional[float] = None   # R: EMA of the clipped norms; None until the first finite norm
+        self._rel_seen = 0                      # observations since the stage entry, finite or not (toy s_tb)
+        self._rel_last_pre: Optional[float] = None
+        self._rel_last_clipped = 0.0
+
+    @property
+    def relative(self) -> bool:
+        """True when the policy clip runs in mode 'rel' (the caller then clips the policy minus the level head)."""
+        return self.enabled and self.mode == 'rel'
 
     # ------------------------------------------------------------------ config
 
     def announce(self):
         if not self.enabled:
             print(f'grad_clip_guard: OFF -- static gradient_norm_clip {self.static_clip:.4g}')
+            return
+        if self.mode == 'rel':
+            print(f'grad_clip_guard: ON (rel mode) | bar = rel {self.rel:g} x EMA (decay {self.rel_decay:g}) '
+                  f'of the clipped norms, one reference for every channel | no clip for the first '
+                  f'{self.rel_warm} steps of each stage | clips the policy excluding the level head '
+                  f'(flow_model), which is not clipped | reset at every stage entry')
             return
         print(f'grad_clip_guard: ON (guard mode) | p {self.p} (target fire rate '
               f'{1.0 - self.p:.3g}) | eta {self.eta} | warmup {self.warmup_steps}/branch '
@@ -281,6 +368,9 @@ class GradClipGuard:
         """
         if not self.enabled:
             return False
+        if self.mode == 'rel':
+            self._branch(step_type)
+            return self._rel_ref is not None and self._rel_seen >= self.rel_warm
         return not self._branch(step_type).warming
 
     def threshold(self, step_type: str) -> float:
@@ -288,6 +378,11 @@ class GradClipGuard:
         if not self.enabled:
             return self.static_clip
         st = self._branch(step_type)
+        if self.mode == 'rel':
+            # the toy: clip only once a reference exists and s_tb >= tb_clip_warm
+            if self._rel_ref is None or self._rel_seen < self.rel_warm:
+                return float('inf')
+            return self.rel * self._rel_ref
         if st.tau is not None:
             return st.tau
         # Never calibrated. 'static' keeps the run's existing behaviour through
@@ -304,6 +399,9 @@ class GradClipGuard:
             return
         st = self._branch(step_type)
         norm = float(norm)
+        if self.mode == 'rel':
+            self._observe_rel(st, step_type, norm)
+            return
 
         if not math.isfinite(norm):
             # NOT a quantile observation and not a training event either --
@@ -335,6 +433,32 @@ class GradClipGuard:
         # of the input -- the magnitude of the exceedance is deliberately unread.
         st.tau *= math.exp(self.eta * ((1.0 if fired else 0.0) - (1.0 - self.p)))
         self._apply_cap(st)
+
+    def _observe_rel(self, st: _Branch, step_type: str, norm: float) -> None:
+        """Mode 'rel': the toy's update (analysis/toy_ladder/run.py, tb_clip_rel). The bar is the one threshold()
+        returned for this step; the reference takes the clipped norm min(norm, bar)."""
+        bar = self.threshold(step_type)
+        self._rel_seen += 1   # the toy's s_tb counts every step, finite or not
+        if not math.isfinite(norm):
+            self._nonfinite += 1   # the step is skipped (train.py); R is not fed
+            return
+        st.n_total += 1
+        st.n_obs += 1
+        if norm <= 0.0:
+            # an all-zero or all-None policy gradient: counted, not fed to R. Fed, a stage whose first norms are all 0
+            # would set R = 0, so the bar 0 and every later gradient scaled by 0 with R pinned at min(g, 0) = 0 for
+            # the rest of the stage. The toy never meets one.
+            self._nonpositive += 1
+            self._rel_last_pre = norm
+            self._rel_last_clipped = 0.0
+            return
+        clipped = norm > bar
+        if clipped:
+            st.n_fired += 1
+        used = bar if clipped else norm
+        self._rel_ref = used if self._rel_ref is None else self.rel_decay * self._rel_ref + self._rel_w * used
+        self._rel_last_pre = norm
+        self._rel_last_clipped = 1.0 if clipped else 0.0
 
     def _accumulate(self, st: _Branch, norm: float) -> None:
         lg = math.log(norm)
@@ -394,6 +518,17 @@ class GradClipGuard:
         and the recalibration prints its own before/after ratio, so the reset is
         observable rather than assumed.
         """
+        if self.relative:
+            # Mode 'rel': a hard reset at every stage entry. The optimizers are rebuilt at the boundary and the
+            # gradient scale differs between stages (MLE and TB), so R restarts from the stage's first norm and the
+            # stage runs rel_warm unclipped steps first, as the toy's TB phase does.
+            old = self._rel_ref
+            self._rel_ref = None
+            self._rel_seen = 0
+            self._refreshes += 1
+            print(f'grad_clip_guard: refresh ({reason}) -- rel reference reset '
+                  f'(was {"unset" if old is None else f"{old:.4g}"}); no clip for {self.rel_warm} steps')
+            return True
         if not (self.enabled and self.refresh_on_stage):
             return False
         for st in self._branches.values():
@@ -427,6 +562,27 @@ class GradClipGuard:
         }
         self._nonfinite = 0
         self._nonpositive = 0
+        if self.mode == 'rel':
+            # gradclip/<c>_tau is the bar (absent while no clip applies), <c>_fire_rate the window's clipped share;
+            # rel_ref is R, rel_pre_clip / rel_clipped the last step's norm (policy minus level head) and flag
+            bar = self.rel * self._rel_ref if self.is_calibrated(CHANNELS[0]) else None
+            out['gradclip/rel_warming'] = 0.0 if bar is not None else 1.0
+            if self._rel_ref is not None:
+                out['gradclip/rel_ref'] = float(self._rel_ref)
+            if self._rel_last_pre is not None:
+                out['gradclip/rel_pre_clip'] = float(self._rel_last_pre)
+                out['gradclip/rel_clipped'] = float(self._rel_last_clipped)
+            for c in CHANNELS:
+                st = self._branches[c]
+                if st.n_total == 0:
+                    continue
+                if bar is not None:
+                    out[f'gradclip/{c}_tau'] = float(bar)
+                out[f'gradclip/{c}_n'] = float(st.n_obs)
+                out[f'gradclip/{c}_fire_rate'] = float(st.n_fired) / st.n_obs if st.n_obs else 0.0
+                st.n_obs = 0
+                st.n_fired = 0
+            return out
         for c in CHANNELS:
             st = self._branches[c]
             if st.n_total == 0:
@@ -445,9 +601,12 @@ class GradClipGuard:
     # ------------------------------------------------------------------ state
 
     def state_dict(self) -> dict:
-        return {'ver': self._STATE_VER,
-                'branches': {c: self._branches[c].to_dict() for c in CHANNELS},
-                'refreshes': self._refreshes}
+        out = {'ver': self._STATE_VER,
+               'branches': {c: self._branches[c].to_dict() for c in CHANNELS},
+               'refreshes': self._refreshes}
+        if self.mode == 'rel':   # absent in mode 'quantile', whose state is unchanged
+            out['rel'] = {'ref': self._rel_ref, 'seen': self._rel_seen}
+        return out
 
     def load_state_dict(self, state: Optional[dict]) -> bool:
         """Restore a checkpointed tracker. A missing or stale `ver` is DISCARDED
@@ -464,4 +623,9 @@ class GradClipGuard:
             if isinstance(branches.get(c), dict):
                 self._branches[c].load(branches[c])
         self._refreshes = int(state.get('refreshes', 0))
+        rel = state.get('rel')
+        if self.mode == 'rel':   # a checkpoint without a rel record (a quantile run) starts the reference fresh
+            ref = rel.get('ref') if isinstance(rel, dict) else None
+            self._rel_ref = None if ref is None else float(ref)
+            self._rel_seen = int(rel.get('seen', 0)) if isinstance(rel, dict) else 0
         return True

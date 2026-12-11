@@ -87,7 +87,8 @@ from energy_sampling.models.dead_latent_rows import (
 from mxtaltools.common.training_utils import flatten_wandb_params
 from mxtaltools.dataset_utils.utils import collate_data_list
 from utils import get_train_args, get_gfn_init_state, set_seed, \
-    update_ema, keeps_ema_copy, get_problem_definition, problem_hash, problem_slug, quantile_any_size
+    update_ema, keeps_ema_copy, get_problem_definition, problem_hash, problem_slug, quantile_any_size, \
+    weight_average_decay, WeightAverage
 
 # bulky per-sample analysis artifacts (fingerprints, RDFs -- huge tensors) that
 # can ride in on loaded datasets or analyzed batches; never read off any buffer
@@ -4294,10 +4295,13 @@ class Modeller:
     def init_gfn(self):
         reload = False
         decay = getattr(self.args, 'ema_decay', None)
-        if decay is not None and not keeps_ema_copy(self):
+        if decay is not None and not keeps_ema_copy(self) and weight_average_decay(self) is None:
             raise ValueError(
-                f"ema_decay={decay!r}: {type(self).__name__} has no EMA model (ema_model is "
-                f"gfn_model; only ConformerModeller keeps one, utils.keeps_ema_copy). Remove the key.")
+                f"ema_decay={decay!r}: {type(self).__name__} on the SDE policy has no EMA model (ema_model is "
+                f"gfn_model; ConformerModeller keeps an EMA copy, utils.keeps_ema_copy, and model.kind nf a "
+                f"weight average, utils.WeightAverage). Remove the key.")
+        if weight_average_decay(self) is not None and not 0.0 < weight_average_decay(self) < 1.0:
+            raise ValueError(f"ema_decay={decay!r}: the weight average's decay must lie in (0, 1)")
         from config_invariants import STEP_CADENCE_KEYS, retired_step_cadence_keys
         stray = retired_step_cadence_keys(self.args)
         if stray:
@@ -4336,7 +4340,11 @@ class Modeller:
             self.gfn_model = build_policy(self.gfn_config).to(self.device)
             # a separate EMA copy on the conformer route only; elsewhere ema_model IS gfn_model
             self.ema_model = deepcopy(self.gfn_model) if keeps_ema_copy(self) else self.gfn_model
+            # model.kind nf with ema_decay: the weight average (the load paths install it from the checkpoint)
+            d = weight_average_decay(self)
+            self.weight_avg = WeightAverage(self.gfn_model, d) if d is not None else None
             self.init_schedulers_optimizers()
+        self._announce_weight_average()
 
         # the force provider of the kernels' force terms (None without one): runtime state
         # like the flags below, installed on every policy module on every build and reload path
@@ -4563,7 +4571,36 @@ class Modeller:
         fused_ok = (str(getattr(self, 'device', 'cpu')).startswith('cuda')
                     and os.environ.get('MXT_FUSED_ADAM', '1') != '0')
         adam_kw = {'fused': True} if fused_ok else {}
-        print(f'optimizers: {PolicyAdam.__name__} fused={fused_ok} weight_decay={weight_decay} ({wd_kind})')
+        # optimizer (config_invariants.OPTIMIZER_KINDS): 'adam' (absent) is the path above; 'soap' puts the policy
+        # groups of fwd / bwd / replay / fused on soap_optim.SOAP at the `soap` block's settings
+        # (config_invariants.soap_settings, defaults = the toy ladder's recipe). The fused optimizer's Z head group
+        # stays torch Adam inside it (precondition False: same group, same state, the LR controller's last-group
+        # pin unchanged), and optimizers['flow'] stays torch Adam.
+        from config_invariants import OPTIMIZER_KINDS, soap_settings
+        opt_kind = getattr(self.args, 'optimizer', 'adam')
+        if opt_kind not in OPTIMIZER_KINDS:
+            raise ValueError(f"optimizer must be one of {OPTIMIZER_KINDS}, got {opt_kind!r}")
+        soap_kw = soap_settings(getattr(self.args, 'soap', None))
+        head_group = {}
+        if opt_kind == 'adam':
+            if soap_kw != soap_settings(None):
+                raise ValueError('a soap block set away from its defaults under optimizer adam is read by nothing')
+            print(f'optimizers: {PolicyAdam.__name__} fused={fused_ok} weight_decay={weight_decay} ({wd_kind})')
+        else:
+            if keeps_ema_copy(self):
+                raise ValueError('optimizer soap is not ported to the conformer route')
+            if self.args.use_weight_decay and wd_kind == 'l2':
+                raise ValueError("optimizer soap has no L2 weight decay: use weight_decay_kind decoupled or "
+                                 "use_weight_decay false")
+            from soap_optim import SOAP
+
+            def PolicyAdam(groups, lr, weight_decay=0.0, **_):
+                return SOAP(groups, lr=lr, weight_decay=weight_decay, adam_kwargs=adam_kw, **soap_kw)
+            head_group = {'precondition': False}
+            print(f"optimizers: SOAP on the policy groups of fwd/bwd/replay/fused ("
+                  + ', '.join(f'{k}={v}' for k, v in soap_kw.items())
+                  + f", weight_decay={weight_decay} ({wd_kind})); torch Adam on the Z head (fused's last group "
+                    f"and flow) fused={fused_ok}")
         # the turn-taking policy optimizers are identical up to their LR
         for mode in ('fwd', 'bwd', 'replay'):
             self.optimizers[mode] = PolicyAdam(get_policy_params(self.gfn_model), init_policy_lrs[mode],
@@ -4580,7 +4617,8 @@ class Modeller:
         # update.
         self.optimizers['fused'] = PolicyAdam(
             get_policy_params(self.gfn_model) + [{'params': self.gfn_model.flow_model.parameters(),
-                                                  'lr': init_flow_lr, 'weight_decay': flow_weight_decay}],
+                                                  'lr': init_flow_lr, 'weight_decay': flow_weight_decay,
+                                                  **head_group}],
             init_policy_lrs['fused'], weight_decay=weight_decay, **adam_kw)
         flow_params = self.gfn_model.flow_model.parameters()
         self.optimizers['flow'] = torch.optim.Adam(flow_params, init_flow_lr,
@@ -5743,6 +5781,8 @@ class Modeller:
 
             self.gfn_model.train()
             self.set_detect_anomaly(do_anomaly_detection=self.args.anomaly_detection)
+            print('policy gradient clip by stage (stage key grad_clip; guard = the grad_clip_guard block): '
+                  + ', '.join(f"{s.name} {s.grad_clip}" for s in self.protocol.stages))
             init_step = self.step_ind * 1
             for self.step_ind in trange(init_step, self.args.epochs + 1):
                 # THE ONLY PROFILING CALL IN THE HOT LOOP, and it is one boolean
@@ -6341,6 +6381,42 @@ class Modeller:
             update_ema(self.gfn_model, self.ema_model, decay=decay)
         else:
             self.ema_model = self.gfn_model
+
+    # -- the weight average (model.kind nf, ema_decay; utils.WeightAverage) ------------------------------------------
+    # Evaluations read it (evaluation); training rollouts, replay and stored-row draws read the raw weights. One
+    # update per optimizer step that moves the policy (step_loss); it restarts from the live weights at every stage
+    # transition (protocol.StageProtocol.advance, after the on_enter actions), and the on_enter action start_from_ema
+    # first makes the live weights the outgoing stage's average.
+
+    def _announce_weight_average(self):
+        wa = getattr(self, 'weight_avg', None)
+        if wa is None:
+            if not keeps_ema_copy(self):
+                print("weight average (ema_decay): off -- evaluations read the raw weights", flush=True)
+            return
+        print(f"weight average (ema_decay): decay {wa.decay:g}, per-update decay min({wa.decay:g}, (1 + s) / (10 + s)), "
+              f"s = {wa.steps} updates so far; evaluations read the average, training draws the raw weights; it "
+              f"restarts at every stage transition (on_enter start_from_ema loads it first)", flush=True)
+
+    def restart_weight_average(self, reason: str):
+        """The average restarts from the live weights, s = 0 (StageProtocol.advance). No-op without one."""
+        wa = getattr(self, 'weight_avg', None)
+        if wa is None:
+            return
+        n = wa.steps
+        wa.restart(self.gfn_model)
+        print(f"weight average: restarted from the live weights ({reason}; the old one held {n} updates)",
+              flush=True)
+
+    def start_from_weight_average(self):
+        """Stage action start_from_ema: the live weights become the average (then the transition restarts it)."""
+        wa = getattr(self, 'weight_avg', None)
+        if wa is None:
+            raise ValueError("start_from_ema needs the weight average: ema_decay on model.kind nf")
+        wa.load_into(self.gfn_model)
+        print(f"start_from_ema: the live weights are now the average of {wa.steps} updates"
+              + (" (an average of 0 updates is the live weights: nothing changed)" if wa.steps == 0 else ""),
+              flush=True)
 
     def set_detect_anomaly(self, do_anomaly_detection: bool):
         if do_anomaly_detection:
@@ -7558,15 +7634,23 @@ class Modeller:
         # whichever branch dominates the mixture (grad_clip_guard.py). Disabled =>
         # threshold() returns args.gradient_norm_clip, i.e. exactly the constant
         # this line used to read.
-        bar = self.grad_guard.threshold(step_type)
-        pre_clip = torch.nn.utils.clip_grad_norm_(
-            self.gfn_model.parameters(), bar).item()
-        # BEFORE the finiteness gate below, so a non-finite reading is counted by
-        # the guard rather than vanishing down that early return. observe()
-        # deliberately does not fold it into the bar: it is not a quantile
-        # observation, and it is not a training event either since the step is
-        # about to be skipped.
-        self.grad_guard.observe(step_type, pre_clip)
+        # the stage key grad_clip (protocol.STAGE_GRAD_CLIPS): 'static' / 'none' bypass the guard for this stage
+        stage_clip = getattr(getattr(getattr(self, 'protocol', None), 'stage', None), 'grad_clip', 'guard')
+        if stage_clip != 'guard':
+            bar = self.grad_guard.static_clip if stage_clip == 'static' else float('inf')
+            pre_clip = torch.nn.utils.clip_grad_norm_(self.gfn_model.parameters(), bar).item()
+        elif self.grad_guard.relative:   # grad_clip_guard.mode rel: the policy minus the level head (_relative_clip)
+            pre_clip = self._relative_clip(step_type)
+        else:
+            bar = self.grad_guard.threshold(step_type)
+            pre_clip = torch.nn.utils.clip_grad_norm_(
+                self.gfn_model.parameters(), bar).item()
+            # BEFORE the finiteness gate below, so a non-finite reading is counted by
+            # the guard rather than vanishing down that early return. observe()
+            # deliberately does not fold it into the bar: it is not a quantile
+            # observation, and it is not a training event either since the step is
+            # about to be skipped.
+            self.grad_guard.observe(step_type, pre_clip)
         if not math.isfinite(pre_clip):
             print(f"Non-finite gradient at {self.step_ind}")
             self._grad_nonfinite += 1  # drained into gradnorm/nonfinite_steps
@@ -7624,6 +7708,31 @@ class Modeller:
         # skipped them, so there's no spurious update to guard against.
         if 'flow' in self.optimizers and step_type != 'fused':
             self.optimizers['flow'].step()
+        wa = getattr(self, 'weight_avg', None)   # model.kind nf with ema_decay: one update per policy optimizer step
+        if wa is not None:
+            wa.update(self.gfn_model)
+
+    def _relative_clip(self, step_type: str) -> float:
+        """grad_clip_guard.mode rel (grad_clip_guard.py): the toy ladder's relative clip. The clipped set is every
+        gfn_model parameter except the level head (flow_model), whose gradient is left as it is. g = that set's
+        gradient norm; when g > bar (grad_guard.threshold) the set's gradients are multiplied by bar / g, as the toy
+        does, and g is fed to grad_guard.observe (a non-finite whole-model norm feeds NaN, so the reference is not
+        moved by a step that is about to be skipped). Returns the WHOLE model's pre-clip norm, sqrt(g^2 + g_head^2),
+        which the finiteness gate, last_grad_norm_pre_clip and the hard-failure tripwire read in both modes."""
+        head_ids = {id(q) for q in self.gfn_model.flow_model.parameters()}
+        clip_set = [q for q in self.gfn_model.parameters() if id(q) not in head_ids]
+        inf = float('inf')
+        g = float(torch.nn.utils.clip_grad_norm_(clip_set, inf))
+        g_head = float(torch.nn.utils.clip_grad_norm_(list(self.gfn_model.flow_model.parameters()), inf))
+        full = math.hypot(g, g_head)
+        bar = self.grad_guard.threshold(step_type)
+        if math.isfinite(full) and g > bar:
+            with torch.no_grad():
+                for q in clip_set:
+                    if q.grad is not None:
+                        q.grad.mul_(bar / g)
+        self.grad_guard.observe(step_type, g if math.isfinite(full) else float('nan'))
+        return full
 
     def _balanced_backward(self, loss_c, loss_o, rho: float, pcgrad: bool):
         """nf orient_grad_balance: each parameter's gradient is rho g_O/|g_O| + g_C/|g_C| (gflownet_losses.py::
@@ -8572,7 +8681,8 @@ class Modeller:
         the same actuator (under fill_mode 'absorb' its precision sets its
         weight automatically). Refused, with the reason logged, when the eval
         batch is not a sample of the training policy at the training target:
-        temperature conditioning (a temperature sweep). Eval and training share
+        temperature conditioning (a temperature sweep), or the weight average
+        (ema_decay on model.kind nf: the eval drew from the averaged weights). Eval and training share
         one grid (utils.trajectory_T).
         """
         cfg = getattr(self.args, 'z_calibration', None)
@@ -8587,6 +8697,8 @@ class Modeller:
             reason = 'head'
         elif getattr(self.args, 'temperature_conditioning', False):
             reason = 'temperature'
+        elif getattr(self, 'weight_avg', None) is not None:   # the eval drew from the averaged weights
+            reason = 'weight_average'
         if reason is not None:
             rep[f'z_fill/eval_refused_{reason}'] = rep.get(f'z_fill/eval_refused_{reason}', 0) + 1
             return
@@ -10182,7 +10294,8 @@ class Modeller:
 
     def _eval_pool_refusal(self):
         """Why this eval draws fresh instead of reading the rollout pool, or None. The rollouts are not samples of the
-        eval target under exploration noise, random frames or a fit-error condition draw; a force readout scores the
+        eval target under exploration noise, random frames, a fit-error condition draw or the weight average (the eval
+        reads the averaged weights, utils.WeightAverage); a force readout scores the
         eval's own draw; a z_calibration eval fill on a fillable head takes the eval rows as a sample of the current
         policy."""
         if float(getattr(self.args.fwd_loss_coeffs, 'exploration_std', 0.0) or 0.0) > 0:
@@ -10193,6 +10306,8 @@ class Modeller:
             return 'weighted_condition_sampling (rollouts draw conditions by fit error, the eval draws them uniformly)'
         if getattr(self, 'drift_force', None) is not None:
             return 'drift_force (its readout scores the eval draw)'
+        if getattr(self, 'weight_avg', None) is not None:
+            return 'ema_decay (the eval reads the averaged weights, the rollouts drew from the raw ones)'
         cfg = getattr(self.args, 'z_calibration', None)
         if str(getattr(cfg, 'fill_from_eval', 'off') or 'off') != 'off' and self._z_fill_head_is_fillable():
             return 'z_calibration.fill_from_eval on a fillable head (it reads the eval rows as the current policy)'
@@ -12795,6 +12910,18 @@ class Modeller:
         return eval_cadence_fires(self.step_ind, n, getattr(self.args, 'eval_period', None))
 
     def evaluation(self, override_do_figs: bool = False):
+        """One evaluation: its readouts (_eval_readouts), then its wrap-up (_eval_wrapup: the Z fill, the stage
+        transition, the admissions, the buffer upkeep). Under the weight average (model.kind nf, ema_decay;
+        utils.WeightAverage) the readouts read the averaged weights, swapped into gfn_model around _eval_readouts only;
+        the raw weights are back (a raise included) before the wrap-up acts on training state or a transition saves."""
+        wa = getattr(self, 'weight_avg', None)
+        with (wa.swapped(self.gfn_model) if wa is not None else contextlib.nullcontext()):
+            readouts = self._eval_readouts(override_do_figs)
+        return self._eval_wrapup(*readouts)
+
+    def _eval_readouts(self, override_do_figs: bool = False):
+        """The evaluation's sampling, metrics, figures and density readouts: (metrics, fwd_stats, sample_batch,
+        fresh_rows) for _eval_wrapup."""
         metrics = {}
         # close the TRAIN-phase VRAM window before eval allocates anything, so
         # vram/peak_train_mb reported on the next 10-step report describes
@@ -12879,6 +13006,11 @@ class Modeller:
             metrics.update(fig_dict)
 
         metrics.update(self.density_readouts())
+        return metrics, fwd_stats, sample_batch, fresh_rows
+
+    def _eval_wrapup(self, metrics, fwd_stats, sample_batch, fresh_rows):
+        """The evaluation after its readouts, on the raw weights (evaluation): counters, the held-out gate, the eval's
+        Z fill, the stage transition (maybe_advance), the eval rows' admission and the buffer upkeep."""
         if int(getattr(self, '_mle_rows_drawn', 0)) > 0:
             # passes of the dataset-mode MLE draw over the fixed training rows (each row, on average, seen this many
             # times); with live_kernel set the rows are kernel centres, not the points trained on
@@ -14698,14 +14830,20 @@ class Modeller:
         rows are a small, deliberately off-policy share of a buffer whose loss
         weight is small; on the conditional route replay carries half the loss
         and the same rows are half a different model's distribution.
+
+        Under the weight average (ema_decay) the eval rows are the averaged policy's draws, not the trained policy's,
+        and are never trained on (as in the toy ladder): the store writes them undrawn and non-durable in every stage,
+        and the replay buffer does not take them.
         """
+        averaged = getattr(self, 'weight_avg', None) is not None
         if getattr(self, 'row_store', None) is not None:
+            drawable = bool(drawable) and not averaged
             self.harvest_scored_rows(fwd_stats, sample_batch, ORIGIN_EVAL)
             self._store_admit(fwd_stats, sample_batch, ORIGIN_EVAL, eval_row=True, drawable=drawable,
                               durable=drawable)
             return
         self.manage_prior_buffer(sample_batch)
-        if not bool(getattr(self.args.buffers.replay_buffer, 'admit_from_eval', True)):
+        if averaged or not bool(getattr(self.args.buffers.replay_buffer, 'admit_from_eval', True)):
             return
         # on_policy=False: these fwd_stats are the eval rollout's, so the rows
         # are born with a NaN birth_log_pf

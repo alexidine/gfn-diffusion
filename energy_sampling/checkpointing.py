@@ -12,7 +12,8 @@ from energy_sampling.buffer import CrystalBuffer, AnchorBuffer, ConditionLogZTra
 from energy_sampling import noised_prior
 from energy_sampling.config_invariants import row_store_settings
 from energy_sampling.protocol import fresh_stage_ctrl
-from energy_sampling.utils import atomic_save, keeps_ema_copy, normalize_problem_def, trajectory_T
+from energy_sampling.utils import (atomic_save, keeps_ema_copy, normalize_problem_def, trajectory_T,
+                                   weight_average_decay, WeightAverage)
 from models import GFN
 from models.nf_policy import (FRAME_ONLY_KEYS, GROWN_FEATURE_KEYS, LOSS_ONLY_KEYS, PRECISION_ONLY_KEYS,
                               resolve_policy_entry)
@@ -816,6 +817,14 @@ class Checkpointer:
         if keeps_ema_copy(m):
             # the conformer route's EMA copy (ema_model, aliased to gfn_model under a null ema_decay)
             checkpoint['model_eval'] = m.ema_model.state_dict()
+        wa = getattr(m, 'weight_avg', None)
+        if wa is not None:
+            # the weight average (model.kind nf, ema_decay; utils.WeightAverage): its weights and update count.
+            # Refused mid-evaluation, when model_train above would hold the averaged weights
+            if wa.is_swapped:
+                raise RuntimeError(f"checkpoint '{tag}': the weight average is swapped into the policy (an "
+                                   f"evaluation is running); model_train would hold the averaged weights")
+            checkpoint['weight_average'] = wa.state_dict(m.gfn_model)
         path = self.path_for(tag)
         os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
         atomic_save(checkpoint, path)
@@ -1255,6 +1264,7 @@ class Checkpointer:
         m.gfn_model = self._build_gfn(m.gfn_config).to(m.device)
         self._load_state(m.gfn_model, checkpoint['model_train'], f'{path} (model_train)')
         self._install_ema(checkpoint, path)
+        self._install_weight_average(checkpoint, path)
         self._restore_pb_snapshot(checkpoint)
 
         m.gfn_model.train()
@@ -1394,6 +1404,8 @@ class Checkpointer:
             m.gfn_model, self._retempered_state(m.gfn_model, checkpoint['model_train'], path), path), path),
                          f'{path} (model_train)')
         self._install_ema(checkpoint, path)
+        self._install_weight_average(checkpoint, path, convert=lambda st: self._grown_feature_state(
+            m.gfn_model, self._reframed_state(m.gfn_model, self._retempered_state(m.gfn_model, st, path), path), path))
         self._restore_pb_snapshot(checkpoint)
 
         m.gfn_model.train()
@@ -1425,6 +1437,16 @@ class Checkpointer:
                 print(f"No saved optimizer state for '{key}' - starting it fresh")
                 continue
             saved = saved_optimizers[key]
+            # a SOAP state (soap_optim.SOAP: its groups carry `precondition`) into a torch Adam loads without error
+            # and fails at the first step; refused here like any other mismatch (SOAP itself refuses an Adam state)
+            if (any('precondition' in g for g in saved.get('param_groups', ()))
+                    and not any('precondition' in g for g in opt.param_groups)):
+                msg = f"optimizer '{key}': the checkpoint holds SOAP state and this run's optimizer is Adam"
+                if strict:
+                    raise RuntimeError(f"could not restore optimizer state for '{key}': {msg}. Starting it fresh "
+                                       f"would reset Adam's step counter.")
+                print(f"Could not restore optimizer state for '{key}' ({msg}) - starting it fresh")
+                continue
             grown = self._grown_optimizer_state(opt, saved)
             if grown is not None:
                 saved, added = grown
@@ -1453,6 +1475,30 @@ class Checkpointer:
         self._load_state(m.ema_model, checkpoint['model_eval'], f'{path} (model_eval)')
         m.ema_model.eval()
 
+    def _install_weight_average(self, checkpoint, path, convert=None):
+        """m.weight_avg after gfn_model has loaded: the weight average (model.kind nf, ema_decay;
+        utils.WeightAverage), else None. Restored with its update count from the checkpoint's `weight_average`
+        (`convert`: the state conversions a weights-only load puts model_train through); a checkpoint without one
+        starts it from the loaded weights at 0 updates, and says so. Off this route, or with a null ema_decay, a
+        stored average is not read."""
+        m = self.modeller
+        decay = weight_average_decay(m)
+        if decay is None:
+            m.weight_avg = None
+            return
+        wa = WeightAverage(m.gfn_model, decay)
+        saved = checkpoint.get('weight_average')
+        if saved is None:
+            print(f"checkpoint {path}: no weight average stored; the average starts from the loaded weights "
+                  f"(0 updates)", flush=True)
+        else:
+            state = convert(saved['state']) if convert is not None else None
+            wa.load_state(m.gfn_model, saved, state=state)
+            if float(saved.get('decay', decay)) != decay:
+                print(f"checkpoint {path}: weight average stored at decay {saved['decay']:g}; continued at this "
+                      f"run's ema_decay {decay:g}", flush=True)
+        m.weight_avg = wa
+
     def _restore_pb_snapshot(self, checkpoint):
         """A checkpoint written under a full P_B freeze carries the snapshot;
         one written trainable carries None, which also LIFTS a freeze on a
@@ -1476,6 +1522,7 @@ class Checkpointer:
             # the conformer route's separate EMA copy (utils.keeps_ema_copy)
             self._load_state(m.ema_model, checkpoint['model_eval'], f'{path} (model_eval)', in_place=True)
             m.ema_model.eval()
+        self._install_weight_average(checkpoint, path)   # a rewind restores the average with the weights
         self._restore_pb_snapshot(checkpoint)
         m.gfn_model.train()
         if load_optimizers:

@@ -1359,6 +1359,15 @@ def test_an_unknown_or_dead_weight_decay_kind_is_an_error(canonical):
                       'weight_decay_is_well_formed')
 
 
+def test_an_unknown_optimizer_or_a_malformed_soap_block_is_an_error(canonical):
+    # full coverage: tests/infra/test_soap_optimizer.py
+    assert not _fires(canonical, 'optimizer_is_well_formed')
+    assert not _fires(broken(canonical, optimizer='soap'), 'optimizer_is_well_formed')
+    assert _fires(broken(canonical, optimizer='sgd'), 'optimizer_is_well_formed')
+    assert _fires(broken(canonical, optimizer='soap', soap={'refresh': 'power'}), 'optimizer_is_well_formed')
+    assert _fires(broken(canonical, soap={'refresh': 'eigh'}), 'optimizer_is_well_formed')
+
+
 def test_an_nf_policy_refuses_sde_only_settings(canonical):
     """Under model.kind nf an SDE-only setting refuses at load; the canonical keys pass once the auto clip (fitted
     to SDE gradients) is given a number. Full coverage: tests/models/test_nf_policy.py."""
@@ -1457,6 +1466,19 @@ def test_a_malformed_heldout_gate_is_an_error(canonical):
     assert _fires(cfg, 'heldout_gate_is_well_formed', severity=ERROR)
     cfg['heldout_gate'] = {'source': 'auto', 'patience': 2}
     assert _fires(cfg, 'heldout_gate_is_well_formed', severity=ERROR)
+
+
+def test_a_malformed_grad_clip_guard_is_an_error(canonical):
+    """Full coverage: tests/lr/test_grad_clip_rel.py."""
+    rule = 'grad_clip_guard_is_well_formed'
+    cfg = copy.deepcopy(canonical)
+    assert not _fires(cfg, rule)
+    cfg['grad_clip_guard']['mode'] = 'rel'
+    assert not _fires(cfg, rule)
+    cfg['grad_clip_guard']['mode'] = 'ema'
+    assert _fires(cfg, rule, severity=ERROR)
+    cfg['grad_clip_guard'].update(mode='quantile', rel=3.0)   # a rel key, unread in mode quantile
+    assert _fires(cfg, rule, severity=ERROR)
 
 
 def test_a_malformed_zsg_panel_is_an_error_and_an_inert_one_is_reported(canonical):
@@ -1671,23 +1693,47 @@ def test_train_py_no_longer_reads_grad_geometry():
 
 
 def test_a_crystal_ema_decay_is_an_error(canonical):
-    """There is no EMA model off the conformer route (ema_model IS gfn_model),
-    so a decay configures nothing."""
+    """There is no EMA model and no weight average on the SDE crystal policy (ema_model IS gfn_model), so a decay
+    configures nothing."""
     cfg = copy.deepcopy(canonical)
     cfg['ema_decay'] = 0.99
-    assert _fires(cfg, 'ema_decay_is_conformer_only')
+    assert _fires(cfg, 'ema_decay_route_and_value')
 
 
 def test_the_ema_decay_rule_abstains_on_null_and_on_the_conformer_route(canonical):
     """Silent on mk_dev (no key), on an explicit null, and on conformer_torsions,
     where ConformerModeller keeps its EMA copy."""
-    assert not _fires(copy.deepcopy(canonical), 'ema_decay_is_conformer_only')
+    assert not _fires(copy.deepcopy(canonical), 'ema_decay_route_and_value')
     cfg = copy.deepcopy(canonical)
     cfg['ema_decay'] = None
-    assert not _fires(cfg, 'ema_decay_is_conformer_only')
+    assert not _fires(cfg, 'ema_decay_route_and_value')
     cfg['ema_decay'] = 0.5
     cfg['energy_function'] = 'conformer_torsions'
-    assert not [v for v in check(cfg) if v.rule == 'ema_decay_is_conformer_only']
+    assert not [v for v in check(cfg) if v.rule == 'ema_decay_route_and_value']
+
+
+@pytest.mark.parametrize('decay, fires', [(0.999, False), (0.5, False), (0.0, True), (1.0, True), (1.5, True),
+                                          (-0.1, True), ('0.999', True), (True, True)])
+def test_the_nf_weight_average_takes_a_decay_in_the_open_unit_interval(canonical, decay, fires):
+    """model.kind nf reads ema_decay as the weight average's decay (utils.WeightAverage): a number in (0, 1)."""
+    cfg = copy.deepcopy(canonical)
+    cfg['policy']['kind'] = 'nf'
+    cfg['ema_decay'] = decay
+    assert bool(_fires(cfg, 'ema_decay_route_and_value')) == fires
+
+
+def test_start_from_ema_needs_the_nf_weight_average(canonical):
+    """start_from_ema loads the weight average: refused without model.kind nf and ema_decay, silent with them."""
+    from config_invariants import active_stages
+    cfg = copy.deepcopy(canonical)
+    last = active_stages(cfg)[-1]   # the stage dict itself, inside cfg
+    last['on_enter'] = ['start_from_ema'] + list(last.get('on_enter') or [])   # first: its only legal place
+    assert _fires(cfg, 'start_from_ema_needs_weight_average')
+    cfg['policy']['kind'] = 'nf'
+    assert _fires(cfg, 'start_from_ema_needs_weight_average')
+    cfg['ema_decay'] = 0.999
+    assert not _fires(cfg, 'start_from_ema_needs_weight_average')
+    assert not _fires(copy.deepcopy(canonical), 'start_from_ema_needs_weight_average')
 
 
 def test_an_unknown_tb_z_source_is_an_error(canonical):

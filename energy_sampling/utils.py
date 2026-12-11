@@ -1,4 +1,5 @@
 import argparse
+import contextlib
 import gc
 import hashlib
 import json
@@ -1232,9 +1233,10 @@ def sample_crystal_prior(crystal_batch, std):
 def keeps_ema_copy(modeller) -> bool:
     """Whether `modeller` keeps `ema_model` as a module of its own: a ConformerModeller
     (conformer_modeller.py, the conformer route) only. Every other modeller has no EMA
-    model -- `ema_model` IS `gfn_model`, and a non-null `ema_decay` is refused
-    (Modeller.init_gfn, config_invariants.ema_decay_is_conformer_only). Matched by class
-    name, so nothing here imports the conformer route."""
+    model -- `ema_model` IS `gfn_model`; on model.kind nf a non-null `ema_decay` sets the
+    weight average instead (WeightAverage, weight_average_decay), and on the SDE crystal
+    policy it is refused (Modeller.init_gfn, config_invariants.ema_decay_route_and_value).
+    Matched by class name, so nothing here imports the conformer route."""
     return any(c.__name__ == 'ConformerModeller' for c in type(modeller).__mro__)
 
 
@@ -1256,6 +1258,131 @@ def update_ema(model, ema_model, decay):
             emsd[k].mul_(decay).add_(msd[k], alpha=1 - decay)
         else:
             emsd[k] = msd[k]  # copy over non-float buffers (e.g. ints, bools)
+
+
+def weight_average_decay(modeller):
+    """The weight average's decay (`ema_decay`) on the model.kind nf route, else None: None when the key is null or
+    absent, on the conformer route (which keeps its own EMA copy, keeps_ema_copy) and on the SDE policy, where
+    Modeller.init_gfn and config_invariants.ema_decay_route_and_value refuse a non-null decay."""
+    if keeps_ema_copy(modeller):
+        return None
+    args = getattr(modeller, 'args', None)
+    decay = getattr(args, 'ema_decay', None)
+    pol = getattr(args, 'policy', None)
+    if decay is None or (getattr(pol, 'kind', 'sde') if pol is not None else 'sde') != 'nf':
+        return None
+    return float(decay)
+
+
+class WeightAverage:
+    """An exponential average of the flow policy's weights (model.kind nf, `ema_decay`), the toy ladder's weight
+    averaging (analysis/toy_ladder/run.py mle_ema / tb_ema). Kept as one tensor per averaged parameter, not as a
+    second module: evaluations read it by swapping it into the policy's parameters (`swapped`) and the raw weights
+    are put back afterwards, so every runtime setting, buffer and stash on the policy is the live one.
+
+    Averaged: every parameter of the policy except the level head's (flow_model, log Z(c)), as the toy averages its
+    flow and not its head. The head and every buffer (the standardisers) are read live.
+
+    update(): after an optimizer step, average <- b average + (1 - b) weights, b = min(decay, (1 + s) / (10 + s)), s
+    the number of updates since the average (re)started (0 at the first). restart(): the average is the live weights,
+    s = 0. load_into(): the live weights become the average."""
+
+    def __init__(self, model, decay: float):
+        if not 0.0 < float(decay) < 1.0:
+            raise ValueError(f"ema_decay {decay!r} must lie in (0, 1)")
+        self.decay = float(decay)
+        self.steps = 0
+        self.is_swapped = False
+        self._raw = None
+        self.average = {}
+        self.restart(model)
+
+    @staticmethod
+    def averaged(model):
+        """[(name, parameter)] of the averaged parameters: every named parameter outside flow_model (the level
+        head)."""
+        head = getattr(model, 'flow_model', None)
+        skip = {id(p) for p in head.parameters()} if head is not None else set()
+        return [(n, p) for n, p in model.named_parameters() if id(p) not in skip]
+
+    def _check(self, model=None):
+        if self.is_swapped:
+            raise RuntimeError("weight average: the averaged weights are swapped in (an evaluation is running)")
+
+    @torch.no_grad()
+    def restart(self, model):
+        self._check(model)
+        self.average = {n: p.detach().clone() for n, p in self.averaged(model)}
+        self.steps = 0
+
+    def rate(self) -> float:
+        """The decay of the next update: min(decay, (1 + s) / (10 + s))."""
+        return min(self.decay, (1.0 + self.steps) / (10.0 + self.steps))
+
+    @torch.no_grad()
+    def update(self, model):
+        self._check(model)
+        b = self.rate()
+        for n, p in self.averaged(model):
+            self.average[n].mul_(b).add_(p.detach(), alpha=1.0 - b)
+        self.steps += 1
+
+    @torch.no_grad()
+    def load_into(self, model):
+        """Copy the average into the policy's parameters (the live weights become the average)."""
+        self._check(model)
+        for n, p in self.averaged(model):
+            p.copy_(self.average[n])
+
+    @torch.no_grad()
+    def swap_in(self, model):
+        self._check(model)
+        params = self.averaged(model)
+        self._raw = [p.detach().clone() for _, p in params]
+        for n, p in params:
+            p.copy_(self.average[n])
+        self.is_swapped = True
+
+    @torch.no_grad()
+    def swap_out(self, model):
+        """Put the raw weights back; a no-op when they are in place."""
+        if not self.is_swapped:
+            return
+        for (_, p), r in zip(self.averaged(model), self._raw):
+            p.copy_(r)
+        self._raw, self.is_swapped = None, False
+
+    @contextlib.contextmanager
+    def swapped(self, model):
+        """Context: the averaged weights in the policy's parameters, the raw ones back on exit (a raise included)."""
+        self.swap_in(model)
+        try:
+            yield self
+        finally:
+            self.swap_out(model)
+
+    def state_dict(self, model) -> dict:
+        """{'decay', 'steps', 'state'}: 'state' is the policy's state_dict with each averaged parameter replaced by its
+        average, so a weights-only load can put it through the same state conversions as model_train."""
+        self._check(model)
+        state = {k: v for k, v in model.state_dict().items()}
+        for n in self.average:
+            state[n] = self.average[n].detach().clone()
+        return {'decay': self.decay, 'steps': int(self.steps), 'state': state}
+
+    @torch.no_grad()
+    def load_state(self, model, saved: dict, state=None):
+        """Restore the average and its count from `saved` (state_dict's output); `state` overrides saved['state'] (the
+        converted copy a weights-only load makes). Raises on a missing name or a shape that does not match."""
+        self._check(model)
+        state = saved['state'] if state is None else state
+        avg = {}
+        for n, p in self.averaged(model):
+            if n not in state or tuple(state[n].shape) != tuple(p.shape):
+                raise RuntimeError(f"weight average: the checkpoint's average has no parameter {n!r} of shape "
+                                   f"{tuple(p.shape)}")
+            avg[n] = state[n].detach().to(device=p.device, dtype=p.dtype).clone()
+        self.average, self.steps = avg, int(saved['steps'])
 
 
 def manual_batch_to_data_list(batch):
