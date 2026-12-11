@@ -712,3 +712,57 @@ def test_replay_never_sets_the_level(tmp_path):
             assert 'fresh draws only' in str(e)
         else:
             raise AssertionError(f'replay accepted with {kw}')
+
+
+GW_KEYS = ('gw_n', 'gw_rho', 'gw_rho_se', 'gw_null', 'gw_null_se', 'gw_stored', 'gw_nu', 'gw_bsimple')
+
+
+def test_grad_probe_frozen_policy_reads_one(tmp_path):
+    """grad_probe on a frozen policy (tb_lr 0): every replay row is an exact draw of the current q, so a replay
+    gradient is worth a fresh one, and the null (a held-out fresh third) reads 1 by construction. Success: pooled over
+    the run (one eval, ~100 probed live steps, 48 draws per condition), gw_rho and gw_null within 4 standard errors +
+    0.05 of 1 in the raw metric, and within 4 SE + 0.15 in SOAP's metric (_p)."""
+    tmp = str(tmp_path)
+    arm(tmp, 'frozen', replay=1, center='mest', replay_live_every=2, grad_probe=1, tb_lr=0.0, tb_opt='soap',
+        tb_steps=200, eval_every=100_000, fwd_per_cond=48, tb_seed=0)
+    r = [json.loads(l) for l in open(os.path.join(tmp, 'frozen', 'metrics.jsonl'))]
+    r = [x for x in r if x.get('gw_n')][-1]
+    assert r['gw_n'] >= 80 and r['gw_n_p'] >= 80, r['gw_n']
+    for suf, slack in (('', 0.05), ('_p', 0.15)):
+        for k in ('gw_rho', 'gw_null'):
+            v, se = r[k + suf], r[f'{k}_se{suf}']
+            assert math.isfinite(se) and se > 0, (k + suf, se)
+            assert abs(v - 1.0) < 4 * se + slack, (k + suf, v, se)
+
+
+def test_grad_probe_logs_and_leaves_training_unchanged(tmp_path):
+    """grad_probe 1 logs every gw_* reading (raw and _p) and trains exactly as grad_probe 0: the same TB loss trace
+    (its passes use torch.autograd.grad, draw nothing from the training streams, and reuse the replay sensor's rows),
+    with Adam and with SOAP."""
+    tmp = str(tmp_path)
+    kw = dict(replay=1, center='mest', replay_live_every=2, tb_steps=40, eval_every=20, tb_seed=0, beta_fwd=2.0)
+    for o in ('adam', 'soap'):
+        arm(tmp, f'off_{o}', tb_opt=o, **kw)
+        arm(tmp, f'on_{o}', tb_opt=o, grad_probe=1, **kw)
+        a, b = trace(tmp, f'off_{o}'), trace(tmp, f'on_{o}')
+        assert len(a) == len(b) > 0 and a == b, o
+        m = [json.loads(l) for l in open(os.path.join(tmp, f'on_{o}', 'metrics.jsonl'))]
+        got = [x for x in m if x.get('gw_n')]
+        assert got and all(k + suf in got[-1] for k in GW_KEYS for suf in ('', '_p')), (o, got[-1] if got else m)
+        assert all(math.isfinite(got[-1][k]) for k in got[-1] if k.startswith('gw_'))
+        m0 = [json.loads(l) for l in open(os.path.join(tmp, f'off_{o}', 'metrics.jsonl'))]
+        assert not any(k.startswith('gw_') for x in m0 for k in x)
+
+
+def test_grad_probe_refusals():
+    """grad_probe is refused where it would compare nothing (replay 0) or take a second backward through the graphed
+    density (graph_density 1)."""
+    for kw, msg in ((dict(replay=0), 'needs replay 1'), (dict(replay=1, graph_density=1), 'graph_density')):
+        cfg = dict(run.DEFAULTS)
+        cfg.update(SMALL, name='x', battery='test', grad_probe=1, center='mest', **kw)
+        try:
+            run.Arm(cfg)
+        except ValueError as e:
+            assert msg in str(e), str(e)
+        else:
+            raise AssertionError(f'grad_probe accepted with {kw}')

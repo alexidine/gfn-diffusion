@@ -248,6 +248,10 @@ DEFAULTS = dict(
     # (towards the current policy). replay 0 = off
     replay=0, replay_live_every=4, replay_cap=65536, replay_eval=0, replay_select='uniform', replay_tau=1000.0,
     replay_kappa=1.0, replay_pool=4, replay_iw=0, replay_stale=0,
+    grad_probe=0,      # 1 (replay, logging only): on each live step, Huber-TB gradients over the flow weights (no
+    #                    energy calls, .grad untouched) of three thirds of the fresh draws, the replay sensor's rows and
+    #                    the stored rows, at each condition's previous live level; their inner products, raw and in the
+    #                    optimiser's metric, give the gw_* readings (see _grad_probe)
     tb_live='off',     # TB's stored rows drawn afresh every step (owner 2026-12-07: is the fixed store too sparse to cover
     #                    the basins, or too easy to memorise?): 'kicks' = the store's own rows (same entries, so the same
     #                    equal copies per found basin) kicked anew from their minima by the store's law and width every
@@ -859,6 +863,21 @@ class Arm:
             raise ValueError('graph_draws / graph_density with tf_dropout: the captured pass would fix dropout on or off')
         if int(c.get('graph_density', 0)) and int(c['tf_ckpt']) and c['conditioner'] == 'transformer':
             raise ValueError('graph_density needs tf_ckpt 0 (layer recomputation inside a captured backward is untested)')
+        if int(c.get('grad_probe', 0)):   # the replay-worth gradient probe (_grad_probe)
+            if not int(c['replay']):
+                bad.append('grad_probe compares replay rows\' gradient with fresh draws\': needs replay 1')
+            if int(c.get('graph_density', 0)):
+                bad.append('grad_probe with graph_density: a second backward through the graphed density is untested')
+            if not (c['loss'] == 'pooled' and c['center'] in OWN_CENTERS
+                    and c['center'] not in ('exact', 'exact_nolift')):
+                bad.append('grad_probe reads each condition\'s cached live level: needs loss pooled with a center in '
+                           f'{tuple(k for k in OWN_CENTERS if k not in ("exact", "exact_nolift"))}')
+            if float(c['knee_mad']) > 0:
+                bad.append('grad_probe uses the fixed knees beta_fwd / beta: needs knee_mad 0')
+            if float(c['tf_dropout']) > 0:
+                bad.append('grad_probe with tf_dropout: its passes would draw dropout masks from the training stream')
+            if int(c['fwd_per_cond']) < 3:
+                bad.append('grad_probe splits each condition\'s fresh draws in thirds: needs fwd_per_cond >= 3')
         if bad:
             raise ValueError('knobs that would do nothing: ' + '; '.join(bad))
 
@@ -1662,6 +1681,135 @@ class Arm:
             return kf, c['beta']        # thinly held basins is the restoring force)
         return kf, max(c['knee_mad'] * sb, 0.1)
 
+    # grad_probe accumulator columns (one row per metric: 0 raw Euclidean, 1 the optimiser's preconditioned metric)
+    GP_COLS = ('n', 'c', 's_r', 's_c', 's_s', 'n_r', 'n_ab', 'n_a', 'n_b', 'c2', 's_r2', 's_c2', 's_rc', 's_cc', 'tr')
+
+    @staticmethod
+    def _gp_whiten(opt, grads, params):
+        """grads (one tensor per parameter of params) in the optimiser's metric: rotated into SOAP's eigenbasis (Q_L^T
+        G Q_R, its own _rot) and divided by sqrt(sqrt(v / bc2) + eps), v = its exp_avg_sq there, so a dot product of two
+        whitened vectors is <x, y>_P = sum rot(x) rot(y) / (sqrt(v / bc2) + eps); with Adam, the same with no rotation.
+        A flat float64 vector, or None before the optimiser's first update (no second moment yet). Read only."""
+        g0 = opt.param_groups[0]
+        b2, eps = g0['betas'][1], g0['eps']
+        out = []
+        if hasattr(opt, 'groups') and hasattr(opt, '_rot'):   # the batched SOAP (soap.py)
+            if opt.groups is None or opt.t < 1:
+                return None
+            bc2 = 1.0 - b2 ** opt.t
+            gi = {id(p): x for p, x in zip(params, grads)}
+            for G in opt.groups:   # (a parameter in no group is never updated: it has no metric, left out)
+                X = torch.stack([gi[id(p)].reshape(G['n'], G['m']).float() for p in G['params']])
+                d = ((G['exp_avg_sq'] / bc2).sqrt() + eps).sqrt()
+                out.append((opt._rot(G, X) / d).reshape(-1).double())
+            return torch.cat(out)
+        for p, x in zip(params, grads):   # Adam / AdamW
+            st = opt.state.get(p)
+            if not st or 'exp_avg_sq' not in st:
+                return None
+            t = float(st['step'])
+            if t < 1:
+                return None
+            d = ((st['exp_avg_sq'] / (1.0 - b2 ** t)).sqrt() + eps).sqrt()
+            out.append((x / d).reshape(-1).double())
+        return torch.cat(out)
+
+    def _grad_probe(self, opt, ci, xf, lr_f, ri, xb, cb, lr_b, gb, Lp):
+        """grad_probe (logging only): what a replay step's gradient is worth against a fresh step's, at zero energy
+        calls. Each vector is the Huber TB term's gradient over the flow weights, sum_i psi_i grad log q(x_i) / n with
+        psi_i = clamp(L - u_i, +-knee), u = log R - log q, psi detached, taken with torch.autograd.grad in passes of
+        their own under the current weights (.grad, the training streams and the step are untouched). L = Lp, each
+        condition's level from its PREVIOUS live step (independent of this step's draws; a condition with none yet is
+        left out). Fresh: each condition's draws split in thirds a, b, c (knee beta_fwd, or beta), each third's psi
+        centred on the mean psi of the condition's other two thirds (a REINFORCE baseline: E_q[const grad log q] = 0, so
+        the expectation is unchanged and the clipped constant's noise removed). Replay r: the replay sensor's uniform
+        store rows (drawn before this step's draws were admitted), a third's worth per condition, stored log R and log q
+        now, knee kf, NOT centred (on old draws the mean pull is real gradient). Stored s: this step's stored rows, knee
+        beta, not centred. Per step it adds, raw and in the optimiser's metric (_gp_whiten), with g_ab = (g_a + g_b)/2:
+        c = <g_a, g_b> (unbiased for |G|^2), s_r = <g_r, g_ab>, s_c = <g_c, g_ab> (the null test), s_s = <g_s, g_ab>,
+        |g_r|^2, |g_ab|^2, |g_a|^2, |g_b|^2, the squares and cross products the standard errors need, and
+        tr = n_part (|g_a|^2 + |g_b|^2)/2 - n_part c (the per-row gradient noise trace); device sums, no host sync."""
+        c = self.cfg
+        kf, kb = (c['beta_fwd'] if c['beta_fwd'] > 0 else c['beta']), c['beta']
+        B, nf = ci.shape[0], c['fwd_per_cond']
+        m = nf // 3
+        ok = torch.isfinite(Lp)
+        okf = ok.float()
+        Lz = torch.where(ok, Lp, torch.zeros_like(Lp)).float()
+        n_part = okf.sum() * m
+        xv, lrv = xf.reshape(B, nf, -1), lr_f.reshape(B, nf)
+        Cm = self.C[ci].float().repeat_interleave(m, 0)
+        params = self.flow_params
+
+        def grad_of(lq, w):
+            gs = torch.autograd.grad(lq, params, grad_outputs=w.detach().to(lq.dtype), allow_unused=True)
+            return [torch.zeros_like(p) if g is None else g for p, g in zip(params, gs)]
+
+        lqs, psis = [], []
+        for j in range(3):   # the three fresh thirds, each its own pass (graphs kept for their backward)
+            x_ = xv[:, j * m:(j + 1) * m].reshape(B * m, -1)
+            lq = self.flow.log_prob(x_, Cm)
+            lqs.append(lq)
+            psis.append((Lz[:, None] - (lrv[:, j * m:(j + 1) * m] - lq.detach().view(B, m))).clamp(-kf, kf))
+        tot = sum(p.sum(1) for p in psis)   # [B]
+        den = n_part.clamp_min(1)
+        G = []
+        for lq, psi in zip(lqs, psis):
+            base = (tot - psi.sum(1)) / (2 * m)   # each condition's mean psi over its other two thirds
+            G.append(grad_of(lq, ((psi - base[:, None]) * okf[:, None] / den).reshape(-1)))
+        rb = self._rb
+        rv = ri.reshape(B, nf)[:, :m].reshape(-1)
+        lqr = self.flow.log_prob(rb['x'][rv], self.C[rb['c'][rv]].float())
+        okr = okf.repeat_interleave(m)
+        psr = (Lz.repeat_interleave(m) - (rb['lr'][rv] - lqr.detach())).clamp(-kf, kf)
+        G.append(grad_of(lqr, psr * okr / den))
+        lqb = self.flow.log_prob(xb, self.C[cb].float())
+        okb = okf[gb]
+        psb = (Lz[gb] - (lr_b.detach().float() - lqb.detach())).clamp(-kb, kb)
+        G.append(grad_of(lqb, psb * okb / okb.sum().clamp_min(1)))
+        nz = (okf.sum() > 0).double()
+        for row, vecs in enumerate(([torch.cat([g.reshape(-1).double() for g in gl]) for gl in G],
+                                    [self._gp_whiten(opt, gl, params) for gl in G])):
+            if any(v is None for v in vecs):
+                continue
+            a, b, cc_, r, s_ = vecs
+            ab = 0.5 * (a + b)
+            cab, sr, sc, ss = a @ b, r @ ab, cc_ @ ab, s_ @ ab
+            na, nb_ = a @ a, b @ b
+            self._gp_acc[row] += torch.stack([nz, cab, sr, sc, ss, r @ r, ab @ ab, na, nb_, cab * cab, sr * sr,
+                                              sc * sc, sr * cab, sc * cab, n_part.double() * (0.5 * (na + nb_) - cab)])
+
+    def _gp_readings(self):
+        """The interval's gw_* readings from the grad_probe sums (ratios of sums; standard errors by the delta method
+        over probed steps, SE(sum x / sum c) = sqrt(sum (x_t - R c_t)^2 x n/(n-1)) / sum c), then zeroed. gw_rho =
+        sum s_r / sum c (a replay gradient's projection on the fresh one per unit |G|^2: 1 = as useful as fresh rows),
+        gw_null = sum s_c / sum c (a held-out fresh third: should read 1), gw_stored = sum s_s / sum c, gw_nu = sum
+        |g_r|^2 / sum |g_ab|^2, gw_bsimple = sum tr / sum c (gradient noise scale, rows), gw_n (probed live steps);
+        suffix _p: the same in the optimiser's metric."""
+        A = self._gp_acc.cpu().tolist()
+        self._gp_acc.zero_()
+        out = {}
+        for row, suf in ((0, ''), (1, '_p')):
+            v = dict(zip(self.GP_COLS, A[row]))
+            n = v['n']
+            out[f'gw_n{suf}'] = int(n)
+            if n < 1 or v['c'] == 0:
+                continue
+            C_ = v['c']
+
+            def se(x, x2, xc):
+                R = v[x] / C_
+                var = v[x2] - 2 * R * v[xc] + R * R * v['c2']
+                return round(math.sqrt(max(var, 0.0) * n / (n - 1)) / abs(C_), 4) if n > 1 else None
+            out[f'gw_rho{suf}'] = round(v['s_r'] / C_, 4)
+            out[f'gw_rho_se{suf}'] = se('s_r', 's_r2', 's_rc')
+            out[f'gw_null{suf}'] = round(v['s_c'] / C_, 4)
+            out[f'gw_null_se{suf}'] = se('s_c', 's_c2', 's_cc')
+            out[f'gw_stored{suf}'] = round(v['s_s'] / C_, 4)
+            out[f'gw_nu{suf}'] = round(v['n_r'] / v['n_ab'], 4) if v['n_ab'] > 0 else None
+            out[f'gw_bsimple{suf}'] = round(v['tr'] / C_, 2)
+        return out
+
     def run_tb(self):
         c = self.cfg
         self.phase = 'tb'
@@ -1766,6 +1914,10 @@ class Arm:
         if int(c['replay']):   # the replay sensor's age-binned sums over each eval interval, on the device (rows: bins;
             # columns: count, sum of misfit, sum of drift, count of drift > 3 nats; the last row = the fresh draws' misfit)
             self._age_acc = torch.zeros(len(REPLAY_AGE_EDGES) + 2, 4, dtype=torch.double, device=self.dev)
+        gp = int(c['grad_probe'])   # grad_probe: its sums over each eval interval, on the device (_grad_probe)
+        if gp:
+            self._gp_acc = torch.zeros(2, len(self.GP_COLS), dtype=torch.double, device=self.dev)
+        gp_seen = False   # a live step has cached each drawn condition's level (the probe needs the previous one)
         n_refresh = torch.zeros((), dtype=torch.long, device=self.dev)   # stored rows replaced (one call each), on device
         self._lvl_cache = torch.full((self.C.shape[0],), float('nan'), device=self.dev)   # each condition's last
         # live-step level (replay: the level's forward part from fresh draws only)
@@ -1804,6 +1956,11 @@ class Arm:
             ci = torch.randperm(self.C.shape[0], device=self.dev, generator=self.gen)[:B]
             cf = ci.repeat_interleave(nf)
             live = not int(c['replay']) or s % max(int(c['replay_live_every']), 1) == 0 or self._rb_n(ci) < nf
+            # grad_probe on this live step: a level cached by an earlier live step, a store of a fresh batch or more
+            # per condition (counted before this step's draws are admitted); the level read before this step caches its
+            gp_on = bool(gp and live and gp_seen and self._rb_n(ci) >= nf)
+            gp_L, gp_ri = (self._lvl_cache[ci].clone() if gp_on else None), None
+            gp_seen = gp_seen or live
             w_f = None
             if live:
                 xf = self._draw(cf.shape[0], self.C[cf].float())
@@ -1853,6 +2010,7 @@ class Arm:
                         with torch.no_grad():    # (median |u - level|, level = the fresh draws' median u, same conditions)
                             uf_ = (lr_f - lq_f.detach())
                             ri_ = self._rb_draw_uniform(ci, nf)
+                            gp_ri = ri_   # (grad_probe's replay rows: no draw of its own)
                             lqr_ = self.flow.log_prob(self._rb['x'][ri_], self.C[self._rb['c'][ri_]].float())
                             ur_ = self._rb['lr'][ri_] - lqr_
                             lv_ = uf_.view(B, nf).median(1).values.repeat_interleave(nf)   # each condition's level
@@ -2089,6 +2247,8 @@ class Arm:
                 hl = (torch.nn.functional.smooth_l1_loss(lv, torch.where(ok, tgt, lv.detach()), reduction='none')
                       * ok).sum() / ok.sum().clamp_min(1)
                 loss = loss + hl
+            if gp_on and gp_ri is not None:   # grad_probe: before the update, under the weights this step's loss saw
+                self._grad_probe(opt, ci, xf, lr_f, gp_ri, xb, cb, lr_b, gb, gp_L)
             opt.zero_grad(set_to_none=True)
             hopt.zero_grad(set_to_none=True)
             loss.backward()
@@ -2154,6 +2314,8 @@ class Arm:
                             extra[f'rp_drift_a{j}'] = round(sd / n_, 4)
                             if nf_ > 0:
                                 extra[f'rp_gap_a{j}'] = round(sm / n_ - mf_ / nf_, 4)
+                if gp:   # the interval's grad_probe readings (gw_*), sums zeroed
+                    extra.update(self._gp_readings())
                 if int(c['kl_raw']) or ema_x:   # KL(p||q) of the raw weights and the extra averages, one shared draw set
                     self.flow.eval()
                     S_, sd_ = int(c['eval_samples']), 700_000 + self.step

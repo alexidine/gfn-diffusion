@@ -21,6 +21,9 @@ sys.path.insert(0, HERE)
 from zoo import OUT, LEVEL, TB_LEVELS, PROBLEMS, PROBLEM_DESC, EXTRA_PROBLEMS, EXTRA_DESC, QUIVER, BASEVAL, BUDGET, run_cfg, label  # noqa: E402
 
 K = 20   # trace points per mean (trace every 10 steps -> 200-step mean)
+# run.py grad_probe's eval readings (gw_*: replay worth by gradients; suffix _p: in the optimiser's metric)
+GW_KEYS = tuple(f'gw_{q}{suf}' for q in ('rho', 'rho_se', 'null', 'null_se', 'stored', 'nu', 'bsimple', 'n')
+                for suf in ('', '_p'))
 # 'solved' (owner, 2026-12-02): every basin of p mass >= 1e-3 covered (q >= 0.1 p), populations within POP_KT kT,
 # core in-basin temperature (median-based) in [T_LO, T_HI] on every row of every basin q holds >= 1000 draws of,
 # and at most HOT of q's draws above the target's 99.9th energy percentile (thermal: 0.001)
@@ -188,7 +191,10 @@ def one_run(c, prob, seed, H):
                            # replacing rp_memo, rp_stale): age bins a0..a4 = <32, 32-128, 128-512, 512-2048, >=2048 steps
                            'rp_drift': top('rp_drift'), 'rp_drift_tail': top('rp_drift_tail'),
                            **{f'rp_{q}_a{j}': top(f'rp_{q}_a{j}') for q in ('gap', 'drift') for j in range(5)},
-                           **{f'{q}_f_{t}': top(f'{q}_f_{t}') for q in ('sat', 'coef') for t in ('live', 'rp')}})
+                           **{f'{q}_f_{t}': top(f'{q}_f_{t}') for q in ('sat', 'coef') for t in ('live', 'rp')},
+                           # run.py grad_probe (2026-12-10): replay worth by gradients, raw and in the optimiser's
+                           # metric (_p)
+                           **{k: top(k) for k in GW_KEYS}})
         # every energy call: the sampler's fresh draws plus the stored rows' scoring and re-kicks (runs that log it)
         if any(e.get('stored_calls') is not None for e in ev):
             r['evals']['calls_all'] = [None if c_ is None or e.get('stored_calls') is None else c_ + e['stored_calls']
@@ -384,7 +390,8 @@ def build():
                                                                          'ctl_k_memo', 'ctl_k_stale', 'ctl_R_memo',
                                                                          'rp_drift', 'rp_drift_tail')
                                                                         + tuple(f'rp_{q}_a{j}' for q in ('gap', 'drift') for j in range(5))
-                                                                        + tuple(f'{q}_f_{t}' for q in ('sat', 'coef') for t in ('live', 'rp')))
+                                                                        + tuple(f'{q}_f_{t}' for q in ('sat', 'coef') for t in ('live', 'rp'))
+                                                                        + GW_KEYS)
                                  if any(v is not None for r_ in runs for v in (r_.get('evals') or {}).get(k) or ())])
                              if LEVEL in TB_LEVELS else [],
             'has_calls_all': any((r_.get('evals') or {}).get('calls_all') for r_ in runs),
