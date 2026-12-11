@@ -123,6 +123,29 @@ def test_random_boxes_are_seeded_and_uniform():
     assert int(counts.min()) > 140 and int(counts.max()) < 260, counts  # 200 expected per box
 
 
+def test_every_box_is_assigned_to_its_own_crystal():
+    crystals = _crystals('mini_new_csd.pt', 2, 2)
+    data = _store(crystals)
+    p1 = P1.store_to_p1(data, 4, boxes='all')
+    import store_file as SF_
+    params, _, _ = SF_.chart_params(data['s'], SF_.key_space_groups(data), SF_.key_radius(data))
+    refs = SF_.crystal_rows(data['molecules'], [2, 2], params, ['mol0', 'mol1']).batch_to_list()
+    idx, dist = P1.assign(p1, refs, cut=0.05, reference_std_orientation=False)
+    assert torch.equal(idx, p1['source']), (idx, dist)
+    assert float(dist.max()) < 1e-3
+
+
+def test_count_weights_and_the_corrected_gap_sign():
+    refs = _crystals('mini_new_csd.pt', 2, 1) + _crystals('mini_new_csd.pt', 14, 1)
+    n = P1.count_weights(refs, 4)
+    assert n.tolist() == pytest.approx([3.5, 0.5])
+    # equal free energies: the box probabilities stand in the ratio of the count weights, and the gap is zero
+    assert P1.count_corrected_gap(n / n.sum(), n, 4, 2.49).abs().max() < 1e-12
+    # equal box probabilities: the P-1 crystal (7x the copies) is then 0.25 kT ln 7 LESS stable per molecule
+    g = P1.count_corrected_gap(torch.tensor([0.5, 0.5]), n, 4, 1.0)
+    assert float(g[1]) == pytest.approx(-0.25 * torch.log(torch.tensor(7.0)).item())
+
+
 def test_p1_crystals_round_trip_through_rows_and_a_file(tmp_path):
     from mxtaltools.crystal_building.p1_expansion import expand_crystal
     parents = _crystals('mini_new_csd.pt', 15, 2)

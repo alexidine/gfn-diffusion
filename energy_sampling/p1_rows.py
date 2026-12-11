@@ -235,6 +235,69 @@ def crystals_from_rows(data, rows=None):
     return collate_data_list(out, max_z_prime=N)
 
 
+def rdfs(crystals, std_orientation: bool, batch_size: int = 32) -> torch.Tensor:
+    """[n, channels, bins] envwise RDFs of crystals (a collated batch or a list of MolCrystalData), the fingerprint of
+    MXtalTools' crystal_search/coordinator.py (RDF_KW) read in the frame the crystals' poses act on. It does not
+    depend on the box a crystal is described in: the a(k) boxes of a crystal and the crystal itself are 1e-5 apart
+    in rdf_distance_matrix, different crystals of the MXtalTools test set at least 3. (The atomwise mode cannot compare
+    across Z': its channels are atom pairs of the asymmetric unit.)"""
+    from mxtaltools.crystal_search.coordinator import RDF_KW
+    from mxtaltools.dataset_utils.utils import collate_data_list
+    items = crystals.batch_to_list() if hasattr(crystals, 'batch_to_list') else list(crystals)
+    kw = dict(RDF_KW, rdf_mode='envwise', std_orientation=bool(std_orientation))
+    out = []
+    for lo in range(0, len(items), batch_size):
+        b = collate_data_list([c.clone() for c in items[lo:lo + batch_size]])
+        with torch.no_grad():
+            o = b.analyze(['rdf'], assign_outputs=False, **kw)
+        r = o['rdf'][0] if isinstance(o['rdf'], (tuple, list)) else o['rdf']
+        out.append(r.detach().cpu().float())
+    return torch.cat(out) if out else torch.zeros(0)
+
+
+def assign(data, references, cut: float, reference_std_orientation: bool = True, rows=None):
+    """(index [n] long, distance [n]): the reference crystal each P1 row is (the nearest by RDF distance,
+    coordinator.rdf_distance_matrix), -1 when the nearest is `cut` or further. references: MolCrystalData of any space
+    group and Z', posed in the frame reference_std_orientation names (True for MXtalTools' default). Every box of a
+    crystal lands on that crystal, so this merges a crystal's boxes; it does not decide what cut separates two
+    polymorphs, which is calibrated per system."""
+    from mxtaltools.crystal_search.coordinator import rdf_distance_matrix
+    r_rows = rdfs(crystals_from_rows(data, rows), data['std_orientation'])
+    r_ref = rdfs(references, reference_std_orientation)
+    d = rdf_distance_matrix(r_rows, r_ref)
+    best, idx = d.min(1)
+    return torch.where(best < cut, idx, torch.full_like(idx, -1)), best
+
+
+def count_weights(references, n_molecules: int) -> torch.Tensor:
+    """[n] float64: each Z' = 1 reference crystal's weight n = a(k) / (k |Rot|) in an n_molecules box (MXtalTools
+    p1_expansion.count_weight of its own operators); NaN for a crystal whose primitive cell does not divide N."""
+    from mxtaltools.crystal_building.p1_expansion import count_weight
+    out = []
+    for c in references:
+        ops = torch.as_tensor(c.symmetry_operators, dtype=torch.float64).reshape(-1, 4, 4)
+        try:
+            out.append(count_weight(ops, n_molecules))
+        except ValueError:
+            out.append(float('nan'))
+    return torch.tensor(out, dtype=torch.float64)
+
+
+def count_corrected_gap(p, n, n_molecules: int, kT: float) -> torch.Tensor:
+    """[m] float64 g_A^box,count - g_0^box,count: per-molecule free-energy differences (units of kT's) between m
+    polymorphs from their box probabilities p [m] (draw fractions, importance-weighted for a learned sampler) and
+    count weights n [m], relative to polymorph 0:
+
+        N (g_A - g_0) / kT = -ln(p_A / p_0) + ln(n_A / n_0)
+
+    The finite-size remainder (docs/wiki/p1-boxes.md) is NOT removed: this is the box estimate with the exact counting
+    term taken out, not the infinite-crystal difference. Leaving the count in would make the crystal with more box
+    copies look too stable."""
+    p = torch.as_tensor(p, dtype=torch.float64)
+    n = torch.as_tensor(n, dtype=torch.float64)
+    return -(kT / n_molecules) * (torch.log(p / p[0]) - torch.log(n / n[0]))
+
+
 def save(data, path):
     if not is_p1_file(data):
         raise ValueError('not a P1 rows dict')
