@@ -24,6 +24,10 @@ K = 20   # trace points per mean (trace every 10 steps -> 200-step mean)
 # run.py grad_probe's eval readings (gw_*: replay worth by gradients; suffix _p: in the optimiser's metric)
 GW_KEYS = tuple(f'gw_{q}{suf}' for q in ('rho', 'rho_se', 'null', 'null_se', 'stored', 'nu', 'bsimple', 'n')
                 for suf in ('', '_p'))
+# run.py dir_probe's eval readings (dir_*: running-average live vs replay gradient direction, nulls by parity; _p in the
+# optimiser's metric) and the per-kind raw gradient norm and clipped share over each eval interval
+DIR_KEYS = tuple(f'dir_{q}{suf}' for q in ('null_live', 'null_rp', 'cos', 'rel', 'ratio') for suf in ('', '_p')) + (
+    'gn_live', 'gn_rp', 'clip_live', 'clip_rp')
 # run.py continuous stored-row refresh (tb_refresh_n / tb_store_cap / ovf_target, 2026-12-10): step-level readings, and
 # the store-overfit median by idle time (bins a0..a3 = <64, 64-256, 256-1024, >=1024 TB steps since last use) with counts
 RF_KEYS = ('store_rows', 'refresh_n', 'refresh_calls', 'twin_calls', 'ovf_ctl_n', 'ovf_ctl_act')
@@ -199,6 +203,7 @@ def one_run(c, prob, seed, H):
                            # run.py grad_probe (2026-12-10): replay worth by gradients, raw and in the optimiser's
                            # metric (_p)
                            **{k: top(k) for k in GW_KEYS},
+                           **{k: top(k) for k in DIR_KEYS},   # run.py dir_probe (2026-12-10)
                            **{k: top(k) for k in RF_KEYS}, **{k: g(k) for k in IDLE_KEYS}})
         # every energy call: the sampler's fresh draws plus the stored rows' scoring and re-kicks (runs that log it)
         if any(e.get('stored_calls') is not None for e in ev):
@@ -396,7 +401,7 @@ def build():
                                                                          'rp_drift', 'rp_drift_tail')
                                                                         + tuple(f'rp_{q}_a{j}' for q in ('gap', 'drift') for j in range(5))
                                                                         + tuple(f'{q}_f_{t}' for q in ('sat', 'coef') for t in ('live', 'rp'))
-                                                                        + GW_KEYS + RF_KEYS + IDLE_KEYS)
+                                                                        + GW_KEYS + DIR_KEYS + RF_KEYS + IDLE_KEYS)
                                  if any(v is not None for r_ in runs for v in (r_.get('evals') or {}).get(k) or ())])
                              if LEVEL in TB_LEVELS else [],
             'has_calls_all': any((r_.get('evals') or {}).get('calls_all') for r_ in runs),

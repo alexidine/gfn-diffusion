@@ -253,6 +253,8 @@ DEFAULTS = dict(
     #                    energy calls, .grad untouched) of three thirds of the fresh draws, the replay sensor's rows and
     #                    the stored rows, at each condition's previous live level; their inner products, raw and in the
     #                    optimiser's metric, give the gw_* readings (see _grad_probe)
+    dir_probe=0,       # 1 (replay, logging only): EMAs of each TB step's flow gradient (before the clip) by step kind and parity, each over dir_window TB steps; dir_* readings at evals (_dir_update, _dir_readings)
+    dir_window=512,
     tb_live='off',     # TB's stored rows drawn afresh every step (owner 2026-12-07: is the fixed store too sparse to cover
     #                    the basins, or too easy to memorise?): 'kicks' = the store's own rows (same entries, so the same
     #                    equal copies per found basin) kicked anew from their minima by the store's law and width every
@@ -915,6 +917,15 @@ class Arm:
                 bad.append('grad_probe with tf_dropout: its passes would draw dropout masks from the training stream')
             if int(c['fwd_per_cond']) < 3:
                 bad.append('grad_probe splits each condition\'s fresh draws in thirds: needs fwd_per_cond >= 3')
+        if int(c.get('dir_probe', 0)):   # the direction readout (_dir_update)
+            if not int(c['replay']):
+                bad.append('dir_probe compares replay steps\' gradients with live steps\': needs replay 1')
+            elif int(c['replay_live_every']) < 2:
+                bad.append('dir_probe with replay_live_every < 2: no replay steps to compare')
+            if not float(c['dir_window']) > 0:
+                bad.append('dir_window must be > 0')
+        elif float(c.get('dir_window', 512)) != 512:
+            bad.append('dir_window acts only with dir_probe 1')
         if bad:
             raise ValueError('knobs that would do nothing: ' + '; '.join(bad))
 
@@ -1930,6 +1941,63 @@ class Arm:
             out[f'gw_bsimple{suf}'] = round(v['tr'] / C_, 2)
         return out
 
+    def _dir_init(self, k, window):
+        """dir_probe: four float32 running averages of the flow's flat gradient on the device, rows L0, L1 (live steps
+        of even / odd live-step count), R0, R1 (replay steps, the same by replay-step count), and each row's weight sum
+        (its bias correction). Every row spans `window` TB steps: a row updated every p TB steps decays by exp(-p /
+        window) per update, p = 2k for a live row (k = replay_live_every) and 2k / (k - 1) for a replay row."""
+        P = sum(p.numel() for p in self.flow_params)
+        self._dir = {'m': torch.zeros(4, P, dtype=torch.float32, device=self.dev), 'w': [0.0] * 4, 'n': [0, 0],
+                     'beta': (math.exp(-2.0 * k / window), math.exp(-2.0 * k / ((k - 1) * window))), 'P': P}
+
+    def _dir_update(self, live):
+        """dir_probe (logging only): fold this step's flow gradient (p.grad after backward, before the clip; a parameter
+        with no grad counts 0) into its kind's row of the current parity: m <- beta m + (1 - beta) g, w <- beta w + (1 -
+        beta). Reads .grad; draws nothing. Cost: one flat copy of the gradient and two vector ops of P floats."""
+        d = self._dir
+        kind = 0 if live else 1
+        i = 2 * kind + d['n'][kind] % 2
+        d['n'][kind] += 1
+        b = d['beta'][kind]
+        g = torch.cat([p.grad.reshape(-1) if p.grad is not None else p.new_zeros(p.numel()) for p in self.flow_params])
+        d['m'][i].mul_(b).add_(g.float(), alpha=1.0 - b)
+        d['w'][i] = b * d['w'][i] + (1.0 - b)
+
+    def _dir_readings(self, opt):
+        """dir_probe's eval readings from the bias-corrected averages (not reset). L = (L0 + L1)/2, R = (R0 + R1)/2:
+        dir_null_live = cos(L0, L1), dir_null_rp = cos(R0, R1) (each half's reliability: 1 when the averaging resolves
+        the mean gradient), dir_cos = cos(L, R), dir_ratio = |R| / |L|, and dir_rel = dir_cos / sqrt(r_L r_R), r = 2 n /
+        (1 + n) for each null n (the reliability of the two-half average, Spearman-Brown: with noise of equal size in
+        each half, cos(L, R) = true cos x sqrt(r_L r_R)); None unless both nulls > 0. Suffix _p: the same in the
+        optimiser's current metric (_gp_whiten), once it has a second moment."""
+        d = self._dir
+        if min(d['w']) <= 0:   # some row has no gradient yet
+            return {}
+        V = d['m'].double() / torch.tensor(d['w'], dtype=torch.double, device=self.dev)[:, None]
+        sizes = [p.numel() for p in self.flow_params]
+        rows = [('', list(V))]
+        W = [self._gp_whiten(opt, [t.view_as(p) for t, p in zip(v.split(sizes), self.flow_params)], self.flow_params)
+             for v in V]
+        if all(w is not None for w in W):
+            rows.append(('_p', W))
+
+        def cos(a, b):
+            na, nb = float(a.norm()), float(b.norm())
+            return float(a @ b) / (na * nb) if na > 0 and nb > 0 else None
+        out = {}
+        for suf, (L0, L1, R0, R1) in rows:
+            L, R = 0.5 * (L0 + L1), 0.5 * (R0 + R1)
+            nl, nr, dc = cos(L0, L1), cos(R0, R1), cos(L, R)
+            rel = None
+            if None not in (nl, nr, dc) and nl > 0 and nr > 0:
+                rel = round(dc / math.sqrt((2 * nl / (1 + nl)) * (2 * nr / (1 + nr))), 4)
+            ln = float(L.norm())
+            out.update({f'dir_null_live{suf}': None if nl is None else round(nl, 4),
+                        f'dir_null_rp{suf}': None if nr is None else round(nr, 4),
+                        f'dir_cos{suf}': None if dc is None else round(dc, 4), f'dir_rel{suf}': rel,
+                        f'dir_ratio{suf}': round(float(R.norm()) / ln, 4) if ln > 0 else None})
+        return out
+
     def run_tb(self):
         c = self.cfg
         self.phase = 'tb'
@@ -2069,6 +2137,9 @@ class Arm:
         gp = int(c['grad_probe'])   # grad_probe: its sums over each eval interval, on the device (_grad_probe)
         if gp:
             self._gp_acc = torch.zeros(2, len(self.GP_COLS), dtype=torch.double, device=self.dev)
+        dp = int(c['dir_probe'])   # dir_probe: running gradient averages by step kind and parity (_dir_update)
+        if dp:
+            self._dir_init(max(int(c['replay_live_every']), 1), float(c['dir_window']))
         gp_seen = False   # a live step has cached each drawn condition's level (the probe needs the previous one)
         n_refresh = torch.zeros((), dtype=torch.long, device=self.dev)   # stored rows replaced (one call each), on device
         self._lvl_cache = torch.full((self.C.shape[0],), float('nan'), device=self.dev)   # each condition's last
@@ -2423,7 +2494,9 @@ class Arm:
                     acc.setdefault(k_, []).append(v_)
                 calls += min(int(c['pw_rows']), xf.shape[0])   # one force per row
             gn = float(torch.nn.utils.clip_grad_norm_(self.flow_params, float('inf')))   # the norm, unclipped
-            gn_used = gn
+            if dp and math.isfinite(gn):   # dir_probe: the training gradient as the loss left it, before the clip
+                self._dir_update(live)
+            gn_used, clipped = gn, False
             if c['tb_clip_rel'] > 0 and math.isfinite(gn):
                 if gn_ref is not None and s_tb >= int(c['tb_clip_warm']) and gn > c['tb_clip_rel'] * gn_ref:
                     gn_used = c['tb_clip_rel'] * gn_ref
@@ -2432,9 +2505,15 @@ class Arm:
                             if p_.grad is not None:
                                 p_.grad.mul_(gn_used / gn)
                     n_clip += 1
+                    clipped = True
                 cd_ = float(c['tb_clip_decay'])
                 cw_ = 0.01 if cd_ == 0.99 else 1.0 - cd_   # (1 - 0.99 is not 0.01 in floating point: the default
                 gn_ref = gn_used if gn_ref is None else cd_ * gn_ref + cw_ * gn_used   # keeps its old arithmetic)
+            if dp:   # per step kind over the eval interval: raw norm (finite steps) and share clipped (all steps)
+                tag_ = 'live' if live else 'rp'
+                if math.isfinite(gn):
+                    acc.setdefault(f'gn_{tag_}', []).append(gn)
+                acc.setdefault(f'clip_{tag_}', []).append(1.0 if clipped else 0.0)
             if math.isfinite(gn):
                 opt.step()
                 hopt.step()
@@ -2488,6 +2567,8 @@ class Arm:
                                 extra[f'rp_gap_a{j}'] = round(sm / n_ - mf_ / nf_, 4)
                 if gp:   # the interval's grad_probe readings (gw_*), sums zeroed
                     extra.update(self._gp_readings())
+                if dp:   # the direction readout (dir_*), from running averages (not reset)
+                    extra.update(self._dir_readings(opt))
                 if int(c['kl_raw']) or ema_x:   # KL(p||q) of the raw weights and the extra averages, one shared draw set
                     self.flow.eval()
                     S_, sd_ = int(c['eval_samples']), 700_000 + self.step

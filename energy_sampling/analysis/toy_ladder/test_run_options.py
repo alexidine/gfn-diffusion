@@ -768,6 +768,67 @@ def test_grad_probe_refusals():
             raise AssertionError(f'grad_probe accepted with {kw}')
 
 
+DIR_KEYS = tuple(f'dir_{q}{suf}' for q in ('null_live', 'null_rp', 'cos', 'rel', 'ratio') for suf in ('', '_p')) + (
+    'gn_live', 'gn_rp', 'clip_live', 'clip_rp')
+
+
+def test_dir_probe_frozen_policy_reads_one(tmp_path):
+    """dir_probe on a frozen policy (tb_lr 0): every replay row is an exact draw of the unchanged q, so live and replay
+    steps' gradients estimate one expectation. The stored side's knee is cut to 0.1 nat (beta; fresh knee beta_fwd 10)
+    so the step gradient is the forward rows' and the stored rows' common term cannot make the agreement. 400 TB steps,
+    replay_live_every 4 (~100 live, ~300 replay steps), dir_window 400 (the run's length). Success: the halves resolve
+    the mean gradient (raw nulls >= 0.95, metric nulls >= 0.85), and then dir_rel within 0.05 of 1 raw and 0.1 in
+    SOAP's metric, |R| / |L| within 0.1 of 1: with half-buffer reliability n, the averages' noise share is about 1 - n,
+    so a deviation beyond it would be a real difference in direction, not averaging noise."""
+    tmp = str(tmp_path)
+    arm(tmp, 'frozen', replay=1, center='mest', dir_probe=1, dir_window=400, tb_lr=0.0, tb_opt='soap', tb_steps=400,
+        eval_every=100_000, fwd_per_cond=48, beta=0.1, beta_fwd=10.0, tb_seed=0)
+    r = [json.loads(l) for l in open(os.path.join(tmp, 'frozen', 'metrics.jsonl'))]
+    r = [x for x in r if x.get('dir_rel') is not None][-1]
+    print({k: r[k] for k in DIR_KEYS})
+    for suf, floor, slack in (('', 0.95, 0.05), ('_p', 0.85, 0.1)):
+        assert r[f'dir_null_live{suf}'] >= floor and r[f'dir_null_rp{suf}'] >= floor, (suf, r)
+        assert abs(r[f'dir_rel{suf}'] - 1.0) < slack, (suf, r[f'dir_rel{suf}'])
+        assert abs(r[f'dir_ratio{suf}'] - 1.0) < 0.1, (suf, r[f'dir_ratio{suf}'])
+
+
+def test_dir_probe_logs_and_leaves_training_unchanged(tmp_path):
+    """dir_probe 1 trains exactly as dir_probe 0 (the same TB loss trace; it reads .grad and draws nothing), with Adam
+    and with SOAP and with the adaptive clip acting; after the first window every dir_* / gn_* / clip_* reading is
+    logged and finite, and the clip shares are shares."""
+    tmp = str(tmp_path)
+    kw = dict(replay=1, center='mest', tb_steps=120, eval_every=60, fwd_per_cond=24, tb_seed=0, beta_fwd=2.0,
+              tb_clip_rel=1.2, tb_clip_warm=10)
+    for o in ('adam', 'soap'):
+        arm(tmp, f'off_{o}', tb_opt=o, **kw)
+        arm(tmp, f'on_{o}', tb_opt=o, dir_probe=1, dir_window=60, **kw)
+        a, b = trace(tmp, f'off_{o}'), trace(tmp, f'on_{o}')
+        assert len(a) == len(b) > 0 and a == b, o
+        m = [json.loads(l) for l in open(os.path.join(tmp, f'on_{o}', 'metrics.jsonl'))]
+        last = [x for x in m if x.get('step', 0) > 60 and 'dir_cos' in x]
+        assert last, (o, m[-1])
+        assert all(last[-1].get(k) is not None and math.isfinite(last[-1][k]) for k in DIR_KEYS), (o, last[-1])
+        assert all(0.0 <= last[-1][k] <= 1.0 for k in ('clip_live', 'clip_rp'))
+        m0 = [json.loads(l) for l in open(os.path.join(tmp, f'off_{o}', 'metrics.jsonl'))]
+        assert not any(k.startswith(('dir_', 'gn_', 'clip_')) for x in m0 for k in x)
+
+
+def test_dir_probe_refusals():
+    """dir_probe is refused without replay (no replay steps to compare) or with replay_live_every 1, and dir_window
+    without dir_probe."""
+    for kw, msg in ((dict(replay=0, dir_probe=1), 'needs replay 1'),
+                    (dict(replay=1, replay_live_every=1, dir_probe=1), 'no replay steps'),
+                    (dict(replay=1, dir_window=64), 'dir_window acts only')):
+        cfg = dict(run.DEFAULTS)
+        cfg.update(SMALL, name='x', battery='test', center='mest', **kw)
+        try:
+            run.Arm(cfg)
+        except ValueError as e:
+            assert msg in str(e), str(e)
+        else:
+            raise AssertionError(f'dir_probe accepted with {kw}')
+
+
 # continuous stored-row refresh (tb_refresh_n, tb_store_cap) and the store-overfit controller (ovf_target)
 REFRESH_KW = dict(tb_rows='centres_kicked', tb_noise=0.05, tb_copies=4, tb_kick_law='gauss')
 
