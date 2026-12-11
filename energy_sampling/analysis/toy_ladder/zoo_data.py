@@ -19,6 +19,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from zoo import OUT, LEVEL, TB_LEVELS, PROBLEMS, PROBLEM_DESC, EXTRA_PROBLEMS, EXTRA_DESC, QUIVER, BASEVAL, BUDGET, run_cfg, label  # noqa: E402
+from run import DEFAULTS as RUN_DEFAULTS, make_target  # noqa: E402
 
 K = 20   # trace points per mean (trace every 10 steps -> 200-step mean)
 # run.py grad_probe's eval readings (gw_*: replay worth by gradients; suffix _p: in the optimiser's metric)
@@ -40,9 +41,15 @@ RT_KEYS = ('rp_age_max_seen', 'rp_eligible_frac', 'k_eff', 'rp_tether_act')
 # error, and per (condition, basin) cell split by whether the condition's prior FOUND or MISSED the basin: lost cells
 # (p >= 1e-3, q < 0.1 p), worst |ln q_m / p_m| over p >= 1e-2 (eval-draw masses; strat_core_*: the per-basin estimate),
 # mean |q_m - p_m|. Per-condition lists (kl_by_cond, cov_lost_*_by_cond) stay in metrics.jsonl
+# Condition families (2026-12-11): the same per cell class (run.py cell_classes: found_own = found own basin; miss_sg /
+# miss_mol / miss_far = missed, with the same basin found at the same molecule under another condition / another
+# molecule under the same condition / neither; miss_orph = missed with no such evidence, the TB-exploration floor a
+# rescue class is read against), and the worst KL over anchored / unanchored training rows
+CELL_TAGS = ('found_own', 'miss_sg', 'miss_mol', 'miss_far', 'miss_orph')
 COND_KEYS = ('kl_max', 'logz_head_err_max', 'cov_lost_found', 'cov_lost_missed', 'pop_err_found', 'pop_err_missed',
              'mass_err_found', 'mass_err_missed', 'strat_core_max_lr_found', 'strat_core_max_lr_missed',
-             'strat_core_lost_found', 'strat_core_lost_missed')
+             'strat_core_lost_found', 'strat_core_lost_missed', 'kl_max_anch', 'kl_max_unanch') + tuple(
+    f'{k}_{tag}' for tag in CELL_TAGS for k in ('cov_lost', 'cov_of', 'strat_core_max_lr', 'strat_core_lost'))
 # 'solved' (owner, 2026-12-02): every basin of p mass >= 1e-3 covered (q >= 0.1 p), populations within POP_KT kT,
 # core in-basin temperature (median-based) in [T_LO, T_HI] on every row of every basin q holds >= 1000 draws of,
 # and at most HOT of q's draws above the target's 99.9th energy percentile (thermal: 0.001)
@@ -51,14 +58,9 @@ POP_KT, T_LO, T_HI, HOT = 0.5, 0.8, 1.25, 0.01
 
 def entropy(c):
     import torch
-    from target import MixtureTarget
-    t = MixtureTarget(N=c['N'], kinds=c['kinds'], d_c=c['d_c'], M=c['M'], sigma=c['sigma'], smooth=c['smooth'],
-                      mode_amp=c['mode_amp'], weight_spread=c['weight_spread'], level_amp=c['level_amp'],
-                      n_feat=c['n_feat'], seed=c['target_seed'], device='cpu', aniso=c.get('aniso') or 1.0,
-                      rot=c.get('rot', 0), hier=json.loads(c['hier']) if c.get('hier') else None,
-                      width_mult=str(c['width_mult']).split(',') if c.get('width_mult') else None,
-                      n_disc=c.get('n_disc', 0), disc_w=c.get('disc_w', 0.0), disc_level=c.get('disc_level', 0.0))
-    C = t.sample_conditions(c['n_cond'], seed=1000 + c['target_seed'])
+    c = {**RUN_DEFAULTS, **c}   # (a config written before a key existed: its default)
+    t = make_target(c, 'cpu')
+    C = t.sample_conditions(c['n_cond'], seed=1000 + c['target_seed'], draw=c['cond_draw'])
     g = torch.Generator().manual_seed(0)
     ci = torch.randint(0, C.shape[0], (200000,), generator=g)
     x, _ = t.sample(C[ci], gen=g)
@@ -71,7 +73,9 @@ def entropy(c):
 
 # the settings that define the target: a config whose diff changes one of them has its own entropy
 TARGET_KEYS = ('N', 'kinds', 'd_c', 'M', 'sigma', 'smooth', 'mode_amp', 'weight_spread', 'level_amp', 'n_feat',
-               'target_seed', 'aniso', 'rot', 'hier', 'width_mult', 'n_disc', 'disc_w', 'disc_level', 'n_cond')
+               'target_seed', 'aniso', 'rot', 'hier', 'width_mult', 'n_disc', 'disc_w', 'disc_level', 'n_cond',
+               'disc_op', 'disc_rho', 'n_mol', 'cond_draw') + tuple(
+    k for k in RUN_DEFAULTS if k.startswith('cc_'))
 
 
 def h_key(diff, p):
