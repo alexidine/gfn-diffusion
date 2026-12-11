@@ -5288,7 +5288,17 @@ class Modeller:
                     # the best row may not move the clip by more than a tenth of
                     # the reward_range window it is measured against.
                     _bar = 0.1 * float(self.energy_function.reward_range)
-                    if _gap > _bar:
+                    # A store file pools many molecules: the most strongly bound molecule's floor sits apart from the
+                    # pooled 99.9th percentile by construction (store_dec04, exp-6: a zwitterion's rows reach -342
+                    # kJ/mol against a pooled 0.1st percentile of -108), and every stored row is already cut to
+                    # within window_kT of its own condition's floor at build and at load, which bounds a lone
+                    # spurious low row. Reported, not refused, on that route.
+                    if _gap > _bar and store_rows:
+                        print(f"prior energy spread (store file, reported, not refused): the best row sits "
+                              f"{_gap:.3f} reward units beyond the pooled 99.9th percentile (bar {_bar:.3f} "
+                              f"on a single-system prior); each stored row is within window_kT of its own "
+                              f"condition's floor", flush=True)
+                    elif _gap > _bar:
                         raise ValueError(
                             f"prior energy outlier: the single best row sits "
                             f"{_gap:.3f} reward units ({_gap * _T:.2f} energy units) "
@@ -9678,8 +9688,12 @@ class Modeller:
                 print(f"store file: {int(flagged.sum())} stored energies under energy_config.implausible_energy_below "
                       f"read at its magnitude", flush=True)
         packing = torch.as_tensor(data['packing'])[rows].float()
-        terms = store_file.row_terms(ef, E, packing, torch.as_tensor(data['log_ref'])[rows].float(),
-                                     store_file.key_mol_volume(data)[keys][groups])
+        # a row on a chart face takes the open box's log reference, as a live score of the same point does
+        log_ref, n_face = store_file.open_box_log_ref(data, rows, sg, store_file.key_radius(data)[keys][groups])
+        if n_face:
+            print(f"store file: {n_face} rows on a chart face (within FD_OPEN_EPS) read at the open box's log "
+                  f"reference, as a live score reads them", flush=True)
+        terms = store_file.row_terms(ef, E, packing, log_ref, store_file.key_mol_volume(data)[keys][groups])
         seed_e = store_file.seed_energy(ef, E, terms)
         log_r = ef.log_r_from_terms(E, terms, math.log10(T)).double()
         lo, hi = s['packing_window']

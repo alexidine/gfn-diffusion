@@ -134,6 +134,26 @@ def chart_params(s, sg, radius):
     return params, hand, log_ref
 
 
+def open_box_log_ref(data, rows, sg, radius):
+    """([len(rows)] float32 log reference, number recomputed) of the file rows `rows` in space groups sg at molecule
+    radii radius, as the trainer's live chart reads them: MolecularCrystal.fd_rows_to_params clamps every chart point
+    into the open box [-1 + FD_OPEN_EPS, 1 - FD_OPEN_EPS] (a chart face is a degenerate crystal, log reference -inf)
+    before FDCoordinates.to_params, and data_processing/net_to_store.py::chart_points stored the unclamped point's.
+    Rows inside the open box keep their stored value; rows on or past it get the clamped point's, so a stored row's
+    log R is the one a live score of the same point gives (store_dec04: a P2_1/c row at beta 90.0001 deg, coordinate
+    -0.99999994, stored -17.44 against -14.30 live)."""
+    from energies.molecular_crystal import FD_OPEN_EPS
+    rows = torch.as_tensor(rows).long()
+    log_ref = torch.as_tensor(data['log_ref'])[rows].float().clone()
+    s = torch.as_tensor(data['s'])[rows]
+    face = torch.nonzero((s.abs() > 1 - FD_OPEN_EPS).any(1)).flatten()
+    if face.numel():
+        s_open = s[face].double().clamp(-1 + FD_OPEN_EPS, 1 - FD_OPEN_EPS)
+        _, _, lr = chart_params(s_open, torch.as_tensor(sg)[face], torch.as_tensor(radius)[face])
+        log_ref[face] = lr.float()
+    return log_ref, int(face.numel())
+
+
 def key_space_groups(data) -> torch.Tensor:
     """[n_keys] long, each condition's space group."""
     return torch.tensor([int(k[1]) for k in data['keys']], dtype=torch.long)
