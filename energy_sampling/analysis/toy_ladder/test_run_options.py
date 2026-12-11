@@ -535,6 +535,47 @@ def test_reuse_cap_refreshes_spent_stored_rows(tmp_path):
     assert 'ovf_tb_ho' in json.dumps(rows('cap1'))
 
 
+def test_condition_without_stored_rows_draws_none(tmp_path, monkeypatch):
+    """A training condition whose prior found no basin has no stored row: TB draws none for it, and every stored row
+    it scores carries its own condition (before 2026-12-10 the empty condition took the next condition's rows under
+    its own label). Too many empty conditions for conds_per_step is refused."""
+    orig = run.Arm._anchors
+
+    def anchors(self, C, empty=(0, 3)):
+        out = list(orig(self, C))
+        cov = out[2].clone()
+        cov[list(empty)] = False
+        out[2] = cov
+        return tuple(out)
+
+    monkeypatch.setattr(run.Arm, '_anchors', anchors)
+    kw = dict(tb_rows='centres_kicked', tb_noise=0.05, tb_copies=3, tb_kick_law='gauss', tb_steps=30)
+    cfg = {**run.DEFAULTS, **SMALL, **kw, 'name': 'empty', 'battery': 'test'}
+    a = run.Arm(cfg)
+    seen = []
+    log_r = a.t.log_r
+    a.t.log_r = lambda x, c, *r, **k: (seen.append((x.detach().float().clone(), c.clone())), log_r(x, c, *r, **k))[1]
+    s = a.run(os.path.join(str(tmp_path), 'empty'))
+    assert set(a.cidtb.tolist()).isdisjoint({0, 3})
+    n_hit = 0
+    for x, cc in seen:   # rows that are stored rows must be scored under their own condition
+        d = torch.cdist(x, a.Xtb.float())
+        hit = d.min(1).values == 0
+        if hit.any():
+            own = a.C[a.cidtb[d.argmin(1)[hit]]].to(cc.dtype)
+            assert torch.equal(cc[hit], own)
+            n_hit += int(hit.sum())
+    assert n_hit > 0
+    last = [json.loads(l) for l in open(os.path.join(str(tmp_path), 'empty', 'metrics.jsonl'))][-1]
+    assert last['stored_calls'] == last['stored_rows']   # the fixed store: each row scored once
+    monkeypatch.setattr(run.Arm, '_anchors', lambda self, C: anchors(self, C, empty=(0, 1, 2, 3)))
+    try:
+        run.Arm({**cfg, 'name': 'empty4'}).run(os.path.join(str(tmp_path), 'empty4'))
+        assert False, 'expected a refusal'
+    except ValueError as e:
+        assert 'no stored row' in str(e)
+
+
 def test_replay_age_binned_readings(tmp_path):
     """replay on: the age-binned misfit gap and drift (log q0 - log q_now) on the sensor's replay rows are logged, with
     counts that cover every row, and the forward-row step statistics split by live / replay step; with the TB learning

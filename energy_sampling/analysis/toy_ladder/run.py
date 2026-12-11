@@ -1774,6 +1774,14 @@ class Arm:
         counts = torch.bincount(cidtb, minlength=self.C.shape[0])
         starts = torch.cumsum(counts, 0) - counts
         B, nf, nb = min(c['conds_per_step'], self.C.shape[0]), c['fwd_per_cond'], c['bwd_per_cond']
+        # a condition with no stored row (its prior found nothing) contributes none: the draw below drops its slots
+        # (before 2026-12-10 it took the next condition's rows under its own label). A step must keep some stored row
+        empty_c = counts == 0
+        if c['tb_live'] in ('kicks', 'off') and int(empty_c.sum()) >= B:
+            raise ValueError(f'{int(empty_c.sum())} training conditions have no stored row and conds_per_step is {B}: '
+                             f'a TB step could draw only those and have no stored row')
+        drop_empty = c['tb_live'] in ('kicks', 'off') and bool(empty_c.any())
+        n_kicked = 0   # stored rows kicked afresh by tb_live 'kicks' (one call each)
         for s in range(c['head_prefit']):   # the level head alone, onto each condition's log-mean-exp of q's log w
             ci = torch.randperm(self.C.shape[0], device=self.dev, generator=self.gen)[:B]
             cf = ci.repeat_interleave(nf)
@@ -1803,6 +1811,10 @@ class Arm:
                 ridx, w_f = self._rb_draw(ci, nf, s)
                 xf = self._rb['x'][ridx]
             cb = ci.repeat_interleave(nb)
+            if drop_empty:
+                cb = cb[~empty_c[cb]]
+            if c['tb_live'] == 'kicks':
+                n_kicked += cb.shape[0]
             j = starts[cb] + (torch.rand(cb.shape[0], device=self.dev, generator=self.gen) * counts[cb]).long()
             if c['tb_live'] == 'kicks':   # the same entries, kicked afresh from their minima
                 e = order[j]
@@ -1889,9 +1901,9 @@ class Arm:
                     # pooled loss makes (torch.randperm on the global RNG, the next draw after q's samples), so the
                     # loss and the statistics below see the same rows; the pooled loss then gets no ratio
                     want_b = int(round(B * nf * c['ratio'] / (1.0 - c['ratio'])))
-                    if want_b > B * nb:
-                        raise SystemExit(f'ratio {c["ratio"]}: wants {want_b} stored rows of {B * nb}')
-                    kb = torch.randperm(B * nb, device=self.dev)[:max(want_b, 1)]
+                    if want_b > xb.shape[0]:
+                        raise SystemExit(f'ratio {c["ratio"]}: wants {want_b} stored rows of {xb.shape[0]}')
+                    kb = torch.randperm(xb.shape[0], device=self.dev)[:max(want_b, 1)]
                     xb, cb = xb[kb], cb[kb]
                 pos = torch.full((self.C.shape[0],), -1, dtype=torch.long, device=self.dev)
                 pos[ci] = torch.arange(B, device=self.dev)
@@ -2121,7 +2133,7 @@ class Arm:
             if self.step % c['eval_every'] == 0 or s == c['tb_steps'] - 1:
                 extra = {'loss': loss.item(), 'lr': c['tb_lr'] * mult, 'calls': calls + getattr(self, '_eval_calls', 0),
                          **self._rb_stats(s), 'stored_rows': n_stored,
-                         'stored_calls': n_stored + int(n_refresh) + (s + 1) * B * nb * (c['tb_live'] == 'kicks'),
+                         'stored_calls': n_stored + int(n_refresh) + n_kicked,
                          'clipped_steps': n_clip, 'nonfinite_steps': n_nonfinite}
                 for k in ('pooled_lambda_b', 'pooled_knee_frac', 'tail_dropped', 'pooled_mixed_frac', 'knee_f', 'knee_b',
                           'lvl_pos'):
