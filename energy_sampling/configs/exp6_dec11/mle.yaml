@@ -416,6 +416,16 @@ protocols:
       on_exit:
       - snapshot:phase1_exit
       - stop
+      lr_schedule:
+      - to: 0.05
+        steps: 200
+        kind: hold
+      - to: 0.2
+        steps: 1000
+        kind: geometric
+      - to: 0.2
+        steps: null
+        kind: hold
 controller:
   min_mode_frac: 0.001
   beta: 0.025

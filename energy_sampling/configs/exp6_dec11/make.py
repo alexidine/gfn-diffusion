@@ -67,6 +67,13 @@ def exp6_route(cfg, smiles):
     return cfg
 
 
+#: MLE stage lr_schedule (multipliers on seed_lr 1.25e-4): 200 steps at 0.05, geometric to 0.2 (2.5e-5) over 1,000,
+#: then held. Replaces the run-wide hold at 0.05 for 3,000 steps (local 4k-step runs spent 3/4 of the stage there);
+#: 2.5e-5 trained cleanly in the dec11 checks, 1.25e-4 did not.
+MLE_LR_SCHEDULE = [{'to': 0.05, 'steps': 200, 'kind': 'hold'}, {'to': 0.2, 'steps': 1000, 'kind': 'geometric'},
+                   {'to': 0.2, 'steps': None, 'kind': 'hold'}]
+
+
 def mle(store, smiles, batch=uni.BATCH, mle_steps=MLE_STEPS, ram_gb=RAM_GB):
     cfg = uni.unified(files(store), batch=batch, mle_steps=mle_steps, tb_steps=0, ram_gb=ram_gb)
     exp6_route(cfg, smiles)
@@ -74,6 +81,7 @@ def mle(store, smiles, batch=uni.BATCH, mle_steps=MLE_STEPS, ram_gb=RAM_GB):
     assert [s['name'] for s in stages] == ['train_prior', 'tb'], [s['name'] for s in stages]
     first = stages[0]
     first['on_exit'] = ['snapshot:phase1_exit', 'stop']
+    first['lr_schedule'] = [dict(seg) for seg in MLE_LR_SCHEDULE]
     cfg['protocols'][cfg['protocol']]['stages'] = [first]
     assert cfg.get('ema_decay') is None, cfg.get('ema_decay')
     cfg['ema_decay'] = 0.999    # the MLE weight average the TB arms start from (toy mle_ema, tb_from_ema)
