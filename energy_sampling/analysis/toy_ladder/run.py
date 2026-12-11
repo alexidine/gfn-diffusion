@@ -249,6 +249,12 @@ DEFAULTS = dict(
     # (towards the current policy). replay 0 = off
     replay=0, replay_live_every=4, replay_cap=65536, replay_eval=0, replay_select='uniform', replay_tau=1000.0,
     replay_kappa=1.0, replay_pool=4, replay_iw=0, replay_stale=0,
+    replay_max_age=0,  # > 0 (replay): replay draws (training's and the sensor's) use only stored rows at most this many TB
+    #                    steps old (s - birth); a drawn condition with fewer such rows than a batch makes the step live.
+    #                    replay_cap's FIFO is unchanged (the ceiling filters draws, not the store). 0 = off
+    rp_gap_floor=0.0,  # < 0 (replay): the replay-gap tether: an effective cadence k_eff in [1, replay_live_every] (live
+    #                    when s % round(k_eff) == 0) moved at each TB eval by _tether_control on the interval's rp_gap
+    #                    (nats; below the floor: more live steps). 0 = off (live every replay_live_every)
     grad_probe=0,      # 1 (replay, logging only): on each live step, Huber-TB gradients over the flow weights (no
     #                    energy calls, .grad untouched) of three thirds of the fresh draws, the replay sensor's rows and
     #                    the stored rows, at each condition's previous live level; their inner products, raw and in the
@@ -717,6 +723,7 @@ class Arm:
                     'n': torch.zeros(cap, dtype=torch.long, device=self.dev), 'size': 0, 'ptr': 0, 'cap': cap,
                     'admitted': 0}
         self._eval_calls = 0
+        self._rp_age_max = None   # replay_max_age: the interval's oldest drawn replay row (_rb_seen)
 
     def _rb_admit(self, x, cid, lr, lq0, step, lv0=None):
         """Store rows (ring buffer: the oldest go first once full). Non-finite log R or log q is not stored. lv0: each
@@ -742,29 +749,52 @@ class Arm:
         rb['size'] = min(rb['cap'], rb['size'] + k)
         rb['admitted'] += k
 
-    def _rb_draw_uniform(self, ci, n):
+    def _rb_mask(self, i, step):
+        """The stored rows of condition i a replay draw may use, as a mask over the live store: all of them, or with
+        replay_max_age A > 0 (and a step given) only those at most A TB steps old (step - birth <= A). A mask over
+        the store (one compare more than the condition's own, on the same rows) rather than a FIFO window: the ring
+        interleaves conditions and wraps, and the condition mask is built here anyway. The store itself (replay_cap,
+        oldest out first) is unchanged: the ceiling filters draws only."""
+        rb = self._rb
+        m = rb['c'][:rb['size']] == int(i)
+        A = int(self.cfg['replay_max_age'])
+        if A > 0 and step is not None:
+            m = m & ((int(step) - rb['birth'][:rb['size']]) <= A)
+        return m
+
+    def _rb_seen(self, idx, step):
+        """replay_max_age: the running maximum age (TB steps) of the replay rows drawn this eval interval (on the
+        device; read and reset at the eval as rp_age_max_seen)."""
+        if int(self.cfg['replay_max_age']) > 0 and step is not None and idx.numel():
+            a = (int(step) - self._rb['birth'][idx]).max()
+            self._rp_age_max = a if self._rp_age_max is None else torch.maximum(self._rp_age_max, a)
+
+    def _rb_draw_uniform(self, ci, n, step=None):
         rb = self._rb
         out = []
         for i in ci:
-            rows = (rb['c'][:rb['size']] == int(i)).nonzero(as_tuple=True)[0]
+            rows = self._rb_mask(i, step).nonzero(as_tuple=True)[0]
             out.append(rows[torch.randint(0, rows.shape[0], (n,), device=self.dev, generator=self.gen)])
-        return torch.cat(out)
+        idx = torch.cat(out)
+        self._rb_seen(idx, step)
+        return idx
 
-    def _rb_n(self, ci):
-        """Fewest stored rows over the conditions ci (0 when the store is empty or replay is off)."""
+    def _rb_n(self, ci, step=None):
+        """Fewest stored rows a replay draw may use over the conditions ci (0 when the store is empty or replay is off);
+        with replay_max_age and a step, only rows young enough (_rb_mask)."""
         rb = getattr(self, '_rb', None)
         if rb is None or rb['size'] == 0:
             return 0
-        cc = rb['c'][:rb['size']]
-        return min(int((cc == int(i)).sum()) for i in ci)
+        return min(int(self._rb_mask(i, step).sum()) for i in ci)
 
     def _rb_draw(self, ci, n, step):
-        """n stored rows per condition in ci (replay_select, with replacement) and their loss weights (None = all 1)."""
+        """n stored rows per condition in ci (replay_select, with replacement) and their loss weights (None = all 1).
+        With replay_max_age only rows at most that many steps old are candidates (_rb_mask)."""
         c, rb = self.cfg, self._rb
         sel, kap = c['replay_select'], float(c['replay_kappa'])
         idx_all, w_all = [], []
         for i in ci:
-            rows = (rb['c'][:rb['size']] == int(i)).nonzero(as_tuple=True)[0]
+            rows = self._rb_mask(i, step).nonzero(as_tuple=True)[0]
             if sel == 'uniform':
                 pick = rows[torch.randint(0, rows.shape[0], (n,), device=self.dev, generator=self.gen)]
                 idx_all.append(pick)
@@ -804,6 +834,7 @@ class Arm:
             w = torch.minimum(w, 10.0 * w.median())   # one rarely drawn row cannot carry the batch (truncated IS)
             w_all.append(w / w.mean())
         idx = torch.cat(idx_all)
+        self._rb_seen(idx, step)
         w = torch.cat(w_all)
         if int(c['replay_stale']):
             with torch.no_grad():
@@ -869,6 +900,21 @@ class Arm:
         if not int(c['replay']) and (c['replay_select'] != 'uniform' or int(c['replay_iw']) or int(c['replay_stale'])
                                       or int(c['replay_eval'])):
             bad.append('replay_* knobs act only with replay 1')
+        r_age, r_floor = int(c.get('replay_max_age', 0)), float(c.get('rp_gap_floor', 0.0))
+        if r_age < 0:
+            bad.append('replay_max_age must be >= 0 (0 = off)')
+        elif r_age > 0 and not int(c['replay']):
+            bad.append('replay_max_age filters replay draws: needs replay 1')
+        if r_floor > 0 or not math.isfinite(r_floor):
+            bad.append('rp_gap_floor must be < 0 (a tolerated replay gap, nats; 0 = off)')
+        elif r_floor < 0:   # the replay-gap tether (_tether_control)
+            if not int(c['replay']):
+                bad.append('rp_gap_floor moves the replay cadence: needs replay 1')
+            elif int(c['replay_live_every']) < 2:
+                bad.append('rp_gap_floor with replay_live_every < 2: k_eff would be pinned at 1')
+            if not 0 < int(c['eval_every']) < int(c['tb_steps']):
+                bad.append('rp_gap_floor moves k_eff at evaluations: needs 0 < eval_every < tb_steps (an eval cadence '
+                           'in TB)')
         if int(c['replay_iw']) and c['replay_select'] == 'uniform':
             bad.append('replay_iw corrects a non-uniform replay_select; with uniform it does nothing')
         if c['tb_live'] == 'kicks' and c['tb_rows'] != 'centres_kicked':
@@ -1031,6 +1077,29 @@ class Arm:
         if o < tau / 2:
             return n / 1.1, -1
         return n, 0
+
+    @staticmethod
+    def _tether_control(k_eff, g, floor, k):
+        """One update of the replay-gap tether's effective cadence k_eff (a float; live when s % max(1, round(k_eff))
+        == 0) from the interval's replay gap g (rp_gap, nats; < 0: q fits replayed rows better than fresh draws),
+        floor < 0, k = replay_live_every (the upper bound). Tighten (+1): g < floor -> k_eff = max(k_eff / 1.3, 1)
+        (more live steps). Release (-1): g > floor / 2 (also < 0: the gap back within half the allowed memorisation)
+        -> k_eff = min(1.1 k_eff, k). Otherwise, or g missing / non-finite, hold (0). Returns (k_eff, action).
+        Termination: it runs at TB evaluations, which come on a fixed TB-step clock and never wait on the reading;
+        k_eff stays in [1, k]. At k_eff = 1 every step is live, so no replay row is trained on and the memorisation
+        pressure is gone; the reading still arrives, since the sensor runs on live steps. Tighten reaches 1 from k in
+        at most ceil(log(k) / log(1.3)) readings, release reaches k from 1 in at most ceil(log(k) / log(1.1))."""
+        if g is None or not math.isfinite(g):
+            return k_eff, 0
+        if g < floor:
+            return max(k_eff / 1.3, 1.0), 1
+        if g > floor / 2:
+            return min(k_eff * 1.1, float(k)), -1
+        return k_eff, 0
+
+    def _tether_reading(self, extra):
+        """The tether's reading at a TB eval: the interval mean of rp_gap (None when no live step ran the sensor)."""
+        return extra.get('rp_gap')
 
     # ---------------------------------------------------------------- MLE starts
     def _save_start(self, path):
@@ -2140,6 +2209,12 @@ class Arm:
         dp = int(c['dir_probe'])   # dir_probe: running gradient averages by step kind and parity (_dir_update)
         if dp:
             self._dir_init(max(int(c['replay_live_every']), 1), float(c['dir_window']))
+        # the replay-gap tether (rp_gap_floor < 0; _tether_control: the rule and its termination proof): k_eff starts
+        # at the set cadence k, its upper bound; off, the cadence is k throughout (k_live below is then that integer)
+        k_set = max(int(c['replay_live_every']), 1)
+        tether = int(c['replay']) and float(c['rp_gap_floor']) < 0
+        k_eff, k_live = float(k_set), k_set
+        r_age = int(c['replay_max_age']) if int(c['replay']) else 0
         gp_seen = False   # a live step has cached each drawn condition's level (the probe needs the previous one)
         n_refresh = torch.zeros((), dtype=torch.long, device=self.dev)   # stored rows replaced (one call each), on device
         self._lvl_cache = torch.full((self.C.shape[0],), float('nan'), device=self.dev)   # each condition's last
@@ -2178,10 +2253,14 @@ class Arm:
                 g['lr'] = c['tb_lr'] * mult
             ci = torch.randperm(self.C.shape[0], device=self.dev, generator=self.gen)[:B]
             cf = ci.repeat_interleave(nf)
-            live = not int(c['replay']) or s % max(int(c['replay_live_every']), 1) == 0 or self._rb_n(ci) < nf
+            # live: replay off, the cadence's step (k_live: replay_live_every, or round(k_eff) under the tether), or a
+            # drawn condition with fewer stored rows a replay draw may use than a batch (with replay_max_age: rows at
+            # most that old). Termination of the age ceiling: a live step admits this step's fresh rows (age 0) for
+            # every drawn condition, so a short condition recovers the first time it is drawn; nothing waits on it
+            live = not int(c['replay']) or s % k_live == 0 or self._rb_n(ci, s) < nf
             # grad_probe on this live step: a level cached by an earlier live step, a store of a fresh batch or more
             # per condition (counted before this step's draws are admitted); the level read before this step caches its
-            gp_on = bool(gp and live and gp_seen and self._rb_n(ci) >= nf)
+            gp_on = bool(gp and live and gp_seen and self._rb_n(ci, s) >= nf)
             gp_L, gp_ri = (self._lvl_cache[ci].clone() if gp_on else None), None
             gp_seen = gp_seen or live
             w_f = None
@@ -2243,10 +2322,12 @@ class Arm:
             if live:
                 lr_f = self.t.log_r(xf.double(), self.C[cf]).float()
                 if int(c['replay']):
-                    if self._rb_n(ci) >= 1:   # replay overfit sensor: q's fit on stored replay rows against fresh draws
-                        with torch.no_grad():    # (median |u - level|, level = the fresh draws' median u, same conditions)
+                    if self._rb_n(ci, s) >= 1:   # replay overfit sensor: q's fit on stored replay rows against fresh
+                        # draws (median |u - level|, level = the fresh draws' median u, same conditions); with
+                        # replay_max_age, on the rows replay may draw
+                        with torch.no_grad():
                             uf_ = (lr_f - lq_f.detach())
-                            ri_ = self._rb_draw_uniform(ci, nf)
+                            ri_ = self._rb_draw_uniform(ci, nf, s)
                             gp_ri = ri_   # (grad_probe's replay rows: no draw of its own)
                             lqr_ = self.flow.log_prob(self._rb['x'][ri_], self.C[self._rb['c'][ri_]].float())
                             ur_ = self._rb['lr'][ri_] - lqr_
@@ -2565,6 +2646,19 @@ class Arm:
                             extra[f'rp_drift_a{j}'] = round(sd / n_, 4)
                             if nf_ > 0:
                                 extra[f'rp_gap_a{j}'] = round(sm / n_ - mf_ / nf_, 4)
+                if r_age > 0:   # replay_max_age: the interval's oldest drawn replay row (training and sensor draws;
+                    # absent when none was drawn) and the share of the store young enough to draw now
+                    if self._rp_age_max is not None:
+                        extra['rp_age_max_seen'] = int(self._rp_age_max)
+                    self._rp_age_max = None
+                    sz_ = self._rb['size']
+                    extra['rp_eligible_frac'] = (round(float(((s - self._rb['birth'][:sz_]) <= r_age).float().mean()),
+                                                       4) if sz_ else 0.0)
+                if tether:   # the replay-gap tether (_tether_control): k_eff from now on, and this eval's action
+                    k_eff, act_ = self._tether_control(k_eff, self._tether_reading(extra), float(c['rp_gap_floor']),
+                                                       k_set)
+                    k_live = max(1, round(k_eff))   # the owner's choice: the nearest integer cadence
+                    extra.update(k_eff=round(k_eff, 4), rp_tether_act=act_)
                 if gp:   # the interval's grad_probe readings (gw_*), sums zeroed
                     extra.update(self._gp_readings())
                 if dp:   # the direction readout (dir_*), from running averages (not reset)

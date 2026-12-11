@@ -32,6 +32,10 @@ DIR_KEYS = tuple(f'dir_{q}{suf}' for q in ('null_live', 'null_rp', 'cos', 'rel',
 # the store-overfit median by idle time (bins a0..a3 = <64, 64-256, 256-1024, >=1024 TB steps since last use) with counts
 RF_KEYS = ('store_rows', 'refresh_n', 'refresh_calls', 'twin_calls', 'ovf_ctl_n', 'ovf_ctl_act')
 IDLE_KEYS = tuple(f'ovf_idle_{q}{j}' for q in ('a', 'n') for j in range(4))
+# run.py replay age ceiling (replay_max_age) and replay-gap tether (rp_gap_floor), 2026-12-10: the interval's oldest drawn
+# replay row (TB steps), the store's share young enough to draw, the effective cadence k_eff and the tether's action
+# (+1 tighten, -1 release, 0 hold)
+RT_KEYS = ('rp_age_max_seen', 'rp_eligible_frac', 'k_eff', 'rp_tether_act')
 # 'solved' (owner, 2026-12-02): every basin of p mass >= 1e-3 covered (q >= 0.1 p), populations within POP_KT kT,
 # core in-basin temperature (median-based) in [T_LO, T_HI] on every row of every basin q holds >= 1000 draws of,
 # and at most HOT of q's draws above the target's 99.9th energy percentile (thermal: 0.001)
@@ -204,7 +208,8 @@ def one_run(c, prob, seed, H):
                            # metric (_p)
                            **{k: top(k) for k in GW_KEYS},
                            **{k: top(k) for k in DIR_KEYS},   # run.py dir_probe (2026-12-10)
-                           **{k: top(k) for k in RF_KEYS}, **{k: g(k) for k in IDLE_KEYS}})
+                           **{k: top(k) for k in RF_KEYS}, **{k: g(k) for k in IDLE_KEYS},
+                           **{k: top(k) for k in RT_KEYS}})
         # every energy call: the sampler's fresh draws plus the stored rows' scoring and re-kicks (runs that log it)
         if any(e.get('stored_calls') is not None for e in ev):
             r['evals']['calls_all'] = [None if c_ is None or e.get('stored_calls') is None else c_ + e['stored_calls']
@@ -401,7 +406,7 @@ def build():
                                                                          'rp_drift', 'rp_drift_tail')
                                                                         + tuple(f'rp_{q}_a{j}' for q in ('gap', 'drift') for j in range(5))
                                                                         + tuple(f'{q}_f_{t}' for q in ('sat', 'coef') for t in ('live', 'rp'))
-                                                                        + GW_KEYS + DIR_KEYS + RF_KEYS + IDLE_KEYS)
+                                                                        + GW_KEYS + DIR_KEYS + RF_KEYS + IDLE_KEYS + RT_KEYS)
                                  if any(v is not None for r_ in runs for v in (r_.get('evals') or {}).get(k) or ())])
                              if LEVEL in TB_LEVELS else [],
             'has_calls_all': any((r_.get('evals') or {}).get('calls_all') for r_ in runs),

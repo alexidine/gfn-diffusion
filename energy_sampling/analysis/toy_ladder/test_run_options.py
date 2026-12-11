@@ -993,3 +993,118 @@ def test_refresh_refusals(tmp_path):
         assert 'below the initial store size' in str(e)
     else:
         raise AssertionError('a cap below the initial store was accepted')
+
+
+# replay age ceiling (replay_max_age) and the replay-gap tether on the cadence (rp_gap_floor)
+RP_KW = dict(replay=1, center='mest', replay_live_every=4)
+
+
+def _tb_rows(tmp, name):
+    return [r for r in (json.loads(l) for l in open(os.path.join(tmp, name, 'metrics.jsonl'))) if r['phase'] == 'tb']
+
+
+def test_replay_max_age_bounds_drawn_rows(tmp_path, monkeypatch):
+    """replay_max_age A: no replay row drawn (training's _rb_draw or the sensor's _rb_draw_uniform) is older than A TB
+    steps, and the logged rp_age_max_seen says so; a tiny A forces live steps (a drawn condition without a batch of
+    young rows is live), so the replay share falls below the same run's without the ceiling."""
+    tmp, A = str(tmp_path), 6
+    ages, o_d, o_u = [], run.Arm._rb_draw, run.Arm._rb_draw_uniform
+
+    def draw(self, ci, n, step):
+        idx, w = o_d(self, ci, n, step)
+        ages.append(int((step - self._rb['birth'][idx]).max()))
+        return idx, w
+
+    def draw_u(self, ci, n, step=None):
+        idx = o_u(self, ci, n, step)
+        ages.append(int((step - self._rb['birth'][idx]).max()))
+        return idx
+    monkeypatch.setattr(run.Arm, '_rb_draw', draw)
+    monkeypatch.setattr(run.Arm, '_rb_draw_uniform', draw_u)
+    arm(tmp, 'age6', replay_max_age=A, tb_steps=60, eval_every=20, **RP_KW)
+    assert len(ages) > 10 and max(ages) <= A, (len(ages), max(ages))
+    t = _tb_rows(tmp, 'age6')
+    assert all(r['rp_age_max_seen'] <= A for r in t if 'rp_age_max_seen' in r) and any('rp_age_max_seen' in r for r in t)
+    assert all(0.0 <= r['rp_eligible_frac'] <= 1.0 for r in t)
+    monkeypatch.undo()
+    kw = dict(tb_steps=48, eval_every=48, **RP_KW)
+    arm(tmp, 'free', **kw)
+    arm(tmp, 'age1', replay_max_age=1, **kw)
+    f_free, f_age = _tb_rows(tmp, 'free')[-1]['replay_frac'], _tb_rows(tmp, 'age1')[-1]['replay_frac']
+    assert f_age < 0.5 * f_free, (f_age, f_free)
+    assert not any(k in _tb_rows(tmp, 'free')[-1] for k in ('rp_age_max_seen', 'rp_eligible_frac', 'k_eff'))
+
+
+def test_replay_max_age_that_never_binds_leaves_training_unchanged(tmp_path):
+    """A ceiling above every row's age filters nothing: the same draws on the same generator, so the same trace."""
+    tmp = str(tmp_path)
+    kw = dict(tb_steps=40, eval_every=20, **RP_KW)
+    arm(tmp, 'off', **kw)
+    arm(tmp, 'wide', replay_max_age=1000, **kw)
+    assert trace(tmp, 'off') == trace(tmp, 'wide') and len(trace(tmp, 'off')) >= 4
+
+
+def test_tether_rule():
+    """_tether_control: tighten / 1.3 (at least 1) below the floor; release x 1.1 (at most k) above floor / 2; hold in
+    [floor, floor / 2] or on a missing / non-finite reading; bounded in [1, k] both ways in the stated counts."""
+    f = run.Arm._tether_control
+    assert f(4.0, -0.5, -0.1, 4) == (4.0 / 1.3, 1)
+    assert f(1.2, -0.5, -0.1, 4) == (1.0, 1)                          # clamped at 1
+    assert f(2.0, 0.0, -0.1, 4) == (2.2, -1)
+    assert f(3.9, -0.01, -0.1, 4) == (4.0, -1)                        # clamped at k
+    assert f(2.0, -0.07, -0.1, 4) == (2.0, 0)                         # in [floor, floor / 2]: hold
+    assert f(2.0, -0.1, -0.1, 4) == (2.0, 0) and f(2.0, -0.05, -0.1, 4) == (2.0, 0)   # the band's edges hold
+    assert f(2.0, None, -0.1, 4) == (2.0, 0) and f(2.0, float('nan'), -0.1, 4) == (2.0, 0)
+    k_eff, n = 16.0, 0
+    while k_eff > 1.0:
+        k_eff, _ = f(k_eff, -1.0, -0.1, 16)
+        n += 1
+    assert n <= math.ceil(math.log(16) / math.log(1.3))
+    n = 0
+    while k_eff < 16.0:
+        k_eff, _ = f(k_eff, 0.0, -0.1, 16)
+        n += 1
+    assert n <= math.ceil(math.log(16) / math.log(1.1))
+
+
+def test_tether_tightens_to_every_step_live_and_releases(tmp_path, monkeypatch):
+    """rp_gap_floor in a run, with the reading patched: a constant -1 nat (floor -0.1) tightens k_eff at every eval to 1,
+    and from then on every step is live (replay_frac 0); then a constant 0 releases it at every eval back to k = 4,
+    and replay steps return. A reading inside [floor, floor / 2] holds k_eff at k and trains exactly as the run without
+    the tether."""
+    tmp = str(tmp_path)
+    monkeypatch.setattr(run.Arm, '_tether_reading', lambda self, extra: -1.0 if self.step - self.mle_steps <= 40 else 0.0)
+    _, s = arm(tmp, 'teth', rp_gap_floor=-0.1, tb_steps=120, eval_every=4, **RP_KW)
+    assert s['tb_steps_done'] == 120
+    t = _tb_rows(tmp, 'teth')
+    tight, rel = t[:10], t[10:]
+    assert all(r['rp_tether_act'] == 1 for r in tight) and all(r['rp_tether_act'] == -1 for r in rel)
+    ks = [r['k_eff'] for r in t]
+    i1 = ks.index(1.0)
+    assert i1 <= math.ceil(math.log(4) / math.log(1.3)) and ks[i1:10] == [1.0] * (10 - i1)
+    assert all(t[i + 1]['replay_frac'] == 0.0 for i in range(i1, 10))   # every step live once round(k_eff) = 1
+    assert ks[-1] == 4.0 and t[-1]['replay_frac'] > 0
+    monkeypatch.setattr(run.Arm, '_tether_reading', lambda self, extra: -0.07)
+    kw = dict(tb_steps=40, eval_every=8, **RP_KW)
+    arm(tmp, 'hold', rp_gap_floor=-0.1, **kw)
+    arm(tmp, 'plain', **kw)
+    assert all(r['k_eff'] == 4.0 and r['rp_tether_act'] == 0 for r in _tb_rows(tmp, 'hold'))
+    assert trace(tmp, 'hold') == trace(tmp, 'plain')
+
+
+def test_replay_age_and_tether_refusals():
+    """replay_max_age and rp_gap_floor are refused without replay, out of range, where the tether could not move
+    (replay_live_every 1) or never act (no eval cadence in TB)."""
+    for kw, msg in ((dict(replay_max_age=8), 'replay_max_age filters replay draws'),
+                    (dict(replay_max_age=-1, **RP_KW), 'replay_max_age must be >= 0'),
+                    (dict(rp_gap_floor=-0.1, eval_every=4), 'rp_gap_floor moves the replay cadence'),
+                    (dict(rp_gap_floor=0.1, eval_every=4, **RP_KW), 'rp_gap_floor must be < 0'),
+                    (dict(rp_gap_floor=-0.1, eval_every=4, **{**RP_KW, 'replay_live_every': 1}), 'pinned at 1'),
+                    (dict(rp_gap_floor=-0.1, **RP_KW), 'eval cadence')):
+        cfg = {**run.DEFAULTS, **SMALL, **kw, 'name': 'x', 'battery': 'test'}
+        try:
+            run.Arm(cfg)
+        except ValueError as e:
+            assert msg in str(e), (kw, str(e))
+        else:
+            raise AssertionError(f'accepted {kw}')
