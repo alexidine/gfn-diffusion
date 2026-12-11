@@ -17,7 +17,7 @@
 # D:/crystal_datasets/local_runs/toy_ladder_ovf_dec11/make_index.py). Level-18 recipe otherwise: fresh draws every 8 TB
 # steps, x4 stored store at its initial size, 9k TB steps, M-estimate level from fresh draws only.
 # Termination: a task launches nothing after ZOO_HOURS (1 h) and every run stops at max_minutes 150, so every task
-# ends by 3.5 h inside --time 4 h (all 6 runs of a task start at once). Resubmitting resumes (runs with a summary are skipped).
+# ends by 3.5 h inside --time 4 h (all 6 runs of a task start at once; ZOO_SHARE_MLE=1: runs of one problem and seed share one MLE start, the rest wait for it). Resubmitting resumes (runs with a summary are skipped).
 #   cd /scratch/mk8347/projects/gfn_cond/gfn-diffusion && git pull && sbatch energy_sampling/configs/mastery_dec05/run_ovf_dec11.sbatch
 #
 # mastery_dec05 (owner, 2026-12-04): zoo level 11 (analysis/toy_ladder/zoo.py), "unconditional mastery": a designed TB
@@ -97,7 +97,7 @@ INNER=${J}_inner.sh
 {
     echo 'source /ext3/env.sh'
     echo "export PYTHONPATH=${WORKDIR}:${PROJECT_ROOT}/gfn-diffusion:${PYLIBS}:\$PYTHONPATH"
-    echo "export TOY_ROOT=${TOY_ROOT} ZOO_LEVEL=${LEVEL} ZOO_ARRAY=${A} ZOO_ARRAY_N=${N_TASKS} ZOO_HOURS=${ZOO_HOURS} ZOO_GPU_GB=${GPU_GB} ZOO_MEM_BUDGET=${ZOO_MEM_BUDGET} ZOO_MAX_MIN=${ZOO_MAX_MIN} ZOO_FAST=${ZOO_FAST:-0} ZOO_OMP=1 PYTHONUNBUFFERED=1"
+    echo "export TOY_ROOT=${TOY_ROOT} ZOO_LEVEL=${LEVEL} ZOO_ARRAY=${A} ZOO_ARRAY_N=${N_TASKS} ZOO_HOURS=${ZOO_HOURS} ZOO_GPU_GB=${GPU_GB} ZOO_MEM_BUDGET=${ZOO_MEM_BUDGET} ZOO_MAX_MIN=${ZOO_MAX_MIN} ZOO_FAST=${ZOO_FAST:-0} ZOO_SHARE_MLE=${ZOO_SHARE_MLE:-1} ZOO_OMP=1 PYTHONUNBUFFERED=1"
     echo "cd ${WORKDIR}/analysis/toy_ladder"
     # every import the runs need, before any work: a missing package costs seconds and names itself
     echo "python -c 'import torch, numpy, zoo, zoo_data, run, soap; assert torch.cuda.is_available()' || { echo 'FATAL: an import fails in this container' >&2; exit 1; }"
