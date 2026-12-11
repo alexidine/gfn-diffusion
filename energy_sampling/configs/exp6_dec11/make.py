@@ -4,8 +4,9 @@
         energy        exp6 (tuned_v2, MMFF charges from SMILES via energy_config.exp6_smiles)
         data          store_train_framefix.pt (store_train.pt, 91.24M rows, 67,449 molecules, with the rows of 321
                       conditions whose search frame was the mirror of the stored molecule rewritten into the stored
-                      frame: data_processing/store_frame_repair.py), conditions.pt, test_no_stereo_leak.pt (test.pt
-                      without OTLOLMBVTOTLKH-VBGIBJMNNA-N, a stereoisomer of 6 training molecules: 499 molecules)
+                      frame: data_processing/store_frame_repair.py), conditions.pt, test_no_smiles_leak.pt (test.pt
+                      without the 136 held-out molecules whose stereo-free canonical SMILES is a training molecule's,
+                      stereoisomers the trainer's held-out check refuses: 363 molecules, 11,616 crystals)
         groups        P-1, P2_1/c, P2_12_12_1, Pbca (2, 14, 19, 61), every training molecule in all four
         flow          N_BLOCKS blocks, prefix row tokens on every chart-order block (merge 2c2c85ca)
         MLE           live physical kicks of the anchors, log-uniform radius 10^[-2.0, -0.375] A
@@ -47,7 +48,7 @@ LOCAL_RUNS = uni.LOCAL_RUNS
 
 
 def files(store):
-    return {'prior': f'{store}/store_train_framefix.pt', 'conditions': f'{store}/conditions.pt', 'test': f'{store}/test_no_stereo_leak.pt'}
+    return {'prior': f'{store}/store_train_framefix.pt', 'conditions': f'{store}/conditions.pt', 'test': f'{store}/test_no_smiles_leak.pt'}
 
 
 def exp6_route(cfg, smiles):
