@@ -766,3 +766,169 @@ def test_grad_probe_refusals():
             assert msg in str(e), str(e)
         else:
             raise AssertionError(f'grad_probe accepted with {kw}')
+
+
+# continuous stored-row refresh (tb_refresh_n, tb_store_cap) and the store-overfit controller (ovf_target)
+REFRESH_KW = dict(tb_rows='centres_kicked', tb_noise=0.05, tb_copies=4, tb_kick_law='gauss')
+
+
+def _wrapped_dist(a, x, ctr):
+    """Each row's distance from its centre, circular rows wrapped (period 2, as Arm._mirror)."""
+    d = x.double() - ctr.double()
+    d = torch.where(a.t.circ, d - 2.0 * torch.round(d / 2.0), d)
+    return d.norm(dim=1)
+
+
+def test_refresh_in_and_out_keeps_size_and_counts_calls(tmp_path):
+    """tb_refresh_n 4, no cap (replace in place): the store keeps its initial size, and with replay off (every step
+    live) stored_calls = initial rows + exactly 4 x TB steps so far at every eval (an integer n leaves no carry).
+    Refreshed rows are kicks of their own minima: their mean distance from their centres is within 25% of the fixed
+    store's, and so is the fresh twins'. The idle-binned overfit counts cover only rows used at least once."""
+    tmp = str(tmp_path)
+    a0, _ = arm(tmp, 'fixed', tb_steps=40, eval_every=10, **REFRESH_KW)
+    a1, _ = arm(tmp, 'inout', tb_steps=40, eval_every=10, tb_refresh_n=4.0, **REFRESH_KW)
+    n0 = a0.Xtb.shape[0]
+    rows = [json.loads(l) for l in open(os.path.join(tmp, 'inout', 'metrics.jsonl'))]
+    tb = [r for r in rows if r['phase'] == 'tb']
+    assert tb and a1.Xtb.shape[0] == n0 and a1._st['cap'] == n0
+    for r in tb:
+        k = r['step'] - a1.mle_steps
+        assert r['store_rows'] == n0 and r['refresh_n'] == 4.0
+        assert r['refresh_calls'] == 4 * k and r['stored_calls'] == r['stored_rows'] + 4 * k, (k, r['stored_calls'])
+        assert r['twin_calls'] == r['refresh_calls']
+        nb = sum(r['train'][f'ovf_idle_n{j}'] for j in range(len(run.OVF_IDLE_EDGES) + 1))
+        assert 0 < nb <= n0
+    assert nb == int((a1._tb_last >= 0).sum())   # the last eval: every row used at least once, no other
+    d0 = _wrapped_dist(a0, a0.Xtb, a0._tb_centres).mean()
+    d1 = _wrapped_dist(a1, a1.Xtb, a1._tb_centres).mean()
+    dh = _wrapped_dist(a1, a1.Xho2_tb, a1._tb_centres).mean()
+    assert abs(float(d1 / d0) - 1.0) < 0.25 and abs(float(dh / d0) - 1.0) < 0.25, (float(d0), float(d1), float(dh))
+    assert not torch.equal(a0.Xtb, a1.Xtb)
+    assert torch.equal(a1.t.mu(a1.C)[a1.cidtb, a1._tb_modes].to(a1._tb_centres.dtype), a1._tb_centres)
+
+
+def test_refresh_growth_to_cap_and_aligned_draw(tmp_path, monkeypatch):
+    """tb_store_cap 2 x the initial size, tb_refresh_n 4: the store grows by exactly 4 rows per live step until the cap,
+    then stays there (store_rows = min(n0 + 4 k, 2 n0) at TB step k). Every stored row the step scores (log R
+    intercepted, as test_condition_without_stored_rows_draws_none) is scored under its own condition, appended rows
+    included; each row's twin and centre belong to the row's own condition and minimum, at the kick scale."""
+    tmp = str(tmp_path)
+    cfg = {**run.DEFAULTS, **SMALL, **REFRESH_KW, 'tb_steps': 30, 'eval_every': 5, 'tb_refresh_n': 4.0,
+           'name': 'grow', 'battery': 'test'}
+    a0, _ = arm(tmp, 'probe', tb_steps=1, **REFRESH_KW)
+    n0 = a0.Xtb.shape[0]
+    cfg['tb_store_cap'] = 2 * n0
+    a = run.Arm(cfg)
+    seen = []
+    log_r = a.t.log_r
+    a.t.log_r = lambda x, c, *r, **k: (seen.append((x.detach().float().clone(), c.clone())), log_r(x, c, *r, **k))[1]
+    a.run(os.path.join(tmp, 'grow'))
+    tb = [r for r in (json.loads(l) for l in open(os.path.join(tmp, 'grow', 'metrics.jsonl'))) if r['phase'] == 'tb']
+    assert tb[-1]['store_rows'] == 2 * n0 and a.Xtb.shape[0] == 2 * n0
+    for r in tb:
+        assert r['store_rows'] == min(n0 + 4 * (r['step'] - a.mle_steps), 2 * n0), r['store_rows']
+    assert a._st['X'].shape[0] == 2 * n0   # allocated once at the cap
+    n_hit = n_app = 0
+    for x, cc in seen:
+        d = torch.cdist(x, a.Xtb.float(), compute_mode='donot_use_mm_for_euclid_dist')
+        hit = d.min(1).values == 0
+        if hit.any():
+            j = d.argmin(1)[hit]
+            assert torch.equal(cc[hit], a.C[a.cidtb[j]].to(cc.dtype))
+            n_hit += int(hit.sum())
+            n_app += int((j >= n0).sum())
+    assert n_hit > 0 and n_app > 0, (n_hit, n_app)
+    assert torch.equal(a.t.mu(a.C)[a.cidtb, a._tb_modes].to(a._tb_centres.dtype), a._tb_centres)
+    dr = _wrapped_dist(a, a.Xtb, a._tb_centres)
+    dh = _wrapped_dist(a, a.Xho2_tb, a._tb_centres)
+    assert abs(float(dh.mean() / dr.mean()) - 1.0) < 0.25 and not torch.equal(a.Xho2_tb, a.Xtb)
+    # the order / counts / starts grouping saw only live rows: the counts per condition sum to the live size
+    assert int(torch.bincount(a.cidtb, minlength=a.C.shape[0]).sum()) == a.Xtb.shape[0]
+
+
+def test_idle_binned_overfit_counts(tmp_path):
+    """ovf_idle_n<j> counts the rows in each idle bin (TB steps since last use: <64, 64-256, 256-1024, >=1024), leaving
+    out rows never used, with every row read when the store holds under 4,096."""
+    a, _ = arm(str(tmp_path), 'idle', tb_steps=2, tb_refresh_n=1.0, **REFRESH_KW)
+    n = a.Xtb.shape[0]
+    idle = torch.tensor([0, 63, 64, 255, 256, 1023, 1024, 5000, -1])   # -1: never used
+    a._tb_s = 6000
+    lst = torch.where(idle[torch.arange(n) % len(idle)] >= 0, 6000 - idle[torch.arange(n) % len(idle)], -1)
+    a._st['last'][:n] = lst
+    out = a.overfit_stats()
+    want = [0, 0, 0, 0]
+    for i in range(n):
+        v = int(idle[i % len(idle)])
+        if v >= 0:
+            want[sum(v >= e for e in run.OVF_IDLE_EDGES)] += 1
+    assert [out[f'ovf_idle_n{j}'] for j in range(4)] == want, (out, want)
+
+
+def test_ovf_controller_rule():
+    """_ovf_control: attack x1.3 (at least 1, at most n_max) while above tau and not falling; hold when above tau but
+    falling, between tau / 2 and tau, or on a missing / non-finite reading; release / 1.1 below tau / 2."""
+    f = run.Arm._ovf_control
+    assert f(0.0, 0.5, None, 0.1, 8) == (1.0, 1)
+    assert f(2.0, 0.5, 0.4, 0.1, 8) == (2.6, 1)
+    assert f(7.0, 0.5, 0.5, 0.1, 8) == (8.0, 1)                       # clamped at n_max
+    assert f(2.0, 0.5, 0.6, 0.1, 8) == (2.0, 0)                       # above tau but falling: hold
+    assert f(2.0, 0.07, 0.01, 0.1, 8) == (2.0, 0)                     # in [tau / 2, tau]: hold
+    assert f(2.0, None, 0.6, 0.1, 8) == (2.0, 0) and f(2.0, float('nan'), None, 0.1, 8) == (2.0, 0)
+    n, a_ = f(2.2, 0.01, 0.5, 0.1, 8)
+    assert a_ == -1 and abs(n - 2.0) < 1e-12
+    n, k = 1.0, 0                                                       # attack reaches n_max in the bound's count
+    while n < 64:
+        n, _ = f(n, 1.0, 1.0, 0.1, 64)
+        k += 1
+    assert k <= math.ceil(math.log(64) / math.log(1.3))
+
+
+def test_ovf_controller_attacks_and_releases(tmp_path, monkeypatch):
+    """ovf_target in a run: tau 1e-6 with a reading held above it (a constant 1 nat: never falling) drives n from n0 up
+    to n_max (bwd_per_cond x conds_per_step = 8 with replay off) and keeps it there; tau 100 (every real reading far
+    below tau / 2) releases n by / 1.1 at every eval toward 0. Both runs finish every TB step; each eval logs the
+    controller's n and action, and the next interval runs at that n."""
+    tmp = str(tmp_path)
+    orig = run.Arm.overfit_stats
+    monkeypatch.setattr(run.Arm, 'overfit_stats', lambda self: {**orig(self), 'ovf_tb_ho': 1.0})
+    _, s = arm(tmp, 'tiny', tb_steps=60, eval_every=3, ovf_target=1e-6, tb_refresh_n=1.0, **REFRESH_KW)
+    monkeypatch.setattr(run.Arm, 'overfit_stats', orig)
+    _, s2 = arm(tmp, 'huge', tb_steps=60, eval_every=3, ovf_target=100.0, tb_refresh_n=4.0, **REFRESH_KW)
+    assert s['tb_steps_done'] == 60 and s2['tb_steps_done'] == 60
+    tb = lambda n: [r for r in (json.loads(l) for l in open(os.path.join(tmp, n, 'metrics.jsonl'))) if r['phase'] == 'tb']
+    t = tb('tiny')
+    ns = [r['ovf_ctl_n'] for r in t]
+    assert all(r['ovf_ctl_act'] == 1 for r in t)
+    assert ns == sorted(ns) and ns[-1] == 8.0 and ns.index(8.0) <= math.ceil(math.log(8) / math.log(1.3)) + 1
+    assert all(t[i + 1]['refresh_n'] == t[i]['ovf_ctl_n'] for i in range(len(t) - 1))
+    h = tb('huge')
+    assert all(r['ovf_ctl_act'] == -1 for r in h), [r['train'].get('ovf_tb_ho') for r in h]
+    assert all(abs(r['ovf_ctl_n'] - 4.0 / 1.1 ** (i + 1)) < 1e-3 for i, r in enumerate(h))
+
+
+def test_refresh_refusals(tmp_path):
+    """The refresh knobs are refused where they would do nothing or fight another refresh rule; a cap below the
+    initial store is refused when the store is built."""
+    for kw, msg in ((dict(tb_refresh_n=2.0, tb_reuse_cap=2, **REFRESH_KW), 'two refresh rules'),
+                    (dict(ovf_target=0.1, tb_reuse_cap=2, **REFRESH_KW), 'two refresh rules'),
+                    (dict(tb_refresh_n=2.0), 'centres_kicked'),
+                    (dict(tb_refresh_n=2.0, tb_live='kicks', **{k: v for k, v in REFRESH_KW.items()}), 'tb_live off'),
+                    (dict(tb_store_cap=500, **REFRESH_KW), 'tb_store_cap acts only'),
+                    (dict(ovf_n_max=8, tb_refresh_n=1.0, **REFRESH_KW), 'ovf_n_max bounds'),
+                    (dict(ovf_target=0.1, eval_every=1000, **REFRESH_KW), 'eval cadence'),
+                    (dict(tb_refresh_n=-1.0, **REFRESH_KW), '>= 0')):
+        cfg = {**run.DEFAULTS, **SMALL, **kw, 'name': 'x', 'battery': 'test'}
+        try:
+            run.Arm(cfg)
+        except ValueError as e:
+            assert msg in str(e), (kw, str(e))
+        else:
+            raise AssertionError(f'accepted {kw}')
+    cfg = {**run.DEFAULTS, **SMALL, **REFRESH_KW, 'tb_refresh_n': 2.0, 'tb_store_cap': 3, 'name': 'small_cap',
+           'battery': 'test'}
+    try:
+        run.Arm(cfg).run(os.path.join(str(tmp_path), 'small_cap'))
+    except ValueError as e:
+        assert 'below the initial store size' in str(e)
+    else:
+        raise AssertionError('a cap below the initial store was accepted')

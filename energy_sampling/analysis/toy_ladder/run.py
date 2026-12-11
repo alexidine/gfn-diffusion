@@ -99,6 +99,7 @@ condition_grouped_empirical_z, pooled_condition_vargrad = _lift(
     dict(math=math, np=np, torch=torch, F=F, POOLED_CENTERS=POOLED_CENTERS, HEAD_CENTERS=HEAD_CENTERS))
 
 REPLAY_AGE_EDGES = (32, 128, 512, 2048)   # replay sensor: row-age bins in TB steps (<32, 32-128, ..., >=2048)
+OVF_IDLE_EDGES = (64, 256, 1024)   # ovf_idle_a<j>: stored-row idle bins in TB steps since last use (<64, ..., >=1024)
 # keys removed from DEFAULTS, refused with their reason (a config naming one would otherwise be a different run)
 RETIRED = {k: 'retired 2026-12-10 with the refresh controller (owner: a clear k x R map on a stable baseline first; '
               'its rp_memo / rp_stale readings were replaced by the age-binned rp_gap_a* / rp_drift_a*). Set replay_live_every and '
@@ -263,7 +264,11 @@ DEFAULTS = dict(
     #                    own minimum (same law and width) once TB has used it this many times; each new row costs one
     #                    energy call (counted in stored_calls). 0 = never (the fixed store). 1 = a new kick per use, as
     #                    tb_live kicks. The held-out kicks (ovf_tb_ho) and mirrors (ovf_tb) follow the store
-    level_kappa=0.0,   # center 'exact': L(c) = exact log Z(c) + level_kappa (nats)
+    tb_refresh_n=0.0,  # > 0 (tb_rows centres_kicked, tb_live off, tb_reuse_cap 0): stored rows re-kicked from their own minima per live TB step (float, accumulated; most-used rows first; _store_refresh)
+    tb_store_cap=0,    # with tb_refresh_n / ovf_target: store row limit; new rows are appended below it, replace the chosen rows at it. 0 = the initial size
+    ovf_target=0.0,    # > 0: tau (nats) for ovf_tb_ho; at each eval the refresh count n is moved by _ovf_control. 0 = n fixed at tb_refresh_n
+    ovf_n_max=0,       # upper bound on the controller's n; 0 = bwd_per_cond x conds_per_step x (replay_live_every with replay, else 1)
+    level_kappa=0.0,  # center 'exact': L(c) = exact log Z(c) + level_kappa (nats)
     head_nf=0,         # > 0: the level head's regression target uses only the first head_nf draws per condition
     knee_mad=0.0,      # > 0 (own-level pooled loss only): each side's knee = knee_mad x its residual scale this step,
     #                    1.4826 x median |u - L| over that side's rows (about the shared level L, so it includes the
@@ -537,7 +542,9 @@ class Arm:
     def overfit_stats(self):
         """Overfit sensors: residual u = log q - log p on each row of a store minus u on the row's mirror through its
         basin centre (held out, same target density), median over rows (ovf_mle: MLE's rows; ovf_tb: TB's stored rows). 0 = the flow treats its rows like any other
-        draw of their law; > 0 = it holds extra mass exactly on the rows it trained on (memorisation; nats)."""
+        draw of their law; > 0 = it holds extra mass exactly on the rows it trained on (memorisation; nats). Each reads
+        a fixed-seed subset of at most 4,096 rows of the store as it is now (self.Xtb holds only the live rows of a
+        growing store, tb_store_cap)."""
         t, C, out = self.t, self.C, {}
         log_z = t.log_z(C)
 
@@ -553,7 +560,21 @@ class Arm:
             sub = torch.randperm(xs.shape[0], device=self.dev,   # a fixed random subset (the store is grouped
                                  generator=torch.Generator(device=self.dev).manual_seed(50_000))[:4096]   # by condition)
             d = res(xs[sub], cs[sub]) - res(xh[sub], cs[sub])   # row i and its own mirror
-            d = d[torch.isfinite(d)]
+            fin = torch.isfinite(d)
+            last = getattr(self, '_tb_last', None)
+            if key == 'ovf_tb_ho' and last is not None and last.shape[0] == xs.shape[0]:
+                # by idle time (TB steps since the row's last use; bins OVF_IDLE_EDGES), on the same rows: does a row
+                # trained on and then left alone drift back to its twin's misfit? Rows never used are left out.
+                # ovf_idle_n<j>: rows in bin j; ovf_idle_a<j>: their median (>= 16 rows)
+                ls = last[sub]
+                used = fin & (ls >= 0)
+                b = torch.bucketize(int(self._tb_s) - ls, torch.tensor(OVF_IDLE_EDGES, device=self.dev), right=True)
+                for j in range(len(OVF_IDLE_EDGES) + 1):
+                    dj = d[used & (b == j)]
+                    out[f'ovf_idle_n{j}'] = int(dj.numel())
+                    if dj.numel() >= 16:
+                        out[f'ovf_idle_a{j}'] = float(dj.median())
+            d = d[fin]
             out[key] = float(d.median()) if d.numel() >= 16 else None
         return out
 
@@ -853,6 +874,22 @@ class Arm:
         bad += [f'{k}: {RETIRED[k]}' for k in RETIRED if k in c]
         if int(c['tb_reuse_cap']) > 0 and (c['tb_rows'] != 'centres_kicked' or c['tb_live'] != 'off'):
             bad.append('tb_reuse_cap refreshes the fixed centres_kicked store: needs tb_rows centres_kicked, tb_live off')
+        rf_n, rf_cap = float(c.get('tb_refresh_n', 0.0)), int(c.get('tb_store_cap', 0))
+        o_tau, o_max = float(c.get('ovf_target', 0.0)), int(c.get('ovf_n_max', 0))
+        if min(rf_n, rf_cap, o_tau, o_max) < 0:
+            bad.append('tb_refresh_n / tb_store_cap / ovf_target / ovf_n_max must be >= 0')
+        if rf_n > 0 or rf_cap > 0 or o_tau > 0 or o_max > 0:   # the continuous stored-row refresh (_store_refresh)
+            if c['tb_rows'] != 'centres_kicked' or c['tb_live'] != 'off':
+                bad.append('tb_refresh_n / tb_store_cap / ovf_target / ovf_n_max refresh the centres_kicked store: '
+                           'needs tb_rows centres_kicked, tb_live off')
+            if (rf_n > 0 or o_tau > 0) and int(c['tb_reuse_cap']) > 0:
+                bad.append('tb_refresh_n / ovf_target with tb_reuse_cap: two refresh rules on one store; use one')
+            if rf_cap > 0 and not (rf_n > 0 or o_tau > 0):
+                bad.append('tb_store_cap acts only with tb_refresh_n > 0 or ovf_target > 0')
+            if o_max > 0 and not o_tau > 0:
+                bad.append('ovf_n_max bounds the controller: acts only with ovf_target > 0')
+            if o_tau > 0 and not 0 < int(c['eval_every']) < int(c['tb_steps']):
+                bad.append('ovf_target moves n at evaluations: needs 0 < eval_every < tb_steps (an eval cadence in TB)')
         if (float(c['tb_copies_mult']), float(c['tb_reach_mult'])) != (1.0, 1.0) and c['tb_rows'] != 'centres_kicked':
             bad.append('tb_copies_mult / tb_reach_mult act only with tb_rows centres_kicked')
         if (c['ema_extra'] or int(c['kl_raw'])) and int(c['tb_steps']) <= 0:
@@ -902,6 +939,85 @@ class Arm:
             u = torch.rand(x.shape[0], dtype=torch.float64, generator=gen, device=self.dev)
             return self.t.kick_radius(x, self.t.sigma * 10.0 ** (a + (b - a) * u), gen=gen)
         raise ValueError(f'kick law {law!r}: gauss or loguni')
+
+    # ---------------------------------------------------------------- continuous stored-row refresh (tb_refresh_n)
+    def _store_alloc(self, cap):
+        """The centres_kicked store moved into buffers of cap rows (allocated once: growth never reallocates), with a
+        live row count; self.Xtb and every per-row array become views of the live rows (_store_views)."""
+        n = self.Xtb.shape[0]
+
+        def buf(v, fill=0):
+            b = torch.full((cap,) + tuple(v.shape[1:]), fill, dtype=v.dtype, device=self.dev)
+            b[:n] = v
+            return b
+        self._st = {'X': buf(self.Xtb), 'cid': buf(self.cidtb), 'ho': buf(self.Xho_tb), 'ho2': buf(self.Xho2_tb),
+                    'ctr': buf(self._tb_centres), 'mode': buf(self._tb_modes),
+                    'uses': torch.zeros(cap, dtype=torch.long, device=self.dev),   # uses since the row's last refresh
+                    'last': torch.full((cap,), -1, dtype=torch.long, device=self.dev),   # TB step of last use; -1 never
+                    'n': n, 'cap': cap}
+        rm = float(self.cfg['tb_reach_mult'])
+        self._st_law = (self.cfg['tb_kick_law'], self.cfg['tb_noise'] * rm, self.cfg['tb_kick_lo'] * rm,
+                        self.cfg['tb_kick_hi'] * rm)   # the store's own kick law and width (as tb_reuse_cap's)
+        self._twin_gen = torch.Generator(device=self.dev).manual_seed(41_000 + max(self.cfg['tb_seed'], 0))
+        self._store_views()
+
+    def _store_views(self):
+        st, n = self._st, self._st['n']
+        self.Xtb, self.cidtb = st['X'][:n], st['cid'][:n]
+        self.cidho_tb = self.cidtb
+        self.Xho_tb, self.Xho2_tb = st['ho'][:n], st['ho2'][:n]
+        self._tb_centres, self._tb_modes = st['ctr'][:n], st['mode'][:n]
+        self._tb_last = st['last'][:n]
+
+    def _store_refresh(self, m):
+        """Re-kick m stored rows: the m with the most uses (ties: lowest row index), each a fresh kick of its own
+        minimum by the store's law on the training generator. Below the cap the new rows are appended (the chosen rows
+        stay, their uses reset to 0: their use has been paid for by a new row); at the cap they replace the chosen rows
+        in place. Each new row gets uses 0, no last use, a held-out twin (an independent kick of the same minimum, on
+        its own generator) and its mirror. Returns (new rows, rows appended)."""
+        st = self._st
+        n = st['n']
+        m = min(int(m), n)
+        if m <= 0:
+            return 0, 0
+        key = st['uses'][:n] * n + (n - 1 - torch.arange(n, device=self.dev))   # most uses first, then lowest index
+        e = torch.topk(key, m).indices
+        law, noise, lo, hi = self._st_law
+        ctr, mode, cid = st['ctr'][e], st['mode'][e], st['cid'][e]
+        new = self.kick_rows(ctr.double(), law, noise, lo, hi, self.gen, modes=mode).float()
+        twin = self.kick_rows(ctr.double(), law, noise, lo, hi, self._twin_gen, modes=mode).float()
+        k_app = min(m, st['cap'] - n)
+        st['uses'][e[:k_app]] = 0
+        dst = torch.cat([torch.arange(n, n + k_app, device=self.dev), e[k_app:]])
+        st['X'][dst] = new
+        st['ho'][dst] = self._mirror(new, ctr)
+        st['ho2'][dst] = twin
+        st['ctr'][dst], st['mode'][dst], st['cid'][dst] = ctr, mode, cid
+        st['uses'][dst] = 0
+        st['last'][dst] = -1
+        if k_app:
+            st['n'] = n + k_app
+            self._store_views()
+        return m, k_app
+
+    @staticmethod
+    def _ovf_control(n, o, prev, tau, n_max):
+        """One controller update of the per-live-step refresh count n from the latest ovf_tb_ho reading o (prev: the
+        previous finite reading or None). Attack (+1): o > tau and o not below prev -> n = min(max(1.3 n, 1), n_max).
+        Release (-1): o < tau / 2 -> n / 1.1. Otherwise, or o missing / non-finite, hold (0). Returns (n, action).
+        Termination: it runs at evaluations, which come on a fixed TB-step clock and never wait on the reading. At
+        n_max every stored row used since the last live step is re-kicked, so the trained-on rows cannot grow in
+        number (n_max of the most-used go per live step, at most n_max are newly used) and o is driven toward 0: any
+        tau > 0 is reachable. (Below a tb_store_cap the chosen rows stay; the cap is reached after at most
+        (cap - size) / n_max live steps, a finite count, and replacement holds from then on.) Attack reaches n_max from n = 1 in at most ceil(log(n_max) / log 1.3) readings
+        (from 0: one more); release always moves n (n > 0). n stays in [0, n_max]."""
+        if o is None or not math.isfinite(o):
+            return n, 0
+        if o > tau and (prev is None or o >= prev):
+            return min(max(1.3 * n, 1.0), float(n_max)), 1
+        if o < tau / 2:
+            return n / 1.1, -1
+        return n, 0
 
     # ---------------------------------------------------------------- MLE starts
     def _save_start(self, path):
@@ -1430,6 +1546,8 @@ class Arm:
         if getattr(self, 'Xtb', None) is not None:
             rec['train'].update(self.stored_stats())
         rec['train'].update(self.overfit_stats())
+        if getattr(self, '_eval_hook', None) is not None:   # ovf_target: the refresh controller reads this eval's ovf_tb_ho
+            rec.update(self._eval_hook(rec['train']))
         rec['train']['score_err'] = self.score_err()
         if self._parity is not None:     # parity.jsonl: one line per eval (training conditions)
             self.parity.write(json.dumps({'phase': self.phase, 'step': self.step, **{
@@ -1887,6 +2005,32 @@ class Arm:
         self.Xtb, self.cidtb = Xtb, cidtb
         if self.Xho_tb is None and c['tb_rows'] == 'anchors' and c['tb_noise'] < 0:   # TB reuses MLE's rows
             self.Xho_tb, self.cidho_tb = self.Xho_mle, self.cidho_mle
+        # continuous refresh (tb_refresh_n / ovf_target; _refuse_inert ties it to centres_kicked, tb_live off): the
+        # store moves into buffers of tb_store_cap rows, and Xtb / cidtb become views of its live rows
+        st_on = float(c['tb_refresh_n']) > 0 or float(c['ovf_target']) > 0
+        if st_on:
+            cap_ = int(c['tb_store_cap']) or Xtb.shape[0]
+            if cap_ < Xtb.shape[0]:
+                raise ValueError(f"tb_store_cap {cap_} is below the initial store size {Xtb.shape[0]} (0 = that size)")
+            self._store_alloc(cap_)
+            Xtb, cidtb = self.Xtb, self.cidtb
+        self._refresh_n = float(c['tb_refresh_n'])   # rows re-kicked per live step (the controller moves it)
+        refresh_acc, refresh_calls = 0.0, 0   # the fractional carry; new rows made (one energy call each)
+        _B, _k = min(c['conds_per_step'], self.C.shape[0]), max(int(c['replay_live_every']), 1) if int(c['replay']) else 1
+        n_max = int(c['ovf_n_max']) or c['bwd_per_cond'] * _B * _k   # every stored row used since the last live step
+        self._eval_hook = None
+        if st_on and float(c['ovf_target']) > 0:
+            tau, ctl = float(c['ovf_target']), {'prev': None}
+            self._refresh_n = min(self._refresh_n, float(n_max))
+
+            def _ctl_hook(tr):   # at each TB eval (record): n from this eval's ovf_tb_ho (_ovf_control: the rule and
+                # its termination proof). Logged: ovf_ctl_n (n from now on), ovf_ctl_act (+1 attack, -1 release, 0 hold)
+                o = tr.get('ovf_tb_ho')
+                self._refresh_n, act = self._ovf_control(self._refresh_n, o, ctl['prev'], tau, n_max)
+                if o is not None and math.isfinite(o):
+                    ctl['prev'] = o
+                return {'ovf_ctl_n': round(self._refresh_n, 4), 'ovf_ctl_act': act}
+            self._eval_hook = _ctl_hook
         own = c['center'] in OWN_CENTERS
         if own and (c['loss'] != 'pooled' or c['tail_drop'] > 0):
             raise SystemExit(f"center {c['center']!r} (computed here) needs loss pooled and no tail_drop")
@@ -1911,6 +2055,12 @@ class Arm:
         n_stored = int(torch.unique(Xtb, dim=0).shape[0])   # distinct stored rows (each one scored once)
         R_cap = int(c['tb_reuse_cap'])
         uses = torch.zeros(Xtb.shape[0], dtype=torch.long, device=self.dev) if R_cap > 0 else None
+        # each stored row's last-use TB step (-1: never used), for the idle-binned overfit reading (ovf_idle_*);
+        # bookkeeping only (no random draw), so tb_reuse_cap's training is unchanged by it
+        last = torch.full((Xtb.shape[0],), -1, dtype=torch.long, device=self.dev) if R_cap > 0 else None
+        if st_on:
+            uses, last = self._st['uses'], self._st['last']   # the full buffers (indices < the live count)
+        self._tb_last = last if not st_on else self._tb_last
         if int(c['replay']):   # the replay sensor's age-binned sums over each eval interval, on the device (rows: bins;
             # columns: count, sum of misfit, sum of drift, count of drift > 3 nats; the last row = the fresh draws' misfit)
             self._age_acc = torch.zeros(len(REPLAY_AGE_EDGES) + 2, 4, dtype=torch.double, device=self.dev)
@@ -1985,6 +2135,7 @@ class Arm:
                 xb = Xtb[e]   # a copy: the refresh below does not touch this step's rows
                 if uses is not None:
                     uses.index_add_(0, e, torch.ones_like(e))
+                    last.index_fill_(0, e, s)
                 if uses is not None and R_cap > 0:   # tb_reuse_cap: a row used R_cap times is re-kicked from its minimum
                     spent = uses[e] >= R_cap
                     rm_ = float(c['tb_reach_mult'])
@@ -1995,7 +2146,20 @@ class Arm:
                     Xtb.index_copy_(0, e, torch.where(sp, new, Xtb[e]))   # (a row drawn twice: either kick lands)
                     self.Xho_tb.index_copy_(0, e, torch.where(sp, self._mirror(new, self._tb_centres[e]), self.Xho_tb[e]))
                     uses.index_copy_(0, e, torch.where(spent, torch.zeros_like(e), uses[e]))
+                    last.index_copy_(0, e, torch.where(spent, torch.full_like(e, -1), last[e]))
                     n_refresh += spent.sum()
+                if st_on and live:   # tb_refresh_n: re-kick floor(carry + n) rows at every live step, keep the fraction
+                    refresh_acc += self._refresh_n
+                    m_ = int(refresh_acc)
+                    refresh_acc -= m_
+                    made_, grown_ = self._store_refresh(m_)
+                    refresh_calls += made_
+                    if grown_:   # appended rows: the aligned draw's grouping rebuilt over the live rows (only appends
+                        # change it: a replaced row keeps its minimum, so its condition)
+                        Xtb, cidtb = self.Xtb, self.cidtb
+                        order = torch.argsort(cidtb)
+                        counts = torch.bincount(cidtb, minlength=self.C.shape[0])
+                        starts = torch.cumsum(counts, 0) - counts
             else:
                 raise ValueError(f"tb_live {c['tb_live']!r}: off, kicks or exact")
             pre_b = None   # graph_density: the stored rows' density computed with the draws', in one replayed pass
@@ -2293,8 +2457,14 @@ class Arm:
             if self.step % c['eval_every'] == 0 or s == c['tb_steps'] - 1:
                 extra = {'loss': loss.item(), 'lr': c['tb_lr'] * mult, 'calls': calls + getattr(self, '_eval_calls', 0),
                          **self._rb_stats(s), 'stored_rows': n_stored,
-                         'stored_calls': n_stored + int(n_refresh) + n_kicked,
+                         'stored_calls': n_stored + int(n_refresh) + n_kicked + refresh_calls,
                          'clipped_steps': n_clip, 'nonfinite_steps': n_nonfinite}
+                if st_on:   # the continuous refresh: live store size, n over the interval just ended, rows made (one
+                    # energy call each, in stored_calls); twin_calls: their held-out twins' energy calls, a sensor's
+                    # cost like the initial twins' and the evaluations' draws, in neither calls nor stored_calls
+                    extra.update(store_rows=self._st['n'], refresh_n=round(self._refresh_n, 4),
+                                 refresh_calls=refresh_calls, twin_calls=refresh_calls)
+                self._tb_s = s   # the eval's TB step (the idle-binned overfit reading)
                 for k in ('pooled_lambda_b', 'pooled_knee_frac', 'tail_dropped', 'pooled_mixed_frac', 'knee_f', 'knee_b',
                           'lvl_pos'):
                     if k in stats:
@@ -2329,6 +2499,7 @@ class Arm:
                 _swapped(self.flow_params, ema, lambda: self.record(extra))
             if self.out_of_time():
                 break
+        self._eval_hook = None   # the controller acts on TB's evaluations only
 
     PACE_TAU = 20.0   # s: time constant of the smoothed card utilisation the pace follows
 
