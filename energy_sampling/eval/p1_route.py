@@ -93,7 +93,12 @@ def route(crystals, n_molecules: int, stage_list, p1_stage_list=None, generator=
     e_min = energies([minima[i] for i in fit], last, 1)
     e_start = energies(p1s, last, n_molecules)
     e_end = energies(relaxed, last, n_molecules)
-    d = rdf_distance_matrix(P1.rdfs(relaxed, True), P1.rdfs([minima[i] for i in fit], True)).diagonal()
+    d = torch.zeros(len(fit))  # each box against its own minimum, fingerprints per molecule (P1.rdfs)
+    ids = [P1._ident(minima[i]) for i in fit]
+    for ident in sorted(set(ids)):
+        js = [j for j, x in enumerate(ids) if x == ident]
+        d[js] = rdf_distance_matrix(P1.rdfs([relaxed[j] for j in js], True),
+                                    P1.rdfs([minima[fit[j]] for j in js], True)).diagonal()
     rows = []
     for j, i in enumerate(fit):
         found = {}

@@ -213,6 +213,39 @@ def test_every_box_is_assigned_to_its_own_crystal():
     assert float(dist.max()) < 1e-3
 
 
+def test_assign_compares_within_each_molecule():
+    """three molecules in one P1 file: every row lands on its own source crystal; rows of a molecule with no
+    reference get -1; fingerprints of mixed molecules are refused (envwise channels are per molecule)."""
+    crystals = _crystals('mini_new_csd.pt', 2, 2) + _crystals('mini_new_csd.pt', 14, 1)
+    data = _store(crystals)
+    p1 = P1.store_to_p1(data, 4, boxes='all')
+    params, _, _ = SF.chart_params(data['s'], SF.key_space_groups(data), SF.key_radius(data))
+    refs = SF.crystal_rows(data['molecules'], SF.key_space_groups(data).tolist(), params,
+                           [k[0] for k in data['keys']]).batch_to_list()
+    idx, dist = P1.assign(p1, refs, cut=0.05, reference_std_orientation=False)
+    assert torch.equal(idx, p1['source']) and float(dist.max()) < 1e-3
+    idx2, dist2 = P1.assign(p1, refs[:2], cut=0.05, reference_std_orientation=False)
+    missing = p1['source'] == 2
+    assert bool((idx2[missing] == -1).all()) and bool(torch.isinf(dist2[missing]).all())
+    assert torch.equal(idx2[~missing], p1['source'][~missing])
+    with pytest.raises(ValueError, match='one molecule'):
+        P1.rdfs(refs, False)
+
+
+def test_templates_built_once_give_the_same_crystals():
+    data = _store(_crystals('mini_new_csd.pt', 2, 2))
+    p1 = P1.store_to_p1(data, 4, boxes='all')
+    T = P1.P1Templates(p1)
+    rows = torch.tensor([13, 0, 7, 7, 2])
+    with torch.no_grad():
+        e_built = P1.crystals_from_rows(p1, rows).analyze(['elj'], cutoff=10.0, std_orientation=False)['elj']
+        e_tiled = P1.crystals_from_rows(p1, rows, templates=T).analyze(['elj'], cutoff=10.0,
+                                                                         std_orientation=False)['elj']
+    assert torch.equal(e_built, e_tiled)
+    with pytest.raises(KeyError):
+        P1.P1Templates(p1, keys=[0]).tile(torch.tensor([1]))
+
+
 def test_count_weights_and_the_corrected_gap_sign():
     refs = _crystals('mini_new_csd.pt', 2, 1) + _crystals('mini_new_csd.pt', 14, 1)
     n = P1.count_weights(refs, 4)

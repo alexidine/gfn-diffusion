@@ -90,7 +90,8 @@ def build(cell, centroid, rotvec, hand, identifiers, molecules, std_orientation:
         cond.append(key_of[key])
     mol_ids = list(dict.fromkeys(k[0] for k in keys))
     mols = [by_id[i] for i in mol_ids]
-    mol_of_key = torch.tensor([mol_ids.index(k[0]) for k in keys], dtype=torch.int32)
+    at = {m: i for i, m in enumerate(mol_ids)}
+    mol_of_key = torch.tensor([at[k[0]] for k in keys], dtype=torch.int32)
     full = lambda v, fill, dt: (torch.full((n,), fill, dtype=dt) if v is None else torch.as_tensor(v).to(dt).reshape(n))
     return dict(format=FORMAT, n_molecules=N, std_orientation=bool(std_orientation), keys=keys, molecules=mols,
                 mol_of_key=mol_of_key, cell=cell,
@@ -99,12 +100,14 @@ def build(cell, centroid, rotvec, hand, identifiers, molecules, std_orientation:
                 source=full(source, -1, torch.int64), box=full(box, -1, torch.int16), record=dict(record or {}))
 
 
-def store_to_p1(data, n_molecules: int, rows=None, boxes: str = 'random', generator=None) -> dict:
+def store_to_p1(data, n_molecules: int, rows=None, boxes: str = 'random', generator=None,
+                reduce_device=None) -> dict:
     """P1 rows of N = n_molecules molecules from a store file's rows (all, or the indices `rows`). Each stored chart
     point becomes its crystal (store_file.chart_params, on the condition's stored molecule) and is expanded on one box
     lattice drawn uniformly with `generator` (boxes='random') or on every one of its a(k) (boxes='all', a(k) rows per
     stored row). A row whose space group's primitive cell does not divide N is left out; the record counts them per
-    space group. Rows come out ordered by source row, then box. E, the stored energy per molecule, carries over."""
+    space group. Rows come out ordered by source row, then box. E, the stored energy per molecule, carries over.
+    reduce_device runs the box reduction, most of the cost, on that device (expand_rows); the rows are the same."""
     from mxtaltools.constants.space_group_info import SYM_OPS
     from mxtaltools.crystal_building.p1_expansion import expand_rows, n_box_lattices, primitive_content
     import store_file as SF
@@ -130,7 +133,8 @@ def store_to_p1(data, n_molecules: int, rows=None, boxes: str = 'random', genera
         else:
             rep, box = idx.repeat_interleave(nb), torch.arange(nb).repeat(idx.numel())
         p = params[rep].double()
-        out = expand_rows(p[:, :6], p[:, 6:9], p[:, 9:12], hand[rep], ops, n_molecules, box)
+        out = expand_rows(p[:, :6], p[:, 6:9], p[:, 9:12], hand[rep], ops, n_molecules, box,
+                          reduce_device=reduce_device, reduce_chunk=4096 if reduce_device is not None else 256)
         parts.append((rep, box, out))
     if not parts:
         raise ValueError(f'no stored row fits a box of {n_molecules} molecules (skipped per space group: {skipped})')
@@ -218,24 +222,45 @@ def _template(data, key: int):
                           aunit_handedness=hands, identifier=str(ident), do_box_analysis=True)
 
 
-def crystals_from_rows(data, rows=None):
+class P1Templates:
+    """One template crystal (_template) per condition key of a P1 file, built once and collated, so that a batch of
+    rows is one subsample_new_batch over it. Building costs about a millisecond per key on a CPU; tiling 1,024 rows
+    from it a few milliseconds. keys: the key indices to build (all of the file's by default)."""
+
+    def __init__(self, data, keys=None):
+        from mxtaltools.dataset_utils.utils import collate_data_list
+        n_keys = len(data['keys'])
+        keys = torch.arange(n_keys) if keys is None else torch.unique(torch.as_tensor(keys).long())
+        self.n_molecules = int(data['n_molecules'])
+        self.index = torch.full((n_keys,), -1, dtype=torch.long)
+        self.index[keys] = torch.arange(len(keys))
+        self.batch = collate_data_list([_template(data, int(k)) for k in keys.tolist()], max_z_prime=self.n_molecules)
+
+    def tile(self, keys):
+        """A collated batch of the templates of keys [n] (key indices), in that order."""
+        pos = self.index[torch.as_tensor(keys).long()]
+        if bool((pos < 0).any()):
+            raise KeyError(f'{int((pos < 0).sum())} rows of keys this P1Templates was not built for')
+        return self.batch.subsample_new_batch(pos)
+
+
+def crystals_from_rows(data, rows=None, templates: 'P1Templates' = None):
     """Collated MolCrystalData (sg 1, Z' = N) of P1 rows (all, or the indices `rows`), each its condition's molecule
     N times, posed by the row, for scoring or analysis with analyze(..., std_orientation=data['std_orientation']):
     under any other flag the poses are wrong. Under std_orientation False a hand -1 molecule is built from a mirrored
     copy (mirrored), since the builders then pose the stored coordinates without reading the hand.
 
-    The batch is one template per condition key (_template), tiled by subsample_new_batch, with every row's cell and
-    poses written in bulk. A row's molecules are a set, so they are reordered hand +1 first (stable) to match their
-    template; the crystal is unchanged."""
-    from mxtaltools.dataset_utils.utils import collate_data_list
+    The batch tiles one template per condition key (P1Templates; pass one to reuse it across calls, otherwise the keys
+    of these rows are built here), with every row's cell and poses written in bulk. A row's molecules are a set, so
+    they are reordered hand +1 first (stable) to match their template; the crystal is unchanged."""
     N = int(data['n_molecules'])
     n_all = int(data['cell'].shape[0])
     rows = torch.arange(n_all) if rows is None else torch.as_tensor(rows).long().reshape(-1)
     n = int(rows.numel())
     cond = torch.as_tensor(data['condition'])[rows].long()
-    keys, inverse = torch.unique(cond, return_inverse=True)
-    templates = collate_data_list([_template(data, int(k)) for k in keys.tolist()], max_z_prime=N)
-    b = templates.subsample_new_batch(inverse)
+    if templates is None:
+        templates = P1Templates(data, cond)
+    b = templates.tile(cond)
     hand = torch.as_tensor(data['hand'])[rows].float()
     order = torch.argsort(-hand, dim=1, stable=True)
     take = lambda x: torch.gather(torch.as_tensor(x)[rows].float(), 1, order[..., None].expand(n, N, 3))
@@ -265,9 +290,9 @@ def principal_frames(molecules) -> dict:
 def convert_frame(data, std_orientation: bool) -> dict:
     """The same rows posed for the other frame. With P = R diag(hand, 1, 1) a row's pose and Ip the molecule's
     principal_frames matrix, the two builds put the same atoms where P_stored = P_standard Ip (std_orientation False
-    and True), so P_standard = P_stored Ip^T; each new pose is split by proper_rotvecs, and a hand flips where
+    and True), so P_standard = P_stored Ip^T; each new pose is split by proper_rotvecs_polar, and a hand flips where
     det Ip = -1, which can move a row to another (identifier, N+, N-) key. Every other column is kept."""
-    from mxtaltools.crystal_building.zp_doubling import proper_rotvecs
+    from mxtaltools.crystal_building.p1_expansion import proper_rotvecs_polar
     from mxtaltools.common.geometry_utils import rotvec2rotmat
     if bool(data['std_orientation']) == bool(std_orientation):
         return data
@@ -279,25 +304,43 @@ def convert_frame(data, std_orientation: bool) -> dict:
     flip = torch.ones(n, N, 3, dtype=torch.float64)
     flip[..., 0] = data['hand'].double()
     P = rotvec2rotmat(data['rotvec'].double().reshape(-1, 3)).double().reshape(n, N, 3, 3) * flip[:, :, None, :]
-    rv, h = proper_rotvecs((P @ M[:, None]).reshape(-1, 3, 3))
+    rv, h = proper_rotvecs_polar((P @ M[:, None]).reshape(-1, 3, 3))
     return build(data['cell'], data['centroid'], rv.reshape(n, N, 3), h.reshape(n, N).round().to(torch.int8), ident,
                  data['molecules'], std_orientation, E=data['E'], source=data['source'], box=data['box'],
                  record=dict(data.get('record', {}), converted_from_std_orientation=bool(data['std_orientation'])))
 
 
-def rdfs(crystals, std_orientation: bool, batch_size: int = 32) -> torch.Tensor:
-    """[n, channels, bins] envwise RDFs of crystals (a collated batch or a list of MolCrystalData), the fingerprint of
-    MXtalTools' crystal_search/coordinator.py (RDF_KW) read in the frame the crystals' poses act on. It does not
-    depend on the box a crystal is described in: the a(k) boxes of a crystal and the crystal itself are 1e-5 apart
-    in rdf_distance_matrix, different crystals of the MXtalTools test set at least 3. (The atomwise mode cannot compare
+def _ident(c) -> str:
+    i = getattr(c, 'identifier', None)
+    return str(i[0] if isinstance(i, (list, tuple)) else i)
+
+
+def rdfs(crystals, std_orientation: bool, batch_size: int = 64) -> torch.Tensor:
+    """[n, channels, bins] envwise RDFs of crystals of ONE molecule (a collated batch or a list of MolCrystalData),
+    the fingerprint of MXtalTools' crystal_search/coordinator.py (RDF_KW) read in the frame the crystals' poses act
+    on. Its channels are pairs of the bonded-environment labels the batch holds, so fingerprints of different
+    molecules do not share channels; crystals of several identifiers are refused. It does not depend on the box a
+    crystal is described in: the a(k) boxes of a crystal and the crystal itself are 1e-5 apart in
+    rdf_distance_matrix, different crystals of the MXtalTools test set at least 3. (The atomwise mode cannot compare
     across Z': its channels are atom pairs of the asymmetric unit.)"""
     from mxtaltools.crystal_search.coordinator import RDF_KW
     from mxtaltools.dataset_utils.utils import collate_data_list
-    items = crystals.batch_to_list() if hasattr(crystals, 'batch_to_list') else list(crystals)
+    if hasattr(crystals, 'batch_to_list'):    # a collated batch: sliced, never unpacked
+        batch = crystals
+        ident = batch.identifier if isinstance(batch.identifier, (list, tuple)) else [batch.identifier]
+        ids = {str(i) for i in ident}
+    else:
+        items = list(crystals)
+        ids = {_ident(c) for c in items}
+        batch = collate_data_list([c.clone() for c in items]) if items else None
+    if len(ids) > 1:
+        raise ValueError(f'rdfs takes crystals of one molecule; got {len(ids)} identifiers (envwise channels are '
+                         f'per molecule)')
     kw = dict(RDF_KW, rdf_mode='envwise', std_orientation=bool(std_orientation))
     out = []
-    for lo in range(0, len(items), batch_size):
-        b = collate_data_list([c.clone() for c in items[lo:lo + batch_size]])
+    n = 0 if batch is None else int(batch.num_graphs)
+    for lo in range(0, n, batch_size):
+        b = batch.subsample_new_batch(torch.arange(lo, min(n, lo + batch_size), device=batch.device))
         with torch.no_grad():
             o = b.analyze(['rdf'], assign_outputs=False, **kw)
         r = o['rdf'][0] if isinstance(o['rdf'], (tuple, list)) else o['rdf']
@@ -310,12 +353,25 @@ def assign(data, references, cut: float, reference_std_orientation: bool = True,
     coordinator.rdf_distance_matrix), -1 when the nearest is `cut` or further. references: MolCrystalData of any space
     group and Z', posed in the frame reference_std_orientation names (True for MXtalTools' default). Every box of a
     crystal lands on that crystal, so this merges a crystal's boxes; it does not decide what cut separates two
-    polymorphs, which is calibrated per system."""
+    polymorphs, which is calibrated per system. Rows and references are compared within each molecule identifier
+    (rdfs); a row whose molecule has no reference gets -1 and distance inf. index counts into `references`."""
     from mxtaltools.crystal_search.coordinator import rdf_distance_matrix
-    r_rows = rdfs(crystals_from_rows(data, rows), data['std_orientation'])
-    r_ref = rdfs(references, reference_std_orientation)
-    d = rdf_distance_matrix(r_rows, r_ref)
-    best, idx = d.min(1)
+    n_all = int(data['cell'].shape[0])
+    rows = torch.arange(n_all) if rows is None else torch.as_tensor(rows).long().reshape(-1)
+    references = list(references)
+    ref_ids = [_ident(c) for c in references]
+    row_ids = [str(data['keys'][int(c)][0]) for c in torch.as_tensor(data['condition'])[rows].tolist()]
+    idx = torch.full((len(rows),), -1, dtype=torch.long)
+    best = torch.full((len(rows),), float('inf'))
+    for ident in sorted(set(row_ids)):
+        refs = [j for j, r in enumerate(ref_ids) if r == ident]
+        if not refs:
+            continue
+        mine = torch.tensor([i for i, r in enumerate(row_ids) if r == ident])
+        d = rdf_distance_matrix(rdfs(crystals_from_rows(data, rows[mine]), data['std_orientation']),
+                                rdfs([references[j] for j in refs], reference_std_orientation))
+        b, j = d.min(1)
+        best[mine], idx[mine] = b, torch.tensor(refs)[j]
     return torch.where(best < cut, idx, torch.full_like(idx, -1)), best
 
 
