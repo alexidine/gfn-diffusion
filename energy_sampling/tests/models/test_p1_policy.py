@@ -90,6 +90,35 @@ def test_hands_and_condition_reach_the_output():
         p(s, t)
 
 
+def test_p1_gfn_hands_the_condition_and_hands_to_the_policy():
+    """P1GFN passes the condition embedding (vector conditions) and the bound hands on every route; changing either
+    changes the trajectory log-probabilities of the same states, and fwd and replay agree."""
+    from models.p1_gfn import P1GFN
+    from utils import get_gfn_init_state, uniform_discretizer
+    L = P1Layout(N)
+    torch.manual_seed(0)
+    gfn = P1GFN(dim=L.dim, s_emb_dim=32, conditions_dim=3, harmonics_dim=8, t_dim=T_DIM, device='cpu',
+                angular_mask=L.periodic_rows(), dplr_rank=0, conditional=True, conditions_type='vector',
+                condition_embedding_dim=4)
+    gfn.forward_policy = P1SetPolicy(N, T_DIM, cond_dim=4, zero_init=False)
+    init = get_gfn_init_state(4, L.dim, 'cpu')
+    cond = torch.randn(4, 3)
+    hands = torch.tensor([[1, 1, 1, -1, -1]] * 4, dtype=torch.float32)
+    disc = lambda b: uniform_discretizer(b, 6)
+    with torch.no_grad():
+        gfn.bind_hands(hands)
+        s, pf, pb, _ = gfn.get_traj_fwd(init, disc, None, cond, None, detach_traj=True)
+        _, rpf, _, _ = gfn.get_traj_replay(s, disc, cond, None)
+        assert torch.isfinite(pf).all() and torch.allclose(pf, rpf)
+        _, rpf_cond, _, _ = gfn.get_traj_replay(s, disc, cond + 1.0, None)
+        gfn.bind_hands(-hands)
+        _, rpf_hands, _, _ = gfn.get_traj_replay(s, disc, cond, None)
+        gfn.bind_hands(hands[:2])
+        with pytest.raises(ValueError, match='rows of hands'):
+            gfn.get_traj_replay(s, disc, cond, None)
+    assert not torch.allclose(rpf, rpf_cond) and not torch.allclose(rpf, rpf_hands)
+
+
 def test_zero_init_starts_at_zero_and_gfn_drives_it():
     from models.gfn import GFN
     from utils import get_gfn_init_state, uniform_discretizer
