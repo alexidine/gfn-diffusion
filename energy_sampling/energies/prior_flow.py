@@ -330,6 +330,13 @@ class _Block(nn.Module):
         return y, ld.sum(-1)
 
 
+def takes_row_features(blk):
+    """True for a block whose conditioner was built to read per-row features (typed rows). A typed-row flow builds every
+    block in the chart's own order so, each reading the features of its OWN input rows (on the FD chart every block's
+    input is a chart point, so a crystal); its other blocks are plain (models/spline_flow.py::LatentFlow)."""
+    return getattr(blk.made, 'extra', None) is not None
+
+
 class _Flow(nn.Module):
     def __init__(self, wrap_mask, n_blocks=6, n_bins=10, hidden=(384, 384),
                  bound=5.0, seed=0, bounded_mask=None):
@@ -369,15 +376,16 @@ class _Flow(nn.Module):
         self.mu.copy_(mu)
         self.sd.copy_(sd)
 
-    def log_prob(self, x, extra=None):
-        """log p in INTERNAL coordinates: wrapped dims on [-1,1], linear standardised. extra: a one-block typed-row
-        flow's per-row features of the block's input (models/spline_flow.py::LatentFlow.row_extra)."""
+    def log_prob(self, x, extra_of=None):
+        """log p in INTERNAL coordinates: wrapped dims on [-1,1], linear standardised. extra_of: a typed-row flow's
+        per-row features as a function of a block's input rows (models/spline_flow.py::LatentFlow.row_extra), called
+        on each typed block's own input (takes_row_features)."""
         z = torch.where(self.is_wrap, _wrap(x), (x - self.mu) / self.sd)
         # the fixed per-dim standardisation of the linear dims is itself a change
         # of variable and owes a (constant) log-jacobian
         ld = x.new_zeros(x.shape[0]) - torch.log(self.sd[~self.is_wrap]).sum()
         for blk in self.blocks:
-            z, l = blk(z) if extra is None else blk(z, extra)
+            z, l = blk(z, extra_of(z)) if extra_of is not None and takes_row_features(blk) else blk(z)
             ld = ld + l
         base = x.new_zeros(x.shape[0])
         if self.unit_base.any():

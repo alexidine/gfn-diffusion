@@ -61,8 +61,9 @@ NF_DEFAULTS = dict(
     fold_half_rows=None,            # rows '7,8' whose distribution repeats every half period
     mix_k=0,                        # > 0: a mixture-of-logistics block of k components (unconditional)
     row_tokens='plain',             # 'plain' (each row its value only); 'typed' (crystal_fd's chart rows as typed tokens
-                                    # with their physical values and allowed ranges, models/fd_row_describer.py; one
-                                    # block); 'prefix' (typed, and each row also reads the prefix physics of the blocks
+                                    # with their physical values and allowed ranges, models/fd_row_describer.py; read
+                                    # by every block in the chart's own order, each from its own input rows; blocks
+                                    # in other orders plain); 'prefix' (typed, and each row also reads the prefix physics of the blocks
                                     # completed before it: packing, interplanar spacings, symmetry-image distances)
     mol_scalars=False,              # True (molecule route): the level head and the context also read the molecule's
                                     # log volume, log radius and log principal extents (MOL_SCALARS)
@@ -109,7 +110,8 @@ NF_PENDING_DEFAULTS = dict(
     orient_loss_weight=1.0,         # the MLE term (bwd/replay `mle`) per row is -(log q(x_C | c) + w log q(x_O | x_C, c))
                                     # with w this: x_O the FD orientation rows (energies/fd_coordinates.py::frame_rows),
                                     # x_C every other row. 1 = -log q. bwd/mle still logs -log q, bwd/mle_orient
-                                    # -log q(x_O | x_C, c). Needs a conditional policy on the FD chart with n_blocks 1
+                                    # -log q(x_O | x_C, c). Needs a conditional policy on the FD chart with every
+                                    # block in the chart's own order (n_blocks 1, or block_orders id,id,...)
     orient_grad_balance='off',      # 'norm' / 'pcgrad' (same route): an MLE step's gradient is rho g_O/|g_O| + g_C/|g_C|,
                                     # g_O and g_C the gradients of the batch-mean -log q(x_O | x_C, c) and
                                     # -log q(x_C | c) on every parameter; 'pcgrad' first removes from each unit gradient
@@ -371,9 +373,9 @@ class NFPolicy(nn.Module):
             raise ValueError("flow mol_scalars and sym_ops are read beside the condition's molecule: they need a "
                              "conditional policy on the molecule route")
         if self.conditional:
-            if orders is not None or half_rows or s['mix_k']:
-                raise NotImplementedError("flow block_orders, fold_half_rows and mix_k are built for "
-                                          "unconditional policies only (as inn_modeller.py)")
+            if half_rows or s['mix_k']:
+                raise NotImplementedError("flow fold_half_rows and mix_k are built for unconditional policies only "
+                                          "(as inn_modeller.py)")
             if s['sym_ops_init'] and not e_g:
                 raise ValueError("flow sym_ops_init loads e_g's encoder: it needs sym_ops pooled or tokens")
             if s['sym_ops'] == 'tokens' and s['atom_tokens'] in ('split_pooled', 'scalars'):
@@ -440,7 +442,8 @@ class NFPolicy(nn.Module):
                                                  transformer=transformer, atoms=atoms, bounded_rows=bounded,
                                                  describer=describer, mlp_ratio=int(s['tf_mlp_ratio']),
                                                  level_hidden=int(s['level_hidden']),
-                                                 frames=self._framed, mirror=bool(s['mirror_frames']))
+                                                 frames=self._framed, mirror=bool(s['mirror_frames']),
+                                                 block_orders=orders)
             if canon != 'none':
                 from energies.fd_coordinates import frame_rows
                 groups = (self.fd_slots.groups if self.fd_slots is not None
@@ -458,11 +461,11 @@ class NFPolicy(nn.Module):
                 if groups is None:
                     raise NotImplementedError("flow orient_loss_weight / orient_grad_balance split the FD chart's "
                                               "orientation rows: they need energy_config.crystal_coordinates fd")
-                if int(s['n_blocks']) != 1:
-                    raise NotImplementedError("flow orient_loss_weight / orient_grad_balance: a row's log-derivative "
-                                              "is its conditional only in one block in the chart's own order "
-                                              "(n_blocks 1)")
                 live = self.live_idx.tolist()
+                if any(o != list(range(len(live))) for o in self.sampler.flow.orders):
+                    raise NotImplementedError("flow orient_loss_weight / orient_grad_balance: a row's log-derivative "
+                                              "is its conditional only when every block is in the chart's own order "
+                                              "(n_blocks 1, or block_orders id,id,...)")
                 self.orient_cols = [live.index(r) for r in frame_rows(groups)]
                 if self.orient_cols != list(range(len(live) - len(self.orient_cols), len(live))):
                     raise NotImplementedError(f"flow orientation split: the orientation rows {self.orient_cols} "

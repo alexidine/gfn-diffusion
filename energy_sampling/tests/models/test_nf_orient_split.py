@@ -68,8 +68,9 @@ def test_the_defaults_take_todays_path():
         pol.take_orient_log_q(N)
 
 
-def test_the_split_leaves_log_q_bitwise_and_its_orientation_part_is_the_conditional():
-    pol, mb, cond, x = _setup(orient_loss_weight=10.0)
+@pytest.mark.parametrize('blocks', [dict(), dict(n_blocks=2, block_orders='id,id')])
+def test_the_split_leaves_log_q_bitwise_and_its_orientation_part_is_the_conditional(blocks):
+    pol, mb, cond, x = _setup(orient_loss_weight=10.0, **blocks)
     assert pol.orient_cols == O                         # P-1: no dead rows, flow positions = chart rows
     c = pol._context(cond, mb, N).double()
     with torch.no_grad():
@@ -176,7 +177,7 @@ def test_malformed_settings_are_refused(bad):
 
 def test_unsplittable_routes_are_refused():
     from test_nf_policy import flow_policy
-    with pytest.raises((NotImplementedError, ValueError)):   # two blocks (the typed-rows describer refuses it first)
+    with pytest.raises(NotImplementedError, match="every block is in the chart's own order"):   # id, then reversed
         _typed_policy(2, scale=0.0, atom_tokens='split', n_blocks=2, orient_loss_weight=10.0)
     with pytest.raises(NotImplementedError, match='conditional route'):
         flow_policy(False, orient_loss_weight=10.0)
