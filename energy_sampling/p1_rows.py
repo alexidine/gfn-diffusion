@@ -202,37 +202,51 @@ def mirrored(mol):
     return m
 
 
+def _template(data, key: int):
+    """One P1 crystal of key `key`: its molecule N times, the N+ hand +1 units first; under std_orientation False the
+    N- others are mirrored copies (mirrored). Cell and poses are placeholders, set by crystals_from_rows."""
+    from mxtaltools.dataset_utils.data_classes import MolCrystalData
+    N = int(data['n_molecules'])
+    ident, n_plus, _ = data['keys'][key]
+    mol = data['molecules'][int(data['mol_of_key'][key])]
+    other = mol if bool(data['std_orientation']) else mirrored(mol)
+    units = [mol.clone() for _ in range(int(n_plus))] + [other.clone() for _ in range(N - int(n_plus))]
+    hands = torch.tensor([1.0] * int(n_plus) + [-1.0] * (N - int(n_plus)))
+    return MolCrystalData(molecule=units if N > 1 else units[0], sg_ind=1, z_prime=torch.tensor([N]), max_z_prime=N,
+                          cell_lengths=torch.full((3,), 10.0), cell_angles=torch.full((3,), torch.pi / 2),
+                          aunit_centroid=torch.full((3 * N,), 0.5), aunit_orientation=torch.full((3 * N,), 0.1),
+                          aunit_handedness=hands, identifier=str(ident), do_box_analysis=True)
+
+
 def crystals_from_rows(data, rows=None):
     """Collated MolCrystalData (sg 1, Z' = N) of P1 rows (all, or the indices `rows`), each its condition's molecule
     N times, posed by the row, for scoring or analysis with analyze(..., std_orientation=data['std_orientation']):
     under any other flag the poses are wrong. Under std_orientation False a hand -1 molecule is built from a mirrored
-    copy (mirrored), since the builders then pose the stored coordinates without reading the hand."""
-    from mxtaltools.dataset_utils.data_classes import MolCrystalData
+    copy (mirrored), since the builders then pose the stored coordinates without reading the hand.
+
+    The batch is one template per condition key (_template), tiled by subsample_new_batch, with every row's cell and
+    poses written in bulk. A row's molecules are a set, so they are reordered hand +1 first (stable) to match their
+    template; the crystal is unchanged."""
     from mxtaltools.dataset_utils.utils import collate_data_list
     N = int(data['n_molecules'])
-    std = bool(data['std_orientation'])
     n_all = int(data['cell'].shape[0])
     rows = torch.arange(n_all) if rows is None else torch.as_tensor(rows).long().reshape(-1)
-    out, mirror_of = [], {}
-    for i in rows.tolist():
-        c = int(data['condition'][i])
-        mi = int(data['mol_of_key'][c])
-        mol = data['molecules'][mi]
-        hands = data['hand'][i].tolist()
-        if std:
-            units = [mol.clone() for _ in range(N)]
-        else:
-            if mi not in mirror_of:
-                mirror_of[mi] = mirrored(mol)
-            units = [mol.clone() if h > 0 else mirror_of[mi].clone() for h in hands]
-        out.append(MolCrystalData(
-            molecule=units if N > 1 else units[0], sg_ind=1,
-            z_prime=torch.tensor([N]), max_z_prime=N,
-            cell_lengths=data['cell'][i, :3].float(), cell_angles=data['cell'][i, 3:].float(),
-            aunit_centroid=data['centroid'][i].reshape(-1).float(),
-            aunit_orientation=data['rotvec'][i].reshape(-1).float(),
-            aunit_handedness=data['hand'][i].float(), identifier=str(data['keys'][c][0]), do_box_analysis=True))
-    return collate_data_list(out, max_z_prime=N)
+    n = int(rows.numel())
+    cond = torch.as_tensor(data['condition'])[rows].long()
+    keys, inverse = torch.unique(cond, return_inverse=True)
+    templates = collate_data_list([_template(data, int(k)) for k in keys.tolist()], max_z_prime=N)
+    b = templates.subsample_new_batch(inverse)
+    hand = torch.as_tensor(data['hand'])[rows].float()
+    order = torch.argsort(-hand, dim=1, stable=True)
+    take = lambda x: torch.gather(torch.as_tensor(x)[rows].float(), 1, order[..., None].expand(n, N, 3))
+    cell = torch.as_tensor(data['cell'])[rows].float()
+    b.cell_lengths = cell[:, :3].contiguous()
+    b.cell_angles = cell[:, 3:].contiguous()
+    b.aunit_centroid = take(data['centroid']).reshape(n, 3 * N)
+    b.aunit_orientation = take(data['rotvec']).reshape(n, 3 * N)
+    b.aunit_handedness = torch.gather(hand, 1, order)
+    b.box_analysis()
+    return b
 
 
 def principal_frames(molecules) -> dict:
