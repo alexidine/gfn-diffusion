@@ -13,7 +13,7 @@ checkpoint_name: null
 load_weights_only: false
 prior_path: /scratch/mk8347/data/crystal_datasets/conditional/pool8x6_dec03/store_dec04/store/store_train.pt
 molecules_path: /scratch/mk8347/data/crystal_datasets/conditional/pool8x6_dec03/store_dec04/store/conditions.pt
-test_molecules_path: /scratch/mk8347/data/crystal_datasets/conditional/pool8x6_dec03/store_dec04/store/test.pt
+test_molecules_path: /scratch/mk8347/data/crystal_datasets/conditional/pool8x6_dec03/store_dec04/store/test_no_stereo_leak.pt
 prior_scan_cache: false
 noised_prior:
   window_kT: 10.0

@@ -48,28 +48,78 @@ def files(store):
     return {'prior': f'{store}/store_train.pt', 'conditions': f'{store}/conditions.pt', 'test': f'{store}/test_no_stereo_leak.pt'}
 
 
-def mle(store, smiles, batch=uni.BATCH, mle_steps=MLE_STEPS, ram_gb=RAM_GB):
-    cfg = uni.unified(files(store), batch=batch, mle_steps=mle_steps, tb_steps=0, ram_gb=ram_gb)
+def exp6_route(cfg, smiles):
+    """unified_nov23's config on the exp-6 energy (SMILES charges) with N_BLOCKS flow blocks and live A kicks."""
     assert cfg['energy_function'] == 'elj', cfg['energy_function']
     assert cfg['energy_config'].get('exp6_smiles') is None, cfg['energy_config'].get('exp6_smiles')
     assert cfg['energy_config']['exp6_kwargs']['params'].endswith('tuned_v2.json'), cfg['energy_config']['exp6_kwargs']
     assert cfg['energy_config']['exp6_kwargs']['charges'] == 'mmff', cfg['energy_config']['exp6_kwargs']
     cfg['energy_function'] = 'exp6'
     cfg['energy_config']['exp6_smiles'] = smiles
-
     nf = cfg['model']['nf']
     assert nf['n_blocks'] == 1 and nf['row_tokens'] == 'prefix' and nf['block_orders'] == 'auto', nf
     nf['n_blocks'] = N_BLOCKS
-
     np_cfg = cfg['noised_prior']
     assert np_cfg['live_kernel'] == 'physical' and np_cfg['live_log_range'] == [-2.0, -0.375], np_cfg
+    return cfg
 
+
+def mle(store, smiles, batch=uni.BATCH, mle_steps=MLE_STEPS, ram_gb=RAM_GB):
+    cfg = uni.unified(files(store), batch=batch, mle_steps=mle_steps, tb_steps=0, ram_gb=ram_gb)
+    exp6_route(cfg, smiles)
     stages = cfg['protocols'][cfg['protocol']]['stages']
     assert [s['name'] for s in stages] == ['train_prior', 'tb'], [s['name'] for s in stages]
     first = stages[0]
     first['on_exit'] = ['snapshot:phase1_exit', 'stop']
     cfg['protocols'][cfg['protocol']]['stages'] = [first]
     cfg.update(tag=TAG, run_name=ARM, epochs=mle_steps + uni.LOOP_MARGIN)
+    return cfg
+
+
+TB_STEPS = 30000
+TB_PEAKS = {'lr5e-6': 5e-6, 'lr2e-5': 2e-5, 'lr8e-5': 8e-5}   # absolute peak TB learning rates of the sweep
+TB_FLOOR_HOLD, TB_RAMP = 200, 1500     # steps at 0.01 x peak (the tripwire's root window), then the ramp to peak
+TB_DECAY_FRAC = 1 / 6                  # cosine to 0.1 x peak over the last sixth (toy recipe)
+TB_FRACS = {'fwd': 0.0, 'bwd': 0.2, 'replay': 0.8}   # loss weights: stored rows 0.2, replay 0.8 (toy 64 of 320)
+TB_KNEES = {'bwd': 10.0, 'replay': 2.0}             # Huber knees, nats: stored 10, fresh/replay 2 (toy recipe)
+
+
+def tb_schedule(peak_mult, steps):
+    """lr_schedule multipliers on seed_lr: hold 0.01 x peak, geometric ramp to peak, hold, cosine to 0.1 x peak."""
+    decay = int(round(steps * TB_DECAY_FRAC))
+    hold = steps - TB_FLOOR_HOLD - TB_RAMP - decay
+    assert hold > 0, (steps, decay)
+    return [{'to': 0.01 * peak_mult, 'steps': TB_FLOOR_HOLD, 'kind': 'hold'},
+            {'to': peak_mult, 'steps': TB_RAMP, 'kind': 'geometric'},
+            {'to': peak_mult, 'steps': hold, 'kind': 'hold'},
+            {'to': 0.1 * peak_mult, 'steps': None, 'kind': 'cosine'}]
+
+
+def tb(store, smiles, name, peak, source, batch=uni.BATCH, tb_steps=TB_STEPS, ram_gb=RAM_GB):
+    """A TB arm: weights-only start from the MLE run's checkpoint `source` (its MLE stage skips on weights_loaded and
+    the TB stage starts from its weight average), with the toy recipe: weight averaging 0.999, relative gradient clip,
+    SOAP, Huber knees 10 / 2, stored-row share 0.2, peak LR `peak` (absolute) ramped as tb_schedule."""
+    cfg = uni.unified(files(store), batch=batch, mle_steps=MLE_STEPS, tb_steps=tb_steps, ram_gb=ram_gb)
+    exp6_route(cfg, smiles)
+    stages = cfg['protocols'][cfg['protocol']]['stages']
+    assert [s['name'] for s in stages] == ['train_prior', 'tb'], [s['name'] for s in stages]
+    assert stages[0]['skip_if'] == 'weights_loaded', stages[0]
+    t = stages[1]
+    assert t['on_enter'] == ['set_lr_flow:1.0e-4', 'bootstrap_z:offset'], t['on_enter']
+    t['on_enter'] = ['start_from_ema'] + t['on_enter']
+    seed = float(cfg['lr_control']['seed_lr'])
+    t['lr_schedule'] = tb_schedule(peak / seed, tb_steps)
+    assert t['fracs'] == {'fwd': 0.0, 'bwd': 0.5, 'replay': 0.5}, t['fracs']
+    t['fracs'] = dict(TB_FRACS)
+    for branch, knee in TB_KNEES.items():
+        t['loss_coeffs'][branch]['beta'] = knee
+    assert cfg.get('ema_decay') is None, cfg.get('ema_decay')
+    cfg['ema_decay'] = 0.999
+    assert cfg['grad_clip_guard']['enabled'] is True, cfg['grad_clip_guard']
+    cfg['grad_clip_guard']['mode'] = 'rel'
+    assert cfg.get('optimizer', 'adam') == 'adam' and cfg['use_weight_decay'] is False, cfg.get('optimizer')
+    cfg['optimizer'] = 'soap'
+    cfg.update(tag=TAG, run_name=name, checkpoint_name=source, load_weights_only=True)
     return cfg
 
 
@@ -85,9 +135,9 @@ def write(cfg, out=HERE, name=ARM):
     (out / f'{name}.yaml').write_text(yaml.safe_dump(cfg, sort_keys=False), encoding='utf-8', newline='\n')
 
 
-def sbatch():
+def sbatch(arms=(ARM,)):
     text = (uni.HERE / 'submit_template.sbatch').read_text(encoding='utf-8')
-    return (text.replace('@TAG@', TAG).replace('@ARMS@', ARM).replace('@NARMS@', '0')
+    return (text.replace('@TAG@', TAG).replace('@ARMS@', ' '.join(arms)).replace('@NARMS@', str(len(arms) - 1))
             .replace('@RAM_GB@', str(RAM_GB)))
 
 
@@ -102,6 +152,8 @@ if __name__ == '__main__':
     p.add_argument('--eval-period', type=int, default=None, help='local: eval_period (default a quarter of the steps)')
     p.add_argument('--name', default='mle_local', help='local: run_name and file name')
     p.add_argument('--smoke', action='store_true', help='local: smoke true (wandb tag smoke)')
+    p.add_argument('--tb-from', default=None, help='cluster: write the TB LR-sweep arms (tb_<peak>.yaml, '
+                                                    'submit_exp6_dec11_tb.sbatch) loading this MLE checkpoint name')
     a = p.parse_args()
     if a.local:
         assert a.ckdir and a.molecules and a.batch and a.mle_steps, '--local needs --ckdir, --molecules, --batch, --mle-steps'
@@ -118,6 +170,12 @@ if __name__ == '__main__':
         write(c, out, a.name)
         print(f'{out / (a.name + ".yaml")}: {a.molecules} molecules, batch {a.batch}, MLE {a.mle_steps}, '
               f'ram_gb {a.ram_gb}, smoke {a.smoke}')
+    elif a.tb_from:
+        arms = [f'tb_{k}' for k in TB_PEAKS]
+        for (k, peak), name in zip(TB_PEAKS.items(), arms):
+            write(tb(STORE, SMILES, name, peak, a.tb_from), name=name)
+        (HERE / f'submit_{TAG}_tb.sbatch').write_text(sbatch(arms), encoding='utf-8', newline='\n')
+        print(f'{", ".join(arms)} and submit_{TAG}_tb.sbatch in {HERE}, from {a.tb_from}')
     else:
         write(mle(STORE, SMILES))
         (HERE / f'submit_{TAG}.sbatch').write_text(sbatch(), encoding='utf-8', newline='\n')
