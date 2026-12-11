@@ -2,7 +2,8 @@
 
   mle   unified_nov23's model, prior handling and MLE stage on the exp-6 store, then stop:
         energy        exp6 (tuned_v2, MMFF charges from SMILES via energy_config.exp6_smiles)
-        data          store_train.pt (91.24M rows, 67,449 molecules), conditions.pt, test.pt (500 held-out molecules)
+        data          store_train.pt (91.24M rows, 67,449 molecules), conditions.pt, test_no_stereo_leak.pt (test.pt
+                      without OTLOLMBVTOTLKH-VBGIBJMNNA-N, a stereoisomer of 6 training molecules: 499 molecules)
         groups        P-1, P2_1/c, P2_12_12_1, Pbca (2, 14, 19, 61), every training molecule in all four
         flow          N_BLOCKS blocks, prefix row tokens on every chart-order block (merge 2c2c85ca)
         MLE           live physical kicks of the anchors, log-uniform radius 10^[-2.0, -0.375] A
@@ -44,7 +45,7 @@ LOCAL_RUNS = uni.LOCAL_RUNS
 
 
 def files(store):
-    return {'prior': f'{store}/store_train.pt', 'conditions': f'{store}/conditions.pt', 'test': f'{store}/test.pt'}
+    return {'prior': f'{store}/store_train.pt', 'conditions': f'{store}/conditions.pt', 'test': f'{store}/test_no_stereo_leak.pt'}
 
 
 def mle(store, smiles, batch=uni.BATCH, mle_steps=MLE_STEPS, ram_gb=RAM_GB):
