@@ -75,6 +75,7 @@ def mle(store, smiles, batch=uni.BATCH, mle_steps=MLE_STEPS, ram_gb=RAM_GB):
 
 def localize(cfg, ckdir, molecules, eval_period, smoke):
     cfg = uni.localize(cfg, ckdir, eval_samples=10 * cfg['batch_size'], eval_period=eval_period)
+    cfg['tag'] = f'{TAG}_local'
     cfg['noised_prior']['train_molecules'] = molecules
     cfg['smoke'] = smoke
     return cfg
