@@ -34,16 +34,65 @@ D ~ U(-disc_w, disc_w) per (k, m), centred over k (owner 2026-12-10: weights shi
 conditions, i.e. disc_w 1), and b ~ N(0, disc_level^2) per k centred over k and rescaled by sqrt(K / (K - 1)), from
 their own generator (seed + 4242); the average condition is the base target. K = 1: no shift (a centred single row is zero) and no one-hot column (a one-hot over one
 condition carries no information), so n_disc 1 is the base target bit for bit. log Z(k, c), mode masses and exact
-draws go through log_w / level, so they stay exact per condition."""
+draws go through log_w / level, so they stay exact per condition.
+
+Condition families (2026-12-11; every knob off reproduces the above bit for bit):
+
+Discrete operations (disc_op 'sperm' / 'sperm_t', K >= 2, every row circular): condition k is the torus isometry
+g_k(x) = wrap(P_k x + t_k), P_k a signed permutation (P_k[j, perm_k[j]] = sgn_k[j]) and t_k in {0, 1}^N ('sperm_t'; 0
+for 'sperm'); g_0 = identity. Cell (k, m) is the exact pushforward of basin m: centre wrap(P_k mu_m + t_k), rotation
+P_k R_m, widths s_m, so log Z, masses and barriers are those of the base. Own basins (disc_rho > 0, hier): in each
+condition round(disc_rho x n_meta) metastable basins are replaced by a basin of that condition alone, placed rigidly
+(the slot's shape and weight, a new frame Q and centre u) behind b_major from every other head of the condition. The
+condition vector's discrete columns (cond_in): the one-hot ('onehot'), [vec(P_k) | t_k] ('op') or both ('both').
+
+Continuous molecule axis (cc, hier with d_c >= 1): every property of metastable basin j is a multi-octave random-feature
+field of the real condition c, G(c) = sum_l rho^l Phi_l(c) A_l / sqrt(sum_l rho^2l), Phi_l = sqrt(2/F) cos(c W_l + u_l),
+W_l ~ N(0, (freq lac^l)^2), so E[G^2] = 1 and rho (the property's roughness) weights the higher octaves. Position:
+z_j = pos_amp G / sqrt(N) whitened, centre wrap(mu0 + R_m (s_m * z_j)). Weight: log w += w_amp G + gate + step. Width:
+s_m exp(width_amp (tanh G - 1)) (only shrinks). Level: level_amp G. Gates (split / merge): sibling pairs (a, b) whose
+weights fall by `off` nats on opposite signs of G (sharpness gate_sharp, threshold gate_thr). Step (a harsh condition
+step, h = sigmoid(step_sharp c_0)): step_n basins appear (even list positions) or vanish (odd) across c_0 = 0, and every
+other basin moves by step_shift h e_j and shifts its log weight by step_w h eps_j. log Z(c) = the level.
+
+Mixed (n_mol >= 1, cc and K >= 2): row r is molecule r // K under condition r % K; cells are the operation pushforward of
+the molecule's cc basins, own basins carry their slot's field in their own frame."""
 import math
 
 import torch
 
 _LOG2PI = math.log(2.0 * math.pi)
 
+# continuous-condition (cc) settings: run.py's cc_<key> knobs; every amplitude 0 = no dependence on c
+CC_DEFAULTS = dict(pos_amp=0.0, pos_rough=0.0, w_amp=0.0, w_rough=0.0, width_amp=0.0, width_rough=0.0,
+                   level_amp=0.0, level_rough=0.0, gates=0, gate_thr=0.0, gate_sharp=4.0, gate_rough=0.0, off=12.0,
+                   step_n=0, step_shift=0.0, step_w=0.0, step_sharp=50.0, freq=2.0, oct=3, lac=3.0, feat=32)
+DISC_OPS = ('', 'sperm', 'sperm_t')
+COND_INS = ('onehot', 'op', 'both')
+DRAWS = ('uniform', 'grid', 'sobol', 'mid')
+
 
 def _wrap(u):
     return u - 2.0 * torch.round(u / 2.0)
+
+
+def real_conditions(n, d_c, seed, draw='uniform'):
+    """[n, d_c] real condition points (float64, CPU): 'uniform' on [-1, 1]^d_c; 'grid' (d_c 1) c_i = -1 + (2i + 1)/n;
+    'mid' (d_c 1) the n midpoints of the grid of n + 1, -1 + 2(i + 1)/(n + 1); 'sobol' a scrambled Sobol set."""
+    f64 = torch.float64
+    if draw == 'uniform':
+        g = torch.Generator().manual_seed(int(seed))
+        return torch.rand(n, d_c, generator=g, dtype=f64) * 2 - 1
+    if draw in ('grid', 'mid'):
+        if d_c != 1:
+            raise ValueError(f"draw {draw!r} needs d_c 1, got {d_c}")
+        i = torch.arange(n, dtype=f64)
+        return (-1.0 + (2 * i + 1) / n if draw == 'grid' else -1.0 + 2.0 * (i + 1) / (n + 1))[:, None]
+    if draw == 'sobol':
+        if d_c < 1:
+            raise ValueError('draw sobol needs d_c >= 1')
+        return torch.quasirandom.SobolEngine(d_c, scramble=True, seed=int(seed)).draw(n, dtype=f64) * 2 - 1
+    raise ValueError(f'draw {draw!r}: one of {DRAWS}')
 
 
 # ---------------------------------------------------------------- hierarchical landscape (owner, 2026-12-03)
@@ -75,6 +124,15 @@ def line_energy(mu, R, s, logw, a, b, G=801):
     x = a + t[:, None] * _wrap(b - a)
     d = _wrap(x[:, None, :] - mu[None])                                     # [G, J, N]
     y = torch.einsum('gjd,jde->gje', d, R) / s[None]
+    return -torch.logsumexp(logw - 0.5 * (y ** 2).sum(-1) - torch.log(s).sum(-1), -1)
+
+
+def line_energy_batch(mu, R, s, logw, a, bs, G=801):
+    """[H, G] line_energy from a to each end bs [H, N] (one batched pass)."""
+    t = torch.linspace(0.0, 1.0, G, dtype=torch.float64)
+    x = a[None, None] + t[None, :, None] * _wrap(bs - a[None])[:, None, :]      # [H, G, N]
+    d = _wrap(x[:, :, None, :] - mu[None, None])                            # [H, G, J, N]
+    y = torch.einsum('hgjd,jde->hgje', d, R) / s[None, None]
     return -torch.logsumexp(logw - 0.5 * (y ** 2).sum(-1) - torch.log(s).sum(-1), -1)
 
 
@@ -223,13 +281,19 @@ def hier_layout(N, seed=0, **kw):
 class MixtureTarget:
     def __init__(self, N=1, kinds='b', d_c=1, M=1, sigma=0.15, smooth=1.0, mode_amp=0.6, weight_spread=0.0,
                  level_amp=2.0, n_feat=16, seed=0, device='cpu', aniso=1.0, rot=0, hier=None, width_mult=None,
-                 n_disc=0, disc_w=0.0, disc_level=0.0):
+                 n_disc=0, disc_w=0.0, disc_level=0.0, disc_op='', disc_rho=0.0, cond_in='onehot', cc=None, n_mol=0,
+                 check_c=None):
+        """cc: a dict of CC_DEFAULTS keys (the continuous molecule axis; needs hier and d_c >= 1), None = off.
+        check_c [n, d_c]: the real condition points the cc separation guard and the mixed own-basin placement are
+        checked at (run.py passes the training and held-out points); None = a fixed set (grid / Sobol, 33 points)."""
         kinds = kinds * N if len(kinds) == 1 else kinds
         lay = None
-        if hier is not None:   # a rugged hierarchical landscape (hier_layout); unconditional, every row circular
-            if d_c != 0 or set(kinds) != {'c'} or aniso != 1.0 or rot:
-                raise ValueError("hier needs d_c 0, every row circular (kinds 'c' * N), aniso 1 and rot 0 (it sets "
-                                 "its own shapes and rotations)")
+        if cc is not None and hier is None:
+            raise ValueError('cc (continuous condition fields) needs a hierarchical layout (hier)')
+        if hier is not None:   # a rugged hierarchical landscape (hier_layout); every row circular; d_c 0, or the cc path
+            if (d_c != 0 and cc is None) or (cc is not None and d_c < 1) or set(kinds) != {'c'} or aniso != 1.0 or rot:
+                raise ValueError("hier needs d_c 0 (or d_c >= 1 with cc), every row circular (kinds 'c' * N), aniso 1 "
+                                 "and rot 0 (it sets its own shapes and rotations)")
             lay = hier_layout(N, seed=seed, **dict(hier))
             M = int(lay['mu'].shape[0])
         if len(kinds) != N or set(kinds) - {'b', 'c'}:
@@ -241,7 +305,11 @@ class MixtureTarget:
         rn = lambda *s: torch.randn(*s, generator=g, dtype=torch.float64).to(self.dev)
         ru = lambda *s: torch.rand(*s, generator=g, dtype=torch.float64).to(self.dev)
         self.K = n_feat
-        self.W = rn(d_c, n_feat) * float(smooth)
+        # the cc path reads its own fields, not phi: no W draw, so every later draw (u, the layout's weights) is the d_c
+        # 0 target's (all cc amplitudes 0 = that target bit for bit, the level aside)
+        self.W = rn(d_c if cc is None else 0, n_feat) * float(smooth)
+        if cc is not None:
+            self.W = torch.zeros(d_c, n_feat, dtype=torch.float64, device=self.dev)
         self.u = ru(n_feat) * 2 * math.pi
         self.circ = torch.tensor([k == 'c' for k in kinds], device=self.dev)
         # mode centres: a base point plus mode_amp x a random-feature function of c
@@ -308,43 +376,382 @@ class MixtureTarget:
             b = torch.randn(Kd, generator=gd, dtype=torch.float64) * float(disc_level)
             self.D = (D - D.mean(0, keepdim=True)).to(self.dev)
             self.b_k = ((b - b.mean()) * sc).to(self.dev)
+        # ---------------------------------------------------------------- condition families (module docstring)
+        self.disc_op, self.cond_in, self.n_mol, self.disc_rho = str(disc_op), str(cond_in), int(n_mol), float(disc_rho)
+        Kd = self.n_disc
+        if self.disc_op not in DISC_OPS:
+            raise ValueError(f'disc_op {disc_op!r}: one of {DISC_OPS}')
+        if self.cond_in not in COND_INS:
+            raise ValueError(f'cond_in {cond_in!r}: one of {COND_INS}')
+        if self.disc_op and (Kd < 2 or not self.rot):
+            raise ValueError('disc_op maps conditions by torus isometries: needs n_disc >= 2 and a rotated target with '
+                             'every row circular (rot 1 or hier)')
+        if not 0.0 <= self.disc_rho <= 1.0:
+            raise ValueError(f'disc_rho {disc_rho}: a share of the metastable basins, in [0, 1]')
+        if self.disc_rho > 0 and (lay is None or Kd < 2):
+            raise ValueError('disc_rho (own basins per condition) needs hier and n_disc >= 2')
+        if self.cond_in != 'onehot' and not self.disc_op:
+            raise ValueError("cond_in 'op' / 'both' feeds the operations: needs disc_op")
+        if self.n_mol and (cc is None or Kd < 2):
+            raise ValueError('n_mol (molecules x space groups) needs cc (hier, d_c >= 1) and n_disc >= 2')
+        self.meta = lay['meta'].to(self.dev) if lay is not None else None
+        self.cc, self.cc_width, self.cc_sep_min = None, False, None
+        self.Rk = self.own = self.ucen = self.ucen0 = self.perm = self.sgn = self.t_k = self.op_vec = None
+        self.groups_k = None
+        if check_c is None and cc is not None:
+            check_c = real_conditions(33, d_c, 0, 'grid' if d_c == 1 else 'sobol')
+        if cc is not None:
+            self._build_cc(dict(cc), int(seed), lay)
+        if self.disc_op or self.disc_rho > 0:
+            self._build_ops(int(seed))
+            if self.disc_rho > 0:   # (mixed: checked at every check point's z and widths)
+                zs = [(None, None)]
+                if self.cc is not None:
+                    q = self._cc_real(check_c.to(self.dev))
+                    zs = list(zip(q['z'], q['ls']))
+                self._place_own(int(seed), lay, zs)
+        if self.k_cols and self.cond_in != 'onehot':   # discrete columns: [one-hot |] [vec(P_k) | t_k]
+            self.k_cols = (Kd if self.cond_in == 'both' else 0) + int(self.op_vec.shape[1])
+            self.cond_dim = self.k_cols + self.d_c
+        if self.cc is not None:
+            self._cc_guard(check_c.to(self.dev))
+
+    # ---------------------------------------------------------------- condition families: construction
+    def _build_ops(self, seed):
+        """perm / sgn / t_k [K, N], Rk [K, M, N, N] (P_k R_m), op_vec [K, N^2 (+ N)] (generator seed + 6161); every
+        operation the identity when disc_op is '' (own basins alone). Redraws a duplicate operation at most MAX_TRIES
+        times."""
+        K, N = self.n_disc, self.N
+        f64 = torch.float64
+        perm, sgn, tt = [torch.arange(N)], [torch.ones(N, dtype=f64)], [torch.zeros(N, dtype=f64)]
+        g = torch.Generator().manual_seed(seed + 6161)
+        for k in range(1, K):
+            if not self.disc_op:
+                perm.append(torch.arange(N)), sgn.append(torch.ones(N, dtype=f64)), tt.append(torch.zeros(N, dtype=f64))
+                continue
+            for _ in range(MAX_TRIES):
+                p = torch.randperm(N, generator=g)
+                s = 1.0 - 2.0 * torch.randint(0, 2, (N,), generator=g).to(f64)
+                t = torch.randint(0, 2, (N,), generator=g).to(f64)
+                if self.disc_op != 'sperm_t':
+                    t = torch.zeros(N, dtype=f64)
+                if not any(torch.equal(p, a) and torch.equal(s, b) and torch.equal(t, c) for a, b, c in zip(perm, sgn, tt)):
+                    break
+            else:
+                raise ValueError(f'disc_op: no new operation for condition {k} in {MAX_TRIES} draws (N {N} has too few '
+                                 f'signed permutations for n_disc {K})')
+            perm.append(p), sgn.append(s), tt.append(t)
+        self.perm = torch.stack(perm).to(self.dev)
+        self.sgn = torch.stack(sgn).to(self.dev)
+        self.t_k = torch.stack(tt).to(self.dev)
+        self.Rk = torch.stack([self.R[:, self.perm[k], :] * self.sgn[k][None, :, None] for k in range(K)])
+        P = torch.zeros(K, N, N, dtype=f64, device=self.dev)
+        P.scatter_(2, self.perm[:, :, None], self.sgn[:, :, None])
+        self.op_vec = torch.cat([P.reshape(K, N * N)] + ([self.t_k] if self.disc_op == 'sperm_t' else []), 1)
+
+    def _map(self, v, k):
+        """wrap(P_k v + t_k) on the last axis."""
+        return _wrap(v[..., self.perm[k]] * self.sgn[k] + self.t_k[k])
+
+    def _place_own(self, seed, lay, zs):
+        """Own basins (generator seed + 6262): per condition k, round(disc_rho x n_meta) metastable basins replaced, each
+        by its shape and weight in a new frame Q at a uniform centre u, accepted when the straight-path barrier from u to
+        every other head of condition k (the non-replaced shared heads mapped by g_k, the own heads placed so far;
+        layout weights) is >= b_major at every check point zs [(z [J, N], width log-scale [J])]; MAX_MAJOR_TRIES
+        draws per basin, then ValueError."""
+        f64, N, K, M = torch.float64, self.N, self.n_disc, self.M
+        meta, lw = lay['meta'], lay['logw']
+        mu0, R0, s0 = lay['mu'], lay['R'], lay['s']
+        J = int(meta.max()) + 1
+        n_own = int(round(self.disc_rho * J))
+        if n_own == 0:
+            raise ValueError(f'disc_rho {self.disc_rho}: round(disc_rho x {J} metastable basins) = 0 own basins')
+        comps = [(meta == j).nonzero().flatten() for j in range(J)]
+        head = [int(cm[lw[cm].argmax()]) for cm in comps]
+        g = torch.Generator().manual_seed(seed + 6262)
+        units = [sorted(torch.randperm(J, generator=g)[:n_own].tolist()) for _ in range(K)]
+        b_major, turn = float(lay['params']['b_major']), lay['params']['turn']
+        own = torch.zeros(K, M, dtype=torch.bool)
+        ucen = torch.full((K, M, N), float('nan'), dtype=f64)
+        Rk = self.Rk.cpu().clone()
+        perm, sgn, tk = self.perm.cpu(), self.sgn.cpu(), self.t_k.cpu()
+        mp = lambda v, k: _wrap(v[..., perm[k]] * sgn[k] + tk[k])
+        for k in range(K):
+            for j in units[k]:
+                own[k, comps[j]] = True
+            placed = []   # own units placed so far in condition k
+            for j in units[k]:
+                cm, h = comps[j], head[j]
+                rel = torch.einsum('de,nd->ne', R0[h], _wrap(mu0[cm] - mu0[h]))     # R_h^T offset from the head
+                hi = int((cm == h).nonzero())
+                for _try in range(MAX_MAJOR_TRIES):
+                    u = torch.rand(N, generator=g, dtype=f64) * 2 - 1
+                    Q = _rotation(N, g, turn)
+                    cand = _wrap(u[None] + rel @ Q.T)
+                    ok = True
+                    for z, ls in zs:
+                        zc = torch.zeros(J, N, dtype=f64) if z is None else z.cpu()
+                        sc = torch.ones(J, dtype=f64) if ls is None else torch.exp(ls.cpu())
+                        sh = ~own[k]
+                        m_sh = sh.nonzero().flatten()
+                        c_sh = mp(_wrap(mu0[m_sh] + torch.einsum('mde,me->md', R0[m_sh], s0[m_sh] * zc[meta[m_sh]])), k)
+                        mus, Rs, ss, ws = [c_sh], [Rk[k, m_sh]], [s0[m_sh] * sc[meta[m_sh], None]], [lw[m_sh]]
+                        hd = [c_sh[(m_sh == head[jj]).nonzero().flatten()] for jj in range(J)
+                              if bool(sh[head[jj]])]
+                        for (cm2, Q2, cen2, h2i) in placed + [(cm, Q, cand, hi)]:
+                            j2 = int(meta[cm2[0]])
+                            cc_ = _wrap(cen2 + (Q2 @ (s0[cm2] * zc[j2]).T).T)
+                            mus.append(cc_), Rs.append(Q2.expand(len(cm2), N, N)), ws.append(lw[cm2])
+                            ss.append(s0[cm2] * sc[j2])
+                            if Q2 is not Q:
+                                hd.append(cc_[h2i:h2i + 1])
+                            else:
+                                a = cc_[h2i]
+                        E = line_energy_batch(torch.cat(mus), torch.cat(Rs), torch.cat(ss), torch.cat(ws), a,
+                                              torch.cat(hd))
+                        if min(line_barrier(e) for e in E) < b_major:
+                            ok = False
+                            break
+                    if ok:
+                        break
+                else:
+                    raise ValueError(f'disc_rho: cannot place an own basin of condition {k} behind b_major; lower '
+                                     f'disc_rho')
+                placed.append((cm, Q, cand, hi))
+                ucen[k, cm] = cand
+                Rk[k, cm] = Q
+        self.own = own.to(self.dev)
+        self.ucen = ucen.to(self.dev)
+        self.ucen0 = torch.nan_to_num(self.ucen, nan=0.0)
+        self.Rk = Rk.to(self.dev)
+        self.own_units = units
+        n_maj = int(lay['major'].max()) + 1
+        maj = lay['major'].to(self.dev).expand(K, M).clone()
+        maj[self.own] = (n_maj + self.meta.expand(K, M))[self.own]
+        self.groups_k = {'major': maj, 'meta': self.meta.expand(K, M).clone()}
+
+    def _build_cc(self, cc, seed, lay):
+        """The cc fields (generator seed + 6060: every octave's W_l, u_l, then A_l per property) and structure
+        (generator seed + 6363: sibling pairs, the gated pairs, the step set, unit shift directions e and weight shifts
+        eps). Every draw happens whatever the amplitudes."""
+        bad = set(cc) - set(CC_DEFAULTS)
+        if bad:
+            raise ValueError(f'cc: unknown keys {sorted(bad)}')
+        p = {**CC_DEFAULTS, **cc}
+        f64, N, dc = torch.float64, self.N, self.d_c
+        meta, major = lay['meta'], lay['major']
+        J = int(meta.max()) + 1
+        gs = torch.Generator().manual_seed(seed + 6363)
+        pairs = []
+        for A in sorted(set(major.tolist())):
+            ms = sorted(set(meta[major == A].tolist()))
+            pm = torch.randperm(len(ms), generator=gs).tolist()
+            pairs += [(ms[pm[i]], ms[pm[i + 1]]) for i in range(0, len(ms) - 1, 2)]
+        pairs = [pairs[i] for i in torch.randperm(len(pairs), generator=gs).tolist()]
+        n_gate, n_step = int(p['gates']), int(p['step_n'])
+        if n_gate > len(pairs):
+            raise ValueError(f'cc_gates {n_gate}: at most the {len(pairs)} sibling pairs')
+        gated = pairs[:n_gate]
+        gset = {a for pr in gated for a in pr}
+        free = [j for j in torch.randperm(J, generator=gs).tolist() if j not in gset]
+        if n_step > len(free):
+            raise ValueError(f'cc_step_n {n_step}: at most the {len(free)} metastable basins outside the gates')
+        e = torch.randn(J, N, generator=gs, dtype=f64)
+        e = e / e.norm(dim=1, keepdim=True)
+        eps = torch.randn(J, generator=gs, dtype=f64)
+        gf = torch.Generator().manual_seed(seed + 6060)
+        L, F = int(p['oct']), int(p['feat'])
+        W, U = [], []
+        for l in range(L):
+            W.append(torch.randn(dc, F, generator=gf, dtype=f64) * (float(p['freq']) * float(p['lac']) ** l))
+            U.append(torch.rand(F, generator=gf, dtype=f64) * 2 * math.pi)
+        A = {}
+        for name, D in (('pos', J * N), ('w', J), ('width', J), ('level', 1), ('gate', len(pairs))):
+            A[name] = [torch.randn(F, D, generator=gf, dtype=f64).to(self.dev) for _ in range(L)]
+        step = free[:n_step]
+        other = torch.ones(J, dtype=torch.bool)
+        other[step] = False
+        self.cc = dict(p=p, J=J, W=[w.to(self.dev) for w in W], U=[u.to(self.dev) for u in U], A=A, pairs=pairs,
+                       gated=gated, step=step, other=other.to(self.dev), e=e.to(self.dev), eps=eps.to(self.dev))
+        self.cc_width = float(p['width_amp']) != 0.0
+
+    def _cc_field(self, feats, name, rough):
+        A = self.cc['A'][name]
+        w = [float(rough) ** l for l in range(len(A))]
+        nrm = math.sqrt(sum(v * v for v in w))
+        return sum(wl * (f @ a) for wl, f, a in zip(w, feats, A)) / nrm
+
+    def _cc_eval(self, cr):
+        """The cc properties at real points cr [n, d_c]: z [n, J, N] (whitened position offset), dlw [n, J] (log-weight
+        shift: field, gates, step), ls [n, J] (log width scale), b [n] (level)."""
+        q, p = self.cc, self.cc['p']
+        n, J, N, F = cr.shape[0], q['J'], self.N, int(p['feat'])
+        dd = dict(dtype=torch.float64, device=self.dev)
+        feats = [math.sqrt(2.0 / F) * torch.cos(cr @ W + U) for W, U in zip(q['W'], q['U'])]
+        z = torch.zeros(n, J, N, **dd)
+        dlw = torch.zeros(n, J, **dd)
+        ls = torch.zeros(n, J, **dd)
+        b = torch.zeros(n, **dd)
+        if float(p['pos_amp']):
+            z = float(p['pos_amp']) * self._cc_field(feats, 'pos', p['pos_rough']).view(n, J, N) / math.sqrt(N)
+        if float(p['w_amp']):
+            dlw = dlw + float(p['w_amp']) * self._cc_field(feats, 'w', p['w_rough'])
+        if float(p['width_amp']):
+            ls = float(p['width_amp']) * (torch.tanh(self._cc_field(feats, 'width', p['width_rough'])) - 1.0)
+        if float(p['level_amp']):
+            b = float(p['level_amp']) * self._cc_field(feats, 'level', p['level_rough'])[:, 0]
+        off = float(p['off'])
+        if q['gated']:
+            Gg = self._cc_field(feats, 'gate', p['gate_rough'])
+            kap, thr = float(p['gate_sharp']), float(p['gate_thr'])
+            for i, (a, bb) in enumerate(q['gated']):
+                dlw[:, a] = dlw[:, a] - off * (1.0 - torch.sigmoid(kap * (Gg[:, i] - thr)))
+                dlw[:, bb] = dlw[:, bb] - off * (1.0 - torch.sigmoid(kap * (-Gg[:, i] - thr)))
+        if q['step']:
+            h = torch.sigmoid(float(p['step_sharp']) * cr[:, 0])
+            for i, j in enumerate(q['step']):   # even list positions appear at c_0 > 0, odd ones vanish
+                dlw[:, j] = dlw[:, j] - off * ((1.0 - h) if i % 2 == 0 else h)
+            o = q['other']
+            z = z + float(p['step_shift']) * h[:, None, None] * q['e'][None] * o[None, :, None]
+            dlw = dlw + float(p['step_w']) * h[:, None] * q['eps'][None] * o[None]
+        return {'z': z, 'dlw': dlw, 'ls': ls, 'b': b}
+
+    def _cc_real(self, cr):
+        """_cc_eval on the distinct rows of cr only (a repeated condition is computed once), then spread back."""
+        cr = cr.to(torch.float64)
+        if cr.shape[0] == 0:
+            return self._cc_eval(cr)
+        uq, inv = torch.unique(cr, dim=0, return_inverse=True)
+        return {k: v[inv] for k, v in self._cc_eval(uq).items()}
+
+    def _cc(self, c):
+        return self._cc_real(c[:, self.k_cols:])
+
+    def _cc_guard(self, pts):
+        """Separation guard on cc motion: at every point of pts [n, d_c] (and every discrete condition), the straight-path
+        barrier between every pair of metastable heads whose centres lie within 8 x (sum of their widest axes) is
+        >= 0.9 x b_meta[0] (the layout's sibling rule), with the layout's weights (a gate or step is a designed weight
+        change, not a collision). Pairs farther apart hold each other's density below exp(-32) and are not scored.
+        ValueError naming the pair and point; the minimum is self.cc_sep_min."""
+        lay = self.hier
+        thr = 0.9 * float(lay['params']['b_meta'][0])
+        lw = lay['logw'].to(self.dev)
+        J = self.cc['J']
+        heads = torch.tensor([int((self.meta == j).nonzero().flatten()[lw[self.meta == j].argmax()]) for j in range(J)],
+                             device=self.dev)
+        K = max(self.n_disc, 1)
+        best = (math.inf, None, None)
+        for i in range(pts.shape[0]):
+            cr = pts[i:i + 1].expand(K, -1)
+            cv = cr if not self.k_cols else self._cond_rows(torch.arange(K, device=self.dev), cr)
+            mu, s = self.mu(cv), self._sig_rows(cv).expand(K, self.M, self.N)
+            Rr = self.R.expand(K, -1, -1, -1) if self.Rk is None else self.Rk
+            for k in range(K):
+                hm = mu[k, heads]
+                d = _wrap(hm[:, None] - hm[None]).norm(dim=-1)
+                reach = s[k, heads].max(-1).values
+                near = torch.triu(d < 8.0 * (reach[:, None] + reach[None]), 1)
+                for a in range(J):
+                    bs = near[a].nonzero().flatten()
+                    if not bs.numel():
+                        continue
+                    E = line_energy_batch(mu[k], Rr[k], s[k], lw, hm[a], hm[bs], G=401)
+                    for bi, e in zip(bs.tolist(), E):
+                        v = line_barrier(e)
+                        if v < best[0]:
+                            best = (v, (int(heads[a]), int(heads[bi])), (pts[i].tolist(), k))
+        self.cc_sep_min = best[0]
+        if best[0] < thr:
+            raise ValueError(f'cc: heads {best[1]} at condition (c, k) {best[2]} sit behind a {best[0]:.2f} kT barrier, '
+                             f'below 0.9 x b_meta[0] = {thr:.2f} (basins collide); lower cc_pos_amp')
+
+    def _cond_rows(self, k, cr):
+        """Condition vectors [n, cond_dim] of discrete conditions k [n] at real points cr [n, d_c]."""
+        parts = []
+        if self.cond_in in ('onehot', 'both'):
+            parts.append(torch.nn.functional.one_hot(k, self.n_disc).to(cr.dtype))
+        if self.cond_in in ('op', 'both'):
+            parts.append(self.op_vec[k].to(cr.dtype))
+        return torch.cat(parts + [cr], 1)
 
     # ---------------------------------------------------------------- condition functions
     def cond_index(self, c):
-        """[n] long: each row's discrete condition k (argmax of its one-hot columns); zeros without discrete
-        conditions."""
+        """[n] long: each row's discrete condition k (argmax of its one-hot columns; cond_in 'op': the nearest
+        operation vector); zeros without discrete conditions."""
         if not self.k_cols:
             return torch.zeros(c.shape[0], dtype=torch.long, device=c.device)
-        return c[:, :self.k_cols].argmax(1)
+        if self.cond_in == 'op':
+            w = int(self.op_vec.shape[1])
+            return torch.cdist(c[:, :w].to(torch.float64), self.op_vec.to(c.device)).argmin(1)
+        return c[:, :self.n_disc].argmax(1)
 
     def phi(self, c):
         cc = c[:, self.k_cols:] if self.k_cols else c   # the real columns only
         return math.sqrt(2.0 / self.K) * torch.cos(cc.to(torch.float64) @ self.W + self.u)
 
     def mu(self, c):
-        """[n, M, N] mode centres: wrapped on circular rows, 0.75 tanh(.) inside the box on bounded rows."""
-        g = self.base + torch.einsum('nk,kmd->nmd', self.phi(c), self.A)
-        return torch.where(self.circ, _wrap(g), 0.75 * torch.tanh(g))
+        """[n, M, N] mode centres: wrapped on circular rows, 0.75 tanh(.) inside the box on bounded rows (cc: the
+        layout's centres moved by R_m (s_m * z_j(c))); with operations / own basins, condition k's cells."""
+        z = None
+        if self.cc is not None:
+            z = self._cc(c)['z']
+            g = self.base + torch.einsum('mde,nme->nmd', self.R, self.sig * z[:, self.meta])
+        else:
+            g = self.base + torch.einsum('nk,kmd->nmd', self.phi(c), self.A)
+        m0 = torch.where(self.circ, _wrap(g), 0.75 * torch.tanh(g))
+        return m0 if self.Rk is None else self._op_layer(m0, c, z)
+
+    def _op_layer(self, m0, c, z):
+        """Condition k's cells from the base centres m0 [n, M, N]: shared cells wrap(P_k m0 + t_k), own cells (own
+        basins) wrap(u + Q (s_m * z_j(c)))."""
+        k = self.cond_index(c)
+        out = torch.empty_like(m0)
+        for kk in torch.unique(k).tolist():
+            sel = k == kk
+            v = self._map(m0[sel], kk)
+            if self.own is not None and bool(self.own[kk].any()):
+                oc = self.ucen0[kk].expand_as(v)
+                if z is not None:
+                    oc = oc + torch.einsum('mde,nme->nmd', self.Rk[kk], self.sig * z[sel][:, self.meta])
+                v = torch.where(self.own[kk][None, :, None], _wrap(oc), v)
+            out[sel] = v
+        return out
 
     def log_w(self, c):
+        if self.cc is not None:   # the d_c 0 base weights (phi0 B, as that target computes them) + the cc shifts
+            phi0 = math.sqrt(2.0 / self.K) * torch.cos(
+                torch.zeros(c.shape[0], self.K, dtype=torch.float64, device=self.dev) + self.u)
+            lw = phi0 @ self.B + self._cc(c)['dlw'][:, self.meta]
+            if self.k_cols:
+                lw = lw + self.D[self.cond_index(c)]
+            return torch.log_softmax(lw, -1)
         if self.k_cols:
             return torch.log_softmax(self.phi(c) @ self.B + self.D[self.cond_index(c)], -1)
         return torch.log_softmax(self.phi(c) @ self.B, -1)
 
     def level(self, c):
+        if self.cc is not None:
+            b = self._cc(c)['b']
+            return b + self.b_k[self.cond_index(c)] if self.k_cols else b
         if self.k_cols:
             return self.phi(c) @ self.L + self.b_k[self.cond_index(c)]
         return self.phi(c) @ self.L
 
-    def sample_conditions(self, n, seed):
-        """[n, cond_dim] conditions: c uniform on [-1, 1]^{d_c}; with discrete conditions row i is condition i % K
-        (one-hot) in front of its c (so n = K lists each condition once)."""
-        g = torch.Generator().manual_seed(int(seed))
-        cr = (torch.rand(n, self.d_c, generator=g, dtype=torch.float64) * 2 - 1).to(self.dev)
+    def sample_conditions(self, n, seed, draw='uniform'):
+        """[n, cond_dim] conditions: the real part from real_conditions(draw) (default uniform on [-1, 1]^{d_c}); with
+        discrete conditions row i is condition i % K (its discrete columns, cond_in) in front of its c (so n = K lists
+        each condition once). Mixed (n_mol): n / K real points, each repeated for the K conditions (row r = point r // K
+        under condition r % K)."""
+        if self.n_mol:
+            if n % self.n_disc:
+                raise ValueError(f'mixed conditions: n {n} must be a multiple of n_disc {self.n_disc}')
+            cr = real_conditions(n // self.n_disc, self.d_c, seed, draw).repeat_interleave(self.n_disc, 0)
+        else:
+            cr = real_conditions(n, self.d_c, seed, draw)
+        cr = cr.to(self.dev)
         if not self.k_cols:
             return cr
-        oh = torch.nn.functional.one_hot(torch.arange(n, device=self.dev) % self.n_disc, self.n_disc).to(cr.dtype)
-        return torch.cat([oh, cr], 1)
+        return self._cond_rows(torch.arange(n, device=self.dev) % self.n_disc, cr)
 
     # ---------------------------------------------------------------- densities
     def _log_box_mass(self, mu):
@@ -353,12 +760,39 @@ class MixtureTarget:
         m = torch.special.ndtr((1 - mu) / s) - torch.special.ndtr((-1 - mu) / s)
         return torch.where(self.circ, torch.zeros_like(m), torch.log(m)).sum(-1)
 
-    def _log_comp(self, x, mu):
-        """[n, M] log prod_d n_d(x_d; mu_md, sigma) (the per-mode density on the chart, not renormalised)."""
-        s = self.sig                                                        # [M, N]
+    def _sig_rows(self, c):
+        """Per-row widths [n, M, N] when the cc widths vary with c; else the fixed widths [M, N]."""
+        if not self.cc_width:
+            return self.sig
+        return self.sig[None] * torch.exp(self._cc(c)['ls'][:, self.meta])[..., None]
+
+    def R_of(self, c, modes):
+        """[n, N, N] the basin frame of modes [n] at conditions c [n] (operations / own basins: condition k's)."""
+        if self.Rk is None:
+            return self.R[modes]
+        if c is None:
+            raise ValueError("the basin frames depend on the condition (disc_op / disc_rho): pass each row's condition")
+        return self.Rk[self.cond_index(c), modes]
+
+    def _log_comp(self, x, mu, c=None):
+        """[n, M] log prod_d n_d(x_d; mu_md, sigma) (the per-mode density on the chart, not renormalised). c: the rows'
+        conditions (needed when the frames or widths depend on it)."""
+        if self.cc_width and c is None:
+            raise ValueError('the basin widths depend on the condition (cc_width_amp): pass each row\'s condition')
+        s = self._sig_rows(c)                                               # [M, N] (or [n, M, N])
         d = x.to(torch.float64)[:, None, :] - mu                           # [n, M, N]
         if self.rot:   # basin frame y = R_m^T wrap(d), nearest image
-            y = torch.einsum('nmd,mde->nme', _wrap(d), self.R)
+            if self.Rk is None:
+                y = torch.einsum('nmd,mde->nme', _wrap(d), self.R)
+            else:   # condition k's frames, one condition at a time
+                if c is None:
+                    raise ValueError('the basin frames depend on the condition: pass each row\'s condition')
+                k = self.cond_index(c)
+                dw = _wrap(d)
+                y = torch.empty_like(dw)
+                for kk in torch.unique(k).tolist():
+                    sel = k == kk
+                    y[sel] = torch.einsum('nmd,mde->nme', dw[sel], self.Rk[kk])
             return (-0.5 * (y / s) ** 2 - torch.log(s) - 0.5 * _LOG2PI).sum(-1)
         lin = -0.5 * (d / s) ** 2 - torch.log(s) - 0.5 * _LOG2PI
         dw = _wrap(d)[..., None] + self.img                                 # [n, M, N, images]
@@ -376,7 +810,7 @@ class MixtureTarget:
         k = self._chunk_rows(x.shape[0], DENSITY_CHUNK_ELEMS)   # row-wise: any chunking gives the same values
         if k < x.shape[0]:
             return torch.cat([self.log_r(x[i:i + k], c[i:i + k]) for i in range(0, x.shape[0], k)])
-        return self.level(c) + torch.logsumexp(self.log_w(c) + self._log_comp(x, self.mu(c)), -1)
+        return self.level(c) + torch.logsumexp(self.log_w(c) + self._log_comp(x, self.mu(c), c), -1)
 
     def log_z(self, c):
         """[n] exact log Z(c)."""
@@ -391,7 +825,7 @@ class MixtureTarget:
         k = self._chunk_rows(x.shape[0], DENSITY_CHUNK_ELEMS)   # row-wise: any chunking gives the same values
         if k < x.shape[0]:
             return torch.cat([self.resp(x[i:i + k], c[i:i + k]) for i in range(0, x.shape[0], k)])
-        return torch.softmax(self.log_w(c) + self._log_comp(x, self.mu(c)), -1)
+        return torch.softmax(self.log_w(c) + self._log_comp(x, self.mu(c), c), -1)
 
     @torch.no_grad()
     def sample(self, c, gen=None, modes=None):
@@ -406,18 +840,22 @@ class MixtureTarget:
         mu = self.mu(c)
         m = torch.multinomial(self.mode_mass(c), 1, generator=gen).squeeze(-1) if modes is None else modes
         mu = mu[torch.arange(n, device=self.dev), m]                       # [n, N]
-        s = self.sig[m]                                                     # [n, N]
+        s = self._sig_rows(c)[torch.arange(n, device=self.dev), m] if self.cc_width else self.sig[m]   # [n, N]
         z = torch.randn(n, self.N, dtype=torch.float64, generator=gen, device=self.dev)
         lo, hi = torch.special.ndtr((-1 - mu) / s), torch.special.ndtr((1 - mu) / s)
         uu = lo + (hi - lo) * torch.rand(n, self.N, dtype=torch.float64, generator=gen, device=self.dev)
         box = (mu + s * torch.special.ndtri(uu.clamp(1e-300, 1 - 1e-16))).clamp(-1.0, 1.0)
         if self.rot:
-            return _wrap(mu + torch.einsum('nde,ne->nd', self.R[m], s * z)), m
+            return _wrap(mu + torch.einsum('nde,ne->nd', self.R_of(c, m), s * z)), m
         x = torch.where(self.circ, _wrap(mu + s * z), box)
         return x, m
 
-    def sig_of(self, modes):
-        """[n, N] the per-row widths of modes [n]."""
+    def sig_of(self, modes, c=None):
+        """[n, N] the per-row widths of modes [n] (at conditions c [n]: required when the cc widths vary)."""
+        if self.cc_width:
+            if c is None:
+                raise ValueError("the basin widths depend on the condition (cc_width_amp): pass each row's condition")
+            return self._sig_rows(c)[torch.arange(modes.shape[0], device=self.dev), modes]
         return self.sig[modes]
 
     def kick(self, x, scale, gen=None):
@@ -442,5 +880,5 @@ class MixtureTarget:
         mu = self.mu(c)[torch.arange(x.shape[0], device=self.dev), modes]
         d = x.to(torch.float64) - mu
         if self.rot:   # the basin's own frame
-            return torch.einsum('nd,nde->ne', _wrap(d), self.R[modes])
+            return torch.einsum('nd,nde->ne', _wrap(d), self.R_of(c, modes))
         return torch.where(self.circ, _wrap(d), d)
