@@ -286,6 +286,9 @@ DEFAULTS = dict(
     tb_store_cap=0,    # with tb_refresh_n / ovf_target: store row limit; new rows are appended below it, replace the chosen rows at it. 0 = the initial size
     ovf_target=0.0,    # > 0: tau (nats) for ovf_tb_ho; at each eval the refresh count n is moved by _ovf_control. 0 = n fixed at tb_refresh_n
     ovf_n_max=0,       # upper bound on the controller's n; 0 = bwd_per_cond x conds_per_step x (replay_live_every with replay, else 1)
+    ovf_sensor_every=1,  # > 1 (with tb_refresh_n / ovf_target): ovf_tb_ho reads only the store slots whose index is a
+    #                    multiple of it (at most 4,096), so only those slots' held-out twins need an energy call
+    #                    (twin_calls counts only them). 1 = a fixed random subset of 4,096 rows, every new row's twin counted
     level_kappa=0.0,  # center 'exact': L(c) = exact log Z(c) + level_kappa (nats)
     head_nf=0,         # > 0: the level head's regression target uses only the first head_nf draws per condition
     knee_mad=0.0,      # > 0 (own-level pooled loss only): each side's knee = knee_mad x its residual scale this step,
@@ -623,8 +626,12 @@ class Arm:
                                  getattr(self, 'Xho2_tb', None))):
             if xs is None or xh is None:
                 continue
-            sub = torch.randperm(xs.shape[0], device=self.dev,   # a fixed random subset (the store is grouped
-                                 generator=torch.Generator(device=self.dev).manual_seed(50_000))[:4096]   # by condition)
+            se = int(self.cfg['ovf_sensor_every'])
+            if key == 'ovf_tb_ho' and se > 1:   # the sensor slots: every se-th store slot (rows keep their slot when
+                sub = torch.arange(0, xs.shape[0], se, device=self.dev)[:4096]   # replaced, so their twins stay valid)
+            else:
+                sub = torch.randperm(xs.shape[0], device=self.dev,   # a fixed random subset (the store is grouped
+                                     generator=torch.Generator(device=self.dev).manual_seed(50_000))[:4096]   # by condition)
             d = res(xs[sub], cs[sub]) - res(xh[sub], cs[sub])   # row i and its own mirror
             fin = torch.isfinite(d)
             last = getattr(self, '_tb_last', None)
@@ -927,6 +934,11 @@ class Arm:
         label): optimiser betas for an optimiser the TB phase does not build, clip-reference knobs with the adaptive
         clip off, and a stored-row kick law on the path that does not read it."""
         bad = []
+        if int(c['ovf_sensor_every']) < 1:
+            bad.append(f"ovf_sensor_every {c['ovf_sensor_every']}: 1 (every row) or more (every k-th store slot)")
+        if int(c['ovf_sensor_every']) > 1 and not (float(c['tb_refresh_n']) > 0 or float(c['ovf_target']) > 0):
+            bad.append('ovf_sensor_every picks the overfit sensor slots of the continuous refresh: needs tb_refresh_n '
+                       '> 0 or ovf_target > 0')
         if (float(c['disc_w']), float(c['disc_level'])) != (0.0, 0.0) and int(c['n_disc']) < 1:
             bad.append('disc_w / disc_level shift discrete conditions: need n_disc >= 1 (1 = the one-condition '
                        'reduction, where the centred shifts are zero by design)')
@@ -1116,6 +1128,8 @@ class Arm:
         st['X'][dst] = new
         st['ho'][dst] = self._mirror(new, ctr)
         st['ho2'][dst] = twin
+        se = int(self.cfg['ovf_sensor_every'])   # twins the overfit sensor reads (one energy call each): sensor slots only
+        self._twin_calls = getattr(self, '_twin_calls', 0) + (int((dst % se == 0).sum()) if se > 1 else m)
         st['ctr'][dst], st['mode'][dst], st['cid'][dst] = ctr, mode, cid
         st['uses'][dst] = 0
         st['last'][dst] = -1
@@ -2241,6 +2255,10 @@ class Arm:
                 raise ValueError(f"tb_store_cap {cap_} is below the initial store size {Xtb.shape[0]} (0 = that size)")
             self._store_alloc(cap_)
             Xtb, cidtb = self.Xtb, self.cidtb
+            se_ = int(c['ovf_sensor_every'])
+            if se_ > 1 and -(-Xtb.shape[0] // se_) < 16:   # the sensor reads none below 16 rows: the controller
+                raise ValueError(f"ovf_sensor_every {se_}: the {Xtb.shape[0]}-row store has fewer than 16 sensor "
+                                 "slots (its reading would always be missing and the controller would never act)")
         self._refresh_n = float(c['tb_refresh_n'])   # rows re-kicked per live step (the controller moves it)
         refresh_acc, refresh_calls = 0.0, 0   # the fractional carry; new rows made (one energy call each)
         _B, _k = min(c['conds_per_step'], self.C.shape[0]), max(int(c['replay_live_every']), 1) if int(c['replay']) else 1
@@ -2710,10 +2728,11 @@ class Arm:
                          'stored_calls': n_stored + int(n_refresh) + n_kicked + refresh_calls,
                          'clipped_steps': n_clip, 'nonfinite_steps': n_nonfinite}
                 if st_on:   # the continuous refresh: live store size, n over the interval just ended, rows made (one
-                    # energy call each, in stored_calls); twin_calls: their held-out twins' energy calls, a sensor's
-                    # cost like the initial twins' and the evaluations' draws, in neither calls nor stored_calls
+                    # energy call each, in stored_calls); twin_calls: the held-out twins of those rows the overfit
+                    # sensor reads (all of them, or the sensor slots' with ovf_sensor_every > 1), a sensor's cost like
+                    # the initial twins' and the evaluations' draws, in neither calls nor stored_calls
                     extra.update(store_rows=self._st['n'], refresh_n=round(self._refresh_n, 4),
-                                 refresh_calls=refresh_calls, twin_calls=refresh_calls)
+                                 refresh_calls=refresh_calls, twin_calls=getattr(self, '_twin_calls', 0))
                 self._tb_s = s   # the eval's TB step (the idle-binned overfit reading)
                 for k in ('pooled_lambda_b', 'pooled_knee_frac', 'tail_dropped', 'pooled_mixed_frac', 'knee_f', 'knee_b',
                           'lvl_pos'):

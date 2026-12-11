@@ -7,6 +7,7 @@ import math
 import os
 import sys
 
+import pytest
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -967,6 +968,26 @@ def test_ovf_controller_attacks_and_releases(tmp_path, monkeypatch):
     assert all(abs(r['ovf_ctl_n'] - 4.0 / 1.1 ** (i + 1)) < 1e-3 for i, r in enumerate(h))
 
 
+def test_ovf_sensor_every_reads_slots_and_counts_their_twins(tmp_path):
+    """ovf_sensor_every 4 with a fixed refresh count (no controller; the 64-row test store gives 16 sensor slots, the
+    reading's minimum): training is unchanged (same stored rows, same losses at every eval: the sensor only reads), the
+    held-out overfit reading is still logged, and twin_calls counts only the refreshed rows landing in sensor slots
+    (index a multiple of 4), so it is above 0 and below refresh_calls. Fewer than 16 sensor slots (8 on 64 rows) is
+    refused when the store is built: the reading would always be missing and the controller would never act."""
+    tmp = str(tmp_path)
+    a1, _ = arm(tmp, 'all', tb_steps=40, eval_every=10, tb_refresh_n=4.0, **REFRESH_KW)
+    a8, _ = arm(tmp, 'every4', tb_steps=40, eval_every=10, tb_refresh_n=4.0, ovf_sensor_every=4, **REFRESH_KW)
+    tb = lambda n: [r for r in (json.loads(l) for l in open(os.path.join(tmp, n, 'metrics.jsonl'))) if r['phase'] == 'tb']
+    r1, r8 = tb('all'), tb('every4')
+    assert torch.equal(a1.Xtb, a8.Xtb)
+    assert [r['loss'] for r in r1] == [r['loss'] for r in r8]
+    assert all(r['train'].get('ovf_tb_ho') is not None for r in r8)
+    assert r8[-1]['refresh_calls'] == r1[-1]['refresh_calls'] == r1[-1]['twin_calls']
+    assert 0 < r8[-1]['twin_calls'] < r8[-1]['refresh_calls']
+    with pytest.raises(ValueError, match='fewer than 16 sensor'):
+        arm(tmp, 'every8', tb_steps=10, eval_every=5, ovf_target=0.1, ovf_sensor_every=8, **REFRESH_KW)
+
+
 def test_refresh_refusals(tmp_path):
     """The refresh knobs are refused where they would do nothing or fight another refresh rule; a cap below the
     initial store is refused when the store is built."""
@@ -977,7 +998,9 @@ def test_refresh_refusals(tmp_path):
                     (dict(tb_store_cap=500, **REFRESH_KW), 'tb_store_cap acts only'),
                     (dict(ovf_n_max=8, tb_refresh_n=1.0, **REFRESH_KW), 'ovf_n_max bounds'),
                     (dict(ovf_target=0.1, eval_every=1000, **REFRESH_KW), 'eval cadence'),
-                    (dict(tb_refresh_n=-1.0, **REFRESH_KW), '>= 0')):
+                    (dict(tb_refresh_n=-1.0, **REFRESH_KW), '>= 0'),
+                    (dict(ovf_sensor_every=8, **REFRESH_KW), 'ovf_sensor_every picks'),
+                    (dict(ovf_sensor_every=0, tb_refresh_n=1.0, **REFRESH_KW), 'ovf_sensor_every 0')):
         cfg = {**run.DEFAULTS, **SMALL, **kw, 'name': 'x', 'battery': 'test'}
         try:
             run.Arm(cfg)
