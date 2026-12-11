@@ -199,3 +199,38 @@ def test_loader_keeps_only_the_runs_space_groups(tmp_path, capsys):
     m = _modeller(_args(capsys, table, store, space_groups=(2,)))
     with pytest.raises(ValueError, match='no condition in this run'):
         m._store_file_templates(SF.load(str(store)))
+
+
+def test_a_row_on_a_chart_face_reads_the_live_open_box_log_reference(tmp_path, capsys):
+    """A stored point within FD_OPEN_EPS of a chart face (net_to_store stored the unclamped point's log reference)
+    reads, through open_box_log_ref, the log reference a live score of the same point gives: the live chart clamps
+    into the open box first (store_dec04: one P2_1/c row at beta 90.0001 deg was 3.14 nats off)."""
+    store, table, part = _store(tmp_path)
+    ef = _energy(_args(capsys, table, store))
+    c = part['condition'].long()
+    sg_all, radius_all = SF.key_space_groups(part)[c], SF.key_radius(part)[c]
+    r = 0
+    from energies.molecular_crystal import FD_OPEN_EPS
+    for j in range(SF.CHART_WIDTH):                # a chart row whose face moves the log reference
+        s = part['s'].clone()
+        s[r, j] = -0.99999994                      # float32: inside FD_OPEN_EPS of the face at -1
+        _, _, unclamped = SF.chart_params(s[r:r + 1], sg_all[r:r + 1], radius_all[r:r + 1])
+        _, _, clamped = SF.chart_params(s[r:r + 1].double().clamp(-1 + FD_OPEN_EPS, 1 - FD_OPEN_EPS),
+                                        sg_all[r:r + 1], radius_all[r:r + 1])
+        if abs(float(unclamped[0] - clamped[0])) > 0.1:
+            break
+    else:
+        pytest.skip('no chart row of this condition moves the log reference at its face')
+    log_ref = part['log_ref'].clone()
+    log_ref[r] = unclamped.float()[0]              # what net_to_store.chart_points stores
+    face = dict(part, s=s, log_ref=log_ref)
+    lr, n_face = SF.open_box_log_ref(face, torch.arange(s.shape[0]), sg_all, radius_all)
+    assert n_face == 1
+    assert torch.equal(lr[1:], log_ref[1:])        # rows inside the open box keep their stored value
+    x = SF.pack(ef.fd_layout, s[r:r + 1], sg_all[r:r + 1])
+    mol = SF.condition_templates(part).subsample_new_batch(c[r:r + 1])
+    with ef.allow_unreferenced():
+        _, b = ef.analyze_crystal_batch(x, mol, 2.5 * torch.ones(1), return_batch=True)
+    live = ef.store_terms_from(b)[0, 3]
+    assert abs(float(lr[r]) - float(live)) < 1e-3
+    assert abs(float(unclamped[0]) - float(live)) > 0.1   # the stored unclamped value was off

@@ -9566,8 +9566,12 @@ class Modeller:
                 print(f"store file: {int(flagged.sum())} stored energies under energy_config.implausible_energy_below "
                       f"read at its magnitude", flush=True)
         packing = torch.as_tensor(data['packing'])[rows].float()
-        terms = store_file.row_terms(ef, E, packing, torch.as_tensor(data['log_ref'])[rows].float(),
-                                     store_file.key_mol_volume(data)[keys][groups])
+        # a row on a chart face takes the open box's log reference, as a live score of the same point does
+        log_ref, n_face = store_file.open_box_log_ref(data, rows, sg, store_file.key_radius(data)[keys][groups])
+        if n_face:
+            print(f"store file: {n_face} rows on a chart face (within FD_OPEN_EPS) read at the open box's log "
+                  f"reference, as a live score reads them", flush=True)
+        terms = store_file.row_terms(ef, E, packing, log_ref, store_file.key_mol_volume(data)[keys][groups])
         seed_e = store_file.seed_energy(ef, E, terms)
         log_r = ef.log_r_from_terms(E, terms, math.log10(T)).double()
         lo, hi = s['packing_window']
