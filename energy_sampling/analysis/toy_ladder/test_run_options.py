@@ -1306,3 +1306,208 @@ def test_zoo_conditional_problems():
     readout = {'eval_held', 'eval_samples', 'strat_samples', 'eval_conds', 'max_minutes'}
     diff = {k for k in set(c1) | set(h2) if c1.get(k) != h2.get(k)}
     assert diff <= readout | {'n_disc', 'disc_w', 'disc_level'}, diff
+
+
+# ---------------------------------------------------------------- condition families (2026-12-11)
+H2CC = dict(H2C, d_c=1, cond_draw='grid', n_cond=8, held_draw='mid', n_held=7, conds_per_step=4, eval_conds=8,
+            cc_pos_amp=0.5, cc_pos_rough=0.5, cc_w_amp=1.0, cc_width_amp=0.3, cc_level_amp=2.0, cc_gates=3)
+H2CM = dict(H2C, d_c=1, cond_draw='grid', n_disc=2, disc_op='sperm_t', n_mol=2, n_cond=4, held_draw='mid', n_held=2,
+            conds_per_step=4, eval_conds=4, cc_pos_amp=0.5, cc_pos_rough=0.5, cc_w_amp=1.0, cc_width_amp=0.3,
+            cc_level_amp=2.0)
+
+
+def _cfg(base, **kw):
+    return {**run.DEFAULTS, **SMALL, **base, **kw, 'name': 'x', 'battery': 'test'}
+
+
+def _refused(cfg, msg, arm_level=False):
+    try:
+        run.Arm(cfg) if arm_level else run.Arm._refuse_inert(cfg)
+    except ValueError as e:
+        assert msg in str(e), (msg, str(e))
+    else:
+        raise AssertionError(f'accepted: {msg}')
+
+
+def test_hess_kicks_in_condition_frames():
+    """kick law 'hess' reads each row's frame and widths at its condition: a thermal kick (noise = sigma) of each
+    basin's centre, whitened in that basin's frame at that condition, has variance in [0.8, 1.25] on every axis over
+    4,096 kicks, under 4 permuted conditions and with c-dependent widths (cc_width_amp 0.3, 3 values of c); without the
+    rows' conditions it raises."""
+    import types
+    from target import MixtureTarget
+    h = json.loads(H2_LAYOUT)
+    for t, C in ((MixtureTarget(N=12, kinds='c' * 12, d_c=0, M=1, sigma=0.006, hier=h, n_disc=4, disc_op='sperm_t'),
+                  None),
+                 (MixtureTarget(N=12, kinds='c' * 12, d_c=1, M=1, sigma=0.006, hier=h, cc=dict(width_amp=0.3)),
+                  torch.tensor([[-0.7], [0.1], [0.9]], dtype=torch.float64))):
+        C = t.sample_conditions(4, 0) if C is None else C
+        ns = types.SimpleNamespace(t=t, dev=torch.device('cpu'))
+        g = torch.Generator().manual_seed(0)
+        rep = C.repeat_interleave(4096, 0)
+        m = torch.randint(0, t.M, (rep.shape[0],), generator=g)
+        x0 = t.mu(rep)[torch.arange(rep.shape[0]), m]
+        x = run.Arm.kick_rows(ns, x0, 'hess', t.sigma, 0, 0, g, modes=m, conds=rep)
+        w = t.offsets(x, rep, m) / t.sig_of(m, rep)
+        for i in range(C.shape[0]):
+            v = w[i * 4096:(i + 1) * 4096].var(0)
+            assert float(v.min()) >= 0.8 and float(v.max()) <= 1.25, v
+        with pytest.raises(ValueError):
+            run.Arm.kick_rows(ns, x0[:8], 'hess', t.sigma, 0, 0, g, modes=m[:8])
+
+
+def test_flow_condition_input_width():
+    """cond_in 'both' with 'sperm_t' on H2 x 4: the flow's condition input is the target's cond_dim (4 + 156)."""
+    a = run.Arm(_cfg(_h2c(4, disc_op='sperm_t', cond_in='both')))
+    assert a.t.cond_dim == 160 == a.flow.flow.c_sd.numel() == a.C.shape[1]
+
+
+def test_prior_conds_masks_and_held_out_rows():
+    """On a tiny H2-CC arm (8 grid points, 7 held-out midpoints): 'every' 2 anchors rows 0, 2, 4, 6; 'frac' 0.5 anchors
+    exactly 4 rows and holes_seed changes which; 'side' anchors c < 0 (rows 0-3); unanchored rows find nothing; with
+    prior_p_min 1e-3 no basin below that mass is found. Each held-out row reads its nearest training row's mask (same
+    distance as the minimum), and its found cells are that mask & its own present basins. Mixed: near_h keeps k."""
+    a = run.Arm(_cfg(H2CC, prior_conds='every', prior_every=2))
+    assert a.anch.tolist() == [True, False] * 4 and not bool(a.cov[~a.anch].any()) and bool(a.cov[a.anch].any(1).all())
+    f0 = run.Arm(_cfg(H2CC, prior_conds='frac', prior_frac=0.5))
+    f1 = run.Arm(_cfg(H2CC, prior_conds='frac', prior_frac=0.5, holes_seed=1))
+    assert int(f0.anch.sum()) == int(f1.anch.sum()) == 4 and not torch.equal(f0.anch, f1.anch)
+    s = run.Arm(_cfg(H2CC, prior_conds='side', prior_p_min=1e-3))
+    assert s.anch.tolist() == [True] * 4 + [False] * 4
+    mm, mh = s.t.mode_mass(s.C), s.t.mode_mass(s.Ch)
+    assert not bool(s.cov[mm < 1e-3].any()) and bool((mm < 1e-3).any())
+    d = torch.cdist(s.Ch[:, 0:1], s.C[:, 0:1])
+    assert torch.allclose(d[torch.arange(7), s.near_h], d.min(1).values)
+    assert torch.equal(s.covh, s.prior_keep[s.near_h] & (mh >= 1e-3)) and torch.equal(s.covh, s.prior_keep_h)
+    mx = run.Arm(_cfg(H2CM, prior_conds='every', prior_every=2))
+    assert torch.equal(mx.t.cond_index(mx.Ch), mx.t.cond_index(mx.C)[mx.near_h])
+    assert mx.anch.tolist() == [True, True, False, False]   # 'every' picks molecules: molecule 0 in both conditions
+
+
+def test_cell_classes_hand_table():
+    """cell_classes on 2 molecules x 2 conditions (rows: (m0, k0), (m0, k1), (m1, k0), (m1, k1)) and 4 basins, against
+    codes worked by hand: basin 0 found only at row 0 (rows 1-3: sg, mol, far); basin 1 an own basin at row 1, found at
+    row 3 (row 1 orphan; row 0 far, row 2 sg); basin 2 missed everywhere ('sys': all orphans); basin 3 own and found at
+    row 0, found at row 1 (row 2: row 0's cell is own, so far via row 1; row 3: mol via row 1). ev_dist: the distance to
+    the nearest same-condition evidence row."""
+    T, F_ = True, False
+    found = torch.tensor([[T, F_, F_, T], [F_, F_, F_, T], [F_, F_, F_, F_], [F_, T, F_, F_]])
+    own = torch.tensor([[F_, F_, F_, T], [F_, T, F_, F_], [F_, F_, F_, F_], [F_, F_, F_, F_]])
+    mol, k = torch.tensor([0, 0, 1, 1]), torch.tensor([0, 1, 0, 1])
+    cr = torch.tensor([[-0.5], [-0.5], [0.5], [0.5]], dtype=torch.float64)
+    code, ev = run.cell_classes(found, own, mol, k, cr)
+    assert code.tolist() == [[0, 3, 4, 5], [1, 4, 4, 0], [2, 1, 4, 3], [3, 0, 4, 2]], code.tolist()
+    assert ev[2, 0] == 1.0 and ev[3, 3] == 1.0 and math.isinf(ev[0, 0]) and math.isinf(ev[2, 3])
+
+
+def test_class_readouts_with_own_basins(tmp_path):
+    """H2 x 4 permuted conditions with own basins (disc_rho 0.25), prior holes and holes_own 1: the cells of each
+    condition's missed own basin are orphans; at every eval the per-class counts of judged cells over the miss_* tags
+    add up to the missed ones, and found + found_own to the found ones; the summary carries the class counts and
+    cells.json the classes."""
+    a, s = arm(str(tmp_path), 'own', **_h2c(4, disc_op='sperm_t', disc_rho=0.25, prior_holes='holes', holes_own=1,
+                                             strat_samples=8))
+    lost_own = a.t.own[a.t.cond_index(a.C)] & ~a.prior_keep
+    assert bool(lost_own.any()) and bool((a.cls[lost_own] == 4).all())
+    for e in (json.loads(l) for l in open(os.path.join(str(tmp_path), 'own', 'metrics.jsonl'))):
+        tr = e['train']
+        assert sum(tr[f'cov_of_{t}'] for t in ('miss_sg', 'miss_mol', 'miss_far', 'miss_orph')) == tr['cov_of_missed']
+        assert tr['cov_of_found'] >= tr['cov_of_found_own'] and 'strat_core_max_lr_miss_sg' in tr
+    assert s['prior']['cells']['found_own'] > 0 and s['prior']['n_anch'] == 4
+    cells = json.load(open(os.path.join(str(tmp_path), 'own', 'cells.json')))
+    assert cells['classes'] == a.cls.tolist()
+
+
+def test_side_prior_orphans_step_basins_and_tb_stays_anchored(tmp_path):
+    """A tiny H2-CS run (step at c = 0) anchored on c < 0 only (prior_conds side, prior_p_min 1e-3), TB on anchored
+    rows: the basins that appear only at c > 0 (S+) are orphans in every row (absent where the prior looks, never found
+    elsewhere); every condition TB drew fresh rows at, and every stored row's condition, is anchored; kl_max_anch /
+    kl_max_unanch are the worst per-condition KL over rows 0-3 / 4-7."""
+    kw = dict(H2CC, cc_step_n=4, cc_step_shift=3.0, cc_step_w=1.0, prior_conds='side', prior_p_min=1e-3,
+              tb_conds='anchored', tb_steps=6)
+    cfg = _cfg(kw)
+    a = run.Arm(cfg)
+    seen = []
+    draw = a._draw
+    a._draw = lambda n, c: (seen.append(c.clone()) if a.flow.training else None, draw(n, c))[1]
+    a.run(os.path.join(str(tmp_path), 'side'))
+    sp = torch.isin(a.t.meta, torch.tensor(a.t.cc['step'][0::2]))
+    assert bool((a.cls[:, sp] == 4).all())
+    anch_c = a.C[a.anch]
+    assert seen and all(bool((torch.cdist(c.double(), anch_c.double()).min(1).values < 1e-6).all()) for c in seen)
+    assert bool(a.anch[a.cidtb].all())
+    for e in (json.loads(l) for l in open(os.path.join(str(tmp_path), 'side', 'metrics.jsonl'))):
+        kb = e['train']['kl_by_cond']
+        assert e['train']['kl_max_anch'] == pytest.approx(max(kb[:4]), abs=1e-4)
+        assert e['train']['kl_max_unanch'] == pytest.approx(max(kb[4:]), abs=1e-4)
+
+
+def test_mixed_hole_designs():
+    """Mixed (2 molecules x 2 conditions): 'sg' gives every row of a condition the same hole set (and the two conditions
+    different ones); 'mol' gives every row of a molecule the same set."""
+    sg = run.Arm(_cfg(H2CM, prior_holes='sg', holes_n=6))
+    k = sg.t.cond_index(sg.C)
+    assert torch.equal(sg.prior_keep[0], sg.prior_keep[2]) and torch.equal(sg.prior_keep[1], sg.prior_keep[3])
+    assert not torch.equal(sg.prior_keep[0], sg.prior_keep[1]) and k.tolist() == [0, 1, 0, 1]
+    assert ((~sg.prior_keep).sum(1) == 6).all()
+    mo = run.Arm(_cfg(H2CM, prior_holes='mol', holes_n=6))
+    assert torch.equal(mo.prior_keep[0], mo.prior_keep[1]) and torch.equal(mo.prior_keep[2], mo.prior_keep[3])
+    assert not torch.equal(mo.prior_keep[0], mo.prior_keep[2])
+
+
+def test_family_refusals():
+    """Each condition-family refusal (a knob outside its set, one that would be ignored, a restricted prior with an
+    oracle path) is raised with its message; target-side ones at construction."""
+    cases = [
+        (dict(disc_op='bad'), "disc_op 'bad'"),
+        (dict(disc_op='sperm', n_disc=1), 'needs n_disc >= 2'),
+        (dict(disc_op='sperm', n_disc=2), 'rotated target'),
+        (dict(disc_rho=1.5), 'in [0, 1]'),
+        (dict(disc_rho=0.25, n_disc=2), 'needs hier and n_disc >= 2'),
+        (dict(cond_in='x'), 'onehot, op or both'),
+        (dict(cond_in='op'), 'needs disc_op'),
+        (dict(holes_own=1), 'needs disc_rho'),
+        (dict(n_mol=2, n_disc=2), 'needs hier, d_c >= 1 and n_disc >= 2'),
+        (dict(H2C, d_c=1, n_disc=2, n_cond=2), 'needs n_mol >= 1'),
+        (dict(prior_holes='sg'), 'needs n_mol >= 2'),
+        (dict(cc_pos_amp=1.0), 'need hier and d_c >= 1'),
+        (dict(H2CC, cc_pos_amp=0.0), 'cc_pos_rough acts only with cc_pos_amp'),
+        (dict(H2CC, cc_gates=0, cc_gate_thr=0.5), 'act only with cc_gates'),
+        (dict(H2CC, cc_step_shift=1.0), 'act only with cc_step_n'),
+        (dict(H2C, d_c=1, cc_freq=3.0), 'shape the fields'),
+        (dict(H2CC, smooth=2.0), 'does not read'),
+        (dict(cond_draw='grid', d_c=2), 'needs d_c 1'),
+        (dict(cond_draw='sobol', d_c=0), 'needs d_c >= 1'),
+        (dict(cond_draw='mid'), "cond_draw 'mid'"),
+        (dict(H2CC, cond_draw='uniform'), 'needs cond_draw grid'),
+        (dict(H2CC, n_held=5), 'needs cond_draw grid and n_held 7'),
+        (dict(H2CC, prior_every=2), 'acts only with prior_conds every'),
+        (dict(H2CC, prior_frac=0.5), 'acts only with prior_conds frac'),
+        (dict(H2CC, prior_axis=1), 'acts only with prior_conds side'),
+        (dict(H2CC, prior_conds='side', prior_axis=1), 'needs d_c > it'),
+        (dict(holes_seed=3), 'act only with prior_holes'),
+        (dict(tb_conds='x'), 'all or anchored'),
+        (dict(tb_conds='anchored'), 'inert'),
+        (dict(H2CC, prior_p_min=1e-3, eval_conds=4), 'cell-class readouts would drop rows'),
+    ] + [(dict(H2CC, prior_p_min=1e-3, **leak), 'found by the oracle') for leak in (
+        dict(mle_fresh=1), dict(tb_live='exact'), dict(spline_init='quantile'), dict(center='exact'),
+        dict(center='exact_nolift'))]
+    for kw, msg in cases:
+        _refused(_cfg(kw), msg)
+    for kw, msg in ((_h2c(4, disc_op='sperm_t', disc_rho=0.01), '= 0 own basins'),
+                    (_h2c(4, disc_op='sperm_t', disc_rho=0.25, holes_own=7, prior_holes='holes'), 'at most the 6 own'),
+                    (dict(H2CM, n_cond=6), 'n_cond must equal'),
+                    (dict(H2CM, n_held=3, held_draw='uniform'), 'multiple of n_disc'),
+                    (dict(H2CM, prior_holes='mol', holes_n=24), 'between 1 and M - 1'),
+                    (dict(H2CC, cc_gates=13), 'at most the 12 sibling pairs'),
+                    (dict(H2CC, cc_step_n=25, cc_step_shift=1.0), 'at most the'),
+                    (dict(H2CC, prior_conds='side', tb_conds='anchored', conds_per_step=6, tb_steps=1), 'exceeds the')):
+        cfg = _cfg(kw)
+        if 'exceeds the' in msg:   # refused when TB starts (it counts the anchored rows)
+            with pytest.raises(ValueError, match='exceeds the'):
+                a = run.Arm(cfg)
+                a.out = None
+                a.mle_steps = 0
+                a.run_tb()
+            continue
+        _refused(cfg, msg, arm_level=True)

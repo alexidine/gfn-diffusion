@@ -124,6 +124,34 @@ DEFAULTS = dict(
     # ~K holes_n / M conditions and found in the rest; 'sys': the same 3 basins (one per tercile of the conditions' mean
     # basin mass, holes_seed) missed in every condition. '' = every basin found. Refused if a condition would find none
     prior_holes='', holes_seed=0, holes_n=6,
+    # condition families (target.py module docstring, 2026-12-11; every default = the target above bit for bit).
+    # Discrete: disc_op 'sperm' / 'sperm_t' maps condition k by a signed permutation of the rows (+ a half-period shift
+    # per row: 'sperm_t'), so the conditions' surfaces are exact pushforwards of one another; disc_rho: the share of
+    # metastable basins each condition replaces by an own basin (hier); cond_in: the flow's discrete condition input,
+    # 'onehot', 'op' ([vec(P_k) | t_k]) or 'both'; holes_own: own basins per condition the prior misses
+    disc_op='', disc_rho=0.0, cond_in='onehot', holes_own=0,
+    # continuous molecule axis (hier with d_c >= 1; target.py cc): amplitudes and roughness (weight of the higher
+    # octaves) of the position (whitened widths), log-weight (nats), width (log scale, shrink only) and level (nats)
+    # fields; cc_gates sibling pairs that swap presence across the gate field (cc_off nats, sharpness cc_gate_sharp,
+    # threshold cc_gate_thr); a harsh step on c_0 (cc_step_n basins appear / vanish, the others shift by cc_step_shift
+    # widths and cc_step_w nats); field shape cc_freq (base frequency), cc_oct (octaves), cc_lac (frequency ratio per
+    # octave), cc_feat (features per octave)
+    cc_pos_amp=0.0, cc_pos_rough=0.0, cc_w_amp=0.0, cc_w_rough=0.0, cc_width_amp=0.0, cc_width_rough=0.0,
+    cc_level_amp=0.0, cc_level_rough=0.0, cc_gates=0, cc_gate_thr=0.0, cc_gate_sharp=4.0, cc_gate_rough=0.0,
+    cc_off=12.0, cc_step_n=0, cc_step_shift=0.0, cc_step_w=0.0, cc_step_sharp=50.0, cc_freq=2.0, cc_oct=3, cc_lac=3.0,
+    cc_feat=32,
+    # real condition points of the training / held-out rows: 'uniform', 'grid' (d_c 1), 'sobol', 'mid' (held-out: the
+    # midpoints of the training grid)
+    cond_draw='uniform', held_draw='uniform',
+    # mixed: n_mol molecules (cc points) x n_disc conditions, n_cond = n_mol x n_disc (row r = molecule r // K, k = r % K)
+    n_mol=0,
+    # which training rows the prior anchors (prior_conds): 'all'; 'every' (row / molecule i % prior_every == 0);
+    # 'frac' (the first max(1, round(prior_frac n)) of a random order, holes_seed); 'side' (real column prior_axis < 0).
+    # prior_p_min: a basin below this mass under p is not found (the search's energy window). prior_holes also 'sg'
+    # (mixed: condition k's hole set in every molecule) and 'mol' (mixed: molecule i's set in every condition)
+    prior_conds='all', prior_every=1, prior_frac=1.0, prior_axis=0, prior_p_min=0.0,
+    # TB's conditions per step: 'all' training rows, or 'anchored' rows only (no TB exploration at unanchored rows)
+    tb_conds='all',
     # anchors
     n_cond=64, n_held=32, m_s=32, kicks=4, noise=0.05,
     # anchor policy: 'p' = exact draws of p (counts per mode follow p's weights); 'equal' = m_s/M exact draws from
@@ -345,7 +373,17 @@ START_KEYS = ('seed', 'N', 'kinds', 'd_c', 'M', 'sigma', 'smooth', 'mode_amp', '
               'holes_seed', 'holes_n', 'n_cond', 'n_held', 'm_s', 'kicks', 'noise', 'anchor_mode', 'anchor_modes', 'blocks', 'bins', 'hidden', 'depth',
               'context_dim', 'context_hidden', 'level_hidden', 'mle_rows', 'mle_copies', 'kick_law', 'kick_lo', 'kick_hi',
               'mle_fresh', 'mle_decay_steps', 'mle_lr_end', 'conditioner', 'tf_width', 'tf_layers', 'tf_heads', 'tf_norm',
-              'tf_mlp_ratio', 'min_bin_height', 'tied', 'tf_dropout', 'tf_ckpt', 'fourier_k', 'spline_init')
+              'tf_mlp_ratio', 'min_bin_height', 'tied', 'tf_dropout', 'tf_ckpt', 'fourier_k', 'spline_init',
+              'disc_op', 'disc_rho', 'cond_in', 'holes_own', 'cond_draw', 'held_draw', 'n_mol', 'prior_conds',
+              'prior_every', 'prior_frac', 'prior_axis', 'prior_p_min') + tuple(f'cc_{k}' for k in (
+                  'pos_amp', 'pos_rough', 'w_amp', 'w_rough', 'width_amp', 'width_rough', 'level_amp', 'level_rough',
+                  'gates', 'gate_thr', 'gate_sharp', 'gate_rough', 'off', 'step_n', 'step_shift', 'step_w',
+                  'step_sharp', 'freq', 'oct', 'lac', 'feat'))
+CC_KEYS = tuple(k for k in START_KEYS if k.startswith('cc_'))
+# prior knobs: any one off its default restricts the prior (_prior_mask returns a per-row mask)
+PRIOR_KEYS = ('prior_holes', 'prior_conds', 'prior_p_min', 'holes_own')
+# cell classes (cell_classes): code -> readout tag; 0 = found (the 'found' split)
+CELL_TAGS = {5: 'found_own', 1: 'miss_sg', 2: 'miss_mol', 3: 'miss_far', 4: 'miss_orph'}
 # the loss centres this harness computes itself (detached level per condition; per-row TB against it, the pooled
 # loss's detached-centre formula with knee beta on stored rows and beta_fwd on q's draws):
 #   exact         L = exact log Z(c) + level_kappa
@@ -357,6 +395,63 @@ START_KEYS = ('seed', 'N', 'kinds', 'd_c', 'M', 'sigma', 'smooth', 'mode_amp', '
 #   mid           L = (J_f + J_b) / 2: the midpoint of the fresh draws' and the stored rows' mean log R - log q,
 #                 whatever their row counts (J_f alone for a condition with no stored row this step)
 OWN_CENTERS = ('exact', 'exact_nolift', 'fwd_median', 'fwd_lme', 'fwd_mean_h', 'mest', 'mid')
+
+
+def prior_restricted(c):
+    """True when a prior knob is off its default (the prior finds less than every basin at every training row)."""
+    return any(c.get(k, DEFAULTS[k]) != DEFAULTS[k] for k in PRIOR_KEYS)
+
+
+def make_target(c, device='cpu'):
+    """The config's MixtureTarget. On the cc path (hier with d_c >= 1) the separation guard and the mixed own-basin
+    placement are checked at the training and held-out real points the run will draw."""
+    hier = json.loads(c['hier']) if c['hier'] else None
+    cc_on = hier is not None and int(c['d_c']) >= 1
+    cc = {k[3:]: c.get(k, DEFAULTS[k]) for k in CC_KEYS} if cc_on else None
+    check = None
+    if cc_on:
+        from target import real_conditions
+        K = max(int(c.get('n_disc', 0)), 1)
+        mol = int(c.get('n_mol', 0)) > 0
+        nt, nh = (int(c['n_cond']) // K, int(c['n_held']) // K) if mol else (int(c['n_cond']), int(c['n_held']))
+        check = torch.cat([real_conditions(nt, int(c['d_c']), 1000 + c['target_seed'], c.get('cond_draw', 'uniform')),
+                           real_conditions(nh, int(c['d_c']), 2000 + c['target_seed'], c.get('held_draw', 'uniform'))])
+    return MixtureTarget(N=c['N'], kinds=c['kinds'], d_c=c['d_c'], M=c['M'], sigma=c['sigma'], smooth=c['smooth'],
+                         mode_amp=c['mode_amp'], weight_spread=c['weight_spread'], level_amp=c['level_amp'],
+                         n_feat=c['n_feat'], seed=c['target_seed'], device=device, aniso=c.get('aniso') or 1.0,
+                         rot=c.get('rot', 0), hier=hier,
+                         width_mult=str(c['width_mult']).split(',') if c.get('width_mult') else None,
+                         n_disc=c.get('n_disc', 0), disc_w=c.get('disc_w', 0.0), disc_level=c.get('disc_level', 0.0),
+                         disc_op=c.get('disc_op', ''), disc_rho=c.get('disc_rho', 0.0),
+                         cond_in=c.get('cond_in', 'onehot'), cc=cc, n_mol=c.get('n_mol', 0), check_c=check)
+
+
+def cell_classes(found, own, mol, k, creal):
+    """Each training cell's class (pure; no RNG). found / own [n, M] bool (the row's prior found the basin; the cell is
+    an own basin), mol / k [n] long (each row's molecule and discrete condition), creal [n, d_c]. Codes: 0 found, 5
+    found_own (found, own basin), 4 miss_orph (missed, and an own basin or no evidence), else by the nearest evidence
+    1 miss_sg (the same molecule's cell found under another condition), 2 miss_mol (another molecule's, same condition),
+    3 miss_far (another molecule under another condition). Evidence for cell (i, m): a found, non-own cell (i', m),
+    i' != i. Returns (codes [n, M] long, ev_dist [n, M]: real-column distance to the nearest same-condition evidence
+    row, inf if none)."""
+    n, M = found.shape
+    ev = found & ~own                                                        # [n, M] cells that are evidence
+    other = ~torch.eye(n, dtype=torch.bool, device=found.device)
+    same_mol = (mol[:, None] == mol[None]) & other                          # [n, n]
+    same_k = (k[:, None] == k[None]) & other
+    has = lambda rel: (rel.float() @ ev.float()) > 0                        # [n, M]: some related row has evidence
+    sg, mo, far = has(same_mol & ~same_k), has(~same_mol & same_k), has(other & ~same_mol & ~same_k)
+    code = torch.full((n, M), 4, dtype=torch.long, device=found.device)
+    code[far] = 3
+    code[mo] = 2
+    code[sg] = 1
+    code[own] = 4
+    code[found] = 0
+    code[found & own] = 5
+    dist = torch.cdist(creal.double(), creal.double()) if creal.shape[1] else torch.zeros(n, n, dtype=torch.float64,
+                                                                                         device=found.device)
+    dd = torch.where(same_k[:, :, None] & ev[None, :, :], dist[:, :, None], torch.full_like(dist[:, :, None], math.inf))
+    return code, dd.min(1).values
 
 
 def lme(v, dim=-1):
@@ -434,28 +529,35 @@ class Arm:
             torch.cuda.set_per_process_memory_fraction(float(c['mem_frac']), self.dev.index or 0)
         torch.manual_seed(c['seed'])
         self.gen = torch.Generator(device=self.dev).manual_seed(c['seed'] + 1)
-        self.t = MixtureTarget(N=c['N'], kinds=c['kinds'], d_c=c['d_c'], M=c['M'], sigma=c['sigma'],
-                               smooth=c['smooth'], mode_amp=c['mode_amp'], weight_spread=c['weight_spread'],
-                               level_amp=c['level_amp'], n_feat=c['n_feat'], seed=c['target_seed'], device=self.dev,
-                               aniso=c['aniso'], rot=c['rot'], hier=json.loads(c['hier']) if c['hier'] else None,
-                               width_mult=str(c['width_mult']).split(',') if c['width_mult'] else None,
-                               n_disc=c['n_disc'], disc_w=c['disc_w'], disc_level=c['disc_level'])
-        if self.t.k_cols and int(c['n_cond']) != self.t.n_disc:
-            raise ValueError(f"n_disc {c['n_disc']}: n_cond must equal it (each discrete condition once), got "
-                             f"{c['n_cond']}")
+        self.t = make_target(c, self.dev)
+        n_rep = max(int(c['n_mol']), 1)
+        if self.t.k_cols and int(c['n_cond']) != n_rep * self.t.n_disc:
+            raise ValueError(f"n_disc {c['n_disc']}: n_cond must equal it (each discrete condition once"
+                             f"{', per molecule: n_mol x n_disc' if int(c['n_mol']) else ''}), got {c['n_cond']}")
+        if int(c['holes_own']) > (len(self.t.own_units[0]) if self.t.own is not None else 0):
+            raise ValueError(f"holes_own {c['holes_own']}: at most the {len(self.t.own_units[0])} own basins per "
+                             f"condition")
+        if int(c['n_mol']) and int(c['n_held']) % self.t.n_disc:
+            raise ValueError(f"n_mol: n_held {c['n_held']} must be a multiple of n_disc {self.t.n_disc} (molecules x "
+                             f"conditions)")
         if c['hier']:
             c['M'] = self.t.M   # the layout sets the component count
             if abs(float(c['sigma']) - self.t.sigma) > 1e-12:   # the layout's w_min is the target's sigma: the kicks
                 # ('hess' scales by noise / sigma) and the dashboard's widths (noise / config sigma) must read the same
                 raise ValueError(f"hier: sigma {c['sigma']} must equal the layout's w_min {self.t.sigma} (the target's "
                                  f"width scale); set sigma (and noise / tb_noise, absolute) with w_min")
-        self.C = self.t.sample_conditions(c['n_cond'], seed=1000 + c['target_seed'])
-        self.Ch = self.t.sample_conditions(c['n_held'], seed=2000 + c['target_seed'])
-        self.prior_keep = self._prior_mask()   # [K, M] the basins each discrete condition's prior finds (None: all)
+        self.C = self.t.sample_conditions(c['n_cond'], seed=1000 + c['target_seed'], draw=c['cond_draw'])
+        self.Ch = self.t.sample_conditions(c['n_held'], seed=2000 + c['target_seed'], draw=c['held_draw'])
+        # the prior: per training row, the basins it finds (None: every basin the anchors draw); held-out rows read
+        # their nearest same-condition training row's (_prior_mask; sets self.anch, self.near_h)
+        self.prior_keep, self.prior_keep_h = self._prior_mask()
         self.X, self.cid, self.cov, self.X0, self.cid0, self.ancnt = self._anchors(self.C)
         self.Xho_mle, self.cidho_mle = self._heldout_mle_rows()
         self.Xho_tb = self.cidho_tb = None
         self.Xh, self.cidh, self.covh, _, _, self.ancnth = self._anchors(self.Ch)
+        self.cls = self.cls_h = None
+        if self.prior_keep is not None or self.t.own is not None:
+            self._cells()
         kinds = self.t.kinds
         if c['conditioner'] not in ('made', 'transformer'):
             raise ValueError(f"conditioner {c['conditioner']!r}: made or transformer")
@@ -514,41 +616,90 @@ class Arm:
         if c['init_from']:
             self._load_start(c['init_from'])
 
+    def _rows(self, C):
+        """Each row's discrete condition k and molecule [n] (mixed: r % K and r // K; discrete only: one molecule;
+        otherwise every row its own molecule) and real columns [n, d_c]."""
+        t, n = self.t, C.shape[0]
+        k = t.cond_index(C)
+        ar = torch.arange(n, device=C.device)
+        mol = ar // t.n_disc if t.n_mol else (torch.zeros_like(ar) if t.k_cols else ar)
+        return k, mol, C[:, t.k_cols:]
+
     def _prior_mask(self):
-        """[K, M] bool, the basins each discrete condition's prior finds under prior_holes (DEFAULTS: 'holes', 'sys');
-        None when prior_holes is off (every basin the anchors draw is kept)."""
+        """(keep [n_cond, M], keep_h [n_held, M]) bool: the basins each training row's prior finds, and each held-out
+        row's (its nearest same-condition training row's, by distance on the real columns, & present); sets self.anch
+        [n_cond] (the anchored training rows) and self.near_h [n_held]. (None, None) with every prior knob at its default
+        (every basin the anchors draw is kept). keep = anchored & not a hole & present (p mass >= prior_p_min) & not an
+        own-basin hole (holes_own). Holes: 'holes' row i misses the next holes_n basins of one random order (cyclic,
+        holes_seed); 'sg' / 'mol' the same by the row's condition / molecule; 'sys' one basin per tercile of the mean
+        mass, missed everywhere."""
         c, t = self.cfg, self.t
-        mode = c['prior_holes']
-        if not mode:
-            return None
-        if mode not in ('holes', 'sys'):
-            raise ValueError(f"prior_holes {mode!r}: '', 'holes' or 'sys'")
-        if not t.k_cols:
-            raise ValueError('prior_holes designs holes per discrete condition: needs a conditional target (n_disc >= 2)')
-        if c['anchor_mode'] != 'equal':
-            raise ValueError("prior_holes removes basins from a prior that finds every basin: needs anchor_mode 'equal'")
-        K, M = t.n_disc, t.M
+        C, Ch = self.C, self.Ch
+        k, mol, cr = self._rows(C)
+        kh, _, crh = self._rows(Ch)
+        d = torch.cdist(crh.double(), cr.double()) if cr.shape[1] else torch.zeros(Ch.shape[0], C.shape[0],
+                                                                                   dtype=torch.float64, device=self.dev)
+        self.near_h = torch.where(kh[:, None] == k[None], d, torch.full_like(d, math.inf)).argmin(1)
+        self.anch = None
+        if not prior_restricted(c):
+            return None, None
+        mode, n, M = c['prior_holes'], C.shape[0], t.M
+        if mode not in ('', 'holes', 'sys', 'sg', 'mol'):
+            raise ValueError(f"prior_holes {mode!r}: '', 'holes', 'sys', 'sg' or 'mol'")
+        if mode and n < 2:
+            raise ValueError('prior_holes designs holes per condition row: needs a conditional target (n_cond >= 2)')
+        if (mode or int(c['holes_own']) or float(c['prior_p_min']) > 0) and c['anchor_mode'] != 'equal':
+            raise ValueError("prior_holes / holes_own / prior_p_min remove basins from a prior that finds every basin: "
+                             "needs anchor_mode 'equal'")
+        unit = mol if t.n_mol else torch.arange(n, device=self.dev)   # what prior_conds selects: rows, or molecules
+        pc = c['prior_conds']
+        if pc == 'all':
+            anch = torch.ones(n, dtype=torch.bool, device=self.dev)
+        elif pc == 'every':
+            anch = unit % int(c['prior_every']) == 0
+        elif pc == 'frac':
+            nu = int(unit.max()) + 1
+            pick = torch.randperm(nu, generator=torch.Generator().manual_seed(int(c['holes_seed']) + 717))
+            pick = pick[:max(1, int(round(float(c['prior_frac']) * nu)))].to(self.dev)
+            anch = torch.isin(unit, pick)
+        elif pc == 'side':
+            anch = cr[:, int(c['prior_axis'])] < 0
+        else:
+            raise ValueError(f"prior_conds {pc!r}: all, every, frac or side")
+        if not bool(anch.any()):
+            raise ValueError(f'prior_conds {pc!r} anchors no training row')
+        keep = torch.ones(n, M, dtype=torch.bool)
         g = torch.Generator().manual_seed(int(c['holes_seed']) + 515)
-        keep = torch.ones(K, M, dtype=torch.bool)
-        if mode == 'holes':
+        if mode in ('holes', 'sg', 'mol'):
             h = int(c['holes_n'])
             if not 0 < h < M:
                 raise ValueError(f'holes_n {h}: between 1 and M - 1 = {M - 1}')
             perm = torch.randperm(M, generator=g)
-            for k in range(K):   # condition k misses the next h basins of one random order (cyclic)
-                keep[k, perm[(k * h + torch.arange(h)) % M]] = False
+            sel = {'holes': torch.arange(n), 'sg': k.cpu(), 'mol': mol.cpu()}[mode]
+            for i in range(n):   # row i misses the next h basins of one random order (cyclic) from its row / k / molecule
+                keep[i, perm[(int(sel[i]) * h + torch.arange(h)) % M]] = False
             if not bool(keep.any(0).all()):
-                raise ValueError(f'prior_holes holes: K {K} x holes_n {h} leaves a basin missed in every condition')
-        else:   # one basin per tercile of the mean mass over the training conditions, missed everywhere
-            pm = t.mode_mass(self.C).mean(0).cpu()
+                raise ValueError(f'prior_holes {mode}: {n} rows x holes_n {h} leaves a basin missed in every condition')
+        elif mode == 'sys':   # one basin per tercile of the mean mass over the training conditions, missed everywhere
+            pm = t.mode_mass(C).mean(0).cpu()
             order = pm.argsort(descending=True)
             if M < 3:
                 raise ValueError('prior_holes sys misses one basin per mass tercile: needs M >= 3')
             for part in order.tensor_split(3):
                 keep[:, part[torch.randint(part.numel(), (1,), generator=g)]] = False
-        if not bool(keep.any(1).all()):
+        keep = keep.to(self.dev)
+        if int(c['holes_own']):   # own basins of condition k missed by every row of k (generator holes_seed + 616)
+            go = torch.Generator().manual_seed(int(c['holes_seed']) + 616)
+            for kk, units in enumerate(t.own_units):
+                gone = [units[i] for i in torch.randperm(len(units), generator=go)[:int(c['holes_own'])].tolist()]
+                cells = torch.isin(t.meta, torch.tensor(gone, device=self.dev)) & t.own[kk]
+                keep[(k == kk)[:, None] & cells[None]] = False
+        present = lambda X: t.mode_mass(X) >= float(c['prior_p_min'])
+        keep = keep & anch[:, None] & present(C)
+        if not bool(keep[anch].any(1).all()):
             raise ValueError('prior_holes leaves a condition with no found basin')
-        return keep.to(self.dev)
+        self.anch = anch
+        return keep, keep[self.near_h] & present(Ch)
 
     def _anchors(self, C):
         """Stored rows of the conditions C: m_s exact draws each, each kicked `kicks` times. (x [n, N] float32,
@@ -571,13 +722,24 @@ class Arm:
         else:
             raise ValueError(f"anchor_mode {c['anchor_mode']!r}: p, equal or subset")
         idx = torch.arange(C.shape[0], device=self.dev).repeat_interleave(c['m_s'])
-        if self.prior_keep is not None:   # prior_holes: drop the draws from basins this condition's prior misses
-            kr = self.prior_keep[self.t.cond_index(C)[idx], m]
+        if self.prior_keep is not None:   # a restricted prior: drop the draws from basins this row's prior misses
+            keep = self.prior_keep if C is self.C else self.prior_keep_h
+            kr = keep[idx, m]
             x, m, idx = x[kr], m[kr], idx[kr]
         cov = torch.zeros(C.shape[0], c['M'], dtype=torch.bool, device=self.dev)
         cov[idx, m] = True
-        if not bool(cov.any(1).all()):   # a condition with no found basin would have no MLE or TB stored rows
+        # a condition with no found basin would have no MLE or TB stored rows: refused on the anchored training rows
+        # (unanchored rows have none by design); a held-out set only when it is entirely empty
+        if self.prior_keep is None:
+            empty = not bool(cov.any(1).all())
+        elif C is self.C:
+            empty = not bool(cov[self.anch].any(1).all())
+        else:
+            empty = not bool(cov.any())
+        if empty:
             raise ValueError('a condition has no found basin (no anchor): its prior is empty')
+        if C is self.C:
+            self.found_any = cov.any(0)
         cnt = torch.zeros(C.shape[0], c['M'], dtype=torch.long, device=self.dev)
         cnt.index_put_((idx, m), torch.ones_like(idx), accumulate=True)
         x0, idx0 = x.float(), idx
@@ -592,8 +754,36 @@ class Arm:
             mrow = mode.repeat_interleave(c['mle_copies'], 0)
         else:
             raise ValueError(f"mle_rows {c['mle_rows']!r}: draws or centres")
-        x = self.kick_rows(x, c['kick_law'], c['noise'], c['kick_lo'], c['kick_hi'], self.gen, modes=mrow)
+        x = self.kick_rows(x, c['kick_law'], c['noise'], c['kick_lo'], c['kick_hi'], self.gen, modes=mrow,
+                           conds=C[idx])
         return x.float(), idx, cov, x0, idx0, cnt
+
+    def _cells(self):
+        """The training cells' classes (cell_classes) and the held-out rows' (their nearest same-condition training
+        row's, near_h), with each held-out cell's own distance to its nearest same-condition evidence row; self.cells
+        (written to cells.json by run) and self.prior_summary (summary 'prior'). No RNG."""
+        t, C, Ch = self.t, self.C, self.Ch
+        k, mol, cr = self._rows(C)
+        kh, _, crh = self._rows(Ch)
+        own = t.own[k] if t.own is not None else torch.zeros_like(self.cov)
+        self.cls, ev = cell_classes(self.cov, own, mol, k, cr)
+        self.cls_h = self.cls[self.near_h]
+        evm = self.cov & ~own
+        dh = torch.cdist(crh.double(), cr.double()) if cr.shape[1] else torch.zeros(Ch.shape[0], C.shape[0],
+                                                                                    dtype=torch.float64, device=self.dev)
+        same = kh[:, None] == k[None]
+        inf = torch.full_like(dh, math.inf)
+        ev_h = torch.where(same[:, :, None] & evm[None], dh[:, :, None], inf[:, :, None]).min(1).values
+        anch = self.anch if self.anch is not None else torch.ones(C.shape[0], dtype=torch.bool, device=self.dev)
+        d_anch = torch.where(same & anch[None], dh, inf).min(1).values
+        fin = lambda v: [[None if not math.isfinite(x) else round(x, 6) for x in r] for r in v.tolist()]
+        self.cells = {'codes': {str(k_): v for k_, v in {0: 'found', **CELL_TAGS}.items()},
+                      'classes': self.cls.tolist(), 'own': own.tolist(), 'anch': anch.tolist(), 'ev_dist': fin(ev),
+                      'near_h': self.near_h.tolist(), 'classes_h': self.cls_h.tolist(), 'ev_dist_h': fin(ev_h),
+                      'anch_dist_h': [None if not math.isfinite(x) else round(x, 6) for x in d_anch.tolist()]}
+        self.prior_summary = {'cells': {tag: int((self.cls == code).sum()) for code, tag in {0: 'found', **CELL_TAGS}.items()},
+                              'n_found_any': int(self.found_any.sum()), 'n_anch': int(anch.sum()),
+                              'cc_sep_min': t.cc_sep_min}
 
     def _mirror(self, x, centre):
         """Each row x reflected through its basin centre (wrapped offset on circular rows, folded back onto the chart):
@@ -712,8 +902,8 @@ class Arm:
             m = t.resp(xv, cc[ok]).argmax(-1)
             d = (gq[ok] - gp[ok]).double()
             if getattr(t, 'rot', False):
-                d = torch.einsum('nd,nde->ne', d, t.R[m])
-            rb = (d * t.sig_of(m)).float()
+                d = torch.einsum('nd,nde->ne', d, t.R_of(cc[ok], m))
+            rb = (d * t.sig_of(m, cc[ok])).float()
             a = ((rb ** 2).sum(1) / N).clamp_min(1e-12).sqrt()
             e = torch.where(a < 1.0, 0.5 * a ** 2, a - 0.5)
         else:
@@ -940,6 +1130,105 @@ class Arm:
         raise ValueError(f'force_anneal {kind!r}: const, down or up')
 
     @staticmethod
+    def _refuse_families(c):
+        """The condition-family knobs' refusals (_refuse_inert): a knob outside its set, one that would be ignored, and
+        a restricted prior with a path that trains on exact draws or log Z of p (the oracle would fill its holes)."""
+        bad = []
+        g = lambda k: c.get(k, DEFAULTS[k])
+        K, dc, hier = int(g('n_disc')), int(g('d_c')), bool(g('hier'))
+        rot_ok = hier or int(g('rot'))
+        if g('disc_op') not in ('', 'sperm', 'sperm_t'):
+            bad.append(f"disc_op {g('disc_op')!r}: '', 'sperm' or 'sperm_t'")
+        elif g('disc_op') and (K < 2 or not rot_ok):
+            bad.append('disc_op maps conditions by torus isometries: needs n_disc >= 2 and a rotated target (rot 1 or '
+                       'hier)')
+        rho = float(g('disc_rho'))
+        if not 0.0 <= rho <= 1.0:
+            bad.append(f'disc_rho {rho}: a share of the metastable basins, in [0, 1]')
+        elif rho > 0 and not (hier and K >= 2):
+            bad.append('disc_rho (own basins per condition) needs hier and n_disc >= 2')
+        if g('cond_in') not in ('onehot', 'op', 'both'):
+            bad.append(f"cond_in {g('cond_in')!r}: onehot, op or both")
+        elif g('cond_in') != 'onehot' and not g('disc_op'):
+            bad.append("cond_in 'op' / 'both' feeds the operations: needs disc_op")
+        if int(g('holes_own')) < 0 or (int(g('holes_own')) > 0 and not rho > 0):
+            bad.append('holes_own misses own basins: needs disc_rho > 0 (and holes_own >= 0)')
+        n_mol = int(g('n_mol'))
+        if n_mol < 0 or (n_mol > 0 and not (hier and dc >= 1 and K >= 2)):
+            bad.append('n_mol (molecules x conditions) needs hier, d_c >= 1 and n_disc >= 2')
+        if hier and dc >= 1 and K >= 2 and n_mol < 1:
+            bad.append('hier with d_c >= 1 and n_disc >= 2 is the mixed family: needs n_mol >= 1')
+        cc_set = [k for k in CC_KEYS if g(k) != DEFAULTS[k]]
+        if cc_set and not (hier and dc >= 1):
+            bad.append(f'{cc_set} shape the cc fields: need hier and d_c >= 1')
+        for prop in ('pos', 'w', 'width', 'level'):
+            if float(g(f'cc_{prop}_rough')) != 0.0 and float(g(f'cc_{prop}_amp')) == 0.0:
+                bad.append(f'cc_{prop}_rough acts only with cc_{prop}_amp != 0')
+        if int(g('cc_gates')) == 0 and any(g(k) != DEFAULTS[k] for k in ('cc_gate_thr', 'cc_gate_sharp', 'cc_gate_rough')):
+            bad.append('cc_gate_thr / cc_gate_sharp / cc_gate_rough act only with cc_gates > 0')
+        if int(g('cc_step_n')) == 0 and any(g(k) != DEFAULTS[k] for k in ('cc_step_sharp', 'cc_step_shift', 'cc_step_w')):
+            bad.append('cc_step_sharp / cc_step_shift / cc_step_w act only with cc_step_n > 0')
+        if int(g('cc_gates')) == 0 and int(g('cc_step_n')) == 0 and float(g('cc_off')) != DEFAULTS['cc_off']:
+            bad.append('cc_off acts only with cc_gates or cc_step_n > 0')
+        amps = [float(g(f'cc_{p}_amp')) for p in ('pos', 'w', 'width', 'level')]
+        if (all(a == 0.0 for a in amps) and int(g('cc_gates')) == 0
+                and any(g(k) != DEFAULTS[k] for k in ('cc_freq', 'cc_oct', 'cc_lac', 'cc_feat'))):
+            bad.append('cc_freq / cc_oct / cc_lac / cc_feat shape the fields: act only with a cc amplitude or cc_gates')
+        if min(int(g('cc_gates')), int(g('cc_step_n')), int(g('cc_oct')) - 1, int(g('cc_feat')) - 1) < 0:
+            bad.append('cc_gates / cc_step_n >= 0, cc_oct / cc_feat >= 1')
+        if hier and dc >= 1:   # the cc path reads its own fields: the phi-feature target knobs do nothing there
+            inert = [k for k in ('smooth', 'mode_amp', 'weight_spread', 'level_amp', 'n_feat') if g(k) != DEFAULTS[k]]
+            if inert:
+                bad.append(f'{inert} shape the phi-feature target, which the cc path (hier, d_c >= 1) does not read')
+        for key in ('cond_draw', 'held_draw'):
+            v = g(key)
+            if v not in ('uniform', 'grid', 'sobol', 'mid') or (key == 'cond_draw' and v == 'mid'):
+                bad.append(f"{key} {v!r}: uniform, grid, sobol{' or mid' if key == 'held_draw' else ''}")
+            elif v in ('grid', 'mid') and dc != 1:
+                bad.append(f'{key} {v} needs d_c 1')
+            elif v == 'sobol' and dc < 1:
+                bad.append(f'{key} sobol needs d_c >= 1')
+        if g('held_draw') == 'mid':
+            want = (n_mol - 1) * K if n_mol else int(g('n_cond')) - 1
+            if g('cond_draw') != 'grid' or int(g('n_held')) != want:
+                bad.append(f"held_draw mid (the training grid's midpoints) needs cond_draw grid and n_held {want}")
+        ph, pc = g('prior_holes'), g('prior_conds')
+        if ph in ('sg', 'mol') and n_mol < 2:
+            bad.append(f"prior_holes {ph} designs holes across molecules x conditions: needs n_mol >= 2")
+        if pc not in ('all', 'every', 'frac', 'side'):
+            bad.append(f"prior_conds {pc!r}: all, every, frac or side")
+        if int(g('prior_every')) != 1 and pc != 'every':
+            bad.append('prior_every acts only with prior_conds every')
+        if int(g('prior_every')) < 1:
+            bad.append('prior_every >= 1')
+        if float(g('prior_frac')) != 1.0 and pc != 'frac':
+            bad.append('prior_frac acts only with prior_conds frac')
+        if not 0.0 < float(g('prior_frac')) <= 1.0:
+            bad.append('prior_frac in (0, 1]')
+        if int(g('prior_axis')) != 0 and pc != 'side':
+            bad.append('prior_axis acts only with prior_conds side')
+        if pc == 'side' and dc <= int(g('prior_axis')):
+            bad.append(f"prior_conds side reads real column prior_axis {g('prior_axis')}: needs d_c > it")
+        if not 0.0 <= float(g('prior_p_min')) < 1.0:
+            bad.append('prior_p_min in [0, 1)')
+        if g('tb_conds') not in ('all', 'anchored'):
+            bad.append(f"tb_conds {g('tb_conds')!r}: all or anchored")
+        elif g('tb_conds') == 'anchored' and pc == 'all':
+            bad.append("tb_conds anchored with prior_conds all: every row is anchored (inert)")
+        if prior_restricted(c):
+            leak = [k for k, on in (('mle_fresh 1', int(g('mle_fresh'))), ("tb_live 'exact'", g('tb_live') == 'exact'),
+                                    ("spline_init 'quantile'", g('spline_init') == 'quantile'),
+                                    (f"center {g('center')!r}", g('center') in ('exact', 'exact_nolift'))) if on]
+            if leak:
+                bad.append(f'{leak} with a restricted prior ({[k for k in PRIOR_KEYS if g(k) != DEFAULTS[k]]}): '
+                           f'trains on exact draws or log Z of p, so a basin the prior misses would be found by the '
+                           f'oracle')
+            if int(g('eval_conds')) < int(g('n_cond')):
+                bad.append(f"eval_conds {g('eval_conds')} < n_cond {g('n_cond')} with a restricted prior: the cell-class "
+                           f"readouts would drop rows")
+        return bad
+
+    @staticmethod
     def _refuse_inert(c):
         """Refuse a config whose knob would be silently ignored (the run would train like one without it, under its
         label): optimiser betas for an optimiser the TB phase does not build, clip-reference knobs with the adaptive
@@ -953,8 +1242,12 @@ class Arm:
         if (float(c['disc_w']), float(c['disc_level'])) != (0.0, 0.0) and int(c['n_disc']) < 1:
             bad.append('disc_w / disc_level shift discrete conditions: need n_disc >= 1 (1 = the one-condition '
                        'reduction, where the centred shifts are zero by design)')
-        if not c['prior_holes'] and (int(c['holes_seed']), int(c['holes_n'])) != (0, 6):
+        bad += Arm._refuse_families(c)
+        if not c['prior_holes'] and int(c['holes_n']) != 6:
             bad.append('holes_seed / holes_n act only with prior_holes')
+        if int(c['holes_seed']) != 0 and not (c['prior_holes'] or c['prior_conds'] == 'frac' or int(c['holes_own'])):
+            bad.append('holes_seed / holes_n act only with prior_holes (holes_seed also with prior_conds frac or '
+                       'holes_own)')
         if c['prior_holes'] == 'sys' and int(c['holes_n']) != 6:
             bad.append('holes_n acts only with prior_holes holes (sys misses one basin per mass tercile)')
         if c['head_target'] not in ('lme', 'mean', 'rlme', 'bridge', 'mix'):
@@ -1072,9 +1365,10 @@ class Arm:
         if bad:
             raise ValueError('knobs that would do nothing: ' + '; '.join(bad))
 
-    def kick_rows(self, x, law, noise, lo, hi, gen, modes=None):
+    def kick_rows(self, x, law, noise, lo, hi, gen, modes=None, conds=None):
         """Rows x [n, N] (float64) kicked by `law`: 'gauss' N(0, noise^2) per row (none at noise 0); 'loguni' a uniform
-        direction at radius sigma x 10^U(log10 lo, log10 hi)."""
+        direction at radius sigma x 10^U(log10 lo, log10 hi). conds [n]: each row's condition ('hess' reads the basin's
+        frame and widths there; required when they depend on the condition)."""
         if law == 'gauss':
             return self.t.kick(x, noise, gen=gen) if noise > 0 else x
         if law == 'hess':   # Gaussian kicks shaped by each basin's own widths (the crystal's Hessian at the minimum):
@@ -1083,10 +1377,10 @@ class Arm:
             # by its rotation R_m, as the target's exact sampler does (target.sample); unrotated: no turn
             if modes is None:
                 raise ValueError("kick law 'hess' needs each row's basin")
-            sc = (noise / self.t.sigma) * self.t.sig_of(modes).to(x.dtype)
+            sc = (noise / self.t.sigma) * self.t.sig_of(modes, conds).to(x.dtype)
             z = sc * torch.randn(x.shape, dtype=x.dtype, generator=gen, device=x.device)
             if getattr(self.t, 'rot', False):
-                z = torch.einsum('nde,ne->nd', self.t.R[modes].to(x.dtype), z)
+                z = torch.einsum('nde,ne->nd', self.t.R_of(conds, modes).to(x.dtype), z)
             return self.t.fold(x + z)
         if law == 'loguni':
             a, b = math.log10(lo), math.log10(hi)
@@ -1142,8 +1436,8 @@ class Arm:
         e = torch.cat([par, rep])
         law, noise, lo, hi = self._st_law
         ctr, mode, cid = st['ctr'][e], st['mode'][e], st['cid'][e]
-        new = self.kick_rows(ctr.double(), law, noise, lo, hi, self.gen, modes=mode).float()
-        twin = self.kick_rows(ctr.double(), law, noise, lo, hi, self._twin_gen, modes=mode).float()
+        new = self.kick_rows(ctr.double(), law, noise, lo, hi, self.gen, modes=mode, conds=self.C[cid]).float()
+        twin = self.kick_rows(ctr.double(), law, noise, lo, hi, self._twin_gen, modes=mode, conds=self.C[cid]).float()
         dst = torch.cat([torch.arange(n, n + k_app, device=self.dev), rep])
         st['X'][dst] = new
         st['ho'][dst] = self._mirror(new, ctr)
@@ -1305,8 +1599,10 @@ class Arm:
                           for i in range(0, c.shape[0], k)])
 
     @torch.no_grad()
-    def evaluate(self, C, cov, X=None, cid=None):
-        """Readouts on the first eval_conds conditions of C. With the set's stored rows (X, cid): parity statistics,
+    def evaluate(self, C, cov, X=None, cid=None, cls=None, anch=None):
+        """Readouts on the first eval_conds conditions of C. cls [n_cond, M]: each cell's class (cell_classes; the
+        found / missed split is then also given per class, CELL_TAGS), anch [n_cond]: the anchored rows (kl_max_anch /
+        kl_max_unanch). With the set's stored rows (X, cid): parity statistics,
         each row scored by its residual log q(x) - log p(x) (log p = log R - log Z, exact; 0 everywhere iff q = p), for
         q's own draws ('q_') and for the stored rows ('st_'): quantiles of log p (where the rows sit in the target) and
         of the residual; and self._parity, a sample for the parity plot (log q against log p, by source)."""
@@ -1374,7 +1670,14 @@ class Arm:
         lrat = (mass_q.clamp_min(1e-6).log() - mass_p.clamp_min(1e-12).log()).abs()
         out['kl_by_cond'] = [round(float(v), 5) for v in kl_pq]
         out['logz_head_err_max'] = float((head - log_z).abs().max())
-        for tag, sel in (('found', cov), ('missed', ~cov)):
+        splits = [('found', cov), ('missed', ~cov)]
+        if cls is not None:   # the cell classes (cell_classes): same readouts per class
+            splits += [(tag, cls[:n] == code) for code, tag in CELL_TAGS.items()]
+        if anch is not None:   # worst KL over the anchored / unanchored rows
+            a_ = anch[:n]
+            out['kl_max_anch'] = float(kl_pq[a_].max()) if bool(a_.any()) else None
+            out['kl_max_unanch'] = float(kl_pq[~a_].max()) if bool((~a_).any()) else None
+        for tag, sel in splits:
             out[f'cov_lost_{tag}'] = int((lost3 & sel).sum())
             out[f'cov_of_{tag}'] = int((big3 & sel).sum())
             out[f'cov_lost_{tag}_by_cond'] = (lost3 & sel).sum(1).tolist()
@@ -1421,7 +1724,7 @@ class Arm:
                 w = torch.exp(lw - lqm[:, None])
                 se_m[:, m] = w.std(1) / math.sqrt(2 * K)                          # ~ SE of ln(q_m_hat)
                 mm = torch.full((n * K,), m, dtype=torch.long, device=self.dev)
-                sg = t.sig_of(mm)
+                sg = t.sig_of(mm, rk)
                 cq = ((t.offsets(xqk, rk, mm) / sg) ** 2).sum(1).view(n, K) < R2
                 cp = ((t.offsets(xm, rk, mm) / sg) ** 2).sum(1).view(n, K) < R2
                 incore |= cq
@@ -1446,7 +1749,7 @@ class Arm:
             out['strat_core_out12'] = int(((lrc_m.abs() > bandc) & big3).sum())
             out['strat_core_lost'] = int(((lrc_m + 2 * sec_m < math.log(0.1)) & big3).sum())
             out['strat_core_se_max'] = float(sec_m[big3].max()) if bool(big3.any()) else None
-            for tag, sel in (('found', cov), ('missed', ~cov)):   # the core readout split by the prior (see above):
+            for tag, sel in splits:   # the core readout split by the prior (see above):
                 # worst |ln q_m / p_m| over cells with p >= HIER_POP_MIN, and lost cells (p >= 1e-3, beyond 2 SE)
                 s2 = sel & (mass_p >= self.HIER_POP_MIN)
                 out[f'strat_core_max_lr_{tag}'] = float(lrc_m[s2].abs().max()) if bool(s2.any()) else None
@@ -1534,9 +1837,15 @@ class Arm:
                'pop_err_kt': float(lr[big].max()) if bool(big.any()) else None}
         hier = getattr(t, 'hier', None) is not None
         if hier:
+            gk = getattr(t, 'groups_k', None)   # own basins: each condition's own group ids
             for lvl, gid in t.groups.items():
-                oh = torch.nn.functional.one_hot(gid, int(gid.max()) + 1).to(mass_p.dtype)   # [M, G]
-                gq, gp = mass_q @ oh, mass_p @ oh
+                if gk is None:
+                    oh = torch.nn.functional.one_hot(gid, int(gid.max()) + 1).to(mass_p.dtype)   # [M, G]
+                    gq, gp = mass_q @ oh, mass_p @ oh
+                else:
+                    gn = gk[lvl][t.cond_index(rep[::rep.shape[0] // n])]                     # [n, M]
+                    oh = torch.nn.functional.one_hot(gn, int(gk[lvl].max()) + 1).to(mass_p.dtype)   # [n, M, G]
+                    gq, gp = torch.einsum('nm,nmg->ng', mass_q, oh), torch.einsum('nm,nmg->ng', mass_p, oh)
                 bg = gp >= self.THERMAL_P_MIN
                 bp = gp >= self.HIER_POP_MIN   # population judged where the eval draws can resolve it
                 gl = (gq.clamp_min(1e-6).log() - gp.clamp_min(1e-12).log()).abs()
@@ -1553,7 +1862,7 @@ class Arm:
             m = torch.multinomial(pr, 1, generator=torch.Generator(device=resp.device).manual_seed(0)).squeeze(-1)
         else:
             m = resp.argmax(-1)                                                # [nS] hardest basin
-        k2 = (t.offsets(x, rep, m) / t.sig_of(m)) ** 2                         # [nS, N] (wrapped)
+        k2 = (t.offsets(x, rep, m) / t.sig_of(m, rep)) ** 2                    # [nS, N] (wrapped)
         Ts = []
         if hier:
             for ci in range(n):
@@ -1599,7 +1908,7 @@ class Arm:
         t, M, N = self.t, self.cfg['M'], self.cfg['N']
         none = {'width_t_med': None, 'width_t': None, 'width_kl': None, 'width_r2': None, 'width_res_bins': None,
                 'width_kept': 0.0}
-        k2 = (t.offsets(x, c, m) / t.sig_of(m)) ** 2                            # [nS, N] (per-mode, per-row widths)
+        k2 = (t.offsets(x, c, m) / t.sig_of(m, c)) ** 2                         # [nS, N] (per-mode, per-row widths)
         S = x.shape[0] // n
         cond = torch.arange(n, device=self.dev).repeat_interleave(S)
         g = cond * M + m
@@ -1620,7 +1929,7 @@ class Arm:
         aniso = getattr(t, 'aniso', 1.0) != 1.0
         if aniso:   # stretched basins: one width per class (each draw's basin's stiff rows, its soft rows), not per
             # row index (a row is stiff in some basins and soft in others)
-            stiff = (t.sig_of(m) < t.sigma)[keep][ok]
+            stiff = (t.sig_of(m, c) < t.sigma)[keep][ok]
             k2 = torch.stack([(k2 * stiff).sum(1), (k2 * ~stiff).sum(1)], 1)
         D = k2.shape[1]
         X = k2 - (torch.zeros(G, D, dtype=torch.float64, device=self.dev).index_add_(0, g, k2) / cnt[:, None])[g]
@@ -1744,7 +2053,7 @@ class Arm:
         rec = {'phase': self.phase, 'step': self.step, 'wall_s': round(wall, 2), **extra}
         self.flow.eval()
         self._parity = None
-        rec['train'] = self.evaluate(self.C, self.cov, self.X, self.cid)
+        rec['train'] = self.evaluate(self.C, self.cov, self.X, self.cid, self.cls, self.anch)
         rec['train'].update(getattr(self, '_quick', None) or {})   # the extra KL readouts (run_tb, same eval step)
         self._quick = None
         if getattr(self, 'Xtb', None) is not None:
@@ -1762,7 +2071,8 @@ class Arm:
                                             'p': [[round(v, 4) for v in r] for r in self._modes['p'].tolist()],
                                             'anchors': self.ancnt[:self._modes['q'].shape[0]].tolist()}) + '\n')
         if int(c['eval_held']):
-            rec['held'] = self.evaluate(self.Ch, self.covh, self.Xh, self.cidh)
+            rec['held'] = self.evaluate(self.Ch, self.covh, self.Xh, self.cidh, self.cls_h,
+                                        None if self.anch is None else self.anch[self.near_h])
         else:   # eval_held 0: no held-out evaluation; 'held' repeats 'train' so every reader keeps working
             rec['held'], rec['held_is_train'] = rec['train'], True
         self.flow.train()
@@ -1879,13 +2189,14 @@ class Arm:
             if c['mle_fresh']:   # unlimited data: fresh exact draws, kicked like the anchors
                 ci = torch.randint(0, self.C.shape[0], (c['mle_batch'],), device=self.dev, generator=self.gen)
                 x, mx = self.t.sample(self.C[ci], gen=self.gen)
-                x = self.kick_rows(x, c['kick_law'], c['noise'], c['kick_lo'], c['kick_hi'], self.gen, modes=mx)
+                x = self.kick_rows(x, c['kick_law'], c['noise'], c['kick_lo'], c['kick_hi'], self.gen, modes=mx,
+                                   conds=self.C[ci])
                 loss = -self.flow.log_prob(x.float(), Cf[ci]).mean()
                 fx, fc = x, ci
             elif c['mle_live']:   # fresh kicks of the minima every step (no fixed store)
                 j = torch.randint(0, live_c.shape[0], (c['mle_batch'],), device=self.dev, generator=self.gen)
                 x = self.kick_rows(live_x[j], c['kick_law'], c['noise'], c['kick_lo'], c['kick_hi'], self.gen,
-                                   modes=live_m[j])
+                                   modes=live_m[j], conds=self.C[live_c[j]])
                 loss = -self.flow.log_prob(x.float(), Cf[live_c[j]]).mean()
                 fx, fc = x, live_c[j]
             else:
@@ -2252,7 +2563,8 @@ class Arm:
             rm = float(c['tb_reach_mult'])
             self._tb_centres, self._tb_modes = Xc, mode.repeat_interleave(reps, 0)   # for tb_live 'kicks'
             Xtb = self.kick_rows(Xc, c['tb_kick_law'], c['tb_noise'] * rm, c['tb_kick_lo'] * rm, c['tb_kick_hi'] * rm,
-                                 g, modes=mode.repeat_interleave(reps, 0)).float()
+                                 g, modes=mode.repeat_interleave(reps, 0),
+                                 conds=self.C[cond.repeat_interleave(reps, 0)]).float()
             cidtb = cond.repeat_interleave(reps, 0)
             self.Xho_tb = self._mirror(Xtb, Xc)   # overfit sensor: each stored row's mirror through its minimum
             self.cidho_tb = cidtb
@@ -2260,7 +2572,8 @@ class Arm:
             # on (needs no symmetry of the basin or the kick law, unlike the mirror)
             gh = torch.Generator(device=self.dev).manual_seed(40_000 + max(c['tb_seed'], 0))
             self.Xho2_tb = self.kick_rows(Xc, c['tb_kick_law'], c['tb_noise'] * rm, c['tb_kick_lo'] * rm,
-                                          c['tb_kick_hi'] * rm, gh, modes=self._tb_modes).float()
+                                          c['tb_kick_hi'] * rm, gh, modes=self._tb_modes,
+                                          conds=self.C[cond.repeat_interleave(reps, 0)]).float()
         elif c['tb_rows'] != 'anchors':
             raise ValueError(f"tb_rows {c['tb_rows']!r}: anchors, centres or centres_kicked")
         self.Xtb, self.cidtb = Xtb, cidtb
@@ -2355,16 +2668,28 @@ class Arm:
         counts = torch.bincount(cidtb, minlength=self.C.shape[0])
         starts = torch.cumsum(counts, 0) - counts
         B, nf, nb = min(c['conds_per_step'], self.C.shape[0]), c['fwd_per_cond'], c['bwd_per_cond']
+        # tb_conds 'anchored': each step's conditions drawn from the anchored training rows only (every one has stored
+        # rows: _anchors refuses an empty anchored row), so no TB draw explores an unanchored row
+        anch_rows = self.anch.nonzero().flatten() if c['tb_conds'] == 'anchored' else None
+        if anch_rows is not None and int(c['conds_per_step']) > anch_rows.numel():
+            raise ValueError(f"tb_conds anchored: conds_per_step {c['conds_per_step']} exceeds the {anch_rows.numel()} "
+                             f"anchored training rows")
+
+        def draw_conds():
+            if anch_rows is None:
+                return torch.randperm(self.C.shape[0], device=self.dev, generator=self.gen)[:B]
+            return anch_rows[torch.randperm(anch_rows.numel(), device=self.dev, generator=self.gen)[:B]]
         # a condition with no stored row (its prior found nothing) contributes none: the draw below drops its slots
         # (before 2026-12-10 it took the next condition's rows under its own label). A step must keep some stored row
+        # (under tb_conds 'all' by this refusal: fewer than B empty rows leave every step at least one non-empty draw)
         empty_c = counts == 0
-        if c['tb_live'] in ('kicks', 'off') and int(empty_c.sum()) >= B:
+        if c['tb_live'] in ('kicks', 'off') and anch_rows is None and int(empty_c.sum()) >= B:
             raise ValueError(f'{int(empty_c.sum())} training conditions have no stored row and conds_per_step is {B}: '
                              f'a TB step could draw only those and have no stored row')
         drop_empty = c['tb_live'] in ('kicks', 'off') and bool(empty_c.any())
         n_kicked = 0   # stored rows kicked afresh by tb_live 'kicks' (one call each)
         for s in range(c['head_prefit']):   # the level head alone, onto each condition's log-mean-exp of q's log w
-            ci = torch.randperm(self.C.shape[0], device=self.dev, generator=self.gen)[:B]
+            ci = draw_conds()
             cf = ci.repeat_interleave(nf)
             with torch.no_grad():
                 xf = self.flow.sample(cf.shape[0], self.C[cf].float())
@@ -2382,7 +2707,7 @@ class Arm:
             mult = lr_schedule_value(seg, s)[0]
             for g in opt.param_groups:
                 g['lr'] = c['tb_lr'] * mult
-            ci = torch.randperm(self.C.shape[0], device=self.dev, generator=self.gen)[:B]
+            ci = draw_conds()
             cf = ci.repeat_interleave(nf)
             # live: replay off, the cadence's step (k_live: replay_live_every, or round(k_eff) under the tether), or a
             # drawn condition with fewer stored rows a replay draw may use than a batch (with replay_max_age: rows at
@@ -2410,7 +2735,8 @@ class Arm:
                 e = order[j]
                 rm_ = float(c['tb_reach_mult'])
                 xb = self.kick_rows(self._tb_centres[e], c['tb_kick_law'], c['tb_noise'] * rm_, c['tb_kick_lo'] * rm_,
-                                    c['tb_kick_hi'] * rm_, self.gen, modes=self._tb_modes[e]).float()
+                                    c['tb_kick_hi'] * rm_, self.gen, modes=self._tb_modes[e],
+                                    conds=self.C[cidtb[e]]).float()
             elif c['tb_live'] == 'exact':   # oracle: exact draws of p at the same rows' conditions
                 xb = self.t.sample(self.C[cb], gen=self.gen)[0].float()
             elif c['tb_live'] == 'off':
@@ -2424,7 +2750,7 @@ class Arm:
                     rm_ = float(c['tb_reach_mult'])
                     new = self.kick_rows(self._tb_centres[e].double(), c['tb_kick_law'], c['tb_noise'] * rm_,
                                          c['tb_kick_lo'] * rm_, c['tb_kick_hi'] * rm_, self.gen,
-                                         modes=self._tb_modes[e]).float()
+                                         modes=self._tb_modes[e], conds=self.C[cidtb[e]]).float()
                     sp = spent[:, None]
                     Xtb.index_copy_(0, e, torch.where(sp, new, Xtb[e]))   # (a row drawn twice: either kick lands)
                     self.Xho_tb.index_copy_(0, e, torch.where(sp, self._mirror(new, self._tb_centres[e]), self.Xho_tb[e]))
@@ -2887,6 +3213,8 @@ class Arm:
         self.parity = open(os.path.join(out, 'parity.jsonl'), 'w', buffering=1)
         json.dump(self.cfg, open(os.path.join(out, 'config.json'), 'w'), indent=1)
         self.per_mode = open(os.path.join(out, 'per_mode.jsonl'), 'w', buffering=1)
+        if self.cls is not None:   # the cell classes, once (cell_classes; no RNG)
+            json.dump(self.cells, open(os.path.join(out, 'cells.json'), 'w'))
         if self.start is not None:   # a saved MLE start: its MLE records, then one fresh eval of the loaded state
             s = self.start
             with open(os.path.join(out, 'metrics.jsonl'), 'a') as f:
@@ -2940,7 +3268,12 @@ class Arm:
                 # conditional toy (2026-12-11): worst condition and the prior's found / missed cells
                 'kl_max', 'logz_head_err_max', 'cov_lost_found', 'cov_lost_missed', 'pop_err_found',
                 'pop_err_missed', 'mass_err_found', 'mass_err_missed', 'strat_core_max_lr_found',
-                'strat_core_max_lr_missed', 'strat_core_lost_found', 'strat_core_lost_missed')
+                'strat_core_max_lr_missed', 'strat_core_lost_found', 'strat_core_lost_missed',
+                # condition families (2026-12-11): per cell class (cell_classes). Reading rule: a rescue class's held
+                # rate (1 - cov_lost_miss_<c> / cov_of_miss_<c>) is read against miss_orph's in the same run (the
+                # cells no evidence reaches: the TB-exploration floor), at MLE end and at TB end, with cov_of_<c>
+                'kl_max_anch', 'kl_max_unanch') + tuple(f'{k}_{tag}' for tag in CELL_TAGS.values()
+                                                       for k in ('cov_lost', 'cov_of', 'strat_core_max_lr'))
         for dst, recs in ((win, tb[-4:]), (hold, hold_recs)):
             for k in ('train', 'held'):
                 for m in keys:
@@ -2961,6 +3294,9 @@ class Arm:
                 'steps': self.step, 'tb_steps_done': self.step - self.mle_steps, 'last_lr': end.get('lr'),
                 'window4': win, 'hold': hold, 'hold_evals': len(hold_recs), 'first_below_kl_bar': self.first_bar, 'mle_end': mle_end, 'end': end,
                 'final_kl': final_kl,
+                # the prior's cell classes (cell_classes): cells per class, basins found at some row, anchored rows,
+                # the cc separation guard's smallest barrier (kT); absent with the full prior and no own basins
+                **({'prior': self.prior_summary} if self.cls is not None else {}),
                 # where the wall time went (owner 2026-12-07: training share and GPU recruitment are topline speed
                 # targets): evaluation (all readouts, the final KL and their pacing), the training steps' pacing
                 # sleeps, and the rest (training: MLE + TB steps and host overhead); gpu_busy = the whole card's mean
