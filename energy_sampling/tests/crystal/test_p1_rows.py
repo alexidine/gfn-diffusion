@@ -1,0 +1,145 @@
+"""P1 rows (p1_rows.py): the row layout, the loader from store files (store_to_p1), the writer from P1 crystals
+(rows_from_crystals) and the builder back to crystals (crystals_from_rows).
+
+What each test would catch:
+  * a P1 box from the loader that is not the crystal of its stored chart point: its energy per molecule differs from
+    the Z' = 1 crystal the trainer builds from the same chart point on the same molecule (store_file.crystal_rows),
+    for any box lattice, in any of three space groups;
+  * the stored energy, source row or box index not carried onto the P1 rows, or a space group whose primitive cell
+    does not divide N let through instead of being counted out;
+  * box draws that are not reproducible with a seeded generator, or not uniform over the a(k) box lattices;
+  * a P1 crystal that does not survive rows_from_crystals -> crystals_from_rows (cell, energy), or a file that does
+    not survive save -> load;
+  * the bytes per row drifting from the layout.
+
+CPU only. Crystals: MXtalTools tests/datasets/mini_acridine.pt and mini_new_csd.pt (skipped when absent).
+
+    python -m pytest -q tests/crystal/test_p1_rows.py
+"""
+from pathlib import Path
+
+import pytest
+import torch
+
+import p1_rows as P1
+import store_file as SF
+
+pytestmark = pytest.mark.fast
+
+MXT_TESTS = None
+try:
+    from mxtaltools.crystal_building import p1_expansion as _PE
+    MXT_TESTS = Path(_PE.__file__).resolve().parents[2] / 'tests' / 'datasets'
+except ImportError:
+    pass
+DROP = ['mace', 'mace_pot', 'mace_gas_pot', 'elj', 'lj', 'reduction_en', 'rdf', 'fingerprint', 'rdf_bins']
+
+
+def _crystals(name, sg, n):
+    path = None if MXT_TESTS is None else MXT_TESTS / name
+    if path is None or not path.exists():
+        pytest.skip(f'{name} not present')
+    torch.set_num_threads(2)
+    data = torch.load(path, weights_only=False)
+    out = []
+    for c in data:
+        if int(c.sg_ind) == sg and int(c.z_prime) == 1:
+            c = c.clone()
+            for k in DROP:
+                if k in c.keys():
+                    delattr(c, k)
+            out.append(c)
+        if len(out) == n:
+            break
+    return out
+
+
+def _store(crystals):
+    """A store file of one chart row per crystal (each its own condition), E = the eLJ energy per molecule of the
+    crystal the trainer builds from the chart point (std_orientation False). The chart reads each crystal's cell and
+    pose in the standard setting on the molecule's stored frame, which need not be the source crystal: the stored
+    chart point defines the crystal every check here compares against."""
+    from data_processing import net_to_store as NS
+    from mxtaltools.crystal_building.zp_doubling import _molecule_of
+    mols, keys, x, sg, radius = [], [], [], [], []
+    for i, c in enumerate(crystals):
+        m = _molecule_of(c)
+        m.identifier = f'mol{i}'
+        mols.append(m)
+        keys.append((f'mol{i}', int(c.sg_ind), 1))
+        x.append(torch.cat([c.cell_lengths.reshape(-1), c.cell_angles.reshape(-1), c.aunit_centroid.reshape(-1)[:3],
+                            c.aunit_orientation.reshape(-1)[:3]]))
+        sg.append(int(c.sg_ind))
+        radius.append(float(m.radius))
+    x, sg, radius = torch.stack(x).double(), torch.tensor(sg), torch.tensor(radius, dtype=torch.float64)
+    s, ok, log_ref, params, _ = NS.chart_points(x, sg, radius)
+    assert bool(ok.all())
+    n = len(crystals)
+    data = dict(format=SF.FORMAT, keys=keys, molecules=mols, mol_of_key=torch.arange(n, dtype=torch.int32),
+                E_min=torch.zeros(n), split=['train'] * n, condition=torch.arange(n, dtype=torch.int32), s=s,
+                E=torch.zeros(n), packing=torch.ones(n), log_ref=log_ref, group=torch.full((n,), -1, dtype=torch.int32),
+                record={})
+    with torch.no_grad():
+        ref = SF.crystal_rows(mols, sg.tolist(), params, [k[0] for k in keys])
+        data['E'] = ref.analyze(['elj'], cutoff=10.0, std_orientation=False)['elj'].float().reshape(-1)
+    return data
+
+
+def test_bytes_per_row():
+    # cell 24 + N (centroid 12 + rotvec 12 + hand 1) + condition 4 + E 4 + source 8 + box 2
+    assert P1.bytes_per_row(8) == 24 + 8 * 25 + 4 + 4 + 8 + 2 == 242
+
+
+@pytest.mark.parametrize('name, sg, N', [('mini_acridine.pt', 14, 8), ('mini_new_csd.pt', 2, 4),
+                                         ('mini_new_csd.pt', 15, 8)])
+def test_every_box_of_a_stored_row_scores_its_stored_energy(name, sg, N):
+    data = _store(_crystals(name, sg, 2))
+    p1 = P1.store_to_p1(data, N, boxes='all')
+    from mxtaltools.crystal_building.p1_expansion import n_box_lattices, primitive_content
+    from mxtaltools.constants.space_group_info import SYM_OPS
+    nb = n_box_lattices(N // primitive_content(SYM_OPS[sg])[0])
+    assert p1['cell'].shape[0] == 2 * nb and p1['n_molecules'] == N
+    assert p1['source'].tolist() == [0] * nb + [1] * nb and p1['box'].tolist() == list(range(nb)) * 2
+    assert torch.equal(p1['E'], data['E'][p1['source']])
+    with torch.no_grad():
+        e = P1.crystals_from_rows(p1).analyze(['elj'], cutoff=10.0, std_orientation=False)['elj'].double() / N
+    assert torch.allclose(e, p1['E'].double(), rtol=1e-3, atol=1e-2), (e, p1['E'])
+
+
+def test_a_group_whose_cell_does_not_divide_n_is_counted_out():
+    data = _store(_crystals('mini_new_csd.pt', 2, 1) + _crystals('mini_new_csd.pt', 14, 1))
+    p1 = P1.store_to_p1(data, 2, boxes='all')  # P-1 (2 per cell) fits; P2_1/c (4) does not
+    assert p1['record']['skipped_rows_by_sg'] == {14: 1}
+    assert set(p1['source'].tolist()) == {0} and p1['box'].tolist() == [0]
+
+
+def test_random_boxes_are_seeded_and_uniform():
+    data = _store(_crystals('mini_new_csd.pt', 2, 1))
+    rows = torch.zeros(1400, dtype=torch.long)
+    a = P1.store_to_p1(data, 4, rows=rows, generator=torch.Generator().manual_seed(3))
+    b = P1.store_to_p1(data, 4, rows=rows, generator=torch.Generator().manual_seed(3))
+    assert torch.equal(a['box'], b['box']) and torch.equal(a['cell'], b['cell'])
+    counts = torch.bincount(a['box'].long(), minlength=7)
+    assert int(counts.min()) > 140 and int(counts.max()) < 260, counts  # 200 expected per box
+
+
+def test_p1_crystals_round_trip_through_rows_and_a_file(tmp_path):
+    from mxtaltools.crystal_building.p1_expansion import expand_crystal
+    parents = _crystals('mini_new_csd.pt', 15, 2)
+    p1s = [expand_crystal(c, 8, box=b, check=False)[0] for c in parents for b in (0, 4)]
+    for i, p in enumerate(p1s):
+        p.identifier = f'xtal{i // 2}'
+    rows = P1.rows_from_crystals(p1s, E=torch.arange(4.0))
+    path = tmp_path / 'p1.pt'
+    P1.save(rows, path)
+    back = P1.load(path)
+    assert back is not None and len(back['keys']) == 2 and back['box'].tolist() == [-1] * 4
+    for k in ('cell', 'centroid', 'rotvec', 'hand', 'E'):
+        assert torch.equal(back[k], rows[k])
+    from mxtaltools.dataset_utils.utils import collate_data_list
+    with torch.no_grad():
+        e_src = collate_data_list([p.clone() for p in p1s], max_z_prime=8).analyze(['elj'], cutoff=10.0)['elj']
+        e_back = P1.crystals_from_rows(back).analyze(['elj'], cutoff=10.0)['elj']
+    cells = torch.stack([torch.cat([p.cell_lengths.reshape(-1), p.cell_angles.reshape(-1)]) for p in p1s])
+    assert torch.allclose(back['cell'], cells, atol=1e-5)
+    assert torch.allclose(e_back, e_src, rtol=1e-4, atol=1e-3), (e_src, e_back)
