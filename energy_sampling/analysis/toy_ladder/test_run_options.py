@@ -1224,7 +1224,8 @@ def test_prior_holes_design():
     """prior_holes on H2-C4's shape (K 4, M 24): 'holes' misses 6 basins per condition and each basin in exactly one
     condition (so every basin is found somewhere and no condition is empty), and the anchors and found masks (from
     which the MLE and TB rows are built) follow it; 'sys' misses the same 3 basins everywhere, one per mass tercile; too many holes, a non-full prior, an
-    inert hole knob and a non-conditional target are refused."""
+    inert hole knob and a non-conditional target are refused. Sizes: H2-C4's K 4 and M 24 in full (m_s 24 < the zoo's 64
+    changes no mask; the flow is not trained)."""
     a = run.Arm(_arm_cfg(4, prior_holes='holes'))
     keep = a.prior_keep
     assert keep.shape == (4, 24)
@@ -1252,7 +1253,9 @@ def test_conditional_readouts_found_missed(tmp_path):
     """A holes run logs, at every eval, the per-condition KL (worst = kl_max), the head's worst log Z error, and the lost
     counts, population and mass errors split by found / missed cells (the split counts add up to the unsplit ones),
     also in the per-basin core readout; TB's stored rows hold only found basins and every condition has some; the
-    final KL is reported per condition, and the summary windows carry the split readouts."""
+    final KL is reported per condition, and the summary windows carry the split readouts. Shrunk: tiny flow, 4 TB
+    steps, 64 eval draws and 16 per basin (the zoo's 16,384 / 1,024); the readouts' bookkeeping does not depend on
+    them, and the full sizes run only in the zoo runs themselves."""
     a, s = arm(str(tmp_path), 'h2c4', **_h2c(4, prior_holes='holes', strat_samples=16, final_eval_samples=256))
     ev = [json.loads(l) for l in open(os.path.join(str(tmp_path), 'h2c4', 'metrics.jsonl'))]
     assert len(ev) >= 3
@@ -1278,7 +1281,8 @@ def test_one_condition_path_is_h2(tmp_path):
     """H2-C1 (n_disc 1 with the shift knobs set) through the conditional code path trains exactly as plain H2 (n_disc
     0): every MLE and TB loss equal, and the same KL at every eval. Bit for bit, because one condition gets no shift
     (centred over one row) and no one-hot column (the flow's condition input has width 0 in both), so the flow, the
-    anchors and every random draw are the same."""
+    anchors and every random draw are the same. Shrunk: tiny flow and few steps; the identity is structural (the same
+    draws at every size), so no full-size run is needed for it."""
     tmp = str(tmp_path)
     arm(tmp, 'c1', **_h2c(1))
     arm(tmp, 'h2', **_h2c(1, n_disc=0, disc_w=0.0, disc_level=0.0))
@@ -1365,8 +1369,10 @@ def test_flow_condition_input_width():
 def test_prior_conds_masks_and_held_out_rows():
     """On a tiny H2-CC arm (8 grid points, 7 held-out midpoints): 'every' 2 anchors rows 0, 2, 4, 6; 'frac' 0.5 anchors
     exactly 4 rows and holes_seed changes which; 'side' anchors c < 0 (rows 0-3); unanchored rows find nothing; with
-    prior_p_min 1e-3 no basin below that mass is found. Each held-out row reads its nearest training row's mask (same
-    distance as the minimum), and its found cells are that mask & its own present basins. Mixed: near_h keeps k."""
+    prior_p_min 1e-3 no basin below that mass is found. Each held-out row reads the union of its nearest training rows'
+    masks (a midpoint: both neighbours; near_h, the first, at the same distance as the minimum), and its found cells
+    are that union & its own present basins. Mixed: near_h keeps k. Shrunk: 8 grid points (the zoo's 16) and 2 x 2
+    mixed rows (the zoo's 4 x 4); the zoo sizes' masks and classes are built by test_zoo_family_problems_build."""
     a = run.Arm(_cfg(H2CC, prior_conds='every', prior_every=2))
     assert a.anch.tolist() == [True, False] * 4 and not bool(a.cov[~a.anch].any()) and bool(a.cov[a.anch].any(1).all())
     f0 = run.Arm(_cfg(H2CC, prior_conds='frac', prior_frac=0.5))
@@ -1378,7 +1384,9 @@ def test_prior_conds_masks_and_held_out_rows():
     assert not bool(s.cov[mm < 1e-3].any()) and bool((mm < 1e-3).any())
     d = torch.cdist(s.Ch[:, 0:1], s.C[:, 0:1])
     assert torch.allclose(d[torch.arange(7), s.near_h], d.min(1).values)
-    assert torch.equal(s.covh, s.prior_keep[s.near_h] & (mh >= 1e-3)) and torch.equal(s.covh, s.prior_keep_h)
+    union = (s.tie_h[:, :, None] & s.prior_keep[None]).any(1)
+    assert torch.equal(s.covh, union & (mh >= 1e-3)) and torch.equal(s.covh, s.prior_keep_h)
+    assert not torch.equal(union, s.prior_keep[s.near_h])   # two anchored neighbours: more than the first one's mask
     mx = run.Arm(_cfg(H2CM, prior_conds='every', prior_every=2))
     assert torch.equal(mx.t.cond_index(mx.Ch), mx.t.cond_index(mx.C)[mx.near_h])
     assert mx.anch.tolist() == [True, True, False, False]   # 'every' picks molecules: molecule 0 in both conditions
@@ -1404,7 +1412,8 @@ def test_class_readouts_with_own_basins(tmp_path):
     """H2 x 4 permuted conditions with own basins (disc_rho 0.25), prior holes and holes_own 1: the cells of each
     condition's missed own basin are orphans; at every eval the per-class counts of judged cells over the miss_* tags
     add up to the missed ones, and found + found_own to the found ones; the summary carries the class counts and
-    cells.json the classes."""
+    cells.json the classes. Shrunk: tiny flow, 4 TB steps, 8 draws per basin; the class bookkeeping does not depend on
+    them, and the full sizes run only in the zoo runs."""
     a, s = arm(str(tmp_path), 'own', **_h2c(4, disc_op='sperm_t', disc_rho=0.25, prior_holes='holes', holes_own=1,
                                              strat_samples=8))
     lost_own = a.t.own[a.t.cond_index(a.C)] & ~a.prior_keep
@@ -1422,7 +1431,8 @@ def test_side_prior_orphans_step_basins_and_tb_stays_anchored(tmp_path):
     """A tiny H2-CS run (step at c = 0) anchored on c < 0 only (prior_conds side, prior_p_min 1e-3), TB on anchored
     rows: the basins that appear only at c > 0 (S+) are orphans in every row (absent where the prior looks, never found
     elsewhere); every condition TB drew fresh rows at, and every stored row's condition, is anchored; kl_max_anch /
-    kl_max_unanch are the worst per-condition KL over rows 0-3 / 4-7."""
+    kl_max_unanch are the worst per-condition KL over rows 0-3 / 4-7. Shrunk: 8 grid points (the zoo's 16), tiny flow,
+    6 TB steps; the zoo sizes' classes are built by test_zoo_family_problems_build, training at them only in zoo runs."""
     kw = dict(H2CC, cc_step_n=4, cc_step_shift=3.0, cc_step_w=1.0, prior_conds='side', prior_p_min=1e-3,
               tb_conds='anchored', tb_steps=6)
     cfg = _cfg(kw)
@@ -1444,7 +1454,8 @@ def test_side_prior_orphans_step_basins_and_tb_stays_anchored(tmp_path):
 
 def test_mixed_hole_designs():
     """Mixed (2 molecules x 2 conditions): 'sg' gives every row of a condition the same hole set (and the two conditions
-    different ones); 'mol' gives every row of a molecule the same set."""
+    different ones); 'mol' gives every row of a molecule the same set. Shrunk: 2 x 2 rows (H2-CM4 has 4 x 4, built by
+    test_zoo_family_problems_build)."""
     sg = run.Arm(_cfg(H2CM, prior_holes='sg', holes_n=6))
     k = sg.t.cond_index(sg.C)
     assert torch.equal(sg.prior_keep[0], sg.prior_keep[2]) and torch.equal(sg.prior_keep[1], sg.prior_keep[3])
@@ -1457,7 +1468,7 @@ def test_mixed_hole_designs():
 
 def test_family_refusals():
     """Each condition-family refusal (a knob outside its set, one that would be ignored, a restricted prior with an
-    oracle path) is raised with its message; target-side ones at construction."""
+    oracle path) is raised with its message; target-side and row-count ones at construction."""
     cases = [
         (dict(disc_op='bad'), "disc_op 'bad'"),
         (dict(disc_op='sperm', n_disc=1), 'needs n_disc >= 2'),
@@ -1489,6 +1500,14 @@ def test_family_refusals():
         (dict(tb_conds='x'), 'all or anchored'),
         (dict(tb_conds='anchored'), 'inert'),
         (dict(H2CC, prior_p_min=1e-3, eval_conds=4), 'cell-class readouts would drop rows'),
+        (dict(_h2c(4, disc_op='sperm_t', disc_rho=0.25), eval_conds=2), 'cell-class readouts would drop rows'),
+        (dict(H2CC, cc_pos_major_rough=0.5), 'cc_pos_major_rough acts only with cc_pos_major_amp'),
+        (dict(H2CC, cc_oct=1), 'need cc_oct >= 2'),
+        (dict(H2CC, cc_oct=1, cc_pos_rough=0.0, cc_lac=2.0), 'need cc_oct >= 2'),
+        (dict(H2CC, cc_width_amp=-0.1), 'cc_width_amp >= 0'),
+        (dict(H2CC, prior_conds='every', prior_every=1), 'that is prior_conds all'),
+        (dict(H2CC, prior_conds='frac', prior_frac=1.0), 'that is prior_conds all'),
+        (dict(H2CC, prior_sys_n=-1), 'prior_sys_n >= 0'),
     ] + [(dict(H2CC, prior_p_min=1e-3, **leak), 'found by the oracle') for leak in (
         dict(mle_fresh=1), dict(tb_live='exact'), dict(spline_init='quantile'), dict(center='exact'),
         dict(center='exact_nolift'))]
@@ -1501,13 +1520,98 @@ def test_family_refusals():
                     (dict(H2CM, prior_holes='mol', holes_n=24), 'between 1 and M - 1'),
                     (dict(H2CC, cc_gates=13), 'at most the 12 sibling pairs'),
                     (dict(H2CC, cc_step_n=25, cc_step_shift=1.0), 'at most the'),
-                    (dict(H2CC, prior_conds='side', tb_conds='anchored', conds_per_step=6, tb_steps=1), 'exceeds the')):
-        cfg = _cfg(kw)
-        if 'exceeds the' in msg:   # refused when TB starts (it counts the anchored rows)
-            with pytest.raises(ValueError, match='exceeds the'):
-                a = run.Arm(cfg)
-                a.out = None
-                a.mle_steps = 0
-                a.run_tb()
+                    (dict(H2CC, prior_conds='frac', prior_frac=0.99, tb_conds='anchored'), 'every training row is '
+                                                                                             'anchored'),
+                    (dict(H2CC, prior_sys_n=24), 'between 1 and M - 1'),
+                    (dict(H2CC, prior_sys_n=3, anchor_mode='p'), "needs anchor_mode 'equal'")):
+        _refused(_cfg(kw), msg, arm_level=True)
+
+
+def test_prior_sys_n_misses_the_same_basins_everywhere():
+    """prior_sys_n 3 on a tiny H2-CC arm (prior_p_min 1e-3): the same 3 basins are missed in every training row, one
+    per tercile of the mean mass (24 basins: 8 per tercile), on top of the p_min mask; every one of their cells is a
+    miss_orph, on training and held-out rows; prior_sys_n 5 takes a second basin from the first two terciles;
+    holes_seed changes the picks. Shrunk: 8 grid points (the zoo's 16; built by test_zoo_family_problems_build)."""
+    a = run.Arm(_cfg(H2CC, prior_p_min=1e-3, prior_sys_n=3))
+    b = run.Arm(_cfg(H2CC, prior_p_min=1e-3))
+    picks = torch.tensor(a.sys_basins)
+    assert len(set(a.sys_basins)) == 3
+    assert torch.equal(a.prior_keep, b.prior_keep & ~torch.isin(torch.arange(24), picks)[None])
+    order = a.t.mode_mass(a.C).mean(0).argsort(descending=True).tolist()
+    assert [order.index(m) // 8 for m in a.sys_basins] == [0, 1, 2]
+    assert bool((a.cls[:, picks] == 4).all()) and bool((a.cls_h[:, picks] == 4).all())
+    a5 = run.Arm(_cfg(H2CC, prior_p_min=1e-3, prior_sys_n=5))
+    assert a5.sys_basins[:3] == a.sys_basins and [order.index(m) // 8 for m in a5.sys_basins[3:]] == [0, 1]
+    a1 = run.Arm(_cfg(H2CC, prior_p_min=1e-3, prior_sys_n=3, holes_seed=1))
+    assert a1.sys_basins != a.sys_basins
+
+
+def test_held_out_ties_read_both_neighbours():
+    """Held-out midpoints (7) of an 8-point grid with 'every' 2 (rows 0, 2, 4, 6 anchored): each midpoint is equidistant
+    from two training rows, one anchored; it reads the union of their masks (so it is anchored, finds what its anchored
+    neighbour found and is present at it), although its first nearest row is unanchored for 3 of them. A held-out cell
+    is classed found exactly where its own prior found it (covh); a cell its neighbour found but absent at the midpoint
+    is miss_mol. Shrunk: 8 grid points (the zoo's 16; built by test_zoo_family_problems_build)."""
+    a = run.Arm(_cfg(H2CC, prior_conds='every', prior_every=2, prior_p_min=1e-3))
+    assert a.tie_h.sum(1).tolist() == [2] * 7
+    assert bool(a.anch_h.all()) and not bool(a.anch[a.near_h].all())
+    nb = (a.tie_h & a.anch[None]).int().argmax(1)                            # the anchored neighbour
+    mh = a.t.mode_mass(a.Ch)
+    assert torch.equal(a.covh, a.prior_keep[nb] & (mh >= 1e-3)) and bool(a.covh.any(1).all())
+    found = (a.cls_h == 0) | (a.cls_h == 5)
+    assert torch.equal(found, a.covh)
+    gone = a.prior_keep[nb] & ~a.covh
+    assert bool((a.cls_h[gone] == 2).all())
+
+
+def test_tb_anchored_draws_at_most_the_anchored_rows(tmp_path):
+    """tb_conds anchored with conds_per_step 6 and 4 anchored rows (prior_conds side): TB takes 4 conditions per step
+    (all anchored) instead of refusing. Shrunk: 8 grid points, tiny flow, 2 TB steps; the per-step count does not
+    depend on them."""
+    a = run.Arm(_cfg(H2CC, prior_conds='side', prior_p_min=1e-3, tb_conds='anchored', conds_per_step=6, tb_steps=2))
+    seen = []
+    draw = a._draw
+    a._draw = lambda n, c: (seen.append(c.clone()) if a.flow.training else None, draw(n, c))[1]
+    a.run(os.path.join(str(tmp_path), 'anch'))
+    anch_c = a.C[a.anch]
+    assert seen and all(torch.unique(c, dim=0).shape[0] == 4 for c in seen)
+    assert all(bool((torch.cdist(c.double(), anch_c.double()).min(1).values < 1e-6).all()) for c in seen)
+
+
+def test_zoo_family_problems_build():
+    """Every zoo condition-family problem (level 13: H2-CC, H2-CS, H2-CM4, H2-CK4/8/16) passes the refusals and builds
+    at its full size. On the molecule axis: the separation guard's smallest barrier is >= b_nest[0] = 0.5 kT, a basin
+    moves > 4 geometric-mean widths over c, and each gated pair is co-present (both within 4 nats of the heavier) on
+    > 10% of c (801 points). Every problem has >= 3 x n_cond miss_orph training cells (prior_sys_n 3), and the
+    molecule-axis problems have missed training cells of mass >= 1e-3 outside miss_orph (prior_p_min 3e-3: rescues are
+    judged)."""
+    import importlib
+    from target import _wrap
+    os.environ['ZOO_LEVEL'] = '13'
+    try:
+        import zoo
+        zoo = importlib.reload(zoo)
+        cfgs = {p: {**run.DEFAULTS, **zoo.run_cfg({}, p, 0), 'device': 'cpu', 'name': p, 'battery': 'test'}
+                for p in ('H2-CC', 'H2-CS', 'H2-CM4', 'H2-CK4', 'H2-CK8', 'H2-CK16')}
+    finally:
+        os.environ.pop('ZOO_LEVEL', None)
+        importlib.reload(zoo)
+    cg = torch.linspace(-1, 1, 801, dtype=torch.float64)[:, None]
+    for p, c in cfgs.items():
+        assert not run.Arm._refuse_inert(c), p
+        a = run.Arm(c)
+        t = a.t
+        assert int((a.cls == 4).sum()) >= 3 * c['n_cond'], p
+        if t.cc is None:
             continue
-        _refused(cfg, msg, arm_level=True)
+        assert t.cc_sep_min >= 0.5, p
+        C0 = t._cond_rows(torch.zeros(801, dtype=torch.long), cg) if t.k_cols else cg
+        mu = t.mu(C0)[::8]
+        assert float(_wrap(mu[:, None] - mu[None]).norm(dim=-1).max()) > 4.0 * t.cc['w_geo'], p
+        lw = t.log_w(C0)
+        for x, y in t.cc['gated']:
+            wa, wb = lw[:, t.meta == x][:, 0], lw[:, t.meta == y][:, 0]
+            top = torch.maximum(wa, wb)
+            assert float(((wa > top - 4.0) & (wb > top - 4.0)).double().mean()) > 0.1, (p, x, y)
+        mm = t.mode_mass(a.C)
+        assert int(((a.cls != 0) & (a.cls != 5) & (a.cls != 4) & (mm >= 1e-3)).sum()) > 0, p

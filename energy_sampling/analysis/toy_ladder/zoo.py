@@ -486,12 +486,15 @@ if LEVEL in (13, 14):   # owner, 2026-12-06: "go further afield. Harder problems
 
     # condition families (2026-12-11; target.py module docstring). Crystal-like kicks for MLE rows and stored rows alike
     # (isotropic, log-uniform radius 0.195-7.75 sigma). H2-CC: H2's layout along a continuous molecule axis c in [-1, 1]
-    # (16 training points on a grid, the 15 midpoints held out), every basin moving, reweighting, narrowing and rising
-    # with c (position 0.5 widths rms: 1 and 2 put sibling basins behind < 1.8 kT, refused by the separation guard),
-    # 3 sibling pairs swapping presence; the prior holds basins of mass >= 1e-3 (the search's window). H2-CS: H2-CC plus
-    # a harsh step at c_0 = 0 (4 basins appear or vanish, the rest shift 3 widths and up to ~1 nat). H2-CK<K>: H2-C<K>
-    # with each condition a signed permutation + half-period shift of the rows (exact pushforwards). H2-CM4: 4 molecules
-    # (H2-CC's axis) x 4 such conditions (16 rows; 3 x 4 held out at the midpoints)
+    # (16 training points on a grid, the 15 midpoints held out): each major basin moves as a whole (4 geometric-mean
+    # widths rms, its basins keeping their relative placement), each basin also moves on its own (0.5 widths rms),
+    # reweights, narrows and rises with c; 3 sibling pairs split / merge along a gate field (threshold -0.5: both present
+    # near the field's zero, one alone at either end); the prior holds basins of mass >= 3e-3 (above the readouts'
+    # judged-mass cut 1e-3, so a basin can be judged where the prior missed it) and misses 3 basins in every row (one
+    # per mass tercile: the class no condition's prior covers). H2-CS: H2-CC plus a harsh step at c_0 = 0 (4 basins
+    # appear or vanish, the rest shift 3 widths and up to ~1 nat). H2-CK<K>: H2-C<K> with each condition a signed
+    # permutation + half-period shift of the rows (exact pushforwards), 3 basins missed in every row. H2-CM4: 4
+    # molecules (H2-CC's axis) x 4 such conditions (16 rows; 3 x 4 held out at the midpoints)
     _LOGUNI = dict(kick_law='loguni', kick_lo=0.195, kick_hi=7.75, tb_kick_law='loguni', tb_kick_lo=0.195,
                    tb_kick_hi=7.75)
     _PHI = {k: DEFAULTS[k] for k in ('smooth', 'mode_amp', 'weight_spread', 'level_amp', 'n_feat')}
@@ -500,11 +503,11 @@ if LEVEL in (13, 14):   # owner, 2026-12-06: "go further afield. Harder problems
         return _merge(_H11, _LOGUNI, _PHI, dict(
             hier=_hj(majors=6, metas=4, nests=1), m_s=64, mle_copies=128, tb_copies=128, d_c=1, cond_draw='grid',
             n_cond=16, held_draw='mid', n_held=15, conds_per_step=16, eval_conds=16, eval_held=1, mle_batch=512 * 16,
-            eval_samples=16384, strat_samples=1024, prior_p_min=1e-3, max_minutes=480.0), kw)
+            eval_samples=16384, strat_samples=1024, prior_p_min=3e-3, prior_sys_n=3, max_minutes=480.0), kw)
     _CC = dict(cc_pos_amp=0.5, cc_pos_rough=0.5, cc_w_amp=1.0, cc_w_rough=0.5, cc_width_amp=0.3, cc_level_amp=2.0,
-               cc_gates=3)
+               cc_gates=3, cc_gate_thr=-0.5, cc_pos_major_amp=4.0, cc_pos_major_rough=0.5)
     _X13.update({'H2-CC': _hcc(**_CC), 'H2-CS': _hcc(**_CC, cc_step_n=4, cc_step_shift=3.0, cc_step_w=1.0),
-                 **{f'H2-CK{K}': _merge(_hc(K), _LOGUNI, disc_op='sperm_t') for K in (4, 8, 16)},
+                 **{f'H2-CK{K}': _merge(_hc(K), _LOGUNI, disc_op='sperm_t', prior_sys_n=3) for K in (4, 8, 16)},
                  'H2-CM4': _hcc(**_CC, n_disc=4, disc_w=1.0, disc_level=2.0, disc_op='sperm_t', n_mol=4, n_held=12,
                                 eval_samples=4096)})
     EXTRA_PROBLEMS = {**EXTRA_PROBLEMS, **{k: dict(v, **REC12) for k, v in _X13.items()}}
@@ -517,7 +520,8 @@ if LEVEL in (13, 14):   # owner, 2026-12-06: "go further afield. Harder problems
                   'U-Dim32': '32-D, 4 equal round basins',
                   'H2-C4': 'H2 under 4 discrete conditions (one-hot), basin weights shifted by up to 2 nats between conditions',
                   'H2-C1': 'H2 through the conditional code path with one condition (= H2)',
-                  'H2-CC': 'H2 along a continuous molecule axis: basins move, reweight, narrow, rise; 3 sibling pairs swap',
+                  'H2-CC': 'H2 along a continuous molecule axis: major basins move whole, basins reweight, narrow, rise; '
+                           '3 sibling pairs split and merge',
                   'H2-CS': 'H2-CC with a harsh step at c = 0 (4 basins appear or vanish, the rest shift)',
                   **{f'H2-CK{K}': f'H2 under {K} conditions, each a signed row permutation + half-period shift of the '
                                   f'landscape' for K in (4, 8, 16)},
@@ -692,6 +696,8 @@ TITLE = {
     'cc_oct': lambda v: f'{v} field octaves',
     'cc_lac': lambda v: f'octave frequency ratio {_g(v)}',
     'cc_feat': lambda v: f'{v} features per octave',
+    'cc_pos_major_amp': lambda v: f'major basins move {_g(v)} widths rms along c, their basins together',
+    'cc_pos_major_rough': lambda v: f'major position roughness {_g(v)}',
     'cond_draw': lambda v: f'training points drawn {v}',
     'held_draw': lambda v: f'held-out points drawn {v}' if v != 'mid' else 'held-out points at the grid midpoints',
     'n_mol': lambda v: f'{v} molecules x every condition',
@@ -703,6 +709,7 @@ TITLE = {
     'prior_axis': lambda v: f'prior side along real axis {v}',
     'prior_p_min': lambda v: f'prior finds basins of mass >= {_g(v)}' if v else 'prior finds basins of any mass',
     'tb_conds': lambda v: 'TB on anchored rows only' if v == 'anchored' else 'TB on every training row',
+    'prior_sys_n': lambda v: f'prior misses the same {v} basins in every row (a control no prior covers)',
 }
 
 
