@@ -1108,3 +1108,153 @@ def test_replay_age_and_tether_refusals():
             assert msg in str(e), (kw, str(e))
         else:
             raise AssertionError(f'accepted {kw}')
+
+
+# ---------------------------------------------------------------- conditional toy (discrete conditions, prior holes)
+H2_LAYOUT = '{"majors": 6, "metas": 4, "nests": 1}'
+# H2's layout (24 basins, 12 circular rows) on a tiny flow and a few steps: the conditional code path, not a result
+H2C = dict(N=12, kinds='c' * 12, M=1, hier=H2_LAYOUT, sigma=0.006, d_c=0, anchor_mode='equal', m_s=24,
+           mle_rows='centres', mle_copies=2, mle_live=1, kick_law='hess', noise=0.015, tb_rows='centres_kicked',
+           tb_copies=2, tb_kick_law='hess', tb_noise=0.006, mle_max=6, tb_steps=4, eval_samples=64, eval_held=0,
+           fwd_per_cond=8, bwd_per_cond=2)
+
+
+def _h2c(K, **kw):
+    """A tiny H2-C<K> config (keys for arm(); run.Arm also needs 'name' / 'battery': _arm_cfg)."""
+    return {**H2C, **dict(n_disc=K, disc_w=2.0, disc_level=2.0, n_cond=K, n_held=K, conds_per_step=K, eval_conds=K),
+            **kw}
+
+
+def _arm_cfg(K, **kw):
+    return {**run.DEFAULTS, **SMALL, **_h2c(K, **kw), 'name': 'x', 'battery': 'test'}
+
+
+def test_discrete_target_per_condition():
+    """Discrete conditions (target.py n_disc): per condition, log Z is exact (Monte Carlo over the box on a bounded
+    target), masses sum to 1 and match the exact sampler's mode frequencies, and the log-weights differ from the base by
+    the condition's centred shift D[k] (a constant aside); n_disc 1 is the base target bit for bit (H2's layout); on
+    H2's layout every basin is present in every condition at the same position."""
+    from target import MixtureTarget
+    t = MixtureTarget(N=2, kinds='bb', d_c=1, M=3, sigma=0.3, weight_spread=1.0, seed=1, n_disc=3, disc_w=2.0,
+                      disc_level=2.0)
+    C = t.sample_conditions(3, seed=5)
+    assert C.shape == (3, 4) and torch.equal(t.cond_index(C), torch.arange(3))
+    assert torch.allclose(t.D.mean(0), torch.zeros(3, dtype=torch.float64), atol=1e-12)
+    g = torch.Generator().manual_seed(0)
+    S = 400000
+    for k in range(3):
+        rep = C[k:k + 1].repeat(S, 1)
+        u = torch.rand(S, 2, generator=g, dtype=torch.float64) * 2 - 1
+        z_mc = math.log(4.0 * float(torch.exp(t.log_r(u, rep)).mean()))
+        assert abs(z_mc - float(t.log_z(C[k:k + 1]))) < 0.02, (k, z_mc)
+        mm = t.mode_mass(C[k:k + 1])[0]
+        assert abs(float(mm.sum()) - 1.0) < 1e-12
+        _, m = t.sample(rep[:100000], gen=g)
+        freq = torch.bincount(m, minlength=3).double() / 100000
+        assert float((freq - mm).abs().max()) < 0.01, (k, freq, mm)
+        base = torch.log_softmax(t.phi(C[k:k + 1]) @ t.B, -1)[0]
+        d = t.log_w(C[k:k + 1])[0] - base - t.D[k]
+        assert float(d.max() - d.min()) < 1e-9
+    h = dict(majors=6, metas=4, nests=1)
+    t0 = MixtureTarget(N=12, kinds='c' * 12, d_c=0, M=1, sigma=0.006, hier=h)
+    t1 = MixtureTarget(N=12, kinds='c' * 12, d_c=0, M=1, sigma=0.006, hier=h, n_disc=1, disc_w=2.0, disc_level=2.0)
+    t4 = MixtureTarget(N=12, kinds='c' * 12, d_c=0, M=1, sigma=0.006, hier=h, n_disc=4, disc_w=2.0, disc_level=2.0)
+    c0, c1, c4 = t0.sample_conditions(1, 7), t1.sample_conditions(1, 7), t4.sample_conditions(4, 7)
+    assert c1.shape == c0.shape == (1, 0) and t1.cond_dim == 0 and t4.cond_dim == 4
+    for f in ('log_w', 'level', 'log_z', 'mode_mass'):
+        assert torch.equal(getattr(t1, f)(c1), getattr(t0, f)(c0)), f
+    x0, m0 = t0.sample(c0.repeat(50, 1), gen=torch.Generator().manual_seed(3))
+    x1, m1 = t1.sample(c1.repeat(50, 1), gen=torch.Generator().manual_seed(3))
+    assert torch.equal(x0, x1) and torch.equal(m0, m1)
+    mm4 = t4.mode_mass(c4)
+    assert bool((mm4 > 0).all()) and torch.allclose(mm4.sum(1), torch.ones(4, dtype=torch.float64))
+    assert torch.equal(t4.mu(c4), t0.mu(c0).expand(4, -1, -1))
+    assert torch.allclose(t4.log_z(c4), t4.level(c4))   # normalised basins on the torus: log Z = the level
+
+
+def test_prior_holes_design():
+    """prior_holes on H2-C4's shape (K 4, M 24): 'holes' misses 6 basins per condition and each basin in exactly one
+    condition (so every basin is found somewhere and no condition is empty), and the anchors and found masks (from
+    which the MLE and TB rows are built) follow it; 'sys' misses the same 3 basins everywhere, one per mass tercile; too many holes, a non-full prior, an
+    inert hole knob and a non-conditional target are refused."""
+    a = run.Arm(_arm_cfg(4, prior_holes='holes'))
+    keep = a.prior_keep
+    assert keep.shape == (4, 24)
+    assert bool(((~keep).sum(1) == 6).all()) and bool(((~keep).sum(0) == 1).all())
+    assert torch.equal(a.cov, keep) and torch.equal(a.covh, keep)
+    assert bool((a.ancnt[~keep] == 0).all()) and bool((a.ancnt[keep] > 0).all())
+    s = run.Arm(_arm_cfg(4, prior_holes='sys', holes_seed=3))
+    miss = (~s.prior_keep).all(0)
+    assert int(miss.sum()) == 3 and int((~s.prior_keep).sum()) == 12
+    order = s.t.mode_mass(s.C).mean(0).argsort(descending=True).tolist()
+    assert sorted(order.index(int(m)) // 8 for m in miss.nonzero().flatten()) == [0, 1, 2]
+    for K, kw, msg in ((4, dict(prior_holes='holes', holes_n=20), 'missed in every condition'),
+                       (4, dict(prior_holes='holes', anchor_mode='p'), "needs anchor_mode 'equal'"),
+                       (4, dict(holes_n=4), 'act only with prior_holes'),
+                       (1, dict(prior_holes='holes'), 'needs a conditional target')):
+        try:
+            run.Arm(_arm_cfg(K, **kw))
+        except ValueError as e:
+            assert msg in str(e), (kw, str(e))
+        else:
+            raise AssertionError(f'accepted {kw}')
+
+
+def test_conditional_readouts_found_missed(tmp_path):
+    """A holes run logs, at every eval, the per-condition KL (worst = kl_max), the head's worst log Z error, and the lost
+    counts, population and mass errors split by found / missed cells (the split counts add up to the unsplit ones),
+    also in the per-basin core readout; TB's stored rows hold only found basins and every condition has some; the
+    final KL is reported per condition, and the summary windows carry the split readouts."""
+    a, s = arm(str(tmp_path), 'h2c4', **_h2c(4, prior_holes='holes', strat_samples=16, final_eval_samples=256))
+    ev = [json.loads(l) for l in open(os.path.join(str(tmp_path), 'h2c4', 'metrics.jsonl'))]
+    assert len(ev) >= 3
+    for e in ev:
+        tr = e['train']
+        assert len(tr['kl_by_cond']) == 4 and abs(max(tr['kl_by_cond']) - tr['kl_max']) < 1e-4
+        assert tr['logz_head_err_max'] >= tr['logz_head_err']
+        for tag in ('found', 'missed'):
+            for k in ('cov_lost', 'cov_of', 'pop_err', 'mass_err', 'strat_core_max_lr', 'strat_core_lost'):
+                assert f'{k}_{tag}' in tr, (k, tag)
+            assert len(tr[f'cov_lost_{tag}_by_cond']) == 4
+        assert tr['cov_of_found'] + tr['cov_of_missed'] == tr['cov_of']
+        assert tr['cov_lost_found'] + tr['cov_lost_missed'] == tr['cov_lost']
+        assert tr['mass_err_missed'] is not None   # 6 missed basins per condition
+    # each stored row's basin (the minimum it was kicked from) is one its condition's prior found
+    assert bool(a.prior_keep[a.cidtb, a._tb_modes].all()) and bool((torch.bincount(a.cidtb, minlength=4) > 0).all())
+    fk = s['final_kl']
+    assert len(fk['kl_by_cond']) == 4 and fk['kl_max'] == max(fk['kl_by_cond'])
+    assert 'train_kl_max' in s['window4'] and 'train_cov_lost_missed' in s['window4']
+
+
+def test_one_condition_path_is_h2(tmp_path):
+    """H2-C1 (n_disc 1 with the shift knobs set) through the conditional code path trains exactly as plain H2 (n_disc
+    0): every MLE and TB loss equal, and the same KL at every eval. Bit for bit, because one condition gets no shift
+    (centred over one row) and no one-hot column (the flow's condition input has width 0 in both), so the flow, the
+    anchors and every random draw are the same."""
+    tmp = str(tmp_path)
+    arm(tmp, 'c1', **_h2c(1))
+    arm(tmp, 'h2', **_h2c(1, n_disc=0, disc_w=0.0, disc_level=0.0))
+    tr = lambda n: [json.loads(l)['loss'] for l in open(os.path.join(tmp, n, 'trace.jsonl')) if '"loss"' in l]
+    a, b = tr('c1'), tr('h2')
+    assert len(a) == len(b) > 0 and a == b
+    kl = lambda n: [json.loads(l)['train']['kl_mean'] for l in open(os.path.join(tmp, n, 'metrics.jsonl'))]
+    assert kl('c1') == kl('h2')
+
+
+def test_zoo_conditional_problems():
+    """zoo level 13 names H2-C4 and H2-C1: H2's recipe with every condition visited each step at H2's per-condition
+    diet; H2-C1 differs from H2 only in readout settings and the (inert at one condition) shift knobs."""
+    import importlib
+    os.environ['ZOO_LEVEL'] = '13'
+    try:
+        import zoo
+        zoo = importlib.reload(zoo)
+        c4, c1, h2 = ({**run.DEFAULTS, **zoo.run_cfg({}, p, 0)} for p in ('H2-C4', 'H2-C1', 'H2'))
+    finally:
+        os.environ.pop('ZOO_LEVEL', None)
+        importlib.reload(zoo)
+    assert (c4['n_disc'], c4['n_cond'], c4['conds_per_step'], c4['eval_conds'], c4['mle_batch']) == (4, 4, 4, 4, 2048)
+    assert (c4['fwd_per_cond'], c4['bwd_per_cond']) == (h2['fwd_per_cond'], h2['bwd_per_cond']) == (256, 64)
+    readout = {'eval_held', 'eval_samples', 'strat_samples', 'eval_conds', 'max_minutes'}
+    diff = {k for k in set(c1) | set(h2) if c1.get(k) != h2.get(k)}
+    assert diff <= readout | {'n_disc', 'disc_w', 'disc_level'}, diff

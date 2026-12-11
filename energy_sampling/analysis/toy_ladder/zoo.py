@@ -469,6 +469,20 @@ if LEVEL in (13, 14):   # owner, 2026-12-06: "go further afield. Harder problems
                             eval_samples=65536, max_minutes=200.0),
         'U-Dim32': _merge(_U, _T11, _kicks(0.02), N=32, kinds='bc' * 16, m_s=64, mle_copies=512, tb_copies=512,
                           eval_samples=16384, max_minutes=300.0)}
+
+    # conditional toy (owner 2026-12-11, first experiment of the conditional-prior plan): H2's layout (12-D, 24 basins)
+    # under K discrete one-hot conditions, each shifting every basin's log-weight by N(0, 2^2) nats and the level by
+    # N(0, 2^2) (target.py n_disc), positions shared, every basin present in every condition. Every step visits all K
+    # conditions with H2's per-condition diet (256 fresh draws + 64 stored rows each; MLE batch 512 per condition).
+    # Evaluations: every condition, 16,384 draws each, no held-out repeat (the held-out conditions are the same K),
+    # per-basin q_m / p_m on 1,024 draws per basin (strat_samples). H2-C1: the same code path with one condition, which
+    # is H2 itself (target.py: a single condition has no shift and no one-hot column)
+    def _hc(K):
+        return _merge(_H11, hier=_hj(majors=6, metas=4, nests=1), m_s=64, mle_copies=128, tb_copies=128,
+                      n_disc=K, disc_w=2.0, disc_level=2.0, n_cond=K, n_held=K, conds_per_step=K, eval_conds=K,
+                      eval_held=0, mle_batch=512 * K, eval_samples=16384, strat_samples=1024,
+                      max_minutes=240.0 if K == 1 else 480.0)
+    _X13.update({'H2-C4': _hc(4), 'H2-C1': _hc(1)})
     EXTRA_PROBLEMS = {**EXTRA_PROBLEMS, **{k: dict(v, **REC12) for k, v in _X13.items()}}
     EXTRA_DESC = {**EXTRA_DESC,
                   'H5': '12-D, 6 x 12 basins, each with 4 nested minima (288 components; the level-6 crystal-like rung)',
@@ -476,7 +490,9 @@ if LEVEL in (13, 14):   # owner, 2026-12-06: "go further afield. Harder problems
                   'U-Rot100': '4-D, 4 basins stretched 100:1 (widths 0.001-0.1) at random angles',
                   'U-Narrow4': '4-D, 4 round basins of width 0.0025 (an eighth of the usual)',
                   'U-Many256': '4-D, 256 basins, masses over 4 decades',
-                  'U-Dim32': '32-D, 4 equal round basins'}
+                  'U-Dim32': '32-D, 4 equal round basins',
+                  'H2-C4': 'H2 under 4 discrete conditions (one-hot), basin weights shifted ~2 nats per condition',
+                  'H2-C1': 'H2 through the conditional code path with one condition (= H2)'}
 if LEVEL == 14:   # owner, 2026-12-07: replay ("a naive replay recipe to build around": store every live draw, replace
     # forward draws by replay draws on most steps, live draws every N steps; then how, when and why to draw what replay
     # rows and how to weight them). Level 13's problems; the base is the combination recipe from levels 12-13 (3 flow
@@ -610,6 +626,11 @@ TITLE = {
     'mle_max': lambda v: f'{v} MLE steps',
     'mle_decay_steps': lambda v: f'MLE LR decays over the last {v} steps',
     'max_minutes': lambda v: f'wall bound {_g(v)} min',
+    'prior_holes': lambda v: {'': 'prior finds every basin in every condition',
+                              'holes': 'prior misses a designed set of basins per condition (each found elsewhere)',
+                              'sys': 'prior misses the same 3 basins in every condition'}.get(v, f'prior_holes {v}'),
+    'holes_seed': lambda v: f'prior-hole design seed {v}',
+    'holes_n': lambda v: f'{v} basins missed per condition',
 }
 
 

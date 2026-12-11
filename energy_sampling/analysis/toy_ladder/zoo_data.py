@@ -36,6 +36,13 @@ IDLE_KEYS = tuple(f'ovf_idle_{q}{j}' for q in ('a', 'n') for j in range(4))
 # replay row (TB steps), the store's share young enough to draw, the effective cadence k_eff and the tether's action
 # (+1 tighten, -1 release, 0 hold)
 RT_KEYS = ('rp_age_max_seen', 'rp_eligible_frac', 'k_eff', 'rp_tether_act')
+# run.py conditional readouts (2026-12-11, discrete conditions + prior_holes): the worst condition's KL(p||q) and head log Z
+# error, and per (condition, basin) cell split by whether the condition's prior FOUND or MISSED the basin: lost cells
+# (p >= 1e-3, q < 0.1 p), worst |ln q_m / p_m| over p >= 1e-2 (eval-draw masses; strat_core_*: the per-basin estimate),
+# mean |q_m - p_m|. Per-condition lists (kl_by_cond, cov_lost_*_by_cond) stay in metrics.jsonl
+COND_KEYS = ('kl_max', 'logz_head_err_max', 'cov_lost_found', 'cov_lost_missed', 'pop_err_found', 'pop_err_missed',
+             'mass_err_found', 'mass_err_missed', 'strat_core_max_lr_found', 'strat_core_max_lr_missed',
+             'strat_core_lost_found', 'strat_core_lost_missed')
 # 'solved' (owner, 2026-12-02): every basin of p mass >= 1e-3 covered (q >= 0.1 p), populations within POP_KT kT,
 # core in-basin temperature (median-based) in [T_LO, T_HI] on every row of every basin q holds >= 1000 draws of,
 # and at most HOT of q's draws above the target's 99.9th energy percentile (thermal: 0.001)
@@ -49,7 +56,8 @@ def entropy(c):
                       mode_amp=c['mode_amp'], weight_spread=c['weight_spread'], level_amp=c['level_amp'],
                       n_feat=c['n_feat'], seed=c['target_seed'], device='cpu', aniso=c.get('aniso') or 1.0,
                       rot=c.get('rot', 0), hier=json.loads(c['hier']) if c.get('hier') else None,
-                      width_mult=str(c['width_mult']).split(',') if c.get('width_mult') else None)
+                      width_mult=str(c['width_mult']).split(',') if c.get('width_mult') else None,
+                      n_disc=c.get('n_disc', 0), disc_w=c.get('disc_w', 0.0), disc_level=c.get('disc_level', 0.0))
     C = t.sample_conditions(c['n_cond'], seed=1000 + c['target_seed'])
     g = torch.Generator().manual_seed(0)
     ci = torch.randint(0, C.shape[0], (200000,), generator=g)
@@ -63,7 +71,7 @@ def entropy(c):
 
 # the settings that define the target: a config whose diff changes one of them has its own entropy
 TARGET_KEYS = ('N', 'kinds', 'd_c', 'M', 'sigma', 'smooth', 'mode_amp', 'weight_spread', 'level_amp', 'n_feat',
-               'target_seed', 'aniso', 'rot', 'hier', 'width_mult', 'n_cond')
+               'target_seed', 'aniso', 'rot', 'hier', 'width_mult', 'n_disc', 'disc_w', 'disc_level', 'n_cond')
 
 
 def h_key(diff, p):
@@ -209,7 +217,7 @@ def one_run(c, prob, seed, H):
                            **{k: top(k) for k in GW_KEYS},
                            **{k: top(k) for k in DIR_KEYS},   # run.py dir_probe (2026-12-10)
                            **{k: top(k) for k in RF_KEYS}, **{k: g(k) for k in IDLE_KEYS},
-                           **{k: top(k) for k in RT_KEYS}})
+                           **{k: top(k) for k in RT_KEYS}, **{k: g(k) for k in COND_KEYS}})
         # every energy call: the sampler's fresh draws plus the stored rows' scoring and re-kicks (runs that log it)
         if any(e.get('stored_calls') is not None for e in ev):
             r['evals']['calls_all'] = [None if c_ is None or e.get('stored_calls') is None else c_ + e['stored_calls']
@@ -406,7 +414,8 @@ def build():
                                                                          'rp_drift', 'rp_drift_tail')
                                                                         + tuple(f'rp_{q}_a{j}' for q in ('gap', 'drift') for j in range(5))
                                                                         + tuple(f'{q}_f_{t}' for q in ('sat', 'coef') for t in ('live', 'rp'))
-                                                                        + GW_KEYS + DIR_KEYS + RF_KEYS + IDLE_KEYS + RT_KEYS)
+                                                                        + GW_KEYS + DIR_KEYS + RF_KEYS + IDLE_KEYS + RT_KEYS
+                                                                        + COND_KEYS)
                                  if any(v is not None for r_ in runs for v in (r_.get('evals') or {}).get(k) or ())])
                              if LEVEL in TB_LEVELS else [],
             'has_calls_all': any((r_.get('evals') or {}).get('calls_all') for r_ in runs),

@@ -22,7 +22,19 @@ at an angle to the chart's rows: n_m(x) = N(R_m^T wrap(x - mu_m); 0, diag(sig_m^
 (exact to far below float64 resolution while the widest basin width is << the period 2). An autoregressive flow then
 has to shift each conditional with the earlier rows. log Z is unchanged (every basin integrates to 1 on the torus).
 offsets() and sig_of() then speak in the basin's own frame (R_m^T d, the axis widths), so whitened offsets d / sig
-mean the same thing with or without rotation."""
+mean the same thing with or without rotation.
+
+Discrete conditions (n_disc = K >= 2; conditional toy, 2026-12-11): the condition vector is [one-hot(k) over K | c in
+R^{d_c}], and condition k shifts every basin's log-weight by D[k, m] and the level by b[k]:
+
+    log w(k, c) = log_softmax(phi(c) B + D[k]),   b(k, c) = phi(c) L + b[k]
+
+Basin centres and shapes are the same in every condition (delta = 0) and every basin is present in every condition.
+D ~ N(0, disc_w^2) per (k, m) and b ~ N(0, disc_level^2) per k, from their own generator (seed + 4242), each centred
+over k and rescaled by sqrt(K / (K - 1)) so a cell's shift keeps sd disc_w (resp. disc_level) and the average
+condition is the base target. K = 1: no shift (a centred single row is zero) and no one-hot column (a one-hot over one
+condition carries no information), so n_disc 1 is the base target bit for bit. log Z(k, c), mode masses and exact
+draws go through log_w / level, so they stay exact per condition."""
 import math
 
 import torch
@@ -210,7 +222,8 @@ def hier_layout(N, seed=0, **kw):
 
 class MixtureTarget:
     def __init__(self, N=1, kinds='b', d_c=1, M=1, sigma=0.15, smooth=1.0, mode_amp=0.6, weight_spread=0.0,
-                 level_amp=2.0, n_feat=16, seed=0, device='cpu', aniso=1.0, rot=0, hier=None, width_mult=None):
+                 level_amp=2.0, n_feat=16, seed=0, device='cpu', aniso=1.0, rot=0, hier=None, width_mult=None,
+                 n_disc=0, disc_w=0.0, disc_level=0.0):
         kinds = kinds * N if len(kinds) == 1 else kinds
         lay = None
         if hier is not None:   # a rugged hierarchical landscape (hier_layout); unconditional, every row circular
@@ -279,10 +292,34 @@ class MixtureTarget:
         # images of a wrapped normal: enough that the truncation is far below float64 resolution
         n_img = int(math.ceil(8.0 * float(self.sig.max()) / 2.0)) + 1
         self.img = torch.arange(-n_img, n_img + 1, **dd) * 2.0
+        # discrete conditions (module docstring): K one-hot columns first (none at K <= 1), then the d_c real ones
+        self.n_disc = int(n_disc)
+        if self.n_disc < 0:
+            raise ValueError(f'n_disc {n_disc}: >= 0 (0 or 1 = no discrete condition)')
+        self.k_cols = self.n_disc if self.n_disc > 1 else 0
+        self.cond_dim = self.k_cols + self.d_c
+        self.D = torch.zeros(max(self.n_disc, 1), self.M, **dd)
+        self.b_k = torch.zeros(max(self.n_disc, 1), **dd)
+        if self.k_cols:
+            gd = torch.Generator().manual_seed(int(seed) + 4242)
+            Kd = self.n_disc
+            sc = math.sqrt(Kd / (Kd - 1.0))
+            D = torch.randn(Kd, self.M, generator=gd, dtype=torch.float64) * float(disc_w)
+            b = torch.randn(Kd, generator=gd, dtype=torch.float64) * float(disc_level)
+            self.D = ((D - D.mean(0, keepdim=True)) * sc).to(self.dev)
+            self.b_k = ((b - b.mean()) * sc).to(self.dev)
 
     # ---------------------------------------------------------------- condition functions
+    def cond_index(self, c):
+        """[n] long: each row's discrete condition k (argmax of its one-hot columns); zeros without discrete
+        conditions."""
+        if not self.k_cols:
+            return torch.zeros(c.shape[0], dtype=torch.long, device=c.device)
+        return c[:, :self.k_cols].argmax(1)
+
     def phi(self, c):
-        return math.sqrt(2.0 / self.K) * torch.cos(c.to(torch.float64) @ self.W + self.u)
+        cc = c[:, self.k_cols:] if self.k_cols else c   # the real columns only
+        return math.sqrt(2.0 / self.K) * torch.cos(cc.to(torch.float64) @ self.W + self.u)
 
     def mu(self, c):
         """[n, M, N] mode centres: wrapped on circular rows, 0.75 tanh(.) inside the box on bounded rows."""
@@ -290,14 +327,24 @@ class MixtureTarget:
         return torch.where(self.circ, _wrap(g), 0.75 * torch.tanh(g))
 
     def log_w(self, c):
+        if self.k_cols:
+            return torch.log_softmax(self.phi(c) @ self.B + self.D[self.cond_index(c)], -1)
         return torch.log_softmax(self.phi(c) @ self.B, -1)
 
     def level(self, c):
+        if self.k_cols:
+            return self.phi(c) @ self.L + self.b_k[self.cond_index(c)]
         return self.phi(c) @ self.L
 
     def sample_conditions(self, n, seed):
+        """[n, cond_dim] conditions: c uniform on [-1, 1]^{d_c}; with discrete conditions row i is condition i % K
+        (one-hot) in front of its c (so n = K lists each condition once)."""
         g = torch.Generator().manual_seed(int(seed))
-        return (torch.rand(n, self.d_c, generator=g, dtype=torch.float64) * 2 - 1).to(self.dev)
+        cr = (torch.rand(n, self.d_c, generator=g, dtype=torch.float64) * 2 - 1).to(self.dev)
+        if not self.k_cols:
+            return cr
+        oh = torch.nn.functional.one_hot(torch.arange(n, device=self.dev) % self.n_disc, self.n_disc).to(cr.dtype)
+        return torch.cat([oh, cr], 1)
 
     # ---------------------------------------------------------------- densities
     def _log_box_mass(self, mu):
