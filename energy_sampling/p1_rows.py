@@ -154,42 +154,64 @@ def store_to_p1(data, n_molecules: int, rows=None, boxes: str = 'random', genera
                  record=record)
 
 
-def rows_from_crystals(crystals, std_orientation: bool = True, E=None, source=None, record=None) -> dict:
-    """P1 rows of P1 crystals (MolCrystalData, sg 1, all at one Z' = N, each N copies of one molecule), their boxes put
-    in the reduced basis (MXtalTools p1_expansion.reduce_p1_rows). The molecule is each crystal's first unit, in the
-    frame its rows are posed on; a crystal whose units differ is refused. std_orientation names the frame the
-    crystals' poses act on (True for MXtalTools' default builds, as a search's outputs and expand_crystal's are
-    scored). box is -1 (native P1)."""
+def rows_from_crystals(crystals, std_orientation: bool = True, E=None, source=None, record=None,
+                       batch_size: int = 4096, reduce_device=None) -> dict:
+    """P1 rows of P1 crystals (a collated MolCrystalData batch or a list of them, sg 1, all at one Z' = N, each N
+    copies of one molecule), their boxes put in the reduced basis (MXtalTools p1_expansion.reduce_p1_rows). The
+    molecule is each identifier's first crystal's first unit, in the frame its rows are posed on; a crystal whose units
+    differ is refused (a std_orientation False build with mirrored copies among them included). std_orientation names
+    the frame the crystals' poses act on (True for MXtalTools' default builds, as a search's outputs and
+    expand_crystal's are scored). box is -1 (native P1). Read in bulk: a list is collated batch_size crystals at a
+    time, and every check and column is a tensor operation over the batch. reduce_device runs the box reduction, most
+    of the cost, on that device."""
     from mxtaltools.crystal_building.p1_expansion import reduce_p1_rows
     from mxtaltools.dataset_utils.data_classes import MolData
-    crystals = list(crystals)
-    if not crystals:
-        raise ValueError('no crystals')
-    N = int(crystals[0].z_prime)
+    from mxtaltools.dataset_utils.utils import collate_data_list
+    if hasattr(crystals, 'batch_to_list'):
+        batches = [crystals]
+    else:
+        items = list(crystals)
+        if not items:
+            raise ValueError('no crystals')
+        zp = int(items[0].z_prime)
+        batches = [collate_data_list(items[lo:lo + batch_size], max_z_prime=zp)
+                   for lo in range(0, len(items), batch_size)]
+    N = int(batches[0].z_prime.reshape(-1)[0])
     cells, cens, rvs, hands, ids, mols = [], [], [], [], [], {}
-    for c in crystals:
-        if int(c.sg_ind) != 1 or int(c.z_prime) != N:
-            raise ValueError(f"rows_from_crystals needs sg 1 crystals of Z'={N}, got sg {int(c.sg_ind)} "
-                             f"Z'={int(c.z_prime)}")
-        n_at = int(c.z.numel()) // N
-        z, pos = c.z.reshape(N, n_at), c.pos.reshape(N, n_at, 3)
-        if not (bool((z == z[:1]).all()) and torch.allclose(pos, pos[:1].expand_as(pos), atol=1e-5)):
-            raise ValueError(f'crystal {getattr(c, "identifier", "?")}: its {N} units are not one molecule')
-        ident = str(c.identifier if not isinstance(c.identifier, (list, tuple)) else c.identifier[0])
-        if ident not in mols:
-            smiles = getattr(c, 'smiles', None)
-            smiles = smiles[0] if isinstance(smiles, (list, tuple)) else smiles
-            smiles = smiles.split('|')[0] if isinstance(smiles, str) else smiles
-            x = getattr(c, 'x', None)
-            x = x[:n_at].clone() if x is not None else torch.zeros(n_at, 1)
-            mols[ident] = MolData(z=z[0].clone(), pos=pos[0].clone(), x=x, smiles=smiles, identifier=ident,
-                                  do_mol_analysis=True)
-        cells.append(torch.cat([c.cell_lengths.reshape(-1), c.cell_angles.reshape(-1)]).double())
-        cens.append(c.aunit_centroid.reshape(-1)[:3 * N].reshape(N, 3).double())
-        rvs.append(c.aunit_orientation.reshape(-1)[:3 * N].reshape(N, 3).double())
-        hands.append(c.aunit_handedness.reshape(-1)[:N].double())
-        ids.append(ident)
-    red = reduce_p1_rows(torch.stack(cells), torch.stack(cens), torch.stack(rvs), torch.stack(hands))
+    for b in batches:
+        sg, zp = b.sg_ind.reshape(-1), b.z_prime.reshape(-1)
+        if bool((sg != 1).any()) or bool((zp != N).any()):
+            raise ValueError(f"rows_from_crystals needs sg 1 crystals of Z'={N}, got space groups "
+                             f"{sorted(set(sg.tolist()))} and Z' {sorted(set(zp.tolist()))}")
+        n_g = int(b.num_graphs)
+        counts = torch.bincount(b.batch, minlength=n_g)
+        if bool((counts % N != 0).any()):
+            raise ValueError(f'a crystal holds a number of atoms that is not a multiple of Z\'={N}')
+        n_at = counts // N
+        local = torch.arange(int(counts.sum())) - b.ptr[b.batch]
+        ref = b.ptr[b.batch] + local % n_at[b.batch]       # the same atom in the crystal's first unit
+        bad = (b.z != b.z[ref]) | ((b.pos - b.pos[ref]).abs().amax(-1) > 1e-5)
+        if bool(bad.any()):
+            g = int(b.batch[bad][0])
+            raise ValueError(f'crystal {b.identifier[g]}: its {N} units are not one molecule')
+        ident = [str(i[0] if isinstance(i, (list, tuple)) else i) for i in b.identifier]
+        smiles = getattr(b, 'smiles', None)
+        for g, i in enumerate(ident):
+            if i in mols:
+                continue
+            lo, hi = int(b.ptr[g]), int(b.ptr[g]) + int(n_at[g])
+            sm = smiles[g] if isinstance(smiles, (list, tuple)) else smiles
+            sm = sm.split('|')[0] if isinstance(sm, str) else sm
+            x = b.x[lo:hi].clone() if getattr(b, 'x', None) is not None else torch.zeros(hi - lo, 1)
+            mols[i] = MolData(z=b.z[lo:hi].clone(), pos=b.pos[lo:hi].clone(), x=x, smiles=sm, identifier=i,
+                              do_mol_analysis=True)
+        cells.append(torch.cat([b.cell_lengths.reshape(n_g, 3), b.cell_angles.reshape(n_g, 3)], 1).double())
+        cens.append(b.aunit_centroid.reshape(n_g, -1)[:, :3 * N].reshape(n_g, N, 3).double())
+        rvs.append(b.aunit_orientation.reshape(n_g, -1)[:, :3 * N].reshape(n_g, N, 3).double())
+        hands.append(b.aunit_handedness.reshape(n_g, -1)[:, :N].double())
+        ids += ident
+    red = reduce_p1_rows(torch.cat(cells), torch.cat(cens), torch.cat(rvs), torch.cat(hands),
+                         reduce_device=reduce_device, reduce_chunk=4096 if reduce_device is not None else 256)
     return build(red['cell'], red['centroid'], red['rotvec'], red['handedness'].round().to(torch.int8), ids,
                  list(mols.values()), std_orientation, E=E, source=source, record=record)
 

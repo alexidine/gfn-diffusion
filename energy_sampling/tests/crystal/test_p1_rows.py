@@ -246,6 +246,18 @@ def test_templates_built_once_give_the_same_crystals():
         P1.P1Templates(p1, keys=[0]).tile(torch.tensor([1]))
 
 
+def test_writer_refuses_a_crystal_whose_units_differ():
+    from mxtaltools.crystal_building.p1_expansion import expand_crystal
+    p, _ = expand_crystal(_crystals('mini_new_csd.pt', 14, 1)[0], 8, box=0, check=False)
+    bad = p.clone()
+    pos = bad.pos.clone()
+    pos[-1] += 0.5   # the last unit's last atom
+    bad.pos = pos
+    P1.rows_from_crystals([p])
+    with pytest.raises(ValueError, match='not one molecule'):
+        P1.rows_from_crystals([p, bad])
+
+
 def test_count_weights_and_the_corrected_gap_sign():
     refs = _crystals('mini_new_csd.pt', 2, 1) + _crystals('mini_new_csd.pt', 14, 1)
     n = P1.count_weights(refs, 4)
