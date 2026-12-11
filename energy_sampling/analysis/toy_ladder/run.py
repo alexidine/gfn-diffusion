@@ -970,25 +970,27 @@ class Arm:
         self._tb_last = st['last'][:n]
 
     def _store_refresh(self, m):
-        """Re-kick m stored rows: the m with the most uses (ties: lowest row index), each a fresh kick of its own
-        minimum by the store's law on the training generator. Below the cap the new rows are appended (the chosen rows
-        stay, their uses reset to 0: their use has been paid for by a new row); at the cap they replace the chosen rows
-        in place. Each new row gets uses 0, no last use, a held-out twin (an independent kick of the same minimum, on
-        its own generator) and its mirror. Returns (new rows, rows appended)."""
+        """Make m new stored rows, each a fresh kick of a minimum by the store's law on the training generator (owner
+        2026-12-10). Below the cap they are appended, each from the minimum of a row drawn uniformly from the store (so
+        each basin keeps its share; no row's use count changes); at the cap each replaces one of the most-used rows
+        (ties: lowest row index), kicked from that row's own minimum. Each new row gets uses 0, no last use, a held-out
+        twin (an independent kick of the same minimum, on its own generator) and its mirror. Returns (new rows, rows
+        appended)."""
         st = self._st
         n = st['n']
         m = min(int(m), n)
         if m <= 0:
             return 0, 0
+        k_app = min(m, st['cap'] - n)
+        par = torch.randint(0, n, (k_app,), device=self.dev, generator=self.gen)   # parents of the appended rows
         key = st['uses'][:n] * n + (n - 1 - torch.arange(n, device=self.dev))   # most uses first, then lowest index
-        e = torch.topk(key, m).indices
+        rep = torch.topk(key, m - k_app).indices                                 # rows replaced (at the cap)
+        e = torch.cat([par, rep])
         law, noise, lo, hi = self._st_law
         ctr, mode, cid = st['ctr'][e], st['mode'][e], st['cid'][e]
         new = self.kick_rows(ctr.double(), law, noise, lo, hi, self.gen, modes=mode).float()
         twin = self.kick_rows(ctr.double(), law, noise, lo, hi, self._twin_gen, modes=mode).float()
-        k_app = min(m, st['cap'] - n)
-        st['uses'][e[:k_app]] = 0
-        dst = torch.cat([torch.arange(n, n + k_app, device=self.dev), e[k_app:]])
+        dst = torch.cat([torch.arange(n, n + k_app, device=self.dev), rep])
         st['X'][dst] = new
         st['ho'][dst] = self._mirror(new, ctr)
         st['ho2'][dst] = twin
@@ -1008,7 +1010,7 @@ class Arm:
         Termination: it runs at evaluations, which come on a fixed TB-step clock and never wait on the reading. At
         n_max every stored row used since the last live step is re-kicked, so the trained-on rows cannot grow in
         number (n_max of the most-used go per live step, at most n_max are newly used) and o is driven toward 0: any
-        tau > 0 is reachable. (Below a tb_store_cap the chosen rows stay; the cap is reached after at most
+        tau > 0 is reachable. (Below a tb_store_cap no row leaves; the cap is reached after at most
         (cap - size) / n_max live steps, a finite count, and replacement holds from then on.) Attack reaches n_max from n = 1 in at most ceil(log(n_max) / log 1.3) readings
         (from 0: one more); release always moves n (n > 0). n stays in [0, n_max]."""
         if o is None or not math.isfinite(o):
