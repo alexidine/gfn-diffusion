@@ -265,7 +265,13 @@ DEFAULTS = dict(
     rp_gap_floor=0.0,  # < 0 (replay): the replay-gap tether: an effective cadence k_eff in [1, replay_live_every] (live
     #                    when s % round(k_eff) == 0) moved at each TB eval by _tether_control on the interval's rp_gap
     #                    (nats; below the floor: more live steps). 0 = off (live every replay_live_every)
-    grad_probe=0,      # 1 (replay, logging only): on each live step, Huber-TB gradients over the flow weights (no
+    rp_gap_floor_rel=0.0,  # > 0 (with rp_gap_floor): the floor at each eval is -max(|rp_gap_floor|,
+    #                    rp_gap_floor_rel x m), m = the interval's mean fw_err (fresh misfit, nats), so the tolerated gap
+    #                    widens while the losses are large; |rp_gap_floor| is its smallest size (logged: rp_floor)
+    replay_cap_auto=0,  # 1 (replay, replay_max_age > 0): the replay store holds replay_max_age x the fresh rows of one
+    #                    live step (fwd_per_cond x conds_per_step), every row the age ceiling can admit even when every
+    #                    step is live (k_eff 1), instead of replay_cap
+    grad_probe=0,     # 1 (replay, logging only): on each live step, Huber-TB gradients over the flow weights (no
     #                    energy calls, .grad untouched) of three thirds of the fresh draws, the replay sensor's rows and
     #                    the stored rows, at each condition's previous live level; their inner products, raw and in the
     #                    optimiser's metric, give the gw_* readings (see _grad_probe)
@@ -286,6 +292,10 @@ DEFAULTS = dict(
     tb_store_cap=0,    # with tb_refresh_n / ovf_target: store row limit; new rows are appended below it, replace the chosen rows at it. 0 = the initial size
     ovf_target=0.0,    # > 0: tau (nats) for ovf_tb_ho; at each eval the refresh count n is moved by _ovf_control. 0 = n fixed at tb_refresh_n
     ovf_n_max=0,       # upper bound on the controller's n; 0 = bwd_per_cond x conds_per_step x (replay_live_every with replay, else 1)
+    ovf_target_rel=0.0,  # > 0 (with ovf_target, replay): the controller's target at each eval is
+    #                    tau = max(ovf_target, ovf_target_rel x m), m = the interval's mean fw_err (the live steps'
+    #                    median |u - level| of the fresh draws, nats, each clamped at 10), so tau falls with the losses
+    #                    and ovf_target is its floor (logged: ovf_tau). 0 = tau fixed at ovf_target
     ovf_sensor_every=1,  # > 1 (with tb_refresh_n / ovf_target): ovf_tb_ho reads only the store slots whose index is a
     #                    multiple of it (at most 4,096), so only those slots' held-out twins need an energy call
     #                    (twin_calls counts only them). 1 = a fixed random subset of 4,096 rows, every new row's twin counted
@@ -781,6 +791,7 @@ class Arm:
     # ---------------------------------------------------------------- replay store (knob replay)
     def _rb_init(self, cap):
         c, N = self.cfg, self.t.N
+        self._rb_cap_seen = cap   # kept after TB drops the store (tests read the size it was built at)
         self._rb = {'x': torch.zeros(cap, N, device=self.dev), 'c': torch.zeros(cap, dtype=torch.long, device=self.dev),
                     'lr': torch.zeros(cap, device=self.dev), 'lq0': torch.zeros(cap, device=self.dev),
                     'lv0': torch.zeros(cap, device=self.dev),   # the admitting step's level (median u, its condition)
@@ -982,6 +993,15 @@ class Arm:
             bad.append('replay_max_age must be >= 0 (0 = off)')
         elif r_age > 0 and not int(c['replay']):
             bad.append('replay_max_age filters replay draws: needs replay 1')
+        if int(c['replay_cap_auto']) and not (int(c['replay']) and r_age > 0):
+            bad.append('replay_cap_auto sizes the replay store from replay_max_age: needs replay 1 and replay_max_age > 0')
+        if float(c['rp_gap_floor_rel']) < 0 or (float(c['rp_gap_floor_rel']) > 0 and not r_floor < 0):
+            bad.append('rp_gap_floor_rel scales the replay-gap floor: needs rp_gap_floor < 0 (its smallest size) and '
+                       'rp_gap_floor_rel >= 0')
+        if float(c['ovf_target_rel']) < 0 or (float(c['ovf_target_rel']) > 0 and not (
+                float(c['ovf_target']) > 0 and int(c['replay']))):
+            bad.append('ovf_target_rel scales the store-overfit target by the fresh misfit (measured on replay runs\' live '
+                       'steps): needs ovf_target > 0 (its floor), replay 1 and ovf_target_rel >= 0')
         if r_floor > 0 or not math.isfinite(r_floor):
             bad.append('rp_gap_floor must be < 0 (a tolerated replay gap, nats; 0 = off)')
         elif r_floor < 0:   # the replay-gap tether (_tether_control)
@@ -2265,16 +2285,20 @@ class Arm:
         n_max = int(c['ovf_n_max']) or c['bwd_per_cond'] * _B * _k   # every stored row used since the last live step
         self._eval_hook = None
         if st_on and float(c['ovf_target']) > 0:
-            tau, ctl = float(c['ovf_target']), {'prev': None}
+            tau0, rel, ctl = float(c['ovf_target']), float(c['ovf_target_rel']), {'prev': None}
             self._refresh_n = min(self._refresh_n, float(n_max))
+            self._fw_last = None   # the latest interval's fresh misfit (fw_err; set at each TB eval)
 
             def _ctl_hook(tr):   # at each TB eval (record): n from this eval's ovf_tb_ho (_ovf_control: the rule and
                 # its termination proof). Logged: ovf_ctl_n (n from now on), ovf_ctl_act (+1 attack, -1 release, 0 hold)
-                o = tr.get('ovf_tb_ho')
+                # ovf_target_rel: tau = max(ovf_target, rel x fresh misfit) (no misfit reading yet: ovf_target), ovf_tau
+                o, m = tr.get('ovf_tb_ho'), self._fw_last
+                tau = max(tau0, rel * m) if rel > 0 and m is not None and math.isfinite(m) else tau0
                 self._refresh_n, act = self._ovf_control(self._refresh_n, o, ctl['prev'], tau, n_max)
                 if o is not None and math.isfinite(o):
                     ctl['prev'] = o
-                return {'ovf_ctl_n': round(self._refresh_n, 4), 'ovf_ctl_act': act}
+                return {'ovf_ctl_n': round(self._refresh_n, 4), 'ovf_ctl_act': act,
+                        **({'ovf_tau': round(tau, 4)} if rel > 0 else {})}
             self._eval_hook = _ctl_hook
         own = c['center'] in OWN_CENTERS
         if own and (c['loss'] != 'pooled' or c['tail_drop'] > 0):
@@ -2295,8 +2319,9 @@ class Arm:
                  for d_ in str(c['ema_extra']).split(',') if d_.strip()]
         s_tb = 0
         self._rb = None
-        if int(c['replay']):
-            self._rb_init(int(c['replay_cap']))
+        if int(c['replay']):   # replay_cap_auto: room for every row the age ceiling admits at k_eff 1
+            self._rb_init(int(c['replay_max_age']) * int(c['fwd_per_cond']) * min(c['conds_per_step'], self.C.shape[0])
+                          if int(c['replay_cap_auto']) else int(c['replay_cap']))
         n_stored = int(torch.unique(Xtb, dim=0).shape[0])   # distinct stored rows (each one scored once)
         R_cap = int(c['tb_reuse_cap'])
         uses = torch.zeros(Xtb.shape[0], dtype=torch.long, device=self.dev) if R_cap > 0 else None
@@ -2740,6 +2765,7 @@ class Arm:
                         extra[k] = float(stats[k])
                 extra.update({k: round(sum(self._host(v)) / len(v), 4) for k, v in acc.items()})   # interval means
                 acc = {}
+                self._fw_last = extra.get('fw_err')   # the fresh misfit the relative thresholds scale with (or None)
                 if int(c['replay']):   # the interval's age-binned replay readings (see the live-step sensor block)
                     A = self._age_acc.cpu().tolist()
                     self._age_acc.zero_()
@@ -2762,10 +2788,13 @@ class Arm:
                     extra['rp_eligible_frac'] = (round(float(((s - self._rb['birth'][:sz_]) <= r_age).float().mean()),
                                                        4) if sz_ else 0.0)
                 if tether:   # the replay-gap tether (_tether_control): k_eff from now on, and this eval's action
-                    k_eff, act_ = self._tether_control(k_eff, self._tether_reading(extra), float(c['rp_gap_floor']),
-                                                       k_set)
+                    fl_, m_ = float(c['rp_gap_floor']), extra.get('fw_err')   # rp_gap_floor_rel: the floor widens
+                    if float(c['rp_gap_floor_rel']) > 0 and m_ is not None and math.isfinite(m_):   # with the misfit
+                        fl_ = -max(-fl_, float(c['rp_gap_floor_rel']) * m_)
+                    k_eff, act_ = self._tether_control(k_eff, self._tether_reading(extra), fl_, k_set)
                     k_live = max(1, round(k_eff))   # the owner's choice: the nearest integer cadence
-                    extra.update(k_eff=round(k_eff, 4), rp_tether_act=act_)
+                    extra.update(k_eff=round(k_eff, 4), rp_tether_act=act_,
+                                 **({'rp_floor': round(fl_, 4)} if float(c['rp_gap_floor_rel']) > 0 else {}))
                 if gp:   # the interval's grad_probe readings (gw_*), sums zeroed
                     extra.update(self._gp_readings())
                 if dp:   # the direction readout (dir_*), from running averages (not reset)

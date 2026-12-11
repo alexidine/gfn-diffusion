@@ -1115,6 +1115,27 @@ def test_tether_tightens_to_every_step_live_and_releases(tmp_path, monkeypatch):
     assert trace(tmp, 'hold') == trace(tmp, 'plain')
 
 
+def test_relative_thresholds_and_auto_replay_cap(tmp_path):
+    """ovf_target_rel 1 (floor ovf_target 0.01) and rp_gap_floor_rel 0.5 (floor size 0.1) in one replay run: at every
+    eval with a fresh-misfit reading (fw_err), the logged controller target is max(0.01, fw_err) and the logged gap
+    floor is -max(0.1, 0.5 fw_err); the controller and the tether act on those (their actions are logged). With
+    replay_cap_auto the replay store holds replay_max_age x fresh rows per live step."""
+    tmp = str(tmp_path)
+    a, s = arm(tmp, 'rel', tb_steps=60, eval_every=6, ovf_target=0.01, ovf_target_rel=1.0, tb_refresh_n=2.0,
+               rp_gap_floor=-0.1, rp_gap_floor_rel=0.5, replay_max_age=16, replay_cap_auto=1,
+               **{**REFRESH_KW, **RP_KW})
+    assert s['tb_steps_done'] == 60
+    t = _tb_rows(tmp, 'rel')
+    got = [r for r in t if r.get('fw_err') is not None]
+    assert len(got) >= 3
+    for r in got:
+        assert abs(r['ovf_tau'] - max(0.01, r['fw_err'])) < 2e-4, (r['ovf_tau'], r['fw_err'])
+        assert abs(r['rp_floor'] + max(0.1, 0.5 * r['fw_err'])) < 2e-4, (r['rp_floor'], r['fw_err'])
+        assert r['ovf_ctl_act'] in (-1, 0, 1) and r['rp_tether_act'] in (-1, 0, 1)
+    c = a.cfg
+    assert a._rb_cap_seen == 16 * c['fwd_per_cond'] * min(c['conds_per_step'], a.C.shape[0])
+
+
 def test_replay_age_and_tether_refusals():
     """replay_max_age and rp_gap_floor are refused without replay, out of range, where the tether could not move
     (replay_live_every 1) or never act (no eval cadence in TB)."""
@@ -1123,7 +1144,11 @@ def test_replay_age_and_tether_refusals():
                     (dict(rp_gap_floor=-0.1, eval_every=4), 'rp_gap_floor moves the replay cadence'),
                     (dict(rp_gap_floor=0.1, eval_every=4, **RP_KW), 'rp_gap_floor must be < 0'),
                     (dict(rp_gap_floor=-0.1, eval_every=4, **{**RP_KW, 'replay_live_every': 1}), 'pinned at 1'),
-                    (dict(rp_gap_floor=-0.1, **RP_KW), 'eval cadence')):
+                    (dict(rp_gap_floor=-0.1, **RP_KW), 'eval cadence'),
+                    (dict(replay_cap_auto=1, **RP_KW), 'replay_cap_auto sizes'),
+                    (dict(rp_gap_floor_rel=0.1, eval_every=4, **RP_KW), 'rp_gap_floor_rel scales'),
+                    (dict(ovf_target_rel=1.0, eval_every=4, **RP_KW), 'ovf_target_rel scales'),
+                    (dict(ovf_target_rel=1.0, ovf_target=0.1, eval_every=4, **REFRESH_KW), 'ovf_target_rel scales')):
         cfg = {**run.DEFAULTS, **SMALL, **kw, 'name': 'x', 'battery': 'test'}
         try:
             run.Arm(cfg)
