@@ -1760,3 +1760,33 @@ def test_anchor_sensor_readout(tmp_path):
                     (dict(anchor_sensor=0, anchor_r_mult=2.0), 'anchor_r_mult acts only')):
         with pytest.raises(ValueError, match=msg):
             run.Arm._refuse_inert({**run.DEFAULTS, **kw})
+
+
+def test_band_anchors(tmp_path):
+    """anchor_src band: the MLE centre rows and TB's centres_kicked store are built on band anchors (> 0), each within
+    band_kT of its condition's best recorded log R and pairwise >= band_net x sigma apart (minimum image) per
+    condition; the counts reach the init record and the summary. Off-default band knobs without band, or band with no
+    centre consumer, are refused."""
+    kw = dict(anchor_src='band', band_starts=64, band_steps=40, band_every=5, band_kT=10.0, band_net=0.5,
+              mle_rows='centres', mle_copies=3, tb_rows='centres_kicked', tb_copies=2, tb_steps=4)
+    a, s = arm(str(tmp_path), 'band', **kw)
+    k, mode, x = a._band_cache['train']
+    n = int(k.shape[0])
+    assert n > 0 and a.band_stats['band_anchors_train'] == n and s['band']['band_anchors_train'] == n
+    assert a.band_stats['band_calls_train'] == a.C.shape[0] * 64 * 41
+    init = json.loads(open(os.path.join(str(tmp_path), 'band', 'metrics.jsonl')).readline())
+    assert init['band_anchors_train'] == n
+    assert a.X.shape[0] == 3 * n and a.Xtb.shape[0] == 2 * n
+    lr = a.t.log_r(x, a.C[k])
+    assert bool((lr >= a._band_best['train'][k] - 10.0 - 1e-9).all())
+    net = 0.5 * a.t.sigma
+    for j in k.unique().tolist():
+        xj = x[k == j]
+        d = xj[:, None] - xj[None]
+        d = torch.where(a.t.circ, d - 2.0 * torch.round(d / 2.0), d).norm(dim=-1)
+        d.fill_diagonal_(math.inf)
+        assert float(d.min()) >= net - 1e-12
+    for bad in (dict(band_starts=32), dict(anchor_src='band', mle_rows='draws', tb_rows='anchors'),
+                dict(anchor_src='band', mle_rows='centres', band_net=0.0)):
+        with pytest.raises(ValueError):
+            arm(str(tmp_path), 'bad', **bad)

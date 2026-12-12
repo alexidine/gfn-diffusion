@@ -167,6 +167,12 @@ DEFAULTS = dict(
     # 'loguni' = a uniform direction in R^N at radius sigma x 10^U(log10 kick_lo, log10 kick_hi) (kick_lo/hi in units
     # of the target's sigma; the crystal kicks minima at radii 10^U(-2, -0.375) A, 1.625 decades)
     mle_rows='draws', mle_copies=32, kick_law='gauss', kick_lo=0.1, kick_hi=4.2,
+    # the basin centres MLE 'centres' rows and TB's centres / centres_kicked store are built around (_centres):
+    # 'minima' = each found basin's minimum; 'band' = band anchors (_band): band_starts uniform starts per condition,
+    # band_steps Rprop steps on -log R, states recorded every band_every steps, those within band_kT nats of the
+    # condition's best recorded log R kept, thinned greedily (highest log R first) to >= band_net x sigma apart
+    # (minimum image); then only those in a found basin of the condition (resp argmax in cov)
+    anchor_src='minima', band_starts=2048, band_steps=300, band_every=5, band_kT=10.0, band_net=0.5,
     # flow
     blocks=2, bins=8, hidden=64, depth=2, context_dim=32, context_hidden=64, level_hidden=64,
     # conditioner: 'made' (hidden x depth) or 'transformer' (the crystal NF's causal transformer: tf_width, tf_layers,
@@ -793,8 +799,8 @@ class Arm:
             idx = idx.repeat_interleave(c['kicks'], 0)
             mrow = m.repeat_interleave(c['kicks'], 0)
         elif c['mle_rows'] == 'centres':   # mle_copies copies of each found mode's centre
-            cond, mode = cov.nonzero(as_tuple=True)
-            x = self.t.mu(C)[cond, mode].repeat_interleave(c['mle_copies'], 0)
+            cond, mode, xc = self._centres(C, cov)
+            x = xc.repeat_interleave(c['mle_copies'], 0)
             idx = cond.repeat_interleave(c['mle_copies'], 0)
             mrow = mode.repeat_interleave(c['mle_copies'], 0)
         else:
@@ -802,6 +808,88 @@ class Arm:
         x = self.kick_rows(x, c['kick_law'], c['noise'], c['kick_lo'], c['kick_hi'], self.gen, modes=mrow,
                            conds=C[idx])
         return x.float(), idx, cov, x0, idx0, cnt
+
+    def _centres(self, C, cov):
+        """The centres the MLE 'centres' rows and TB's centres / centres_kicked store are built around: (condition index
+        [k], basin [k], x [k, N] float64). anchor_src 'minima': one per found basin, its minimum (the mode centre).
+        'band': the band anchors of C (_band) whose basin (resp argmax) the condition's prior found (cov)."""
+        if self.cfg['anchor_src'] == 'minima':
+            cond, mode = cov.nonzero(as_tuple=True)
+            return cond, mode, self.t.mu(C)[cond, mode]
+        key = 'train' if C is self.C else 'held'
+        cache = self.__dict__.setdefault('_band_cache', {})
+        if key not in cache:
+            k, x, best, calls = self._band(C)
+            mode = self.t.resp(x, C[k]).argmax(-1) if x.shape[0] else k.clone()
+            ok = cov[k, mode]
+            k, mode, x = k[ok], mode[ok], x[ok]
+            hit = torch.zeros_like(cov)
+            hit[k, mode] = True
+            if not bool(hit.any(1)[cov.any(1)].all()):
+                raise ValueError(f'anchor_src band ({key} conditions): a condition with a found basin has no band anchor '
+                                 f'in any of them (raise band_starts / band_steps / band_kT)')
+            cache[key] = (k, mode, x)
+            self.band_stats = {**getattr(self, 'band_stats', {}), f'band_anchors_{key}': int(k.shape[0]),
+                               f'band_calls_{key}': calls, f'band_missed_{key}': int((cov & ~hit).sum())}
+            self._band_best = {**getattr(self, '_band_best', {}), key: best}
+        return cache[key]
+
+    @torch.no_grad()
+    def _band(self, C):
+        """Band anchors of the conditions C (the crystal's anchor type): band_starts uniform starts per condition in the
+        box (circular rows in [-1, 1)), band_steps Rprop steps on -log R (float64; after each step circular rows wrapped,
+        bounded rows clamped), every band_every-th state and the last recorded with its log R; per condition the
+        records within band_kT of the best, thinned greedily (highest log R first, keep if no kept state lies within
+        band_net x sigma, minimum image). Own generator (seed + 50,000): self.gen untouched. Returns (condition index
+        [k], x [k, N] float64, best recorded log R per condition [n], energy calls = n x band_starts x (band_steps + 1))."""
+        c, t = self.cfg, self.t
+        S, T, ev = int(c['band_starts']), int(c['band_steps']), int(c['band_every'])
+        g = torch.Generator(device=self.dev).manual_seed(50_000 + int(c['seed']))
+        net, kT = float(c['band_net']) * float(t.sigma), float(c['band_kT'])
+        circ = t.circ
+        onto = lambda y: torch.where(circ, y - 2.0 * torch.floor((y + 1.0) / 2.0), y.clamp(-1.0, 1.0))
+        ks, xs, bests = [], [], []
+        per = max(1, 16384 // S)   # conditions per descent batch
+        for i0 in range(0, C.shape[0], per):
+            Cc = C[i0:i0 + per]
+            n = Cc.shape[0]
+            cr = Cc.repeat_interleave(S, 0)
+            x = (2.0 * torch.rand(n * S, t.N, dtype=torch.float64, generator=g, device=self.dev) - 1.0)
+            x = onto(x).requires_grad_(True)
+            opt = torch.optim.Rprop([x], step_sizes=(1e-9, 0.25))
+            rx, rl = [], []
+            for s in range(T + 1):
+                with torch.enable_grad():
+                    lr_ = t.log_r(x, cr)
+                    if s < T:
+                        opt.zero_grad(set_to_none=True)
+                        (-lr_.sum()).backward()
+                if s % ev == 0 or s == T:
+                    rx.append(x.detach().clone())
+                    rl.append(lr_.detach().clone())
+                if s < T:
+                    opt.step()
+                    x.copy_(onto(x))
+            R = len(rx)
+            X = torch.stack(rx).view(R, n, S, t.N).permute(1, 0, 2, 3).reshape(n, R * S, t.N)
+            L = torch.stack(rl).view(R, n, S).permute(1, 0, 2).reshape(n, R * S)
+            for j in range(n):
+                b = L[j].max()
+                sel = L[j] >= b - kT
+                xj, lj = X[j][sel], L[j][sel]
+                xj = xj[lj.argsort(descending=True)]
+                alive = torch.ones(xj.shape[0], dtype=torch.bool, device=self.dev)
+                kept = []
+                while bool(alive.any()):
+                    i = int(alive.nonzero()[0])
+                    kept.append(i)
+                    d = xj - xj[i]
+                    d = torch.where(circ, d - 2.0 * torch.round(d / 2.0), d)
+                    alive &= d.norm(dim=-1) >= net
+                xs.append(xj[kept])
+                ks.append(torch.full((len(kept),), i0 + j, dtype=torch.long, device=self.dev))
+                bests.append(b)
+        return torch.cat(ks), torch.cat(xs), torch.stack(bests), C.shape[0] * S * (T + 1)
 
     def _cells(self):
         """The training cells' classes (cell_classes) and the held-out rows' (over their nearest same-condition
@@ -851,8 +939,8 @@ class Arm:
         target density by symmetry; a row the flow never trains on)."""
         c = self.cfg
         if c['mle_rows'] == 'centres':
-            cond, mode = self.cov.nonzero(as_tuple=True)
-            ctr = self.t.mu(self.C)[cond, mode].repeat_interleave(c['mle_copies'], 0)
+            cond, _, ctr = self._centres(self.C, self.cov)
+            ctr = ctr.repeat_interleave(c['mle_copies'], 0)
             idx = cond.repeat_interleave(c['mle_copies'], 0)
         else:
             idx = self.cid
@@ -1305,6 +1393,28 @@ class Arm:
         label): optimiser betas for an optimiser the TB phase does not build, clip-reference knobs with the adaptive
         clip off, and a stored-row kick law on the path that does not read it."""
         bad = []
+        band_keys = ('band_starts', 'band_steps', 'band_every', 'band_kT', 'band_net')
+        if c['anchor_src'] not in ('minima', 'band'):
+            bad.append(f"anchor_src {c['anchor_src']!r}: minima or band")
+        elif c['anchor_src'] == 'minima':
+            if any(c[k] != DEFAULTS[k] for k in band_keys):
+                bad.append('band_starts / band_steps / band_every / band_kT / band_net act only with anchor_src band')
+        else:
+            if int(c['band_starts']) < 1 or int(c['band_steps']) < 1:
+                bad.append(f"anchor_src band: band_starts {c['band_starts']} and band_steps {c['band_steps']} must be >= 1")
+            if not 1 <= int(c['band_every']) <= int(c['band_steps']):
+                bad.append(f"anchor_src band: band_every {c['band_every']} must lie in [1, band_steps]")
+            if not float(c['band_kT']) >= 0 or not float(c['band_net']) > 0:
+                bad.append(f"anchor_src band: band_kT {c['band_kT']} must be >= 0 and band_net {c['band_net']} > 0")
+            if c['mle_rows'] != 'centres' and c['tb_rows'] not in ('centres', 'centres_kicked'):
+                bad.append("anchor_src band replaces basin centres: needs mle_rows centres or tb_rows centres / "
+                           "centres_kicked (nothing else reads them)")
+            if c['tb_rows'] == 'centres_kicked' and c['tb_copies_by'] == 'mass':
+                bad.append("anchor_src band with tb_copies_by mass: several band anchors share a basin's mass "
+                           "(use tb_copies_by equal)")
+            if c['mle_rows'] == 'centres' and (c['init_from'] or c['save_mle']):
+                bad.append("anchor_src band with mle_rows centres: a saved MLE start does not record the band knobs "
+                           "(START_KEYS); no save_mle / init_from")
         if int(c['ovf_sensor_every']) < 1:
             bad.append(f"ovf_sensor_every {c['ovf_sensor_every']}: 1 (every row) or more (every k-th store slot)")
         if int(c['ovf_sensor_every']) > 1 and not (float(c['tb_refresh_n']) > 0 or float(c['ovf_target']) > 0):
@@ -2378,8 +2488,7 @@ class Arm:
         if c['mle_live']:
             if c['mle_rows'] != 'centres':
                 raise ValueError("mle_live needs mle_rows 'centres' (fresh kicks of the basin minima)")
-            live_c, live_m = self.cov.nonzero(as_tuple=True)   # one entry per found basin: equal draws per basin
-            live_x = self.t.mu(self.C)[live_c, live_m]
+            live_c, live_m, live_x = self._centres(self.C, self.cov)   # one entry per centre: equal draws per centre
         for s in range(c['mle_max']):
             mult = lr_schedule_value(seg, s)[0]
             for g in opt.param_groups:
@@ -2740,11 +2849,11 @@ class Arm:
         else:
             Xtb, cidtb = self.X, self.cid
         if c['tb_rows'] == 'centres':   # one row at the centre of each mode the condition's anchors found
-            cond, mode = self.cov.nonzero(as_tuple=True)
-            Xtb, cidtb = self.t.mu(self.C)[cond, mode].float(), cond
+            cond, _, xc = self._centres(self.C, self.cov)
+            Xtb, cidtb = xc.float(), cond
         elif c['tb_rows'] == 'centres_kicked':   # tb_copies kicked copies of each found mode's centre
             g = torch.Generator(device=self.dev).manual_seed(30_000 + max(c['tb_seed'], 0))
-            cond, mode = self.cov.nonzero(as_tuple=True)
+            cond, mode, xc = self._centres(self.C, self.cov)
             if c['tb_copies_by'] == 'mass':   # copies of each found centre in proportion to its basin's mass (what a
                 # harmonic estimate from the minimum's energy and Hessian gives on the crystal; exact here), the same
                 # total as 'equal', at least 1 per found basin
@@ -2757,7 +2866,7 @@ class Arm:
                 reps = torch.full_like(cond, max(1, int(round(c['tb_copies'] * float(c['tb_copies_mult'])))))
             else:
                 raise ValueError(f"tb_copies_by {c['tb_copies_by']!r}: equal or mass")
-            Xc = self.t.mu(self.C)[cond, mode].repeat_interleave(reps, 0)
+            Xc = xc.repeat_interleave(reps, 0)
             rm = float(c['tb_reach_mult'])
             self._tb_centres, self._tb_modes = Xc, mode.repeat_interleave(reps, 0)   # for tb_live 'kicks'
             Xtb = self.kick_rows(Xc, c['tb_kick_law'], c['tb_noise'] * rm, c['tb_kick_lo'] * rm, c['tb_kick_hi'] * rm,
@@ -3442,7 +3551,7 @@ class Arm:
             self.step = self.mle_steps
             self.record({'event': 'mle_end:loaded', 'from': self.cfg['init_from']})
         else:
-            self.record({'event': 'init'})
+            self.record({'event': 'init', **getattr(self, 'band_stats', {})})   # band_*: anchor_src band only
             self.run_mle()
             if self.cfg['save_mle']:   # with tb_from_ema the start saved is the averaged weights TB starts from (a run
                 # loading it has no MLE average to copy, so it must find TB's starting weights in the start itself)
@@ -3511,6 +3620,7 @@ class Arm:
                 'steps': self.step, 'tb_steps_done': self.step - self.mle_steps, 'last_lr': end.get('lr'),
                 'window4': win, 'hold': hold, 'hold_evals': len(hold_recs), 'first_below_kl_bar': self.first_bar, 'mle_end': mle_end, 'end': end,
                 'final_kl': final_kl,
+                **({'band': self.band_stats} if getattr(self, 'band_stats', None) else {}),   # anchor_src band: anchors, calls, found cells with no anchor
                 # the prior's cell classes (cell_classes): cells per class, basins found at some row, anchored rows,
                 # the cc separation guard's smallest barrier (kT); absent with the full prior and no own basins
                 **({'prior': self.prior_summary} if self.cls is not None else {}),
