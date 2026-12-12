@@ -11,8 +11,9 @@ degenerate axes are arbitrary) scores a mirrored or turned copy of the molecule 
 1. classify: each condition's lowest-E finite row (store_file.finite_rows) and --classify_rows other finite rows (seeded
    draw) are re-scored as the trainer's load check scores them (train.py::Modeller._load_store_file: store_file.pack,
    the condition template on the stored molecule at the cell of the condition's first row,
-   MolecularCrystal.analyze_crystal_batch); a mol_energy further than the bar Modeller.STORE_FILE_E_TOL +
-   STORE_FILE_E_REL |E| (x noised_prior.UMA_TOL_SCALE on uma) from the stored E makes the condition a candidate.
+   MolecularCrystal.analyze_crystal_batch); a mol_energy further than the bar E_TOL + E_REL |E| (x
+   noised_prior.UMA_TOL_SCALE on uma; no looser than the load check's Modeller.STORE_FILE_E_TOL + STORE_FILE_E_REL |E|)
+   from the stored E makes the condition a candidate.
    Mirror screen: on a near-mirror-symmetric molecule only a few rows of a mirrored condition miss the bar, so a sample
    can pass. Every other condition of a frame-ambiguous molecule (frame_ambiguous: the standard frame's smallest
    overlap below OVERLAP_GATE, or degenerate moments, the two cases where correct_Ip_directions' sign rule can fail) is
@@ -55,7 +56,7 @@ degenerate axes are arbitrary) scores a mirrored or turned copy of the molecule 
    |live - stored E| over its rows is at most 1 / FIT_GAIN of the stored frame's: on a near-mirror-symmetric molecule a
    lone float miss can make a candidate of a condition that both frames fit. A row is refused when its stored point is
    not at handedness +1, from_params refuses its image, the new point does not map back at handedness +1, or its live
-   score misses the stored E (bar) or the stored-terms log R (Modeller.STORE_CURRENCY_TOL nats). A refused row keeps
+   score misses the stored E (bar) or the stored-terms log R (LOG_R_TOL nats). A refused row keeps
    its point and gets E = NaN, so store_file.finite_rows drops it at load. E, packing, group, condition, keys,
    molecules, split and E_min are kept.
 4. write: OUT (a new file; never an existing one) in the input's format, record = the input's record plus
@@ -90,7 +91,9 @@ SCAN_STEP_DEG, SCAN_ROWS, SCAN_KEEP, REFINE_ROUNDS = 1.0, 4, 4, 6
 #: a condition is rewritten only when the rewrite's median |live - stored E| over its rows is at most 1 / FIT_GAIN of
 #: the stored frame's
 FIT_GAIN = 2.0
-#: the trainer's load-check bars (train.py::Modeller), copied so this module does not import the trainer
+#: this tool's bars (kJ/mol, share of |E|, nats): no looser than the trainer's load check (train.py::Modeller
+#: STORE_FILE_E_TOL, STORE_FILE_E_REL, STORE_CURRENCY_TOL), held at 0.01 to catch the few-row misses of a mirrored
+#: condition on a near-symmetric molecule; copied so this module does not import the trainer
 E_TOL, E_REL, LOG_R_TOL = 1e-2, 1e-5, 1e-2
 #: a molecule is frame-ambiguous when its standard frame's smallest |overlap| lies below this (correct_Ip_directions'
 #: own threshold is 1e-5) or two of its principal moments are degenerate (degenerate_axes)
@@ -759,8 +762,9 @@ def main(argv=None):
     from energies.molecular_crystal import MolecularCrystal
     from train import Modeller, energy_function_kwargs
     from utils import get_train_args
-    if (Modeller.STORE_FILE_E_TOL, Modeller.STORE_FILE_E_REL, Modeller.STORE_CURRENCY_TOL) != (E_TOL, E_REL, LOG_R_TOL):
-        raise SystemExit('the trainer load-check bars moved: update E_TOL, E_REL, LOG_R_TOL')
+    if (Modeller.STORE_FILE_E_TOL < E_TOL or Modeller.STORE_FILE_E_REL < E_REL
+            or Modeller.STORE_CURRENCY_TOL < LOG_R_TOL):
+        raise SystemExit('the trainer load check is stricter than E_TOL, E_REL, LOG_R_TOL: tighten them to match')
     args = get_train_args(['--config', a.config])
     ef = MolecularCrystal(**energy_function_kwargs(args, a.device))
     data = SF.load(a.store)

@@ -9611,8 +9611,11 @@ class Modeller:
         return (-log_r[clip_rows] * T).float().to(self.device), train_panel.to(self.device)
 
     #: a store file's load check (_load_store_file): kJ/mol (energy units) on a re-scored row's mol_energy against its
-    #: stored E, plus this share of |E|; the uma route takes noised_prior.UMA_TOL_SCALE times both
-    STORE_FILE_E_TOL, STORE_FILE_E_REL = 1e-2, 1e-5
+    #: stored E, plus this share of |E|; the uma route takes noised_prior.UMA_TOL_SCALE times both. Its log R bar is
+    #: STORE_CURRENCY_TOL plus that energy bar / T, so a row inside the energy bar passes the log R bar (log R moves at
+    #: most 1 / T per unit of energy). 0.1 kJ/mol: re-scores of the exp-6 store (store_train_framefix, 2026-12-11)
+    #: reach 0.027 kJ/mol in float32 on rows of the right frame and energy
+    STORE_FILE_E_TOL, STORE_FILE_E_REL = 1e-1, 1e-5
     #: the lowest-energy rows the load check re-scores beside its random draw (the reward clip is pinned on the lowest)
     STORE_FILE_CHECK_LOWEST = 8
 
@@ -9649,7 +9652,7 @@ class Modeller:
         3. cfg:noised_prior.check_rows kept rows (seeded draw) plus the STORE_FILE_CHECK_LOWEST lowest, and the anchor
            panel, are built and scored through the run's own energy (analyze_crystal_batch on the condition template):
            a mol_energy further than STORE_FILE_E_TOL + STORE_FILE_E_REL |E| from the stored E, or a log R further than
-           STORE_CURRENCY_TOL nats from the stored-terms rebuild, raises (a file scored under another energy, chart or
+           STORE_CURRENCY_TOL nats plus that energy bar / T from the stored-terms rebuild, raises (a file scored under another energy, chart or
            frame);
         4. the panel (at most 4 x eval_num_samples in-window anchors, deterministic in the file and seed) is the
            prior_dataset batch, read as eval_bwd/mle; there are no held-out or anchor panels (held-out molecules are
@@ -9733,12 +9736,12 @@ class Modeller:
         e_gap = (live_e - e_ref).abs()
         e_bar = scale * (self.STORE_FILE_E_TOL + self.STORE_FILE_E_REL * e_ref.abs())
         lr_gap = (live_lr - lr_ref).abs()
-        lr_bar = self.STORE_CURRENCY_TOL * (self.STORE_CURRENCY_UMA if uma else 1.0)
+        lr_bar = self.STORE_CURRENCY_TOL * (self.STORE_CURRENCY_UMA if uma else 1.0) + e_bar / T
         off = ~(e_gap <= e_bar) | ~(lr_gap <= lr_bar)
         print(f"store file check: {at.numel()} rows re-scored ({n_chk} random, {lowest.numel()} lowest, the panel); "
               f"worst |mol_energy - stored E| {float(e_gap.max()):.3g} (bar {self.STORE_FILE_E_TOL:g} + "
               f"{self.STORE_FILE_E_REL:g} |E|), worst |log R - stored-terms log R| {float(lr_gap.max()):.3g} nats "
-              f"(bar {lr_bar:g})", flush=True)
+              f"(bar {self.STORE_CURRENCY_TOL:g} + energy bar / T)", flush=True)
         if bool(off.any()):
             w = int(torch.nan_to_num(e_gap / e_bar + lr_gap / lr_bar, nan=math.inf).argmax())
             raise ValueError(f"store file {path}: {int(off.sum())} of {at.numel()} re-scored rows miss their stored "
