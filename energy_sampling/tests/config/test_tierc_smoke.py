@@ -196,6 +196,10 @@ def test_wallclock_values_do_not_make_traces_differ():
     'gpu/util_recent', 'gpu/util_policy', 'vram/peak_reserved_mb',
     'energy/seconds', 'energy/ms_per_sample', 'energy/frac_of_step',
     'initialization_time', 'energy/seconds_gpu',
+    'cost/time/step_s', 'cost/time/eval_sampling_s', 'cost/samples_per_s', 'cost/updates_per_s',
+    'cost/gpu/util_recent', 'cost/gpu/util_policy', 'cost/vram/peak_reserved_mb', 'cost/energy/seconds',
+    'cost/energy/ms_per_sample', 'cost/energy/frac_of_step', 'cost/time/init_s', 'cost/energy/seconds_gpu',
+    'cost/time/train_share', 'cost/time/eval_share', 'cost/batch/sps_rung',
 ])
 def test_timing_and_occupancy_are_not_compared(name):
     assert T.is_wallclock(name, T.registry_wallclock_metrics())
@@ -204,7 +208,8 @@ def test_timing_and_occupancy_are_not_compared(name):
 @pytest.mark.parametrize('name', [
     'bwd/loss', 'bwd/mle', 'bwd/tbc', 'lr_bwd', 'lr_ctrl/peak_scale',
     'phase', 'gradnorm/nonfinite_steps', 'batch/oom_events', 'energy/calls',
-    'Batch Size',
+    'Batch Size', 'opt/batch_size', 'opt/lr', 'stage/index', 'opt/oom_events', 'cost/energy/calls',
+    'cost/rollout/n', 'cost/energy/screened_rows',
 ])
 def test_deterministic_quantities_are_compared(name):
     assert not T.is_wallclock(name, T.registry_wallclock_metrics())
@@ -239,12 +244,12 @@ def test_millisecond_timers_are_excluded_and_rms_metrics_are_not():
 
 
 def test_batch_size_survives_the_registrys_cost_grouping():
-    """`Batch Size` sits in the registry's `cost` group because it is a
+    """`opt/batch_size` (the trainer's `Batch Size`) sits in the registry's `cost` group because it is a
     throughput DENOMINATOR, not because it is a timing. Classifying it as
     wallclock would blind the comparison to a config that changed the batch --
     which changes everything downstream of it."""
-    assert 'Batch Size' in T.registry_wallclock_metrics()
-    assert not T.is_wallclock('Batch Size', T.registry_wallclock_metrics())
+    assert 'opt/batch_size' in T.registry_wallclock_metrics()
+    assert not T.is_wallclock('opt/batch_size', T.registry_wallclock_metrics())
 
 
 def test_split_keeps_both_halves():

@@ -39,6 +39,11 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Iterable, Optional
 
+try:  # energy_sampling/ on the path, as for every other top-level module this package reads
+    from publish_names import published_name as _published_name
+except ImportError:
+    from energy_sampling.publish_names import published_name as _published_name
+
 # Loss modes, in the order the trainer names them.
 MODES = ('fwd', 'bwd', 'replay')
 
@@ -128,14 +133,15 @@ READ_ORDER = (
     ('FIT', ('fwd/tb_err_worst', 'bwd/tb_err_worst', 'replay/tb_err_worst',
              'fwd/scatter_err', 'bwd/scatter_err', 'replay/scatter_err')),
     ('PARTITION', ('bwd/log_Z_learned', 'fwd/jensen_z')),
-    ('ALLOCATION', ('Fwd Frac', 'Bwd Frac', 'Replay Frac', 'lr_fused', 'lr_policy')),
+    ('ALLOCATION', ('stage/w_fwd', 'stage/w_bwd', 'stage/w_replay', 'opt/lr')),
     ('VARIANCE', ('fwd/logw_std_within', 'bwd/logw_std_within', 'fwd/vg_lb',
                   'bwd/vg_lb', 'fwd/z_gap', 'zmatch/delta_mean', 'zmatch/delta_worst')),
     ('COVERAGE', ('fwd/over_coverage', 'bwd/under_coverage', 'fwd/tb_resid_clipped')),
     ('HELD_OUT', ('eval_test/logw_std_within', 'eval_test/over_coverage',
                   'eval_test/jensen_z', 'eval_test/cond_tb_err')),
     ('SDE', ('fwd/step_var', 'fwd/terminal_var')),
-    ('COST', ('gpu/util_recent', 'gpu/util_policy', 'batch_size', 'train_step_time')),
+    ('COST', ('cost/gpu/util_recent', 'cost/gpu/util_policy', 'opt/batch_size', 'cost/time/step_s',
+              'cost/time/train_share', 'cost/time/eval_share')),
 )
 
 # EMA-derived: show the trend, suppress significance. No trend test is valid on a
@@ -276,10 +282,11 @@ def detect_route(config: dict, stage_index: Optional[int] = None) -> Route:
 
 # The metric carrying protocol position, and its offset. Found by inspecting a
 # live run rather than assumed -- the plausible-looking `protocol/stage_index`
-# does not exist. `phase` is ONE-BASED: train.py's property returns
-# `self.protocol.stage.index + 1`, so phase 2 is stages[1]. Getting this wrong
+# does not exist. `stage/index` (published from train.py's `phase`; runs before
+# 2026-12-12 carry it as `phase`, which `pull.Run` exposes under the new name) is ONE-BASED: the property returns
+# `self.protocol.stage.index + 1`, so 2 is stages[1]. Getting this wrong
 # silently reports every run as one stage behind.
-STAGE_METRIC = 'phase'
+STAGE_METRIC = 'stage/index'
 STAGE_METRIC_OFFSET = 1
 
 
@@ -404,6 +411,11 @@ def resolve(available: Iterable[str], wanted: Iterable[str],
             continue
         if w in available:
             out.append(Resolution(w, KeyState.LIVE))
+            continue
+        # a run logged before a rename carries the quantity under its old name (publish_names.RULES)
+        old = sorted(k for k in available if _published_name(k) == w)
+        if old:
+            out.append(Resolution(w, KeyState.LIVE, resolved_to=old[0], note='logged under its old name'))
             continue
         alt = _fuzzy(w, available)
         if alt is not None:
@@ -576,12 +588,12 @@ MECHANISMS = (
     # configured on, the controller has driven it under the floor, and it
     # contributes nothing while the config still claims it does.
     Mechanism('frac.fwd', 'stage', 'fracs_fwd', Declare.POSITIVE,
-              ('Fwd Frac',), Rule.NONZERO, threshold_key=CFG_STAGE_DEACTIVATE,
+              ('stage/w_fwd',), Rule.NONZERO, threshold_key=CFG_STAGE_DEACTIVATE,
               note='forward branch share; floor is the stage deactivate_threshold'),
     Mechanism('frac.bwd', 'stage', 'fracs_bwd', Declare.POSITIVE,
-              ('Bwd Frac',), Rule.NONZERO, threshold_key=CFG_STAGE_DEACTIVATE),
+              ('stage/w_bwd',), Rule.NONZERO, threshold_key=CFG_STAGE_DEACTIVATE),
     Mechanism('frac.replay', 'stage', 'fracs_replay', Declare.POSITIVE,
-              ('Replay Frac',), Rule.NONZERO, threshold_key=CFG_STAGE_DEACTIVATE),
+              ('stage/w_replay',), Rule.NONZERO, threshold_key=CFG_STAGE_DEACTIVATE),
 
     # --- the balance controller. Which trace exists depends on the KIND, so the
     # kinds are separate mechanisms rather than one with a union of traces: a

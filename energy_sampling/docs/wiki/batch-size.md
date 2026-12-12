@@ -4,7 +4,7 @@
 
 The batch size $B$, `cfg:batch_size`, is the width of every draw a training step makes: the forward rollout, the backward draw, the replay draw, the rows admitted to the replay buffer, the eval sampler's starting size. It is not divided between branches. The branch weights `cfg:stage.fracs` are coefficients on losses, not sample fractions, so a branch active at weight 0.05 still rolls out, scores and backpropagates a full $B$ rows ([loss-composition](loss-composition.md)). This page is about what $B$ sets, what moves it at runtime, and what a change in it does to step time, gradient noise and the log-$Z$ estimate.
 
-Two names are needed. The *live* batch is `Modeller.batch_size`, run state the OOM path, the wall-clock guard and the sizer may move, reported as `Batch Size`. The *configured* batch is `cfg:batch_size`, restored at every stage transition when `cfg:grow_batch_size` is true (`protocol.py::StageProtocol.advance`) and used as the sizer's domain floor (`train.py::Modeller._batch_floor`).
+Two names are needed. The *live* batch is `Modeller.batch_size`, run state the OOM path, the wall-clock guard and the sizer may move, reported as `Batch Size` (published by the crystal trainer as `opt/batch_size`; the other `batch/` keys but `oom_events` only under `cfg:log_cost_detail`, [run-reading](run-reading.md)). The *configured* batch is `cfg:batch_size`, restored at every stage transition when `cfg:grow_batch_size` is true (`protocol.py::StageProtocol.advance`) and used as the sizer's domain floor (`train.py::Modeller._batch_floor`).
 
 ## Where $B$ is consumed
 

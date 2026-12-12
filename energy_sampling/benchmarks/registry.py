@@ -46,7 +46,7 @@ HARDWARE_CLASSES = ('local', 'a100', 'both')
 #: valid step-cost deltas and invalid absolute throughput.
 LOCAL_ADEQUACY = (True, False, 'partial')
 #: The cluster averages occupancy over this window before deciding to cancel.
-#: A benchmark shorter than it cannot report `gpu/util_policy` -- the window
+#: A benchmark shorter than it cannot report `cost/gpu/util_policy` -- the window
 #: never fills, and a partially-filled window reads as a number.
 POLICY_WINDOW_S = 7200
 #: Fused steps force-evaluate every non-dormant branch every `controller.
@@ -280,7 +280,7 @@ def _validate_defaults(reg: dict) -> None:
     # window contains a variable amount of it. z_calibration is worse than
     # aliasing: its rollouts are inside the step timing while only the training
     # batch is charged to the throughput denominator (train.py:2168-2170), so
-    # `samples_per_sec` moves at constant batch as the sensor converges.
+    # `cost/samples_per_s` moves at constant batch as the sensor converges.
     #
     # ray_calibration USED TO BE REQUIRED HERE TOO and no longer can be: its
     # `enabled` flag is retired (utils._RETIRED_KEYS) and the probe now arms from
@@ -404,10 +404,10 @@ def _validate_work(bid, b) -> None:
                 f'{bid}: fused measure_steps must be a multiple of '
                 f'{FUSED_REFRESH_PERIOD} (the force-refresh period), or repeats '
                 f'differ in how much refresh work they contain')
-    if 'gpu/util_policy' in b['metrics']['primary']:
+    if 'cost/gpu/util_policy' in b['metrics']['primary']:
         if int(w.get('min_wallclock_s') or 0) < POLICY_WINDOW_S:
             raise RegistryError(
-                f'{bid}: gpu/util_policy is primary but work.min_wallclock_s is under '
+                f'{bid}: cost/gpu/util_policy is primary but work.min_wallclock_s is under '
                 f'{POLICY_WINDOW_S} s -- the window would never fill and a partial '
                 f'window still prints a number')
 

@@ -73,11 +73,11 @@ def test_every_declared_profile_is_covered(reg):
 def test_bwd_dataset_declares_the_energy_absent(reg):
     """
     `train_prior` is bwd/dataset MLE and NEVER CALLS THE ENERGY. A benchmark that
-    reported `energy/ms_per_sample` here would be reading a key that is absent,
+    reported `cost/energy/ms_per_sample` here would be reading a key that is absent,
     and absent is not zero.
     """
     b = R.benchmark('elj-bwd-dataset-uncond', reg)
-    assert 'energy/ms_per_sample' in b['metrics']['unusable']
+    assert 'cost/energy/ms_per_sample' in b['metrics']['unusable']
     assert any('ABSENT' in a for a in b['liveness'])
 
 
@@ -219,37 +219,37 @@ def test_floor_for_refuses_an_unmeasured_floor(reg):
     # unmeasurable for a real reason (F-045), not merely unrun.
     assert 'elj-fused-cond' not in MEASURED_FLOORS, 'pick another unmeasured benchmark'
     with pytest.raises(R.RegistryError) as e:
-        R.floor_for('elj-fused-cond', 'samples_per_sec', reg)
+        R.floor_for('elj-fused-cond', 'cost/samples_per_s', reg)
     assert 'has NOT been measured' in str(e.value)
 
 
 def test_score_repeats_drops_incomplete_runs_instead_of_averaging(reg):
     reps = [
-        {'completed': True, 'metrics': {'train_step_time': 1.00, 'samples_per_sec': 1000.0,
-                                        'energy/frac_of_step': 0.5}, 'catastrophes': {}},
-        {'completed': True, 'metrics': {'train_step_time': 1.02, 'samples_per_sec': 980.0,
-                                        'energy/frac_of_step': 0.5}, 'catastrophes': {}},
-        {'completed': True, 'metrics': {'train_step_time': 1.04, 'samples_per_sec': 960.0,
-                                        'energy/frac_of_step': 0.5}, 'catastrophes': {}},
+        {'completed': True, 'metrics': {'cost/time/step_s': 1.00, 'cost/samples_per_s': 1000.0,
+                                        'cost/energy/frac_of_step': 0.5}, 'catastrophes': {}},
+        {'completed': True, 'metrics': {'cost/time/step_s': 1.02, 'cost/samples_per_s': 980.0,
+                                        'cost/energy/frac_of_step': 0.5}, 'catastrophes': {}},
+        {'completed': True, 'metrics': {'cost/time/step_s': 1.04, 'cost/samples_per_s': 960.0,
+                                        'cost/energy/frac_of_step': 0.5}, 'catastrophes': {}},
         # OOMed at step 12: fast, and describing different work.
-        {'completed': False, 'metrics': {'train_step_time': 0.20, 'samples_per_sec': 5000.0,
-                                         'energy/frac_of_step': 0.5},
-         'catastrophes': {'batch/oom_events': 1}},
+        {'completed': False, 'metrics': {'cost/time/step_s': 0.20, 'cost/samples_per_s': 5000.0,
+                                         'cost/energy/frac_of_step': 0.5},
+         'catastrophes': {'opt/oom_events': 1}},
     ]
     out = R.score_repeats('elj-fused-uncond', reps, reg)
     assert out['usable'] == 3 and out['dropped_incomplete'] == 1
-    assert out['catastrophes'] == {'batch/oom_events': 1}
-    assert out['per_metric']['train_step_time']['median'] == pytest.approx(1.02)
+    assert out['catastrophes'] == {'opt/oom_events': 1}
+    assert out['per_metric']['cost/time/step_s']['median'] == pytest.approx(1.02)
     # The dropped run would have moved the median to 1.01 and tripled the span.
-    assert out['per_metric']['train_step_time']['relative_span'] == pytest.approx(0.0392, abs=1e-3)
+    assert out['per_metric']['cost/time/step_s']['relative_span'] == pytest.approx(0.0392, abs=1e-3)
 
 
 def test_catastrophes_are_summed_across_repeats_never_averaged(reg):
-    reps = [{'completed': True, 'metrics': {}, 'catastrophes': {'batch/oom_events': 0}}
+    reps = [{'completed': True, 'metrics': {}, 'catastrophes': {'opt/oom_events': 0}}
             for _ in range(5)]
-    reps[2]['catastrophes'] = {'batch/oom_events': 7}
+    reps[2]['catastrophes'] = {'opt/oom_events': 7}
     out = R.score_repeats('elj-fused-uncond', reps, reg)
-    assert out['catastrophes']['batch/oom_events'] == 7, (
+    assert out['catastrophes']['opt/oom_events'] == 7, (
         'a count that is excellent on four repeats and detonates on the fifth must '
         'survive as 7, not become 1.4')
 
@@ -330,8 +330,8 @@ def test_rejects_a_control_comparison_with_no_harness(mut):
 
 def test_rejects_util_policy_on_a_run_shorter_than_its_window(mut):
     b = mut['benchmarks'][0]
-    b['metrics']['unusable'].pop('gpu/util_policy', None)
-    b['metrics']['primary'].append('gpu/util_policy')
+    b['metrics']['unusable'].pop('cost/gpu/util_policy', None)
+    b['metrics']['primary'].append('cost/gpu/util_policy')
     _must_raise(mut, 'the window would never fill')
 
 

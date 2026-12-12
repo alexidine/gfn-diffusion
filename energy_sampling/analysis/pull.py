@@ -24,6 +24,11 @@ from typing import Any, Iterable, Optional
 
 import numpy as np
 
+try:  # energy_sampling/ on the path, as for every other top-level module this package reads
+    from publish_names import published_name as _published_name
+except ImportError:
+    from energy_sampling.publish_names import published_name as _published_name
+
 # Cache lives in the system temp dir, deliberately not in the repo: run data in a
 # working tree is a commit accident waiting to happen. A cold pull is cheap
 # anyway (~2 s for a 14k-step run), so this is for repeat analysis, not latency.
@@ -64,6 +69,16 @@ class Run:
     # exactly the runs a battery is made of. It lives on the Run because it
     # belongs to neither config nor summary.
     metadata: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        # RUNS LOGGED BEFORE A RENAME read under today's names: every key the crystal trainer now publishes under
+        # another name (publish_names.RULES) is also exposed under that name, unless the run already carries it.
+        # The old name stays too, so nothing that reads it breaks.
+        for store in (self.summary, self.history):
+            for old in list(store):
+                new = _published_name(old)
+                if new is not None and new != old and new not in store:
+                    store[new] = store[old]
 
     @property
     def last_step(self) -> float:
@@ -267,7 +282,9 @@ def _cache_load(run_id: str, last_step: float) -> Optional[Run]:
         return None
     try:
         with open(p, 'rb') as f:
-            return pickle.load(f)
+            run = pickle.load(f)
+        run.__post_init__()   # an entry cached before a rename carries no new names
+        return run
     except Exception:
         return None  # a corrupt cache entry is a cache miss, never an error
 

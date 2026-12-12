@@ -136,11 +136,11 @@ def test_empty_config_is_unknown():
 # ---------------------------------------------------------------------------
 
 def test_current_stage_uses_the_one_based_phase_metric():
-    """`phase` is stage.index + 1 (train.py). Off-by-one here reports every run
+    """`stage/index` (train.py's `phase`) is stage.index + 1. Off-by-one here reports every run
     as one stage behind."""
-    assert K.current_stage({'phase': 2}, _cfg()) == 'naive'
-    assert K.current_stage({'phase': 1}, _cfg()) == 'train_prior'
-    assert K.current_stage_index({'phase': 2}, _cfg()) == 1
+    assert K.current_stage({K.STAGE_METRIC: 2}, _cfg()) == 'naive'
+    assert K.current_stage({K.STAGE_METRIC: 1}, _cfg()) == 'train_prior'
+    assert K.current_stage_index({K.STAGE_METRIC: 2}, _cfg()) == 1
 
 
 def test_current_stage_is_none_when_unknown_never_the_last_stage():

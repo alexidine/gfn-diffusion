@@ -19,6 +19,9 @@ defaults:
     grow_batch_size: false
     max_step_seconds: 0
     figs_every_n_evals: 0
+    # the cost keys a benchmark reads behind the trainer's detail switch (publish_names DETAIL): batch-controller
+    # internals, VRAM, and the MLIP phase split
+    log_cost_detail: true
     # NO z_calibration ENTRY, and none is possible -- the same story as
     # ray_calibration below, and it cost a retracted floor to learn twice.
     # `z_calibration.enabled` was the switch until state 6 made it a STAGE FLAG
@@ -46,81 +49,79 @@ metrics:
   # Every literal here is grep-verifiable in the trainer. Source is recorded so a
   # rename lands in one place.
   cost:
-    train_step_time: {source: 'utils.drain_elapsed_times', cadence: report}
-    samples_per_sec: {source: 'train.py:814', cadence: report}
+    cost/time/step_s: {source: 'utils.drain_elapsed_times', cadence: report}
+    cost/samples_per_s: {source: 'train.py:814', cadence: report}
     step_time_max10: {source: 'train.py:2156', cadence: report}
-    Batch Size: {source: train.py, cadence: report}
+    opt/batch_size: {source: train.py, cadence: report}
   energy:
-    energy/ms_per_sample: {source: 'energies/base_set.py:81', cadence: report}
-    energy/calls: {source: 'energies/base_set.py:78', cadence: report}
-    energy/seconds: {source: 'energies/base_set.py:77', cadence: report}
-    energy/seconds_in_step: {source: 'train.py:830', cadence: report}
-    energy/frac_of_step: {source: 'train.py:832', cadence: report}
-    energy/frac_outside_step: {source: 'train.py:833', cadence: report}
+    cost/energy/ms_per_sample: {source: 'energies/base_set.py:81', cadence: report}
+    cost/energy/calls: {source: 'energies/base_set.py:78', cadence: report}
+    cost/energy/seconds: {source: 'energies/base_set.py:77', cadence: report}
+    cost/energy/frac_of_step: {source: 'train.py:832', cadence: report}
+    cost/energy/frac_outside_step: {source: 'train.py:833', cadence: report}
   energy_phase_split:
     # MACE. The UMA equivalent is energy_phase_split_uma below -- benchmarks.md §10's
     # claim that UMA has none is STALE (corrected 2026-08-18).
-    energy/mace_build_s: {source: 'AL_mace_utils.drain_mace_phase_timing'}
-    energy/mace_collate_s: {source: 'AL_mace_utils.drain_mace_phase_timing'}
-    energy/mace_xfer_s: {source: 'AL_mace_utils.drain_mace_phase_timing'}
-    energy/mace_forward_s: {source: 'AL_mace_utils.drain_mace_phase_timing'}
-    energy/mace_calls: {source: 'AL_mace_utils.drain_mace_phase_timing'}
-    energy/mace_host_frac: {source: 'AL_mace_utils.py:137'}
-    energy/mace_forward_frac: {source: 'AL_mace_utils.py:139'}
-    energy/mace_neighbours_s: {source: 'AL_mace_utils.drain_mace_phase_timing'}
-    energy/mace_nl_frac_of_build: {source: 'AL_mace_utils.drain_mace_phase_timing'}
+    cost/energy/mace_build_s: {source: 'AL_mace_utils.drain_mace_phase_timing'}
+    cost/energy/mace_collate_s: {source: 'AL_mace_utils.drain_mace_phase_timing'}
+    cost/energy/mace_xfer_s: {source: 'AL_mace_utils.drain_mace_phase_timing'}
+    cost/energy/mace_forward_s: {source: 'AL_mace_utils.drain_mace_phase_timing'}
+    cost/energy/mace_calls: {source: 'AL_mace_utils.drain_mace_phase_timing'}
+    cost/energy/mace_host_frac: {source: 'AL_mace_utils.py:137'}
+    cost/energy/mace_forward_frac: {source: 'AL_mace_utils.py:139'}
+    cost/energy/mace_neighbours_s: {source: 'AL_mace_utils.drain_mace_phase_timing'}
+    cost/energy/mace_nl_frac_of_build: {source: 'AL_mace_utils.drain_mace_phase_timing'}
     # WHICH PATH RAN. Two arms otherwise log identical key sets with nothing to say
     # which was which, and an absent flag reads as "feature off" with no error.
-    energy/mace_flag_batched_nl: {source: 'AL_mace_utils, MXT_BATCHED_MACE_NEIGHBOURS'}
-    energy/mace_flag_gpu_batch: {source: 'AL_mace_utils, MXT_GPU_MACE_BATCH'}
-    energy/mace_flag_hoisted: {source: 'AL_mace_utils, MXT_HOISTED_MACE_ATOMICDATA'}
+    cost/energy/mace_flag_batched_nl: {source: 'AL_mace_utils, MXT_BATCHED_MACE_NEIGHBOURS'}
+    cost/energy/mace_flag_gpu_batch: {source: 'AL_mace_utils, MXT_GPU_MACE_BATCH'}
+    cost/energy/mace_flag_hoisted: {source: 'AL_mace_utils, MXT_HOISTED_MACE_ATOMICDATA'}
   controller:
     # What the batch controller ACTS ON, as opposed to what the reporter averages.
     # increment_batch_size medians the last 20 step times and decides on that; every
     # other cost metric here is a 10-step report mean, so a ladder built from those
     # describes a curve no in-process controller can be shown to reproduce.
-    batch/med_step_s: {source: 'train.py ten_step_reporting', cadence: report}
-    batch/sps_rung: {source: 'train.py ten_step_reporting', cadence: report}
-    # OPT-STEP throughput. Differs from samples_per_sec below the grad-accum
+    cost/batch/med_step_s: {source: 'train.py ten_step_reporting', cadence: report}
+    cost/batch/sps_rung: {source: 'train.py ten_step_reporting', cadence: report}
+    # OPT-STEP throughput. Differs from cost/samples_per_s below the grad-accum
     # crossover, where the two candidate objectives have opposite argmaxes.
-    updates_per_sec: {source: 'train.py ten_step_reporting', cadence: report}
-    batch/accum_target: {source: 'train.py ten_step_reporting', cadence: report}
+    cost/updates_per_s: {source: 'train.py ten_step_reporting', cadence: report}
   energy_phase_split_uma:
     # UMA DOES have a phase split -- benchmarks.md section 10 said otherwise and was
     # stale. `graph` is NESTED INSIDE `forward` (fairchem runs otf_graph, so the
     # neighbour list is built inside the forward), and the graph keys appear ONLY
     # under MXT_UMA_GRAPH_TIMER=1, which costs a CUDA synchronise per graph build.
-    energy/uma_guard_s: {source: 'uma_utils.drain_uma_phase_timing'}
-    energy/uma_build_s: {source: 'uma_utils.drain_uma_phase_timing'}
-    energy/uma_forward_s: {source: 'uma_utils.drain_uma_phase_timing'}
-    energy/uma_calls: {source: 'uma_utils.drain_uma_phase_timing'}
-    energy/uma_host_frac: {source: 'uma_utils.drain_uma_phase_timing'}
-    energy/uma_forward_frac: {source: 'uma_utils.drain_uma_phase_timing'}
-    energy/uma_flag_vectorised: {source: 'uma_utils.drain_uma_phase_timing'}
-    energy/uma_graph_s: {source: 'uma_utils, MXT_UMA_GRAPH_TIMER=1 only'}
-    energy/uma_graph_calls: {source: 'uma_utils, MXT_UMA_GRAPH_TIMER=1 only'}
-    energy/uma_forward_ex_graph_s: {source: 'uma_utils, MXT_UMA_GRAPH_TIMER=1 only'}
-    energy/uma_graph_frac_of_forward: {source: 'uma_utils, MXT_UMA_GRAPH_TIMER=1 only'}
+    cost/energy/uma_guard_s: {source: 'uma_utils.drain_uma_phase_timing'}
+    cost/energy/uma_build_s: {source: 'uma_utils.drain_uma_phase_timing'}
+    cost/energy/uma_forward_s: {source: 'uma_utils.drain_uma_phase_timing'}
+    cost/energy/uma_calls: {source: 'uma_utils.drain_uma_phase_timing'}
+    cost/energy/uma_host_frac: {source: 'uma_utils.drain_uma_phase_timing'}
+    cost/energy/uma_forward_frac: {source: 'uma_utils.drain_uma_phase_timing'}
+    cost/energy/uma_flag_vectorised: {source: 'uma_utils.drain_uma_phase_timing'}
+    cost/energy/uma_graph_s: {source: 'uma_utils, MXT_UMA_GRAPH_TIMER=1 only'}
+    cost/energy/uma_graph_calls: {source: 'uma_utils, MXT_UMA_GRAPH_TIMER=1 only'}
+    cost/energy/uma_forward_ex_graph_s: {source: 'uma_utils, MXT_UMA_GRAPH_TIMER=1 only'}
+    cost/energy/uma_graph_frac_of_forward: {source: 'uma_utils, MXT_UMA_GRAPH_TIMER=1 only'}
   occupancy:
-    gpu/util_recent: {source: 'train.py:844', window_s: 900}
-    gpu/util_policy: {source: 'train.py:848', window_s: 7200}
-    vram/cached_mb: {source: train.py, cadence: report}
-    vram/peak_reserved_mb: {source: train.py, cadence: report}
+    cost/gpu/util_recent: {source: 'train.py:844', window_s: 900}
+    cost/gpu/util_policy: {source: 'train.py:848', window_s: 7200}
+    cost/vram/cached_mb: {source: train.py, cadence: report}
+    cost/vram/peak_reserved_mb: {source: train.py, cadence: report}
   eval_cost:
-    eval_step_time: {source: 'utils.drain_elapsed_times', cadence: eval}
-    eval_sampling_time: {source: 'utils.drain_elapsed_times', cadence: eval}
-    eval_figs_time: {source: 'utils.drain_elapsed_times', cadence: eval}
-    inter_eval_time: {source: 'utils.drain_elapsed_times', cadence: eval}
+    cost/time/eval_s: {source: 'utils.drain_elapsed_times', cadence: eval}
+    cost/time/eval_sampling_s: {source: 'utils.drain_elapsed_times', cadence: eval}
+    cost/time/eval_figs_s: {source: 'utils.drain_elapsed_times', cadence: eval}
+    cost/time/between_evals_s: {source: 'utils.drain_elapsed_times', cadence: eval}
     # needed for the eval-blindness arithmetic: the unsampled share of wall clock
     # is eval time over (inter_eval + eval), and wrapup is part of eval time.
-    eval_wrapup_time: {source: 'train.py:5039 times pair, via drain_elapsed_times', cadence: eval}
-    initialization_time: {source: 'utils.drain_elapsed_times', cadence: once}
+    cost/time/eval_wrapup_s: {source: 'train.py:5039 times pair, via drain_elapsed_times', cadence: eval}
+    cost/time/init_s: {source: 'utils.drain_elapsed_times', cadence: once}
   catastrophe:
     # Counts. Never averaged, never smoothed into a score.
-    batch/oom_events: {source: 'train.py:869'}
-    batch/ceiling_expiries: {source: 'train.py:870'}
-    batch/oom_ceiling: {source: 'train.py:871'}
-    batch/oom_min: {source: 'train.py:889'}
+    opt/oom_events: {source: 'train.py:869'}
+    cost/batch/ceiling_expiries: {source: 'train.py:870'}
+    cost/batch/oom_ceiling: {source: 'train.py:871'}
+    cost/batch/oom_min: {source: 'train.py:889'}
     gradnorm/nonfinite_steps: {source: 'train.py:802'}
 
 # Metric-name patterns forbidden in `primary`. A benchmark's headline number may
@@ -193,12 +194,12 @@ benchmarks:
       eval_period: 100000000
       controller: {refresh_every: 1000000}
     metrics:
-      primary: [train_step_time, samples_per_sec]
-      secondary: [vram/peak_reserved_mb, gpu/util_recent, step_time_max10]
-      catastrophes: [batch/oom_events, gradnorm/nonfinite_steps]
+      primary: [cost/time/step_s, cost/samples_per_s]
+      secondary: [cost/vram/peak_reserved_mb, cost/gpu/util_recent, step_time_max10]
+      catastrophes: [opt/oom_events, gradnorm/nonfinite_steps]
       unusable:
-        gpu/util_policy: 'run is shorter than the 7200 s window'
-        energy/frac_of_step: 'analytic energy is a negligible share; the ratio is noise'
+        cost/gpu/util_policy: 'run is shorter than the 7200 s window'
+        cost/energy/frac_of_step: 'analytic energy is a negligible share; the ratio is noise'
     liveness:
       - 'fwd/* present and changing'
       - 'bwd/* present and changing'
@@ -265,11 +266,11 @@ benchmarks:
       eval_period: 100000000
       controller: {refresh_every: 1000000}
     metrics:
-      primary: [train_step_time, samples_per_sec]
-      secondary: [vram/peak_reserved_mb, gpu/util_recent]
-      catastrophes: [batch/oom_events, gradnorm/nonfinite_steps]
+      primary: [cost/time/step_s, cost/samples_per_s]
+      secondary: [cost/vram/peak_reserved_mb, cost/gpu/util_recent]
+      catastrophes: [opt/oom_events, gradnorm/nonfinite_steps]
       unusable:
-        gpu/util_policy: 'run is shorter than the 7200 s window'
+        cost/gpu/util_policy: 'run is shorter than the 7200 s window'
     liveness:
       - 'fwd/* present and changing'
       - 'bwd/* present and changing'
@@ -332,16 +333,16 @@ benchmarks:
       max_batch_size: 1000
       eval_period: 100000000
     metrics:
-      primary: [train_step_time, samples_per_sec]
-      secondary: [vram/peak_reserved_mb]
-      catastrophes: [batch/oom_events, gradnorm/nonfinite_steps]
+      primary: [cost/time/step_s, cost/samples_per_s]
+      secondary: [cost/vram/peak_reserved_mb]
+      catastrophes: [opt/oom_events, gradnorm/nonfinite_steps]
       unusable:
-        energy/ms_per_sample: 'this stage never calls the energy; the key is ABSENT, not zero'
-        energy/frac_of_step: 'same'
-        gpu/util_policy: 'run is shorter than the 7200 s window'
+        cost/energy/ms_per_sample: 'this stage never calls the energy; the key is ABSENT, not zero'
+        cost/energy/frac_of_step: 'same'
+        cost/gpu/util_policy: 'run is shorter than the 7200 s window'
     liveness:
       - 'bwd/* present and changing'
-      - 'energy/* ABSENT for the whole run'
+      - 'cost/energy/* ABSENT for the whole run'
     noise_floor:
       method: repeat_launch
       repeats: 5
@@ -398,11 +399,11 @@ benchmarks:
       max_batch_size: 1000
       eval_period: 100000000
     metrics:
-      primary: [train_step_time, samples_per_sec]
-      secondary: [energy/calls, energy/ms_per_sample, vram/peak_reserved_mb]
-      catastrophes: [batch/oom_events, gradnorm/nonfinite_steps]
+      primary: [cost/time/step_s, cost/samples_per_s]
+      secondary: [cost/energy/calls, cost/energy/ms_per_sample, cost/vram/peak_reserved_mb]
+      catastrophes: [opt/oom_events, gradnorm/nonfinite_steps]
       unusable:
-        gpu/util_policy: 'run is shorter than the 7200 s window'
+        cost/gpu/util_policy: 'run is shorter than the 7200 s window'
     liveness:
       - 'bwd/* present and changing'
       - 'prior_buffer occupancy non-zero for the whole window'
@@ -423,7 +424,7 @@ benchmarks:
       rule: branch_ladder_paired_seed
     purpose:
       - 'separates the buffer draw and churn cost from the backward rollout cost'
-      - 'settles by measurement whether the prior draw triggers energy calls: read energy/calls'
+      - 'settles by measurement whether the prior draw triggers energy calls: read cost/energy/calls'
 
   - id: elj-fwd-solo-uncond
     title: ELJ, fused stage driven to fwd only
@@ -465,15 +466,15 @@ benchmarks:
       eval_period: 100000000
       controller: {refresh_every: 1000000}
     metrics:
-      primary: [train_step_time, samples_per_sec, energy/ms_per_sample]
-      secondary: [energy/frac_of_step, energy/calls, vram/peak_reserved_mb]
-      catastrophes: [batch/oom_events, gradnorm/nonfinite_steps]
+      primary: [cost/time/step_s, cost/samples_per_s, cost/energy/ms_per_sample]
+      secondary: [cost/energy/frac_of_step, cost/energy/calls, cost/vram/peak_reserved_mb]
+      catastrophes: [opt/oom_events, gradnorm/nonfinite_steps]
       unusable:
-        gpu/util_policy: 'run is shorter than the 7200 s window'
+        cost/gpu/util_policy: 'run is shorter than the 7200 s window'
     liveness:
       - 'fwd/* present and changing'
       - 'bwd/* and replay/* FROZEN for the whole window (proof the branches were skipped, not merely down-weighted)'
-      - 'energy/calls > 0'
+      - 'cost/energy/calls > 0'
     noise_floor:
       method: repeat_launch
       repeats: 5
@@ -532,14 +533,14 @@ benchmarks:
       eval_period: 100000000
       controller: {refresh_every: 1000000}
     metrics:
-      primary: [train_step_time, samples_per_sec]
-      secondary: [energy/calls, vram/peak_reserved_mb]
-      catastrophes: [batch/oom_events, gradnorm/nonfinite_steps]
+      primary: [cost/time/step_s, cost/samples_per_s]
+      secondary: [cost/energy/calls, cost/vram/peak_reserved_mb]
+      catastrophes: [opt/oom_events, gradnorm/nonfinite_steps]
       unusable:
-        gpu/util_policy: 'run is shorter than the 7200 s window'
+        cost/gpu/util_policy: 'run is shorter than the 7200 s window'
     liveness:
       - 'replay/* present and changing'
-      - 'Replay Frac has NOT been folded into Bwd Frac (train.py:2157 fires on an empty buffer and silently makes this a bwd benchmark)'
+      - 'stage/w_replay has NOT been folded into stage/w_bwd (train.py:2157 fires on an empty buffer and silently makes this a bwd benchmark)'
       - 'replay_buffer occupancy non-zero at every report'
     noise_floor:
       method: repeat_launch
@@ -600,15 +601,15 @@ benchmarks:
       max_batch_size: 1000
       eval_period: 100000000
     metrics:
-      primary: [train_step_time, samples_per_sec, energy/frac_of_step]
-      secondary: [energy/ms_per_sample, energy/calls, gpu/util_recent, vram/peak_reserved_mb, step_time_max10]
-      catastrophes: [batch/oom_events, batch/ceiling_expiries, gradnorm/nonfinite_steps]
+      primary: [cost/time/step_s, cost/samples_per_s, cost/energy/frac_of_step]
+      secondary: [cost/energy/ms_per_sample, cost/energy/calls, cost/gpu/util_recent, cost/vram/peak_reserved_mb, step_time_max10]
+      catastrophes: [opt/oom_events, cost/batch/ceiling_expiries, gradnorm/nonfinite_steps]
       unusable:
-        gpu/util_policy: 'requires a run at least 7200 s long; see a100-batch-scaling-elj'
+        cost/gpu/util_policy: 'requires a run at least 7200 s long; see a100-batch-scaling-elj'
     liveness:
       - 'fwd/*, bwd/* and replay/* all present and changing'
-      - 'Replay Frac not folded into Bwd Frac'
-      - 'energy/calls > 0'
+      - 'stage/w_replay not folded into stage/w_bwd'
+      - 'cost/energy/calls > 0'
     noise_floor:
       method: repeat_launch
       repeats: 5
@@ -626,8 +627,8 @@ benchmarks:
       # inside the measurement window. Section 2 of benchmarks.md is explicit
       # about why that voids the numbers: the sidecar rollouts run INSIDE the
       # step-timing window while `_throughput['samples']` is charged only
-      # `attempted_batch`, so `samples_per_sec` is wrong by a moving factor and
-      # `train_step_time` carries work this benchmark does not define.
+      # `attempted_batch`, so `cost/samples_per_s` is wrong by a moving factor and
+      # `cost/time/step_s` carries work this benchmark does not define.
       #
       # This is the SECOND time a neutralisation here died when its key moved --
       # see the ray_calibration note at defaults.overrides. Same lesson: an
@@ -635,8 +636,8 @@ benchmarks:
       # is the WORKLOAD generator's job, not this file's.
       #
       # The retracted values, for the record only -- do not compare against them:
-      #   train_step_time 0.7838 (span 3.0%) | samples_per_sec 1284 (10.7%)
-      #   energy/frac_of_step 0.3725 (5.8%)  | window steps 2100-2500, batch flat
+      #   cost/time/step_s 0.7838 (span 3.0%) | cost/samples_per_s 1284 (10.7%)
+      #   cost/energy/frac_of_step 0.3725 (5.8%)  | window steps 2100-2500, batch flat
       # RE-RUN clean 2026-08-17 with the stage flag stripped; z_cal/* absent on
       # all five. The contaminated step time was 43% HIGH (0.784 -> 0.548).
       measured:
@@ -647,13 +648,13 @@ benchmarks:
                   a100_stab_aug16_elj_r3, a100_stab_aug16_elj_r4]
         window_steps: [2100, 2500]
         per_metric:
-          train_step_time: 0.108
-          samples_per_sec: 0.118
-          energy/frac_of_step: 0.042
+          cost/time/step_s: 0.108
+          cost/samples_per_s: 0.118
+          cost/energy/frac_of_step: 0.042
         medians:
-          train_step_time: 0.5484
-          samples_per_sec: 1820.0
-          energy/frac_of_step: 0.2731
+          cost/time/step_s: 0.5484
+          cost/samples_per_s: 1820.0
+          cost/energy/frac_of_step: 0.2731
         notes: >-
           CROSS-NODE AND LIKELY BIMODAL. Four launches sit at 0.548-0.555 s and
           one at 0.496; the span is set by that single fast launch rather than by
@@ -727,11 +728,11 @@ benchmarks:
       max_batch_size: 1000
       eval_period: 100000000
     metrics:
-      primary: [train_step_time, samples_per_sec, energy/frac_of_step]
-      secondary: [energy/ms_per_sample, gpu/util_recent, vram/peak_reserved_mb]
-      catastrophes: [batch/oom_events, batch/oom_min, gradnorm/nonfinite_steps]
+      primary: [cost/time/step_s, cost/samples_per_s, cost/energy/frac_of_step]
+      secondary: [cost/energy/ms_per_sample, cost/gpu/util_recent, cost/vram/peak_reserved_mb]
+      catastrophes: [opt/oom_events, cost/batch/oom_min, gradnorm/nonfinite_steps]
       unusable:
-        gpu/util_policy: 'run is shorter than the 7200 s window'
+        cost/gpu/util_policy: 'run is shorter than the 7200 s window'
     liveness:
       - 'fwd/* and bwd/* present and changing; replay/* FROZEN (var_conditioning runs replay frac 0)'
       - 'more than one distinct condition_id appears in the window (the embedding is consumed, not cached to one row)'
@@ -802,15 +803,15 @@ benchmarks:
       cuda_memory_fraction: 0.7
       eval_period: 100000000
     metrics:
-      primary: [energy/ms_per_sample, train_step_time, samples_per_sec, energy/frac_of_step]
-      secondary: [energy/frac_outside_step, energy/calls, gpu/util_recent, vram/peak_reserved_mb]
-      catastrophes: [batch/oom_events, batch/ceiling_expiries, gradnorm/nonfinite_steps]
+      primary: [cost/energy/ms_per_sample, cost/time/step_s, cost/samples_per_s, cost/energy/frac_of_step]
+      secondary: [cost/energy/frac_outside_step, cost/energy/calls, cost/gpu/util_recent, cost/vram/peak_reserved_mb]
+      catastrophes: [opt/oom_events, cost/batch/ceiling_expiries, gradnorm/nonfinite_steps]
       unusable:
-        gpu/util_policy: 'only meaningful on a run at least 7200 s long'
-        energy/mace_host_frac: 'the phase split is instrumented on the MACE route only; UMA has no equivalent'
+        cost/gpu/util_policy: 'only meaningful on a run at least 7200 s long'
+        cost/energy/mace_host_frac: 'the phase split is instrumented on the MACE route only; UMA has no equivalent'
     liveness:
       - 'fwd/*, bwd/* and replay/* all present and changing'
-      - 'energy/calls > 0'
+      - 'cost/energy/calls > 0'
       - 'the neighbour-list fast path is TAKEN (a silent torch_cluster fallback reads as a slow GPU)'
     noise_floor:
       method: repeat_launch
@@ -824,8 +825,8 @@ benchmarks:
       # stage flag. See that entry for the mechanism.
       #
       # Retracted values, for the record only -- do not compare against them:
-      #   energy/ms_per_sample 2.294 (5.0%) | train_step_time 0.6075 (8.7%)
-      #   samples_per_sec 123 (12.0%)       | energy/frac_of_step 0.465 (8.9%)
+      #   cost/energy/ms_per_sample 2.294 (5.0%) | cost/time/step_s 0.6075 (8.7%)
+      #   cost/samples_per_s 123 (12.0%)       | cost/energy/frac_of_step 0.465 (8.9%)
       # RE-RUN clean 2026-08-17, z_cal/* absent on all five.
       measured:
         date: '2026-08-17'
@@ -835,21 +836,21 @@ benchmarks:
                   a100_stab_aug16_uma_r3, a100_stab_aug16_uma_r4]
         window_steps: [1025, 1225]
         per_metric:
-          energy/ms_per_sample: 0.131
-          train_step_time: 0.089
-          samples_per_sec: 0.060
-          energy/frac_of_step: 0.063
+          cost/energy/ms_per_sample: 0.131
+          cost/time/step_s: 0.089
+          cost/samples_per_s: 0.060
+          cost/energy/frac_of_step: 0.063
         medians:
-          energy/ms_per_sample: 2.273
-          train_step_time: 0.5976
-          samples_per_sec: 169.0
-          energy/frac_of_step: 0.3731
+          cost/energy/ms_per_sample: 2.273
+          cost/time/step_s: 0.5976
+          cost/samples_per_s: 169.0
+          cost/energy/frac_of_step: 0.3731
         notes: >-
           Batch 100 with traj_checkpoint on and grad accumulation engaged (batch <
           fused_grad_accum_min_samples 1000) -- the production shape BELOW the
           crossover, not a batch-1000 operating point. Node-unresolved, as for
-          elj-fused-uncond. NB energy/ms_per_sample is the LOOSEST metric here
-          (13.1%) while samples_per_sec is the tightest (6.0%) -- the reverse of
+          elj-fused-uncond. NB cost/energy/ms_per_sample is the LOOSEST metric here
+          (13.1%) while cost/samples_per_s is the tightest (6.0%) -- the reverse of
           the ELJ route, so pick the comparator per route rather than by habit.
     correctness:
       reference: control_comparison
@@ -911,27 +912,27 @@ benchmarks:
       cuda_memory_fraction: 0.7
       eval_period: 100000000
     metrics:
-      primary: [energy/ms_per_sample, train_step_time, samples_per_sec, energy/frac_of_step]
+      primary: [cost/energy/ms_per_sample, cost/time/step_s, cost/samples_per_s, cost/energy/frac_of_step]
       secondary:
-        - energy/frac_outside_step
-        - energy/calls
-        - gpu/util_recent
-        - vram/peak_reserved_mb
-        - energy/mace_host_frac
-        - energy/mace_forward_frac
-        - energy/mace_build_s
-        - energy/mace_collate_s
-        - energy/mace_xfer_s
-        - energy/mace_forward_s
-        - energy/mace_calls
-      catastrophes: [batch/oom_events, gradnorm/nonfinite_steps]
+        - cost/energy/frac_outside_step
+        - cost/energy/calls
+        - cost/gpu/util_recent
+        - cost/vram/peak_reserved_mb
+        - cost/energy/mace_host_frac
+        - cost/energy/mace_forward_frac
+        - cost/energy/mace_build_s
+        - cost/energy/mace_collate_s
+        - cost/energy/mace_xfer_s
+        - cost/energy/mace_forward_s
+        - cost/energy/mace_calls
+      catastrophes: [opt/oom_events, gradnorm/nonfinite_steps]
       unusable:
-        gpu/util_policy: 'only meaningful on a run at least 7200 s long'
+        cost/gpu/util_policy: 'only meaningful on a run at least 7200 s long'
     liveness:
       - 'fwd/*, bwd/* and replay/* all present and changing'
-      - 'energy/calls > 0'
+      - 'cost/energy/calls > 0'
       - 'batched_pbc_neighbour_list fast path TAKEN — _pairs_by_radius_search returned non-None'
-      - 'energy/mace_* phase split present (it is the Phase 5.0 breakdown, and it exists only on this route)'
+      - 'cost/energy/mace_* phase split present (it is the Phase 5.0 breakdown, and it exists only on this route)'
     noise_floor:
       method: repeat_launch
       repeats: 5
@@ -946,25 +947,25 @@ benchmarks:
                   a100_stab_aug16_mace_r3, a100_stab_aug16_mace_r4]
         window_steps: [1025, 1225]
         per_metric:
-          energy/ms_per_sample: 0.069
-          train_step_time: 0.200
-          samples_per_sec: 0.160
-          energy/frac_of_step: 0.110
+          cost/energy/ms_per_sample: 0.069
+          cost/time/step_s: 0.200
+          cost/samples_per_s: 0.160
+          cost/energy/frac_of_step: 0.110
         medians:
-          energy/ms_per_sample: 4.34
-          train_step_time: 0.8222
-          samples_per_sec: 121.9
-          energy/frac_of_step: 0.529
+          cost/energy/ms_per_sample: 4.34
+          cost/time/step_s: 0.8222
+          cost/samples_per_s: 121.9
+          cost/energy/frac_of_step: 0.529
         notes: >-
           FIRST MACE COST NUMBERS ON RECORD (benchmarks.md section 10 listed the
           route as entirely unmeasured). Loosest floors of the three routes, and
           the step-time set is CLEANLY BIMODAL -- r1/r2/r3 at 0.817-0.822 s,
           r0/r4 at 0.959-0.981 -- so the 20% span is two populations, not
           scatter. Same signature as elj-fused-uncond, same suspect: node
-          assignment. energy/ms_per_sample is 3x tighter (6.9%), which is what
+          assignment. cost/energy/ms_per_sample is 3x tighter (6.9%), which is what
           you expect when the energy call is stable and the surrounding step is
           not. NB the neighbour-list fast path was NOT taken on any launch
-          (energy/mace_flag_batched_nl 0), so these are FALLBACK-path costs --
+          (cost/energy/mace_flag_batched_nl 0), so these are FALLBACK-path costs --
           findings F-043.
     correctness:
       reference: control_comparison
@@ -979,7 +980,7 @@ benchmarks:
       valid_against: [mace-fused-uncond, uma-fused-uncond]
       rule: same_hardware_class_paired_seed
     purpose:
-      - 'the second MLIP route; energy/mace_host_frac exists to say whether MACE splits host/device the way UMA does'
+      - 'the second MLIP route; cost/energy/mace_host_frac exists to say whether MACE splits host/device the way UMA does'
 
   # ------------------------------------------------- surrounding machinery --
   - id: elj-eval-cost
@@ -1023,12 +1024,12 @@ benchmarks:
       figs_every_n_evals: 2
       eval_num_samples: 10000
     metrics:
-      primary: [eval_step_time, eval_sampling_time, eval_figs_time]
-      secondary: [inter_eval_time, initialization_time, train_step_time, energy/frac_outside_step]
-      catastrophes: [batch/oom_events]
+      primary: [cost/time/eval_s, cost/time/eval_sampling_s, cost/time/eval_figs_s]
+      secondary: [cost/time/between_evals_s, cost/time/init_s, cost/time/step_s, cost/energy/frac_outside_step]
+      catastrophes: [opt/oom_events]
       unusable:
-        samples_per_sec: 'the denominator counts training samples only; eval sampling is not in it'
-        energy/ms_per_sample: 'pools training and eval energy calls, which is the confound this benchmark exists to separate'
+        cost/samples_per_s: 'the denominator counts training samples only; eval sampling is not in it'
+        cost/energy/ms_per_sample: 'pools training and eval energy calls, which is the confound this benchmark exists to separate'
     liveness:
       - 'at least measure_evals evaluations fired'
       - 'figs_every_n_evals is nonzero, so figures actually logged'
@@ -1104,13 +1105,13 @@ benchmarks:
       model: {T: 10}
       eval_period: 100000000
     metrics:
-      primary: [samples_per_sec, gpu/util_policy, train_step_time]
-      secondary: [gpu/util_recent, vram/peak_reserved_mb, vram/cached_mb, energy/frac_of_step]
-      catastrophes: [batch/oom_events, batch/ceiling_expiries, batch/oom_ceiling]
+      primary: [cost/samples_per_s, cost/gpu/util_policy, cost/time/step_s]
+      secondary: [cost/gpu/util_recent, cost/vram/peak_reserved_mb, cost/vram/cached_mb, cost/energy/frac_of_step]
+      catastrophes: [opt/oom_events, cost/batch/ceiling_expiries, cost/batch/oom_ceiling]
       unusable: {}
     liveness:
-      - 'each rung ran at its declared batch for the whole window (Batch Size flat)'
-      - 'the run lasted at least min_wallclock_s, so gpu/util_policy window is filled'
+      - 'each rung ran at its declared batch for the whole window (opt/batch_size flat)'
+      - 'the run lasted at least min_wallclock_s, so cost/gpu/util_policy window is filled'
       - 'compile_policy resolved the same way on every rung'
     noise_floor:
       method: repeat_launch
@@ -1196,16 +1197,16 @@ benchmarks:
       figs_every_n_evals: 2
       eval_num_samples: 10000
     metrics:
-      primary: [gpu/util_policy, eval_step_time, inter_eval_time]
-      secondary: [gpu/util_recent, eval_sampling_time, eval_figs_time,
-                  eval_wrapup_time, train_step_time, energy/frac_outside_step,
-                  vram/peak_reserved_mb]
-      catastrophes: [batch/oom_events, batch/oom_min, gradnorm/nonfinite_steps]
+      primary: [cost/gpu/util_policy, cost/time/eval_s, cost/time/between_evals_s]
+      secondary: [cost/gpu/util_recent, cost/time/eval_sampling_s, cost/time/eval_figs_s,
+                  cost/time/eval_wrapup_s, cost/time/step_s, cost/energy/frac_outside_step,
+                  cost/vram/peak_reserved_mb]
+      catastrophes: [opt/oom_events, cost/batch/oom_min, gradnorm/nonfinite_steps]
       unusable:
-        samples_per_sec: 'counts training samples only; eval sampling is not in the denominator'
-        energy/ms_per_sample: 'pools training and eval energy calls'
+        cost/samples_per_s: 'counts training samples only; eval sampling is not in the denominator'
+        cost/energy/ms_per_sample: 'pools training and eval energy calls'
     liveness:
-      - 'at least 8 evaluations fired inside the gpu/util_policy window'
+      - 'at least 8 evaluations fired inside the cost/gpu/util_policy window'
       - 'figs_every_n_evals is nonzero, so figures actually logged'
       - 'the external nvidia-smi CSV covers the whole job, eval blocks included'
       - >-
@@ -1233,7 +1234,7 @@ benchmarks:
       rule: same_hardware_class_paired_seed
     purpose:
       - 'measures the share of wall clock the in-process occupancy sensor never samples'
-      - 'the single number that decides whether gpu/util_policy OVERSTATES what the scheduler sees'
+      - 'the single number that decides whether cost/gpu/util_policy OVERSTATES what the scheduler sees'
 
 suites:
   local-dev:

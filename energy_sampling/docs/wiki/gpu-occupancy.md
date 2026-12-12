@@ -2,7 +2,7 @@
 
 *Drift: **M** (mixed). Verified against commit `78de930`, 2026-10-04. Sources at the end.*
 
-*Occupancy*, or *utilisation*, is the fraction of wall clock during which the GPU was executing at least one kernel. The trainer measures it as a percent, averages it over two trailing windows, and publishes those as `gpu/util_recent` and `gpu/util_policy`. This page is what that number is, how the trainer obtains it and where it is read. The batch sizer is [batch-size](batch-size.md); the preflight guard and memory caps that share `gpu_guard.py` are [compute-guards](compute-guards.md); what a scheduler does with an occupancy figure is [cluster-operations](cluster-operations.md).
+*Occupancy*, or *utilisation*, is the fraction of wall clock during which the GPU was executing at least one kernel. The trainer measures it as a percent, averages it over two trailing windows, and publishes those as `gpu/util_recent` and `gpu/util_policy` (`cost/gpu/util_recent` and `cost/gpu/util_policy` in the crystal trainer, [run-reading](run-reading.md)). This page is what that number is, how the trainer obtains it and where it is read. The batch sizer is [batch-size](batch-size.md); the preflight guard and memory caps that share `gpu_guard.py` are [compute-guards](compute-guards.md); what a scheduler does with an occupancy figure is [cluster-operations](cluster-operations.md).
 
 ## What the number is
 
@@ -46,7 +46,7 @@ There are two consumers: the metric stream above, and `train.py::Modeller.select
 
 ## Utilisation against throughput
 
-Utilisation is a ratio and throughput is a rate, and they are not monotonically related. Removing device work lowers $g$; if that lowers $g$ by a larger factor than it lowers $g + h$, the step is faster and the ratio falls. Removing host work lowers $h$ alone: faster step, higher ratio. Widening the batch raises $g$ against a fixed launch count, so the ratio rises while samples per second may rise or fall. The trainer publishes the rate separately as `samples_per_sec` and `updates_per_sec`, the latter `samples_per_sec` over `batch/accum_target`; neither is computed from an occupancy sample.
+Utilisation is a ratio and throughput is a rate, and they are not monotonically related. Removing device work lowers $g$; if that lowers $g$ by a larger factor than it lowers $g + h$, the step is faster and the ratio falls. Removing host work lowers $h$ alone: faster step, higher ratio. Widening the batch raises $g$ against a fixed launch count, so the ratio rises while samples per second may rise or fall. The trainer publishes the rate separately as `samples_per_sec` and `updates_per_sec`, the latter `samples_per_sec` over `batch/accum_target`; neither is computed from an occupancy sample. The crystal trainer publishes the two as `cost/samples_per_s` and `cost/updates_per_s` and does not publish `batch/accum_target` ([run-reading](run-reading.md)).
 
 ## Owner choices
 

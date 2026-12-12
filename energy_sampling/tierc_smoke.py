@@ -141,14 +141,17 @@ WALLCLOCK_EXACT = frozenset({
     # whole harness refuse to run, so one unfiltered timing key disabled the
     # instrument rather than degrading it.
     'batch/sps_rung',
+    # the same three under the crystal trainer's published names (publish_names.RULES)
+    'cost/samples_per_s', 'cost/time/init_s', 'cost/batch/sps_rung',
 })
 #: Wins over every rule below, including the registry's own grouping. `Batch
 #: Size` sits in the registry's `cost` group because it is the DENOMINATOR of a
 #: throughput number, not because it is a timing -- it is an exact integer and
 #: one of the most informative things in the trace, since a config that changed
 #: the batch changed everything downstream of it.
-DETERMINISTIC_OVERRIDE = frozenset({'Batch Size'})
-WALLCLOCK_PREFIXES = ('gpu/', 'vram/')
+DETERMINISTIC_OVERRIDE = frozenset({'Batch Size', 'opt/batch_size'})
+#: `cost/time/` is every timing and wall-clock share; `cost/gpu/` and `cost/vram/` are occupancy.
+WALLCLOCK_PREFIXES = ('gpu/', 'vram/', 'cost/time/', 'cost/gpu/', 'cost/vram/')
 #: `_ms` is here because the NULL TEST put it here. `probe/churn_add_ms_max` and
 #: `probe/churn_purge_ms_max` were millisecond timers that matched none of the
 #: other rules, and they were the entire content of a 42-value non-zero null at

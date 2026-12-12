@@ -65,6 +65,7 @@ from energy_sampling.crystal_store import CrystalStore
 from energy_sampling.grad_clip_guard import GradClipGuard
 from energy_sampling.protocol import StageProtocol, TRAIN_MODES, POOLED_SOURCES, \
     ROLLOUT_CONDITION_DRAWS, TB_Z_SOURCES
+from energy_sampling import publish_names
 from energy_sampling.ray_calibration import RayCalibration
 from energy_sampling.lr_larder import Harvested, Larder, LarderScorer, to_host
 from energy_sampling.eval.utils import sample_eval_fwd_trajs
@@ -609,6 +610,12 @@ class Modeller:
         run is unreadable and continuing would burn the card for nothing.
         """
         metrics['global_step'] = int(self.step_ind) + int(getattr(self, 'step_offset', 0) or 0)
+        if type(self) is Modeller:
+            # the crystal trainer's published names (publish_names.RULES); the INN and
+            # conformer trainers share this method and keep their writers' names
+            metrics = publish_names.publish(
+                metrics, detail=bool(getattr(self.args, 'log_cost_detail', False)),
+                z_cal_on=bool(self.protocol.flag('z_calibration')))
         try:
             wandb.log(metrics, step=self.step_ind, commit=True)
         except Exception as e:  # noqa: BLE001 - telemetry only
@@ -2377,6 +2384,11 @@ class Modeller:
             # flow group. The standalone-optimizer 'lr_flow' above is unused (and
             # anneals) on fused steps, so it reads misleadingly low there
             metrics['lr_fused_flow'] = self.optimizers['fused'].param_groups[-1]['lr']
+        # THE rate: the policy group of the one optimizer this stage steps (train_mode 'bwd' -> optimizers['bwd'],
+        # 'fused' -> optimizers['fused']). The Z head's group is unscheduled, so its rate is the config's.
+        _stepped = self.optimizers.get(getattr(getattr(self.protocol, 'stage', None), 'train_mode', None))
+        if _stepped is not None:
+            metrics['opt/lr'] = _stepped.param_groups[0]['lr']
 
         metrics['phase'] = self.phase
         # live batch size at step-time resolution: paired with train_step_time
@@ -5766,6 +5778,8 @@ class Modeller:
             self.protocol.begin()
 
             self.times['initialization_end'] = time()
+            # the wall-clock cycle cost/time/train_share and eval_share divide by: opened here, then at each eval's end
+            self._cycle_start, self._cycle_train_s = self.times['initialization_end'], 0.0
             # the number every training allocation has to fit under, printed BEFORE
             # the first step so a launch that is already doomed says so at step 0
             self.vram_ledger('READY TO TRAIN')
@@ -5868,6 +5882,7 @@ class Modeller:
                 self._recent_step_work.append(attempted_batch * (1 + self._z_cal_rollouts))
                 self._throughput['samples'] += attempted_batch
                 self._throughput['seconds'] += step_dt
+                self._cycle_train_s = getattr(self, '_cycle_train_s', 0.0) + step_dt   # cost/time/train_share
                 self._throughput['energy_seconds'] += max(
                     0.0, getattr(self.energy_function, 'energy_seconds', 0.0) - energy_s_before)
                 # occupancy is NOT sampled here any more. It is sampled by the
@@ -11762,6 +11777,8 @@ class Modeller:
         dump_numeric(metrics, 'loss_coeffs/fwd_', self.args.fwd_loss_coeffs)
         dump_numeric(metrics, 'loss_coeffs/bwd_', self.args.bwd_loss_coeffs)
         dump_numeric(metrics, 'loss_coeffs/replay_', self.args.replay_loss_coeffs)
+        if type(self) is Modeller:
+            self._publish_settings(metrics)
 
         self.log_dist_stats(bwd_log_pf, metrics, sample_batch)
         self.progress_metrics(metrics, sample_batch)
@@ -12131,6 +12148,37 @@ class Modeller:
         if stats['spread'] is not None:  # absent, not 0, when every group is a singleton
             metrics[f'{prefix}Cond {name} Spread'] = stats['spread']
         self._log_setting(metrics, f'Cond {name} Bar', float(bar))
+
+    #: energy-function attributes that are per-window counters or the live batch, not settings
+    _ENERGY_FUNC_NOT_SETTINGS = frozenset({'energy_calls', 'energy_samples', 'energy_seconds', 'implausible_rows',
+                                           'mlip_guarded_rows', 'mlip_contact_rows', 'num_sample', 'batch_size'})
+
+    def _publish_settings(self, metrics):
+        """The settings the eval's `dump_numeric` puts in `metrics`, routed off the history stream
+        (publish_names drops `energy_func/*` and `loss_coeffs/*` from it), crystal trainer only:
+          - energy-function settings -> the run config as `energy_func/<name>`, on the first eval of a leg (load-time
+            values such as energy_clip and reward_clip are set by then);
+          - the loss coefficients the trainer holds -> the run summary under their `loss_coeffs/` names, each time a
+            stage moves one (analysis/checks R2 compares them there with the config's effective values), and
+            `dead_rows/probe_verified` beside them;
+          - an energy coefficient the current stage anneals (protocol.energy_coeffs) -> `stage/energy_coeff/<name>`
+            every eval, the one setting that moves mid-stage."""
+        run = wandb.run
+        if not getattr(self, '_settings_published', False):
+            ef = {f'energy_func/{k[len("energy_func//"):]}': v for k, v in metrics.items()
+                  if k.startswith('energy_func//')
+                  and k[len('energy_func//'):] not in self._ENERGY_FUNC_NOT_SETTINGS}
+            if run is not None and ef:
+                run.config.update(ef, allow_val_change=True)
+            self._settings_published = True
+        held = {k: v for k, v in metrics.items()
+                if k.startswith('loss_coeffs/') or k == 'dead_rows/probe_verified'}
+        if run is not None and held:
+            run.summary.update(held)
+        for name in self.protocol.energy_coeffs():
+            v = getattr(self.energy_function, name, None)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                metrics[f'stage/energy_coeff/{name}'] = v
 
     def _log_setting(self, metrics, key, value):
         """
@@ -13066,6 +13114,15 @@ class Modeller:
         # eval_wrapup_time at -363 s), and the real value only arrived on the
         # next train-cadence report. Both now land once, correct, on the eval step.
         metrics.update(drain_elapsed_times(self.times))
+        # SHARES OF WALL CLOCK over the cycle from the previous eval's end (or the end of initialization) to this
+        # one's: training steps, and this eval. What neither covers is host overhead between steps (reports,
+        # checkpoints, data). Clock readings the loop already takes; no device synchronisation.
+        _cycle_wall = self.times['eval_step_end'] - getattr(self, '_cycle_start', self.times['eval_step_end'])
+        if _cycle_wall > 0:
+            metrics['cost/time/train_share'] = getattr(self, '_cycle_train_s', 0.0) / _cycle_wall
+            if 'eval_step_time' in metrics:
+                metrics['cost/time/eval_share'] = metrics['eval_step_time'] / _cycle_wall
+        self._cycle_start, self._cycle_train_s = self.times['eval_step_end'], 0.0
 
         for key in metrics.keys():  # cleanup before logging
             if isinstance(metrics[key], np.ndarray):
