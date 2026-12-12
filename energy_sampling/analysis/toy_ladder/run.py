@@ -1412,9 +1412,8 @@ class Arm:
             if c['tb_rows'] == 'centres_kicked' and c['tb_copies_by'] == 'mass':
                 bad.append("anchor_src band with tb_copies_by mass: several band anchors share a basin's mass "
                            "(use tb_copies_by equal)")
-            if c['mle_rows'] == 'centres' and (c['init_from'] or c['save_mle']):
-                bad.append("anchor_src band with mle_rows centres: a saved MLE start does not record the band knobs "
-                           "(START_KEYS); no save_mle / init_from")
+            # (a saved MLE start does not record the band knobs in START_KEYS: zoo.start_path hashes them whenever
+            # anchor_src is not 'minima', so band runs never share a minima run's start)
         if int(c['ovf_sensor_every']) < 1:
             bad.append(f"ovf_sensor_every {c['ovf_sensor_every']}: 1 (every row) or more (every k-th store slot)")
         if int(c['ovf_sensor_every']) > 1 and not (float(c['tb_refresh_n']) > 0 or float(c['ovf_target']) > 0):

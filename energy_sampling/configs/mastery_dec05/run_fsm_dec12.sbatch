@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH --time=10:00:00
-#SBATCH --array=0-3
+#SBATCH --array=0-5
 #SBATCH --gres=gpu:a100:1
 #SBATCH --mem=96G
 #SBATCH --cpus-per-task=20
@@ -14,7 +14,10 @@
 # while 63 of 72 H3-24 basins starved (cores pinned, soft-axis widths unsupervised). Arms: B0 (B again, control), Huber
 # norm at force_w_tb 0.3 / 1 / 3 / 10, Huber 1 on 256 rows, Huber 1 on stored + fresh rows, Huber 1 with an MLE force
 # term too (its own MLE start), metric norm (true basin widths: oracle diagnostic) at 1. force_rows stored, force_n 64
-# unless named. H3-24 and H5, seeds 0-1: 9 configs, 36 runs, index ${TOY_ROOT}/zoo13/index.jsonl (generator:
+# unless named. Other levers: tempered fresh draws (q^0.5 / q^0.2 by resampling q's own draws, 25%), reward tempering
+# (beta 0.5 -> 1 over 4,500 TB steps), MC-chained store (Metropolis at kT; x1 / x4 refresh), band anchors (Rprop descent
+# states; own MLE start) alone and with force matching, and all three free levers combined. Every arm logs the
+# starved-anchor sensor. H3-24 and H5, seeds 0-1: 17 configs, 68 runs, index ${TOY_ROOT}/zoo13/index.jsonl (generator:
 # D:/crystal_datasets/local_runs/toy_ladder_fsm_dec12/make_index.py). MLE untouched: every arm loads B's shared MLE
 # start, copied by globus into ${TOY_ROOT}/zoo13/starts/ from rcp_dec11 BEFORE submitting (zoo.start_path hashes the
 # force keys only under an MLE force term), so every run is TB only.
@@ -52,7 +55,7 @@ PROJECT_ROOT=/scratch/mk8347/projects/gfn_cond
 PYLIBS=/scratch/mk8347/pylibs
 WORKDIR=${PROJECT_ROOT}/gfn-diffusion/energy_sampling
 BATTERY=${WORKDIR}/configs/mastery_dec05
-TOY_ROOT=/scratch/mk8347/data/toy_ladder_fsm_dec12   # fsm_dec12: 36 runs above; ZOO_LEVEL=13; own root; index and starts copied up by globus BEFORE submitting
+TOY_ROOT=/scratch/mk8347/data/toy_ladder_fsm_dec12   # fsm_dec12: 68 runs above; ZOO_LEVEL=13; own root; index and starts copied up by globus BEFORE submitting
 LOGS=${BATTERY}/joblogs
 WORKERS=${WORKERS:-16}
 ZOO_HOURS=${ZOO_HOURS:-4}   # no launch after 4 h; runs bounded at 300 min -> every task ends by 9 h < --time 10 h
@@ -60,7 +63,7 @@ ZOO_MEM_BUDGET=${ZOO_MEM_BUDGET:-0.95}
 ZOO_MAX_MIN=${ZOO_MAX_MIN:-}
 LEVEL=${ZOO_LEVEL:-13}   # 12 (owner 2026-12-06): level 11's problems read on averaged weights, isolated evals
 A=${SLURM_ARRAY_TASK_ID:-0}
-N_TASKS=${SLURM_ARRAY_TASK_COUNT:-4}
+N_TASKS=${SLURM_ARRAY_TASK_COUNT:-6}
 
 for F in analysis/toy_ladder/zoo.py analysis/toy_ladder/zoo_data.py analysis/toy_ladder/run.py analysis/toy_ladder/target.py analysis/toy_ladder/soap.py; do
     if [ ! -f ${WORKDIR}/${F} ]; then echo "FATAL: ${WORKDIR}/${F} is missing -- git pull gfn-diffusion" >&2; exit 1; fi
@@ -82,6 +85,9 @@ if ! grep -q "replay_max_age" ${WORKDIR}/analysis/toy_ladder/run.py || ! grep -q
 fi
 if ! grep -q "ovf_target_rel" ${WORKDIR}/analysis/toy_ladder/run.py || ! grep -q "replay_cap_auto" ${WORKDIR}/analysis/toy_ladder/run.py || ! grep -q "ovf_sensor_every" ${WORKDIR}/analysis/toy_ladder/run.py; then
     echo "FATAL: run.py predates the relative thresholds / auto replay store / sensor subsample (8ec6d47f) -- git pull gfn-diffusion" >&2; exit 1
+fi
+if ! grep -q "wide_frac" ${WORKDIR}/analysis/toy_ladder/run.py || ! grep -q "tb_beta0" ${WORKDIR}/analysis/toy_ladder/run.py || ! grep -q "store_chain" ${WORKDIR}/analysis/toy_ladder/run.py || ! grep -q "anchor_sensor" ${WORKDIR}/analysis/toy_ladder/run.py || ! grep -q "anchor_src" ${WORKDIR}/analysis/toy_ladder/run.py; then
+    echo "FATAL: run.py predates the dec12 levers (tempered draws, reward tempering, chained store, anchor sensor, band anchors) -- git pull gfn-diffusion" >&2; exit 1
 fi
 if ! grep -q "a TB-only force setting shares the start" ${WORKDIR}/analysis/toy_ladder/zoo.py; then
     echo "FATAL: zoo.py predates the TB-only force start sharing -- git pull gfn-diffusion" >&2; exit 1
