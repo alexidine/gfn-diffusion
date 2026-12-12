@@ -93,7 +93,13 @@ def start_path(cfg):
     """The shared MLE start's file for this run config: a hash of every setting the MLE phase reads."""
     from run import START_KEYS
     keys = set(START_KEYS) | set(_MLE_SIDE) | {k for k in cfg if k.startswith('mle_')}
-    h = hashlib.sha1(json.dumps({k: cfg.get(k) for k in sorted(keys)}, sort_keys=True, default=str).encode()).hexdigest()
+    vals = {k: cfg.get(k) for k in sorted(keys)}
+    if not float(cfg.get('force_w_mle') or 0) > 0:   # MLE reads the force keys only under an MLE force term: hash
+        # the level's own values (CONTROL, BASE), so a TB-only force setting shares the start of the config without it
+        # and every existing start keeps its hash
+        for k in ('force_norm', 'force_anneal', 'force_n'):
+            vals[k] = {**CONTROL, **BASE}.get(k)
+    h = hashlib.sha1(json.dumps(vals, sort_keys=True, default=str).encode()).hexdigest()
     return f'{OUT}/starts/{h[:12]}.pt'
 # ZOO_MEM_BUDGET = b (fraction of the card, > 0): the summed memory caps (mem_frac, run_cfg) of this sampler's running
 # runs stay <= b. The queue is launched in order: the next run starts only when its cap fits beside the running ones

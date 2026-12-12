@@ -1615,3 +1615,30 @@ def test_zoo_family_problems_build():
             assert float(((wa > top - 4.0) & (wb > top - 4.0)).double().mean()) > 0.1, (p, x, y)
         mm = t.mode_mass(a.C)
         assert int(((a.cls != 0) & (a.cls != 5) & (a.cls != 4) & (mm >= 1e-3)).sum()) > 0, p
+
+
+def test_tb_only_force_settings_share_the_mle_start():
+    """zoo.start_path: with no MLE force term, the force keys MLE never reads (norm, anneal, rows-count) do not change
+    the shared MLE start, so a TB force-matching arm loads its baseline's start; an MLE force term still does, and a
+    config without force keys keeps the hash it had before the rule (the level's own values are hashed)."""
+    import hashlib
+    import importlib
+    os.environ['ZOO_LEVEL'] = '13'
+    try:
+        import zoo
+        zoo = importlib.reload(zoo)
+        base = {'kick_law': 'loguni', 'tb_kick_law': 'loguni', 'kick_lo': 0.1946, 'kick_hi': 7.746}
+        sp = lambda d: zoo.start_path(zoo.run_cfg(d, 'H3-24', 0))
+        cfg = zoo.run_cfg(base, 'H3-24', 0)
+        keys = set(run.START_KEYS) | set(zoo._MLE_SIDE) | {k for k in cfg if k.startswith('mle_')}
+        before = hashlib.sha1(json.dumps({k: cfg.get(k) for k in sorted(keys)}, sort_keys=True,
+                                         default=str).encode()).hexdigest()[:12]
+        b, tb = sp(base), [sp({**base, 'force_w_tb': 1.0, 'force_rows': 'stored', 'force_norm': n, 'force_n': 128})
+                           for n in ('huber', 'metric', 'none')]
+        mle = sp({**base, 'force_w_mle': 1.0, 'force_norm': 'metric'})
+    finally:
+        os.environ.pop('ZOO_LEVEL', None)
+        importlib.reload(zoo)
+    assert b.endswith(f'{before}.pt')
+    assert tb == [b] * 3
+    assert mle != b
