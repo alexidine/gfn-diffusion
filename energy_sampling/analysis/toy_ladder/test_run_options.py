@@ -1642,3 +1642,38 @@ def test_tb_only_force_settings_share_the_mle_start():
     assert b.endswith(f'{before}.pt')
     assert tb == [b] * 3
     assert mle != b
+
+
+def test_anchor_sensor_readout(tmp_path):
+    """Starved-anchor readout (anchor_sensor): every TB eval logs anchor_starved in [0, 1] and anchor_nn_med >= 0 on
+    both sets; train judges the store's unique minima of the evaluated conditions, at r = sigma x tb_kick_hi (loguni).
+    On hand-made draws: draws on the anchors read 0 starved, draws just across the circular seam read 0 (minimum
+    image), draws far away read 1. Bad values are refused."""
+    tmp = str(tmp_path)
+    a, _ = arm(tmp, 'anc', tb_rows='centres_kicked', tb_noise=0.05, tb_copies=4, tb_kick_law='loguni',
+               tb_steps=8, eval_every=4)
+    rows = [json.loads(l) for l in open(os.path.join(tmp, 'anc', 'metrics.jsonl'))]
+    tb = [r for r in rows if r['phase'] == 'tb']
+    mle = [r for r in rows if r['phase'] == 'mle']
+    assert tb and mle and all(0.0 <= r['train']['anchor_starved'] <= 1.0 for r in mle)   # MLE: the pre-kick anchors
+    n = min(a.C.shape[0], a.cfg['eval_conds'])
+    roots = torch.unique(torch.cat([a.cidtb[:, None].double(), a._tb_centres.double()], 1), dim=0)
+    for r in tb:
+        for k in ('train', 'held'):
+            assert 0.0 <= r[k]['anchor_starved'] <= 1.0 and r[k]['anchor_nn_med'] >= 0.0, (k, r[k])
+        assert r['train']['anchor_n'] == int((roots[:, 0] < n).sum()) > 0
+        assert abs(r['train']['anchor_r'] - a.t.sigma * a.cfg['tb_kick_hi']) < 1e-9
+    # hand-made draws: anchor rows (bounded 0.3, circular 0.995) for conditions 0, 1; S = 3 draws each
+    ax = torch.tensor([[0.3, 0.995], [0.3, 0.995]], dtype=torch.float64)
+    ac = torch.tensor([0, 1])
+    near = torch.tensor([[0.3, 0.995], [0.9, 0.0], [0.9, 0.0], [0.3, -0.995], [0.9, 0.0], [0.9, 0.0]])
+    far = torch.tensor([[-0.9, 0.0]] * 6)
+    rad = a._anchor_r()
+    assert rad > 0.02
+    assert a._anchor_sensor(near, 2, 3, (ax, ac))['anchor_starved'] == 0.0
+    o = a._anchor_sensor(far, 2, 3, (ax, ac))
+    assert o['anchor_starved'] == 1.0 and o['anchor_nn_med'] > 1.0
+    for kw, msg in ((dict(anchor_r_mult=0.0), 'anchor_r_mult'), (dict(anchor_sensor=2), 'anchor_sensor'),
+                    (dict(anchor_sensor=0, anchor_r_mult=2.0), 'anchor_r_mult acts only')):
+        with pytest.raises(ValueError, match=msg):
+            run.Arm._refuse_inert({**run.DEFAULTS, **kw})

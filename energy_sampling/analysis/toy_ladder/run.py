@@ -369,6 +369,13 @@ DEFAULTS = dict(
     save_mle='', init_from='',
     # eval / bounds
     eval_every=250, eval_conds=64, eval_samples=1024, kl_bar=0.001, kl_bar_loose=0.01, max_minutes=40.0, mem_frac=0.06, device='cuda',
+    # starved-anchor readout (_anchor_sensor; reads q's eval draws only: no random draws, no energy calls, training
+    # unchanged). Anchors: train = the TB store's unique minima (tb_rows centres_kicked, TB phase), else the MLE
+    # pre-kick anchors; held = the held conditions' found basin centres. Logged per set: anchor_starved = share of
+    # anchors with no q eval draw of their condition within r; anchor_nn_med = median nearest-draw distance / r;
+    # anchor_r, anchor_n. r = anchor_r_mult x the stored rows' top kick radius: 'loguni' sigma x kick_hi;
+    # 'gauss' / 'hess' noise x sqrt(chi2_N 95%); no kick: sigma x sqrt(chi2_N 95%). Circular rows: minimum image
+    anchor_sensor=1, anchor_r_mult=1.0,
 )
 # settings a saved MLE start fixes (init_from refuses a mismatch)
 START_KEYS = ('seed', 'N', 'kinds', 'd_c', 'M', 'sigma', 'smooth', 'mode_amp', 'weight_spread', 'level_amp', 'n_feat',
@@ -1408,6 +1415,12 @@ class Arm:
                 bad.append('dir_window must be > 0')
         elif float(c.get('dir_window', 512)) != 512:
             bad.append('dir_window acts only with dir_probe 1')
+        if int(c['anchor_sensor']) not in (0, 1):
+            bad.append(f"anchor_sensor {c['anchor_sensor']}: 0 or 1")
+        if not (math.isfinite(float(c['anchor_r_mult'])) and float(c['anchor_r_mult']) > 0):
+            bad.append(f"anchor_r_mult {c['anchor_r_mult']}: must be finite and > 0")
+        elif float(c['anchor_r_mult']) != 1.0 and not int(c['anchor_sensor']):
+            bad.append('anchor_r_mult acts only with anchor_sensor 1')
         if bad:
             raise ValueError('knobs that would do nothing: ' + '; '.join(bad))
 
@@ -1644,8 +1657,67 @@ class Arm:
         return torch.cat([self._duty(lambda i=i: self._draw(c[i:i + k].shape[0], c[i:i + k]))
                           for i in range(0, c.shape[0], k)])
 
+    def _anchor_roots(self, train):
+        """The anchors the starved-anchor readout judges (DEFAULTS anchor_sensor): (x [a, N], condition index [a]), or
+        None with the readout off. train: the TB store's unique (condition, minimum) rows when it has minima
+        (centres_kicked, TB phase), else the MLE pre-kick anchors; held: each held condition's found basin centres."""
+        if not int(self.cfg['anchor_sensor']):
+            return None
+        if train:
+            ctr = getattr(self, '_tb_centres', None)
+            if self.phase == 'tb' and ctr is not None:
+                u = torch.unique(torch.cat([self.cidtb[:, None].double(), ctr.double()], 1), dim=0)
+                return u[:, 1:], u[:, 0].long()
+            return self.X0, self.cid0
+        cond, mode = self.covh.nonzero(as_tuple=True)
+        return self.t.mu(self.Ch)[cond, mode], cond
+
+    def _anchor_r(self):
+        """The starved-anchor radius r (data units): anchor_r_mult x the top kick radius of the rows the phase trains
+        on: 'loguni' sigma x hi; 'gauss' / 'hess' at noise s > 0: s x sqrt(chi2_N 95%) (the radius holding 95% of
+        N-row Gaussian kicks; 'hess' read as if every basin width were sigma); unkicked rows: sigma x sqrt(chi2_N 95%)."""
+        c, Nd = self.cfg, self.t.N
+        if self.phase == 'tb' and c['tb_rows'] == 'centres_kicked':
+            rm = float(c['tb_reach_mult'])
+            law, s, hi = c['tb_kick_law'], c['tb_noise'] * rm, c['tb_kick_hi'] * rm
+        elif self.phase == 'tb' and c['tb_rows'] == 'centres':
+            law, s, hi = 'gauss', 0.0, 0.0
+        elif self.phase == 'tb' and c['tb_noise'] >= 0:
+            law, s, hi = 'gauss', c['tb_noise'], 0.0
+        else:
+            law, s, hi = c['kick_law'], c['noise'], c['kick_hi']
+        chi = Nd * (1 - 2 / (9 * Nd) + 1.6449 * math.sqrt(2 / (9 * Nd))) ** 3   # chi2_N 95% (Wilson-Hilferty)
+        if law == 'loguni':
+            r = self.t.sigma * float(hi)
+        else:
+            r = (float(s) if float(s) > 0 else self.t.sigma) * math.sqrt(chi)
+        return float(c['anchor_r_mult']) * r
+
     @torch.no_grad()
-    def evaluate(self, C, cov, X=None, cid=None, cls=None, anch=None):
+    def _anchor_sensor(self, xq, n, S, roots):
+        """anchor_starved, anchor_nn_med, anchor_r, anchor_n (DEFAULTS anchor_sensor) from q's eval draws xq [n S, N]
+        (condition i's at rows i S .. i S + S - 1) and roots = (x [a, N], condition index [a]); anchors of conditions
+        >= n are not judged. Distances on the chart, circular rows by minimum image; a non-finite draw is at infinity.
+        Chunked over anchors: at most 2^24 (anchor, draw, row) differences in memory at a time."""
+        ax, ac = roots
+        keep = ac < n
+        ax, ac = ax[keep].float(), ac[keep]
+        r = self._anchor_r()
+        if ax.shape[0] == 0:
+            return {'anchor_starved': None, 'anchor_nn_med': None, 'anchor_r': r, 'anchor_n': 0}
+        xs = xq.float().view(n, S, -1)
+        k = max(1, (1 << 24) // (S * xs.shape[2]))
+        nn = []
+        for i in range(0, ax.shape[0], k):
+            d = xs[ac[i:i + k]] - ax[i:i + k, None, :]                           # [k, S, N]
+            d = torch.where(self.t.circ, d - 2.0 * torch.round(d / 2.0), d)
+            nn.append(torch.nan_to_num(d.norm(dim=2), nan=math.inf).min(1).values)
+        nn = torch.cat(nn)
+        return {'anchor_starved': float((nn > r).float().mean()), 'anchor_nn_med': float(nn.median() / r),
+                'anchor_r': r, 'anchor_n': int(ax.shape[0])}
+
+    @torch.no_grad()
+    def evaluate(self, C, cov, X=None, cid=None, cls=None, anch=None, roots=None):
         """Readouts on the first eval_conds conditions of C. cls [n_cond, M]: each cell's class (cell_classes; the
         found / missed split is then also given per class, CELL_TAGS), anch [n_cond]: the anchored rows (kl_max_anch /
         kl_max_unanch). With the set's stored rows (X, cid): parity statistics,
@@ -1730,6 +1802,8 @@ class Arm:
             out[f'pop_err_{tag}'] = float(lrat[big2 & sel].max()) if bool((big2 & sel).any()) else None
             out[f'mass_err_{tag}'] = float(err[sel].mean()) if bool(sel.any()) else None
         out.update(self._thermal(xq, rep, mass_q, mass_p, lr - log_z[:, None], log_p))
+        if roots is not None:   # starved-anchor readout (anchor_sensor)
+            out.update(self._anchor_sensor(xq, n, S, roots))
         if c['strat_samples'] > 0:   # per-basin q_m / p_m, defensive-mixture estimate (no energy calls)
             # q_m = int q(x) resp_m(x) dx, estimated from K of q's eval draws plus K exact draws of p(.|m) as a 50/50
             # mixture proposal: weight q(x) resp_m(x) / (q(x)/2 + p(x|m)/2), p(x|m) = p(x) resp_m(x) / p_m. Every weight
@@ -2099,7 +2173,8 @@ class Arm:
         rec = {'phase': self.phase, 'step': self.step, 'wall_s': round(wall, 2), **extra}
         self.flow.eval()
         self._parity = None
-        rec['train'] = self.evaluate(self.C, self.cov, self.X, self.cid, self.cls, self.anch)
+        rec['train'] = self.evaluate(self.C, self.cov, self.X, self.cid, self.cls, self.anch,
+                                     roots=self._anchor_roots(True))
         rec['train'].update(getattr(self, '_quick', None) or {})   # the extra KL readouts (run_tb, same eval step)
         self._quick = None
         if getattr(self, 'Xtb', None) is not None:
@@ -2117,7 +2192,8 @@ class Arm:
                                             'p': [[round(v, 4) for v in r] for r in self._modes['p'].tolist()],
                                             'anchors': self.ancnt[:self._modes['q'].shape[0]].tolist()}) + '\n')
         if int(c['eval_held']):
-            rec['held'] = self.evaluate(self.Ch, self.covh, self.Xh, self.cidh, self.cls_h, self.anch_h)
+            rec['held'] = self.evaluate(self.Ch, self.covh, self.Xh, self.cidh, self.cls_h, self.anch_h,
+                                        roots=self._anchor_roots(False))
         else:   # eval_held 0: no held-out evaluation; 'held' repeats 'train' so every reader keeps working
             rec['held'], rec['held_is_train'] = rec['train'], True
         self.flow.train()
