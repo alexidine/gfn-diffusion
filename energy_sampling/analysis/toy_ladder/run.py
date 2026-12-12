@@ -254,6 +254,10 @@ DEFAULTS = dict(
     tb_lr_end=0.1, conds_per_step=16, fwd_per_cond=16, bwd_per_cond=4, head_lr=3e-3, switch='fresh', tween_steps=500,
     # TB variants (each off at its default)
     tb_seed=-1,        # >= 0: reseed the global torch RNG and the run's generator at TB entry (TB-phase seed)
+    # reward tempering: every log R the TB loss reads (fresh, replayed and stored rows, the head's targets, the force
+    # and pathwise terms' grad log R) is multiplied by beta(s) = tb_beta0 + (1 - tb_beta0) min(1, s / tb_beta_steps),
+    # s = TB step; evaluations, sensors and readouts keep the true log R; replay stores the true log R (beta at use)
+    tb_beta0=1.0, tb_beta_steps=3000,   # tb_beta0 1 = off
     tb_noise=-1.0,     # >= 0: TB's stored rows rebuilt from the pre-kick anchors at this noise (0 = exact anchors);
     #                    MLE's rows are unchanged. < 0: TB uses MLE's stored rows
     tb_rows='anchors',  # 'centres': TB's stored rows are instead the centre of each mode a condition's anchors drew
@@ -883,7 +887,7 @@ class Arm:
             out[key] = float(d.median()) if d.numel() >= 16 else None
         return out
 
-    def _force_loss(self, x, cidx, n, iw=False):
+    def _force_loss(self, x, cidx, n, iw=False, beta=1.0):
         """The force (score) matching term on up to n rows x [m, N] of conditions cidx: grad_x log q (in the graph,
         create_graph, so training moves it) against the exact grad_x log R, per force_norm. Also returns the rows'
         mean |r| (basin widths) for the trace."""
@@ -908,6 +912,8 @@ class Arm:
         xd = x[:k].detach().double().clone().requires_grad_(True)
         with torch.enable_grad():
             gp = torch.autograd.grad(t.log_r(xd, cc).sum(), xd)[0].float()
+        if beta != 1.0:   # tb_beta0: the tempered target beta x log R
+            gp = gp * beta
         ok = torch.isfinite(gq).all(1) & torch.isfinite(gp).all(1)
         if not bool(ok.any()):
             return gq.sum() * 0.0, float('nan')
@@ -916,7 +922,7 @@ class Arm:
             # the Fisher divergence under p, E_p |grad log q - grad log p|^2, from q's draws, instead of under q (whose
             # weight sits in q's tails, where a hot q's forces are largest)
             with torch.no_grad():
-                lw = (t.log_r(x[:k][ok].double(), cc[ok]) - lq[ok].detach().double())
+                lw = (beta * t.log_r(x[:k][ok].double(), cc[ok]) - lq[ok].detach().double())
                 wts = torch.softmax(lw, 0).float()
         sg, N = float(t.sigma), x.shape[1]
         r = (gq[ok] - gp[ok]) * sg
@@ -960,7 +966,7 @@ class Arm:
         r2 = r2[torch.isfinite(r2)]
         return float(r2.sqrt().mean()) if r2.numel() else None
 
-    def _pathwise_add(self, xf, cf, frac, n):
+    def _pathwise_add(self, xf, cf, frac, n, beta=1.0):
         """The pathwise reverse-KL gradient (the crystal trainer's flow-policy term, gflownet_losses.py::pathwise_term,
         on-policy, at unit entropy) added into the flow's .grad at frac x the norm of the gradient already there.
         On the first n of q's fresh draws x (held fixed): the force f = grad_x(log q - log R) at the current weights, and
@@ -969,7 +975,7 @@ class Arm:
         in expectation) dropped. Rows with a non-finite force carry none. Returns readouts (realised share, force
         size, bad rows)."""
         k = min(int(n), xf.shape[0])
-        gp, f, ok = self._pathwise_grads(xf[:k].detach().float(), self.C[cf[:k]])
+        gp, f, ok = self._pathwise_grads(xf[:k].detach().float(), self.C[cf[:k]], beta=beta)
         gm = math.sqrt(sum(float(p.grad.pow(2).sum()) for p in self.flow_params if p.grad is not None))
         gpn = math.sqrt(sum(float(g.pow(2).sum()) for g in gp if g is not None))
         scale = frac * gm / gpn if gpn > 0 and math.isfinite(gpn) and gm > 0 else 0.0
@@ -985,7 +991,7 @@ class Arm:
         return {'pw_share': scale * gpn / gm if gm > 0 else 0.0, 'pw_force': float(f[ok].norm(dim=1).median())
                 if ok.any() else float('nan'), 'pw_bad': 1.0 - float(ok.float().mean())}
 
-    def _pathwise_grads(self, x, cc):
+    def _pathwise_grads(self, x, cc, beta=1.0):
         """The parameter gradient of mean_i f_i . x_i(theta) over rows x (fixed values, conditions cc), f = grad_x(log q
         - log R) at the current weights, x_i(theta) the implicit draw; plus f and the finite-row mask."""
         from torch.nn.attention import sdpa_kernel, SDPBackend
@@ -999,6 +1005,8 @@ class Arm:
                 gq = torch.autograd.grad(self.flow.log_prob(xs, cc.float()).sum(), xs)[0]
                 xd = x.double().clone().requires_grad_(True)
                 gr = torch.autograd.grad(self.t.log_r(xd, cc).sum(), xd)[0].float()
+                if beta != 1.0:   # tb_beta0: the tempered target beta x log R
+                    gr = gr * beta
                 f = (gq - gr).detach()
                 ok = torch.isfinite(f).all(1)
                 f = torch.where(ok[:, None], f, torch.zeros_like(f))
@@ -1287,6 +1295,15 @@ class Arm:
         if (float(c['disc_w']), float(c['disc_level'])) != (0.0, 0.0) and int(c['n_disc']) < 1:
             bad.append('disc_w / disc_level shift discrete conditions: need n_disc >= 1 (1 = the one-condition '
                        'reduction, where the centred shifts are zero by design)')
+        b0_ = float(c['tb_beta0'])
+        if not 0.0 < b0_ <= 1.0:
+            bad.append(f'tb_beta0 {b0_}: in (0, 1] (1 = off)')
+        if int(c['tb_beta_steps']) < 1:
+            bad.append(f"tb_beta_steps {c['tb_beta_steps']}: >= 1")
+        if b0_ < 1.0 and c['center'] in ('exact', 'exact_nolift'):
+            bad.append('tb_beta0 < 1 with an exact center: the exact level is the untempered log Z')
+        if b0_ < 1.0 and int(c.get('grad_probe', 0)):
+            bad.append('tb_beta0 < 1 with grad_probe: the probe rescores replay rows with the untempered log R')
         bad += Arm._refuse_families(c)
         if not c['prior_holes'] and int(c['holes_n']) != 6:
             bad.append('holes_seed / holes_n act only with prior_holes')
@@ -2733,12 +2750,17 @@ class Arm:
                              f'a TB step could draw only those and have no stored row')
         drop_empty = c['tb_live'] in ('kicks', 'off') and bool(empty_c.any())
         n_kicked = 0   # stored rows kicked afresh by tb_live 'kicks' (one call each)
+        tb_b0, tb_bs = float(c['tb_beta0']), int(c['tb_beta_steps'])   # reward tempering (1 = off)
+        bt = tb_b0
         for s in range(c['head_prefit']):   # the level head alone, onto each condition's log-mean-exp of q's log w
             ci = draw_conds()
             cf = ci.repeat_interleave(nf)
             with torch.no_grad():
                 xf = self.flow.sample(cf.shape[0], self.C[cf].float())
-                lw = (self.t.log_r(xf.double(), self.C[cf]).float() - self.flow.log_prob(xf, self.C[cf].float()))
+                lr_p = self.t.log_r(xf.double(), self.C[cf]).float()
+                if tb_b0 < 1.0:   # the level the tempered loss reads at s = 0
+                    lr_p = lr_p * tb_b0
+                lw = (lr_p - self.flow.log_prob(xf, self.C[cf].float()))
             lw = lw.view(B, nf)[:, :c['head_nf']] if c['head_nf'] > 0 else lw.view(B, nf)
             hl = torch.nn.functional.smooth_l1_loss(self.flow.level(self.C[ci].float()), lme(lw, 1))
             hopt.zero_grad(set_to_none=True)
@@ -2752,6 +2774,8 @@ class Arm:
             mult = lr_schedule_value(seg, s)[0]
             for g in opt.param_groups:
                 g['lr'] = c['tb_lr'] * mult
+            if tb_b0 < 1.0:
+                bt = tb_b0 + (1.0 - tb_b0) * min(1.0, s / tb_bs)
             ci = draw_conds()
             cf = ci.repeat_interleave(nf)
             # live: replay off, the cadence's step (k_live: replay_live_every, or round(k_eff) under the tether), or a
@@ -2864,6 +2888,8 @@ class Arm:
             else:
                 lr_f = self._rb['lr'][ridx]
                 self._rb['n'].index_add_(0, ridx, torch.ones_like(ridx))   # a row drawn twice counts twice
+            if tb_b0 < 1.0:   # tempering at use: the sensor and the replay store above read the true log R
+                lr_f = lr_f * bt
             stats = {}
             lq_fl, lr_fl, cf_l = lq_f, lr_f, cf   # the draws the loss sees (tail_drop removes the far-excess tail)
             if c['tail_drop'] > 0:
@@ -2888,6 +2914,8 @@ class Arm:
                 gb = pos[cb]                                   # each stored row's group (its condition's slot in ci)
                 lq_b = pre_b if pre_b is not None else self.flow.log_prob(xb, self.C[cb].float())
                 lr_b = self.t.log_r(xb.double(), self.C[cb]).float()
+                if tb_b0 < 1.0:
+                    lr_b = lr_b * bt
                 if c['loss'] == 'pooled' and own:   # the detached-centre formula against a level computed here
                     u_f, u_b = lr_fl - lq_fl, lr_b - lq_b
                     with torch.no_grad():
@@ -3021,7 +3049,7 @@ class Arm:
                     fx, fc = torch.cat([xf[:h], xb[:h]]), torch.cat([cf[:h], cb[:h]])
                 else:
                     raise ValueError(f"force_rows {fr!r}: fresh, fresh_iw, stored or both")
-                fl, self._force_r = self._force_loss(fx, fc, c['force_n'], iw=(fr == 'fresh_iw'))
+                fl, self._force_r = self._force_loss(fx, fc, c['force_n'], iw=(fr == 'fresh_iw'), beta=bt)
                 loss = loss + c['force_w_tb'] * self._anneal(c['force_anneal'], s, c['tb_steps']) * fl
                 acc.setdefault('force_r', []).append(self._force_r)
             if c['fkl_w'] > 0:   # self-normalised importance-weighted forward KL on q's fresh draws
@@ -3073,7 +3101,7 @@ class Arm:
             hopt.zero_grad(set_to_none=True)
             loss.backward()
             if c['pw_frac'] > 0:   # the pathwise term joins the gradient before the norm and the clip read it
-                for k_, v_ in self._pathwise_add(xf, cf, float(c['pw_frac']), int(c['pw_rows'])).items():
+                for k_, v_ in self._pathwise_add(xf, cf, float(c['pw_frac']), int(c['pw_rows']), beta=bt).items():
                     acc.setdefault(k_, []).append(v_)
                 calls += min(int(c['pw_rows']), xf.shape[0])   # one force per row
             gn = float(torch.nn.utils.clip_grad_norm_(self.flow_params, float('inf')))   # the norm, unclipped
@@ -3123,6 +3151,8 @@ class Arm:
                          **self._rb_stats(s), 'stored_rows': n_stored,
                          'stored_calls': n_stored + int(n_refresh) + n_kicked + refresh_calls,
                          'clipped_steps': n_clip, 'nonfinite_steps': n_nonfinite}
+                if tb_b0 < 1.0:   # this step's tempering
+                    extra['tb_beta'] = round(bt, 6)
                 if st_on:   # the continuous refresh: live store size, n over the interval just ended, rows made (one
                     # energy call each, in stored_calls); twin_calls: the held-out twins of those rows the overfit
                     # sensor reads (all of them, or the sensor slots' with ovf_sensor_every > 1), a sensor's cost like

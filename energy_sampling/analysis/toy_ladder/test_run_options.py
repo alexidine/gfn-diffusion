@@ -1642,3 +1642,30 @@ def test_tb_only_force_settings_share_the_mle_start():
     assert b.endswith(f'{before}.pt')
     assert tb == [b] * 3
     assert mle != b
+
+
+def test_reward_tempering_schedule_and_refusals(tmp_path):
+    """tb_beta0 < 1: the logged tb_beta follows beta(s) = b0 + (1 - b0) min(1, s / tb_beta_steps) over the TB steps,
+    the tempered loss differs from the untempered one at the first TB step (same seeds), the replay store keeps the
+    true log R; nonsense values are refused."""
+    tmp = str(tmp_path)
+    kw = dict(tb_seed=0, eval_every=3, replay=1, replay_live_every=2, center='mest', force_w_tb=0.5, force_n=8, pw_frac=0.1,
+              pw_rows=4)
+    a, _ = arm(tmp, 'temp', tb_beta0=0.5, tb_beta_steps=8, **kw)
+    arm(tmp, 'plain', **kw)
+    tb = [json.loads(l) for l in open(os.path.join(tmp, 'temp', 'metrics.jsonl'))]
+    tb = [r for r in tb if r['phase'] == 'tb' and 'tb_beta' in r]
+    assert len(tb) >= 3
+    off = tb[-1]['step'] - 11   # the last record is TB step s = tb_steps - 1 = 11, taken after step s's update
+    for r in tb:
+        s = r['step'] - off
+        assert abs(r['tb_beta'] - (0.5 + 0.5 * min(1.0, s / 8))) < 1e-6, (s, r['tb_beta'])
+    assert tb[-1]['tb_beta'] == 1.0 and tb[0]['tb_beta'] < 1.0
+    lt, lp = trace(tmp, 'temp'), trace(tmp, 'plain')
+    assert abs(lt[0] - lp[0]) > 1e-6
+    rb, sz = a._rb, a._rb['size']   # replayed rows store the true log R (tempering applies at use)
+    assert torch.allclose(rb['lr'][:sz], a.t.log_r(rb['x'][:sz].double(), a.C[rb['c'][:sz]]).float(), atol=1e-4)
+    for bad in (dict(tb_beta0=0.0), dict(tb_beta0=1.5), dict(tb_beta_steps=0), dict(tb_beta0=0.5, center='exact')):
+        cfg = {**run.DEFAULTS, **SMALL, **bad, 'name': 'x', 'battery': 'test'}
+        with pytest.raises(ValueError, match='tb_beta'):
+            run.Arm(cfg)
