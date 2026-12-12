@@ -321,6 +321,11 @@ DEFAULTS = dict(
     #                    tb_live kicks. The held-out kicks (ovf_tb_ho) and mirrors (ovf_tb) follow the store
     tb_refresh_n=0.0,  # > 0 (tb_rows centres_kicked, tb_live off, tb_reuse_cap 0): stored rows re-kicked from their own minima per live TB step (float, accumulated; most-used rows first; _store_refresh)
     tb_store_cap=0,    # with tb_refresh_n / ovf_target: store row limit; new rows are appended below it, replace the chosen rows at it. 0 = the initial size
+    store_chain=0,     # 1 (with tb_refresh_n / ovf_target): a replaced slot's proposal is a kick of its own current row (same
+    #                    law), accepted with probability min(1, exp((log R(new) - log R(old)) / store_chain_T)), else the
+    #                    slot keeps its row (the proposal still costs one call). Appended rows and the minima are unchanged.
+    #                    Logged: store_chain_acc (acceptance fraction of the last refresh). 0 = every refresh kicks the minimum
+    store_chain_T=1.0,  # store_chain's Metropolis temperature (> 0)
     ovf_target=0.0,    # > 0: tau (nats) for ovf_tb_ho; at each eval the refresh count n is moved by _ovf_control. 0 = n fixed at tb_refresh_n
     ovf_n_max=0,       # upper bound on the controller's n; 0 = bwd_per_cond x conds_per_step x (replay_live_every with replay, else 1)
     ovf_target_rel=0.0,  # > 0 (with ovf_target, replay): the controller's target at each eval is
@@ -1362,6 +1367,13 @@ class Arm:
         o_tau, o_max = float(c.get('ovf_target', 0.0)), int(c.get('ovf_n_max', 0))
         if min(rf_n, rf_cap, o_tau, o_max) < 0:
             bad.append('tb_refresh_n / tb_store_cap / ovf_target / ovf_n_max must be >= 0')
+        sc_on, sc_T = int(c.get('store_chain', 0)), float(c.get('store_chain_T', 1.0))
+        if sc_on not in (0, 1):
+            bad.append(f'store_chain {sc_on}: 0 or 1')
+        if not sc_T > 0:
+            bad.append(f'store_chain_T {sc_T}: must be > 0')
+        if sc_on and not (rf_n > 0 or o_tau > 0):
+            bad.append('store_chain chains the continuous refresh: needs tb_refresh_n > 0 or ovf_target > 0')
         if rf_n > 0 or rf_cap > 0 or o_tau > 0 or o_max > 0:   # the continuous stored-row refresh (_store_refresh)
             if c['tb_rows'] != 'centres_kicked' or c['tb_live'] != 'off':
                 bad.append('tb_refresh_n / tb_store_cap / ovf_target / ovf_n_max refresh the centres_kicked store: '
@@ -1453,6 +1465,7 @@ class Arm:
         self._st_law = (self.cfg['tb_kick_law'], self.cfg['tb_noise'] * rm, self.cfg['tb_kick_lo'] * rm,
                         self.cfg['tb_kick_hi'] * rm)   # the store's own kick law and width (as tb_reuse_cap's)
         self._twin_gen = torch.Generator(device=self.dev).manual_seed(41_000 + max(self.cfg['tb_seed'], 0))
+        self._chain_acc = float('nan')   # store_chain: acceptance fraction of the last refresh with a replaced slot
         self._store_views()
 
     def _store_views(self):
@@ -1468,7 +1481,8 @@ class Arm:
         2026-12-10). Below the cap they are appended, each from the minimum of a row drawn uniformly from the store (so
         each basin keeps its share; no row's use count changes); at the cap each replaces one of the most-used rows
         (ties: lowest row index), kicked from that row's own minimum. Each new row gets uses 0, no last use, a held-out
-        twin (an independent kick of the same minimum, on its own generator) and its mirror. Returns (new rows, rows
+        twin (an independent kick of the same minimum, on its own generator) and its mirror. store_chain 1: a replaced
+        row's new value is a Metropolis step from its current row instead (see the knob). Returns (new rows, rows
         appended)."""
         st = self._st
         n = st['n']
@@ -1482,7 +1496,19 @@ class Arm:
         e = torch.cat([par, rep])
         law, noise, lo, hi = self._st_law
         ctr, mode, cid = st['ctr'][e], st['mode'][e], st['cid'][e]
-        new = self.kick_rows(ctr.double(), law, noise, lo, hi, self.gen, modes=mode, conds=self.C[cid]).float()
+        if int(self.cfg['store_chain']) and m > k_app:   # store_chain: a replaced slot's proposal kicks its own current
+            # row (the appended rows still kick their minima); Metropolis accept at store_chain_T on self.gen, else keep
+            src = torch.cat([ctr[:k_app], st['X'][rep]]).double()
+            prop = self.kick_rows(src, law, noise, lo, hi, self.gen, modes=mode, conds=self.C[cid]).float()
+            old, pr = st['X'][rep], prop[k_app:]
+            cr = self.C[cid[k_app:]]
+            dlr = (self.t.log_r(pr.double(), cr) - self.t.log_r(old.double(), cr)) / float(self.cfg['store_chain_T'])
+            u = torch.rand(dlr.shape[0], dtype=torch.float64, generator=self.gen, device=self.dev)
+            ok = torch.log(u) < dlr   # min(1, exp(dlr)); a non-finite proposal (dlr nan / -inf) is rejected
+            new = torch.cat([prop[:k_app], torch.where(ok[:, None], pr, old)])
+            self._chain_acc = float(ok.double().mean())
+        else:
+            new = self.kick_rows(ctr.double(), law, noise, lo, hi, self.gen, modes=mode, conds=self.C[cid]).float()
         twin = self.kick_rows(ctr.double(), law, noise, lo, hi, self._twin_gen, modes=mode, conds=self.C[cid]).float()
         dst = torch.cat([torch.arange(n, n + k_app, device=self.dev), rep])
         st['X'][dst] = new
@@ -3129,6 +3155,8 @@ class Arm:
                     # the initial twins' and the evaluations' draws, in neither calls nor stored_calls
                     extra.update(store_rows=self._st['n'], refresh_n=round(self._refresh_n, 4),
                                  refresh_calls=refresh_calls, twin_calls=getattr(self, '_twin_calls', 0))
+                    if int(c['store_chain']):
+                        extra['store_chain_acc'] = round(self._chain_acc, 4)
                 self._tb_s = s   # the eval's TB step (the idle-binned overfit reading)
                 for k in ('pooled_lambda_b', 'pooled_knee_frac', 'tail_dropped', 'pooled_mixed_frac', 'knee_f', 'knee_b',
                           'lvl_pos'):
