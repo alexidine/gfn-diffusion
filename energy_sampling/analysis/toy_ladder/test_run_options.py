@@ -1642,3 +1642,28 @@ def test_tb_only_force_settings_share_the_mle_start():
     assert b.endswith(f'{before}.pt')
     assert tb == [b] * 3
     assert mle != b
+
+
+def test_wide_draws_ess_and_refusals(tmp_path):
+    """wide_frac (tempered fresh draws by resampling q's own draws on weights q^(wide_beta - 1)): the step record logs
+    wide_ess; at wide_beta 1 every weight is equal, so wide_ess reads exactly 1; at wide_beta 0.1 the weights differ,
+    so it reads strictly between 0 and 1; the replaced draws change the TB loss trace against wide_frac 0. Nonsense
+    values are refused."""
+    tmp = str(tmp_path)
+    ess = {}
+    arm(tmp, 'off', tb_seed=0)
+    for be in (1.0, 0.1):
+        arm(tmp, f'w{be}', wide_frac=0.5, wide_beta=be, wide_pool=4, tb_seed=0)
+        m = [json.loads(l) for l in open(os.path.join(tmp, f'w{be}', 'metrics.jsonl'))]
+        got = [x['wide_ess'] for x in m if 'wide_ess' in x]
+        assert got, m[-1]
+        ess[be] = got[-1]
+        assert trace(tmp, f'w{be}') != trace(tmp, 'off'), be
+    assert abs(ess[1.0] - 1.0) < 1e-4, ess
+    assert 0.0 < ess[0.1] < 1.0, ess
+    for kw in (dict(wide_beta=0.0), dict(wide_beta=1.5), dict(wide_pool=1), dict(wide_frac=1.5), dict(wide_frac=-0.1),
+               dict(wide_frac=0.01)):
+        cfg = dict(run.DEFAULTS)
+        cfg.update(SMALL, name='x', battery='test', **{'wide_frac': 0.5, **kw})
+        with pytest.raises(ValueError):
+            run.Arm(cfg)

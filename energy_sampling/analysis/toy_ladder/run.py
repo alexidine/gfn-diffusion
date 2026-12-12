@@ -272,6 +272,12 @@ DEFAULTS = dict(
     #                    sum_i f_i . x_i, f = grad_x(log q - log R) at fixed weights) added to the TB gradient at
     #                    pw_frac x its norm, before the clip; each row's force counts as an energy call
     pw_rows=64,
+    wide_frac=0.0,     # > 0: on a live TB step, the last round(wide_frac x fwd_per_cond) fresh draws per condition are
+    #                    replaced by draws of q^wide_beta: wide_pool x that many draws of q per condition, resampled by
+    #                    multinomial on weights q^(wide_beta - 1) (no energy calls); they then enter the loss and replay
+    #                    as fresh draws. Logs wide_ess (mean normalised ESS of the resampling weights)
+    wide_beta=0.5,
+    wide_pool=8,
     # replay (owner 2026-12-07, "a naive replay recipe to build around"): every live draw of q (x, condition, log R, log q at
     # the draw) is stored; on all but every replay_live_every-th TB step the forward rows are drawn from the store instead
     # of from q (no energy calls; log q recomputed under the current weights, so replay rows enter the loss as forward
@@ -1408,6 +1414,17 @@ class Arm:
                 bad.append('dir_window must be > 0')
         elif float(c.get('dir_window', 512)) != 512:
             bad.append('dir_window acts only with dir_probe 1')
+        w_fr, w_be, w_po = float(c.get('wide_frac', 0.0)), float(c.get('wide_beta', 0.5)), int(c.get('wide_pool', 8))
+        if not 0.0 <= w_fr <= 1.0:
+            raise ValueError(f'wide_frac {w_fr}: must lie in [0, 1]')
+        if not 0.0 < w_be <= 1.0:
+            raise ValueError(f'wide_beta {w_be}: must lie in (0, 1]')
+        if w_po < 2:
+            raise ValueError(f'wide_pool {w_po}: must be >= 2')
+        if w_fr > 0 and round(w_fr * int(c['fwd_per_cond'])) < 1:
+            bad.append(f"wide_frac {w_fr} x fwd_per_cond {c['fwd_per_cond']} rounds to no replaced draw")
+        if w_fr > 0 and int(c['tb_steps']) <= 0:
+            bad.append('wide_frac acts on TB fresh draws: no TB steps')
         if bad:
             raise ValueError('knobs that would do nothing: ' + '; '.join(bad))
 
@@ -1617,6 +1634,23 @@ class Arm:
         sc.copy_(c)
         g.replay()
         return out.clone()
+
+    @torch.no_grad()
+    def _wide_draws(self, xf, ci, nf, k):
+        """wide_frac: xf [B * nf, N] (nf fresh draws per condition ci, in blocks) with each block's last k rows replaced
+        by draws of q^wide_beta, by sampling-importance-resampling from q: wide_pool x k draws of q per condition,
+        weights q^(wide_beta - 1) normalised within the condition, k resampled with replacement (self.gen). No energy
+        calls. Returns (xf, mean over conditions of the weights' normalised ESS (sum w)^2 / (n sum w^2))."""
+        B, m = ci.shape[0], int(self.cfg['wide_pool']) * k
+        cw = self.C[ci.repeat_interleave(m)].float()
+        xc = self._draw(cw.shape[0], cw)
+        lw = ((float(self.cfg['wide_beta']) - 1.0) * self.flow.log_prob(xc, cw)).view(B, m)
+        w = torch.softmax(lw, 1)
+        ess = (1.0 / (w * w).sum(1) / m).mean()
+        idx = torch.multinomial(w, k, replacement=True, generator=self.gen) + m * torch.arange(B, device=w.device)[:, None]
+        xf = xf.view(B, nf, -1).clone()
+        xf[:, nf - k:] = xc[idx.flatten()].view(B, k, -1).to(xf.dtype)
+        return xf.view(B * nf, -1), ess
 
     def _density(self, xf, cf, xb, cb):
         """(log q(xf | cf), log q(xb | cb)) with autograd, from a forward graph and a backward graph captured once per
@@ -2733,6 +2767,7 @@ class Arm:
                              f'a TB step could draw only those and have no stored row')
         drop_empty = c['tb_live'] in ('kicks', 'off') and bool(empty_c.any())
         n_kicked = 0   # stored rows kicked afresh by tb_live 'kicks' (one call each)
+        wide_k = int(round(float(c['wide_frac']) * nf)) if float(c['wide_frac']) > 0 else 0
         for s in range(c['head_prefit']):   # the level head alone, onto each condition's log-mean-exp of q's log w
             ci = draw_conds()
             cf = ci.repeat_interleave(nf)
@@ -2767,6 +2802,9 @@ class Arm:
             w_f = None
             if live:
                 xf = self._draw(cf.shape[0], self.C[cf].float())
+                if wide_k > 0:   # wide_frac: the last wide_k draws per condition become draws of q^wide_beta
+                    xf, ess_ = self._wide_draws(xf, ci, nf, wide_k)
+                    acc.setdefault('wide_ess', []).append(ess_)
             else:
                 ridx, w_f = self._rb_draw(ci, nf, s)
                 xf = self._rb['x'][ridx]
