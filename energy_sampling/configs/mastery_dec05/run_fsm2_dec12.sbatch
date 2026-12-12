@@ -11,8 +11,8 @@
 
 # fsm2_dec12 (owner 2026-12-12): follow-up to fsm_dec12 on rcp_dec11's iso-kick baseline B. Tempered fresh draws with
 # the level corrected (wide_level_excl 1: the tempered rows stay out of the mest level; owner: "this is critical"), at
-# q^0.5 / q^0.2 on 25% and q^0.2 on 50%; band anchors matched to the crystal (states within 20 kT, 8,192 starts, net
-# 2.7 sigma ~ the crystal's 0.2 A) and thicker (net 1.0 sigma); crystal-matched band + tempered draws. H3-24 and H5,
+# q^0.5 / q^0.2 on 25% and q^0.2 on 50%; band anchors (states within 20 kT, 4,096 starts, net 16 sigma: ~4.5-5k
+# anchors, a store about the baseline's) and thicker (net 6 sigma); band + tempered draws. H3-24 and H5,
 # seeds 0-1: 6 configs, 24 runs, index ${TOY_ROOT}/zoo13/index.jsonl (generator:
 # D:/crystal_datasets/local_runs/toy_ladder_fsm2_dec12/make_index.py). The tempered arms load B's MLE starts (copied by
 # globus into ${TOY_ROOT}/zoo13/starts/ BEFORE submitting); band arms train their own.
