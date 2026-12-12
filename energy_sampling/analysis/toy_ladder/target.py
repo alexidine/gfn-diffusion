@@ -124,7 +124,7 @@ def _rotation(N, g, turn):
 def line_energy(mu, R, s, logw, a, b, G=801):
     """[G] -log sum_j w_j N(x; mu_j, R_j diag(s_j^2) R_j^T) (unnormalised weights, constant dropped) along the straight
     torus path from a to a + wrap(b - a), nearest periodic image (all rows circular)."""
-    t = torch.linspace(0.0, 1.0, G, dtype=torch.float64)
+    t = torch.linspace(0.0, 1.0, G, dtype=torch.float64, device=a.device)
     x = a + t[:, None] * _wrap(b - a)
     d = _wrap(x[:, None, :] - mu[None])                                     # [G, J, N]
     y = torch.einsum('gjd,jde->gje', d, R) / s[None]
@@ -133,7 +133,7 @@ def line_energy(mu, R, s, logw, a, b, G=801):
 
 def line_energy_batch(mu, R, s, logw, a, bs, G=801):
     """[H, G] line_energy from a to each end bs [H, N] (one batched pass)."""
-    t = torch.linspace(0.0, 1.0, G, dtype=torch.float64)
+    t = torch.linspace(0.0, 1.0, G, dtype=torch.float64, device=a.device)
     x = a[None, None] + t[None, :, None] * _wrap(bs - a[None])[:, None, :]      # [H, G, N]
     d = _wrap(x[:, :, None, :] - mu[None, None])                            # [H, G, J, N]
     y = torch.einsum('hgjd,jde->hgje', d, R) / s[None, None]
