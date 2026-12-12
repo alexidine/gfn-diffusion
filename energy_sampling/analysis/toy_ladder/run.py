@@ -288,6 +288,8 @@ DEFAULTS = dict(
     #                    as fresh draws. Logs wide_ess (mean normalised ESS of the resampling weights)
     wide_beta=0.5,
     wide_pool=8,
+    wide_level_excl=0,  # with wide_frac and center mest: 1 = the level reads only the untempered fresh rows (they are not
+    #                    draws of q; they still enter the loss); 0 = every fresh row, as fsm_dec12 ran
     # replay (owner 2026-12-07, "a naive replay recipe to build around"): every live draw of q (x, condition, log R, log q at
     # the draw) is stored; on all but every replay_live_every-th TB step the forward rows are drawn from the store instead
     # of from q (no energy calls; log q recomputed under the current weights, so replay rows enter the loss as forward
@@ -1570,6 +1572,10 @@ class Arm:
             bad.append(f"wide_frac {w_fr} x fwd_per_cond {c['fwd_per_cond']} rounds to no replaced draw")
         if w_fr > 0 and int(c['tb_steps']) <= 0:
             bad.append('wide_frac acts on TB fresh draws: no TB steps')
+        if int(c['wide_level_excl']) not in (0, 1):
+            bad.append(f"wide_level_excl {c['wide_level_excl']}: 0 or 1")
+        elif int(c['wide_level_excl']) and (w_fr <= 0 or c['center'] != 'mest'):
+            bad.append('wide_level_excl acts only with wide_frac > 0 and center mest')
         if int(c['anchor_sensor']) not in (0, 1):
             bad.append(f"anchor_sensor {c['anchor_sensor']}: 0 or 1")
         if not (math.isfinite(float(c['anchor_r_mult'])) and float(c['anchor_r_mult']) > 0):
@@ -3034,11 +3040,16 @@ class Arm:
             gp_L, gp_ri = (self._lvl_cache[ci].clone() if gp_on else None), None
             gp_seen = gp_seen or live
             w_f = None
+            lvl_wf = None   # level-only weights on the fresh rows (wide_frac: 0 on the tempered rows)
             if live:
                 xf = self._draw(cf.shape[0], self.C[cf].float())
                 if wide_k > 0:   # wide_frac: the last wide_k draws per condition become draws of q^wide_beta
                     xf, ess_ = self._wide_draws(xf, ci, nf, wide_k)
                     acc.setdefault('wide_ess', []).append(ess_)
+                    if int(c['wide_level_excl']):   # the tempered rows are not draws of q: the level (an estimate
+                        # over q's draws) reads only the untempered ones; they still enter the loss
+                        lvl_wf = torch.ones(B, nf, dtype=torch.float64, device=self.dev)
+                        lvl_wf[:, nf - wide_k:] = 0.0
             else:
                 ridx, w_f = self._rb_draw(ci, nf, s)
                 xf = self._rb['x'][ridx]
@@ -3187,6 +3198,8 @@ class Arm:
                             ubd = u_b.detach().double()
                             nbg_ = self._count(gb, B).double()
                             wf2 = None if w_f is None else w_f.detach().double().view(B, nf)   # weighted replay rows
+                            if lvl_wf is not None:
+                                wf2 = lvl_wf if wf2 is None else wf2 * lvl_wf
                             L = ((uf.sum(1) if wf2 is None else (wf2 * uf).sum(1))
                                  + torch.zeros(B, dtype=torch.float64, device=self.dev).index_add_(0, gb, ubd)) / (
                                 (nf if wf2 is None else wf2.sum(1)) + nbg_)

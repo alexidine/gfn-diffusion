@@ -1790,3 +1790,18 @@ def test_band_anchors(tmp_path):
                 dict(anchor_src='band', mle_rows='centres', band_net=0.0)):
         with pytest.raises(ValueError):
             arm(str(tmp_path), 'bad', **bad)
+
+
+def test_wide_level_excludes_tempered_rows(tmp_path):
+    """wide_level_excl 1 (center mest): the level reads only the untempered fresh rows, so the run's loss trace differs
+    from the same run with every fresh row in the level (same seeds); refused without wide_frac or with another centre."""
+    tmp = str(tmp_path)
+    kw = dict(wide_frac=0.5, wide_beta=0.1, wide_pool=4, tb_seed=0, center='mest')
+    arm(tmp, 'all', **kw)
+    arm(tmp, 'excl', wide_level_excl=1, **kw)
+    assert trace(tmp, 'excl') != trace(tmp, 'all')
+    for bad in (dict(wide_level_excl=1), dict(wide_level_excl=1, wide_frac=0.5, center='mean'),
+                dict(wide_level_excl=2, wide_frac=0.5, center='mest')):
+        cfg = {**run.DEFAULTS, **SMALL, **bad, 'name': 'x', 'battery': 'test'}
+        with pytest.raises(ValueError, match='wide_level_excl'):
+            run.Arm(cfg)
