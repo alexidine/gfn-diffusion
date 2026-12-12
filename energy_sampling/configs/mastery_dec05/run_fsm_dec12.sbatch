@@ -1,6 +1,6 @@
 #!/bin/bash
-#SBATCH --time=9:00:00
-#SBATCH --array=0-1
+#SBATCH --time=10:00:00
+#SBATCH --array=0-3
 #SBATCH --gres=gpu:a100:1
 #SBATCH --mem=96G
 #SBATCH --cpus-per-task=20
@@ -12,13 +12,14 @@
 # fsm_dec12 (owner 2026-12-12: "Let's try it again, directly, on this core fitting issue"): force (score) matching on
 # the STORED rows only, on rcp_dec11's crystal-like iso-kick baseline B, whose stored-row backward error went to ~0
 # while 63 of 72 H3-24 basins starved (cores pinned, soft-axis widths unsupervised). Arms: B0 (B again, control), Huber
-# norm at force_w_tb 0.3 / 1 / 3, metric norm (true basin widths: oracle diagnostic) at 1. force_rows stored, force_n
-# 64. H3-24 and H5, seeds 0-1: 5 configs, 20 runs, index ${TOY_ROOT}/zoo13/index.jsonl (generator:
+# norm at force_w_tb 0.3 / 1 / 3 / 10, Huber 1 on 256 rows, Huber 1 on stored + fresh rows, Huber 1 with an MLE force
+# term too (its own MLE start), metric norm (true basin widths: oracle diagnostic) at 1. force_rows stored, force_n 64
+# unless named. H3-24 and H5, seeds 0-1: 9 configs, 36 runs, index ${TOY_ROOT}/zoo13/index.jsonl (generator:
 # D:/crystal_datasets/local_runs/toy_ladder_fsm_dec12/make_index.py). MLE untouched: every arm loads B's shared MLE
 # start, copied by globus into ${TOY_ROOT}/zoo13/starts/ from rcp_dec11 BEFORE submitting (zoo.start_path hashes the
 # force keys only under an MLE force term), so every run is TB only.
-# Termination: a task launches nothing after ZOO_HOURS (3 h); every run stops at its max_minutes (300), so every task
-# ends by 3 h + 5 h = 8 h, inside --time 9 h. Resubmitting resumes.
+# Termination: a task launches nothing after ZOO_HOURS (4 h); every run stops at its max_minutes (300), so every task
+# ends by 4 h + 5 h = 9 h, inside --time 10 h. Resubmitting resumes.
 #   cd /scratch/mk8347/projects/gfn_cond/gfn-diffusion && git pull && sbatch energy_sampling/configs/mastery_dec05/run_fsm_dec12.sbatch
 #
 # mastery_dec05 (owner, 2026-12-04): zoo level 11 (analysis/toy_ladder/zoo.py), "unconditional mastery": a designed TB
@@ -51,15 +52,15 @@ PROJECT_ROOT=/scratch/mk8347/projects/gfn_cond
 PYLIBS=/scratch/mk8347/pylibs
 WORKDIR=${PROJECT_ROOT}/gfn-diffusion/energy_sampling
 BATTERY=${WORKDIR}/configs/mastery_dec05
-TOY_ROOT=/scratch/mk8347/data/toy_ladder_fsm_dec12   # fsm_dec12: 20 runs above; ZOO_LEVEL=13; own root; index and starts copied up by globus BEFORE submitting
+TOY_ROOT=/scratch/mk8347/data/toy_ladder_fsm_dec12   # fsm_dec12: 36 runs above; ZOO_LEVEL=13; own root; index and starts copied up by globus BEFORE submitting
 LOGS=${BATTERY}/joblogs
 WORKERS=${WORKERS:-16}
-ZOO_HOURS=${ZOO_HOURS:-3}   # no launch after 3 h; runs bounded at 300 min -> every task ends by 8 h < --time 9 h
+ZOO_HOURS=${ZOO_HOURS:-4}   # no launch after 4 h; runs bounded at 300 min -> every task ends by 9 h < --time 10 h
 ZOO_MEM_BUDGET=${ZOO_MEM_BUDGET:-0.95}
 ZOO_MAX_MIN=${ZOO_MAX_MIN:-}
 LEVEL=${ZOO_LEVEL:-13}   # 12 (owner 2026-12-06): level 11's problems read on averaged weights, isolated evals
 A=${SLURM_ARRAY_TASK_ID:-0}
-N_TASKS=${SLURM_ARRAY_TASK_COUNT:-2}
+N_TASKS=${SLURM_ARRAY_TASK_COUNT:-4}
 
 for F in analysis/toy_ladder/zoo.py analysis/toy_ladder/zoo_data.py analysis/toy_ladder/run.py analysis/toy_ladder/target.py analysis/toy_ladder/soap.py; do
     if [ ! -f ${WORKDIR}/${F} ]; then echo "FATAL: ${WORKDIR}/${F} is missing -- git pull gfn-diffusion" >&2; exit 1; fi
