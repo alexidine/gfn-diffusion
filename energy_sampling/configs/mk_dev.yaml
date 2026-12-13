@@ -24,6 +24,7 @@ load_weights_only: false     # true = take only model weights from checkpoint_na
 prior_path: D:/crystal_datasets/conditional/priors/noised_oct28/mipcas_elj_oct05a_k10_v2.pt  # pre-noised build (noised_prior.py) of the 2026-10-05 pooled MIPCAS eLJ anchors (mipcas_elj_pooled_oct05_prior.pt): K 10 iso children per anchor, held-out anchor groups
 molecules_path: D:/crystal_datasets/conditional/priors/noised_oct28/mipcas_elj_oct05a_k10_v2.pt  # the condition set the run trains over. Same file as the prior here: one molecule, unconditional
 test_molecules_path: null    # held-out conditions, scored as eval_test. null = no held-out eval, and every eval_test metric is absent  # todo make sure this is sympatico with our hold-out molecules & crystals methods
+test_crystals_path: null     # store file of the held-out molecules' rows (net_to_store.py store_heldout.pt): the held-out-molecule backward eval lists, cut by the training list's rule and split random / scaffold (eval_bwd_test_random/, eval_bwd_test_scaffold/). Needs test_molecules_path and a store file at prior_path. null = the test_molecules_path crystals, eval_bwd_test/
 prior_scan_cache: false      # true = reuse the init-time scoring of prior_path from <prior_path>.scan-<hash>.pt when its identity (file, row count, energy function, MLIP file, space groups, z_primes, eLJ coefficient, energy_config) matches and a re-score of 512 random rows agrees; otherwise score every row and write that file. false = score every row at every launch
 noised_prior:                # read only when prior_path is a pre-noised build (data_processing/build_noised_prior.py; noised_prior.py)  # todo how do we know / flag this?
   window_kT: 6.0             # rows kept within window_kT x energy_config.temperature of their condition's floor (seed energy: molecule + density + pressure terms). null = no energy window. A load-time filter only: the noise scale is fixed at build (the manifest's log_lo/log_hi)
@@ -346,6 +347,7 @@ fused_grad_accum_min_samples: 1000  # fused steps only: effective-gradient floor
 epochs: 100000             # number of training epochs
 eval_period: 250              # how often to do evaluation & reporting
 figs_every_n_evals: 2        # custom figures EXPENSIVE: on evals at steps that are multiples of figs_every_n_evals * eval_period; null/0 = off. A request_eval forces figures regardless
+log_detail: false            # true = also publish the detail keys: batch-controller internals, VRAM, the MLIP and neighbour-list energy breakdowns, the store's internal counters, the per-term sample energies and the other xcond keys (publish_names.py). Benchmark workloads set it
 
 xcond_eval:                   # cross-conditional density matrix; fires inside eval, costs no energy calls
   enabled: true               # inert unless one of {embedding,molecule,vector}_conditioning is set
