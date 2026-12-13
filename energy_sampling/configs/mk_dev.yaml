@@ -807,6 +807,19 @@ protocols:
                                              # do not enter the replay buffer. Must be > 0 AND
                                              # strictly less than fwd_rollout_every, or it
                                              # fires on no step at all. 0 = off
+        replay_tether: null                  # null = off. {floor, floor_rel} (row store only): a rollout every round(k_eff) steps,
+                                             # k_eff in [1, fwd_rollout_every], moved at each eval by the gap between stored
+                                             # on-policy rows' and this rollout's rows' median |TB residual| (nats). floor 0 =
+                                             # readings only; floor < 0 = controller on; floor_rel > 0 widens the floor to
+                                             # -max(|floor|, floor_rel x fresh misfit)
+        twin_readout: null                   # null = off. {rows: N >= 64} (row store only): at the stage's first step N anchors
+                                             # each kicked twice; one kick stored as a child, one held out; each eval publishes
+                                             # store/overfit_nats = median [log q - log R](child) - [log q - log R](twin)
+        store_refresh: null                  # null = off. {n, target, n_max} (row store, fused stage, needs twin_readout): n re-kicks
+                                             # owed per fused step, paid on rollout steps; each re-kicks a kicked child drawn
+                                             # uniformly, in place (a twin_readout slot also gets a new twin); n moved at each
+                                             # eval by store/overfit_nats against target (nats): x1.3 above and rising, /1.1
+                                             # below target/2; n <= n_max
         # fwd_z_sidecar: false               # true = on every rollout that is not a z-pin, the
                                              # forward loss is ADDED to the fused loss at weight
                                              # 1, outside the frac mix. Needs fwd_rollout_every
@@ -989,6 +1002,19 @@ protocols:
         # it, and the fill refuses a Z(c) head. flags.z_calibration stays refused.
         fwd_rollout_every: 20                # run fwd on 1 step in N
         z_pin_rollout_every: 0               # off
+        replay_tether: null                  # null = off. {floor, floor_rel} (row store only): a rollout every round(k_eff) steps,
+                                             # k_eff in [1, fwd_rollout_every], moved at each eval by the gap between stored
+                                             # on-policy rows' and this rollout's rows' median |TB residual| (nats). floor 0 =
+                                             # readings only; floor < 0 = controller on; floor_rel > 0 widens the floor to
+                                             # -max(|floor|, floor_rel x fresh misfit)
+        twin_readout: null                   # null = off. {rows: N >= 64} (row store only): at the stage's first step N anchors
+                                             # each kicked twice; one kick stored as a child, one held out; each eval publishes
+                                             # store/overfit_nats = median [log q - log R](child) - [log q - log R](twin)
+        store_refresh: null                  # null = off. {n, target, n_max} (row store, fused stage, needs twin_readout): n re-kicks
+                                             # owed per fused step, paid on rollout steps; each re-kicks a kicked child drawn
+                                             # uniformly, in place (a twin_readout slot also gets a new twin); n moved at each
+                                             # eval by store/overfit_nats against target (nats): x1.3 above and rising, /1.1
+                                             # below target/2; n <= n_max
         fwd_rollout_triggers:                # all off: the cadence and the warm-up set the rollout steps
           occupancy_min_batches: 0.0
           val_gap_max: 0.0
@@ -1210,6 +1236,7 @@ buffers:
     mle_draw: anchor          # MLE row draw: anchor = uniform over anchors, condition = uniform condition then anchor
     keep_rollouts: true       # false = a training rollout writes no store row (it still feeds the eval pool, lowers best_energy and owes its growth kicks)
     growth_every: 1           # growth kicks are owed on every Nth training rollout; 1 = every rollout
+    growth_per_step: null     # null = growth kicks owed by rollout rows (growth_every). r >= 0 = r kicks owed per fused training step, paid on rollout steps; owed count capped at r(2 max(fwd_rollout_every, 1) - 1) + 1
     replay_weight: uniform    # name in crystal_store.REPLAY_WEIGHTS, the replay row weight within a condition
   # todo my general thought on these buffers is we need a simple, few-point, global theory of dataset management. It should simplify all this organization I imagine
   # permanent archive of high-quality, mutually latent-distinct samples -- grows only
