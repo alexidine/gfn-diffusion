@@ -89,6 +89,27 @@ def mle(store, smiles, batch=uni.BATCH, mle_steps=MLE_STEPS, ram_gb=RAM_GB):
     return cfg
 
 
+#: MLE LR continuation arms (--mle-lr-from): held MLE learning rates, absolute; the 2.5e-5 arm is the control (the
+#: source run's own rate, with the same optimiser reset as the others)
+MLE_LR_ARMS = {'mle_lr25e-6': 2.5e-5, 'mle_lr5e-5': 5e-5, 'mle_lr1e-4': 1e-4}
+MLE_LR_STEPS = 40000   # stage steps after the source's; the source ran ~1.6 steps/s on the cluster, so ~7 h
+
+
+def mle_lr(store, smiles, name, lr, source, batch=uni.BATCH, steps=MLE_LR_STEPS, ram_gb=RAM_GB):
+    """An MLE LR continuation arm: weights (and weight average) from the MLE run's checkpoint `source`, fresh Adam,
+    the MLE stage run again for `steps` with its LR held at `lr` (absolute) after the same start as the source's
+    stage (200 steps at 0.05 x seed_lr, geometric over 1,500: never a jump on a fresh optimiser). Curves continue the
+    source's step count (step_offset)."""
+    cfg = mle(store, smiles, batch=batch, mle_steps=steps, ram_gb=ram_gb)
+    first = cfg['protocols'][cfg['protocol']]['stages'][0]
+    first['skip_if'] = None    # the stage IS the continuation (and with one stage the skip never applies anyway)
+    mult = lr / float(cfg['lr_control']['seed_lr'])
+    first['lr_schedule'] = [{'to': 0.05, 'steps': 200, 'kind': 'hold'}, {'to': mult, 'steps': 1500, 'kind': 'geometric'},
+                            {'to': mult, 'steps': None, 'kind': 'hold'}]
+    cfg.update(run_name=name, checkpoint_name=source, load_weights_only=True)
+    return cfg
+
+
 TB_STEPS = 30000
 TB_PEAKS = {'lr5e-6': 5e-6, 'lr2e-5': 2e-5, 'lr8e-5': 8e-5}   # absolute peak TB learning rates of the sweep
 TB_FLOOR_HOLD, TB_RAMP = 200, 1500     # steps at 0.01 x peak (the tripwire's root window), then the ramp to peak
@@ -166,8 +187,16 @@ if __name__ == '__main__':
     p.add_argument('--smoke', action='store_true', help='local: smoke true (wandb tag smoke)')
     p.add_argument('--tb-from', default=None, help='cluster: write the TB LR-sweep arms (tb_<peak>.yaml, '
                                                     'submit_exp6_dec11_tb.sbatch) loading this MLE checkpoint name')
+    p.add_argument('--mle-lr-from', default=None, help='cluster: write the MLE LR continuation arms (mle_lr*.yaml, '
+                                                        'submit_exp6_dec11_mlelr.sbatch) loading this MLE checkpoint name')
     a = p.parse_args()
-    if a.local:
+    if a.mle_lr_from:
+        arms = list(MLE_LR_ARMS)
+        for name in arms:
+            write(mle_lr(STORE, SMILES, name, MLE_LR_ARMS[name], a.mle_lr_from), name=name)
+        (HERE / f'submit_{TAG}_mlelr.sbatch').write_text(sbatch(arms), encoding='utf-8', newline='\n')
+        print(f'{", ".join(arms)} and submit_{TAG}_mlelr.sbatch in {HERE}, from {a.mle_lr_from}')
+    elif a.local:
         assert a.ckdir and a.molecules and a.batch and a.mle_steps, '--local needs --ckdir, --molecules, --batch, --mle-steps'
         for path in (a.local, a.ckdir):    # on D: only under LOCAL_RUNS, never beside data (owner, 2026-11-30)
             p_ = path.replace('\\', '/').upper()
