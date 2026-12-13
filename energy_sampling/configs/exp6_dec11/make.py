@@ -110,7 +110,7 @@ def mle_lr(store, smiles, name, lr, source, batch=uni.BATCH, steps=MLE_LR_STEPS,
     return cfg
 
 
-TB_STEPS = 30000
+TB_STEPS = 20000   # local smoke dec12: TB ~10x the per-sample cost of MLE (50 vs 530 samples/s); the cluster MLE runs 1,820/s at batch 1000, so TB ~0.18 steps/s and 20k steps ~31 h inside the 48 h limit (estimate: a small-batch local ratio)
 TB_PEAKS = {'lr5e-6': 5e-6, 'lr2e-5': 2e-5, 'lr8e-5': 8e-5}   # absolute peak TB learning rates of the sweep
 TB_FLOOR_HOLD, TB_RAMP = 200, 1500     # steps at 0.01 x peak (the tripwire's root window), then the ramp to peak
 TB_DECAY_FRAC = 1 / 6                  # cosine to 0.1 x peak over the last sixth (toy recipe)

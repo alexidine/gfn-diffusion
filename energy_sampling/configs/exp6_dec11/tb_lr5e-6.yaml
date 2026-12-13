@@ -220,7 +220,7 @@ max_batch_size: 20000
 eval_num_samples: 10000
 test_eval_num_samples: 1000
 fused_grad_accum_min_samples: 1000
-epochs: 180100
+epochs: 170100
 eval_period: 500
 figs_every_n_evals: 4
 xcond_eval:
@@ -436,7 +436,7 @@ protocols:
         steps: 1500
         kind: geometric
       - to: 0.04
-        steps: 23300
+        steps: 14967
         kind: hold
       - to: 0.004
         steps: null
@@ -456,7 +456,7 @@ protocols:
         drift_std_max: 0.0
         ess_min: 0.0
       fwd_z_sidecar: true
-      max_steps: 30000
+      max_steps: 20000
       on_exit:
       - snapshot:tb_exit
       - stop
