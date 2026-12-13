@@ -181,6 +181,12 @@ RULES = (
 
 _COMPILED = tuple((re.compile(p + r'\Z'), action, target) for p, action, target in RULES)
 
+#: figures and histogram arrays the crystal trainer does not build (Modeller passes them to eval_figs as `skip` and
+#: gates its own writers on them): every one is dropped above, and building it cost evaluation time
+UNBUILT_FIGURES = frozenset({
+    'Forward VG Error', 'Backward VG Error', 'Forward TB Residual vs R', 'Backward TB Residual vs R', 'Sample Scatter',
+    'Crystal Log Temperature', 'Reduction Energy', 'Condition Tracker Histograms', 'Cond Frac'})
+
 #: level 2: writer set prefix -> published set prefix
 _TB_SETS = {'fwd': 'fwd', 'bwd': 'bwd', 'replay': 'replay', 'eval_fwd': 'eval_fwd_train', 'eval_test': 'eval_fwd_test',
             'eval_bwd': 'eval_bwd_train', 'eval_bwd_heldout': 'eval_bwd_heldout', 'eval_bwd_test': 'eval_bwd_test',

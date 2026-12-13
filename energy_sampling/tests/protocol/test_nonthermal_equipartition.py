@@ -37,6 +37,7 @@ class _StubModeller:
     log_physical_properties = Modeller.log_physical_properties
     log_nonthermal_tail = Modeller.log_nonthermal_tail
     log_condition_fraction = Modeller.log_condition_fraction
+    _unbuilt_figures = Modeller._unbuilt_figures   # a stub is not the crystal trainer: every array is built
     _reasonable_sample_mask = Modeller._reasonable_sample_mask
     _log_setting = Modeller._log_setting
 

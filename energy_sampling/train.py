@@ -858,7 +858,8 @@ class Modeller:
         """
         metrics['Mean Packing Coeff'] = val(sample_batch.packing_coeff.mean())
         metrics['Packing Coeff'] = arr(sample_batch.packing_coeff.clip(max=2))
-        metrics['Reduction Energy'] = arr((1e-3 + sample_batch.reduction_en).log10())
+        if 'Reduction Energy' not in self._unbuilt_figures():
+            metrics['Reduction Energy'] = arr((1e-3 + sample_batch.reduction_en).log10())
         metrics['Reduced Valid Fraction'] = np.mean(arr(sample_batch.reduction_en) < 1e-1)
 
     def _has_prior_sampler(self):
@@ -11316,6 +11317,11 @@ class Modeller:
         table = {}
         return torch.tensor([table.setdefault(str(m), len(table)) for m in batch.identifier], dtype=torch.long)
 
+    def _unbuilt_figures(self):
+        """The figures and histogram arrays this trainer does not build: publish_names.UNBUILT_FIGURES on the crystal
+        trainer, which does not publish them; none on the INN and conformer trainers, which publish their own."""
+        return publish_names.UNBUILT_FIGURES if type(self) is Modeller else frozenset()
+
     def _frozen_eval_panels(self) -> bool:
         """The backward eval sets read frozen lists cut by the one selection rule (_eval_panels): the crystal trainer
         only. The conformer and INN trainers and the toy routes keep their own eval draws."""
@@ -12223,7 +12229,8 @@ class Modeller:
         self.log_physical_properties(metrics, sample_batch, val, arr)
         # conditions
         metrics['Crystal Mean Log Temperature'] = val(log_T_tensor.mean())
-        metrics['Crystal Log Temperature'] = arr(log_T_tensor)
+        if 'Crystal Log Temperature' not in self._unbuilt_figures():
+            metrics['Crystal Log Temperature'] = arr(log_T_tensor)
         # training metrics
         metrics['Mean Sample Energy'] = val(sample_batch.gfn_energy.mean())
         metrics['Sample Energy'] = arr(sample_batch.gfn_energy.clip(max=50))
@@ -12346,7 +12353,8 @@ class Modeller:
             return
         metrics[f'{prefix}Cond {name} Failing Frac'] = stats['failing_frac']
         metrics[f'{prefix}Cond {name} Worst'] = stats['worst']
-        metrics[f'{prefix}Cond {name} Frac'] = arr(stats['per_condition'])
+        if 'Cond Frac' not in self._unbuilt_figures():
+            metrics[f'{prefix}Cond {name} Frac'] = arr(stats['per_condition'])
         metrics[f'{prefix}Cond {name} N'] = stats['n_conditions']
         if stats['spread'] is not None:  # absent, not 0, when every group is a singleton
             metrics[f'{prefix}Cond {name} Spread'] = stats['spread']
@@ -13270,8 +13278,8 @@ class Modeller:
                                               domain_figs=self._domain_figs,
                                               chart=('fd' if getattr(self.energy_function, 'crystal_coordinates',
                                                                      'latent') == 'fd' else 'latent'),
-                                              fd_groups=fd_groups)
-            if hasattr(self, 'condition_log_z'):
+                                              fd_groups=fd_groups, skip=self._unbuilt_figures())
+            if hasattr(self, 'condition_log_z') and 'Condition Tracker Histograms' not in self._unbuilt_figures():
                 # cross-sections of the per-condition tracker state -- built
                 # purely from its running stats, no sampling / energy calls
                 with fig_guard('condition tracker figs'):

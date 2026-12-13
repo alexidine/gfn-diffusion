@@ -291,17 +291,19 @@ def conditional_eval_step(energy_function,
 
 
 def _tb_direction_figs(fig_dict, prefix, log_r, log_pfs, log_pbs, log_flow,
-                       flow_states, cond_inds=None, sg_inds=None):
+                       flow_states, cond_inds=None, sg_inds=None, skip=()):
     fig_dict[f'{prefix} TB Parity Plot'], _ = flow_parity_plot(
         log_r, log_flow, log_pbs, log_pfs, cond_inds=cond_inds, sg_inds=sg_inds)
     # _, fig_dict[f'{prefix} Pf Parity R Value'] = pf_parity_plot(
     #     log_pfs, log_pbs, log_r, log_flow)
 
-    fig_dict[f'{prefix} VG Error'] = vargrad_error(log_r, log_pbs, log_pfs)
+    if f'{prefix} VG Error' not in skip:
+        fig_dict[f'{prefix} VG Error'] = vargrad_error(log_r, log_pbs, log_pfs)
 
-    tb_residual = torch.abs(log_r - log_flow - log_pfs.sum(-1) + log_pbs.sum(-1))
-    fig_dict[f'{prefix} TB Residual vs R'] = xy_scatter_plot(
-        log_r, tb_residual, 'Reward', 'TB Residual')
+    if f'{prefix} TB Residual vs R' not in skip:
+        tb_residual = torch.abs(log_r - log_flow - log_pfs.sum(-1) + log_pbs.sum(-1))
+        fig_dict[f'{prefix} TB Residual vs R'] = xy_scatter_plot(
+            log_r, tb_residual, 'Reward', 'TB Residual')
 
     if _has_trajectory(flow_states):
         fig_dict[f'{prefix} Lattice Latents Trajectories'] = visualize_latent_trajs(
@@ -319,6 +321,7 @@ def eval_figs(fwd_stats,
               domain_figs=None,
               chart='latent',
               fd_groups=None,
+              skip=(),
               ):
     """chart: the coordinates of prior_latent_params and anchor_latents (energy_config.crystal_coordinates); the
     samples are read in the same chart for 'Lattice Latents Distribution' ('latent': latent_params; 'fd': the run's
@@ -327,7 +330,9 @@ def eval_figs(fwd_stats,
     coordinates than the reference's).
     fd_groups: on an FD run over several space groups, dict(layout=energies/fd_coordinates.py::FDSlotLayout,
     ref=[N] space group of each prior_latent_params row, aux=[M] of each anchor_latents row or None): the figure is drawn
-    once per group of the samples ('Lattice Latents Distribution sg<g>'), each group's rows in its own chart."""
+    once per group of the samples ('Lattice Latents Distribution sg<g>'), each group's rows in its own chart.
+    skip: figure names not built (the crystal trainer passes publish_names.UNBUILT_FIGURES, the figures it does not
+    publish)."""
     fig_dict = {}  # todo add tb GP fig & binned residuals
 
     log_r = fwd_stats['log_r']
@@ -345,6 +350,7 @@ def eval_figs(fwd_stats,
             flow_states=fwd_stats['flow_states'],
             cond_inds=fwd_stats.get('condition_id'),
             sg_inds=getattr(sample_batch, 'sg_ind', None),
+            skip=skip,
         )
     with fig_guard('Backward TB diagnostics'):
         _tb_direction_figs(
@@ -356,6 +362,7 @@ def eval_figs(fwd_stats,
             flow_states=bwd_stats['flow_states'],
             cond_inds=bwd_stats.get('condition_id'),
             sg_inds=bwd_stats.get('sg_ind'),
+            skip=skip,
         )
 
     with fig_guard('Fwd traj params'):
@@ -429,19 +436,20 @@ def eval_figs(fwd_stats,
                     gauge_fix_free_axes=is_crystal_energy(energy_function), aux_dists=aux,
                     samples=layout.unpack(g, rows[sel].cpu()))
             fig_dict['Lattice Latents Distribution'] = group_dropdown_figure(per_group)
-    with fig_guard('Sample Scatter'):
-        # subsampled: the funnel is a density scatter and reads the same at 2k
-        # points as at the full eval batch, but plotly serializes every marker
-        # (this was the single heaviest figure in the run, ~235 KB)
-        n = sample_batch.num_graphs
-        if n > FUNNEL_MAX_POINTS:
-            idx = torch.randperm(n, device=scaled_energy.device)[:FUNNEL_MAX_POINTS]
-            scatter_batch = sample_batch.subsample_new_batch(idx)
-            scatter_energy = scaled_energy[idx]
-        else:
-            scatter_batch, scatter_energy = sample_batch, scaled_energy
-        fig_dict['Sample Scatter'] = scatter_batch.plot_batch_density_funnel(
-            show=False, return_fig=True, override_energy=scatter_energy)
+    if 'Sample Scatter' not in skip:
+        with fig_guard('Sample Scatter'):
+            # subsampled: the funnel is a density scatter and reads the same at 2k
+            # points as at the full eval batch, but plotly serializes every marker
+            # (this was the single heaviest figure in the run, ~235 KB)
+            n = sample_batch.num_graphs
+            if n > FUNNEL_MAX_POINTS:
+                idx = torch.randperm(n, device=scaled_energy.device)[:FUNNEL_MAX_POINTS]
+                scatter_batch = sample_batch.subsample_new_batch(idx)
+                scatter_energy = scaled_energy[idx]
+            else:
+                scatter_batch, scatter_energy = sample_batch, scaled_energy
+            fig_dict['Sample Scatter'] = scatter_batch.plot_batch_density_funnel(
+                show=False, return_fig=True, override_energy=scatter_energy)
 
     if temperature_conditioning:
         with fig_guard('Z vs T'):

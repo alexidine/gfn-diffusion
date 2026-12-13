@@ -150,6 +150,48 @@ def test_state_dict_continues_the_run_bit_for_bit():
     _equal(p + [head], q + [head_q])
 
 
+def test_state_dict_is_copied_to_the_cpu():
+    """The per-parameter slices are CPU copies, not clones on the parameter's device: a clone of every slice doubled
+    the state on the GPU at each checkpoint save (2026-12-12: an OOM under cuda_memory_fraction 0.4)."""
+    p, head = _params(), torch.nn.Parameter(torch.zeros(1))
+    opt = _build(p, head)
+    _grads(p + [head], 0)
+    opt.step()
+    sd = opt.state_dict()
+    soap = [e for e in sd['state'].values() if 'soap_step' in e]
+    assert soap and all(t.device.type == 'cpu' for e in soap for t in e.values() if torch.is_tensor(t))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='needs a GPU')
+def test_a_cpu_state_of_a_gpu_run_continues_it_bit_for_bit():
+    dev = torch.device('cuda')
+    p = [torch.nn.Parameter(x.detach().to(dev)) for x in _params()]
+    head = torch.nn.Parameter(torch.zeros(1, device=dev))
+
+    def grads(params, seed):
+        g = torch.Generator().manual_seed(seed)
+        for x in params:
+            x.grad = torch.randn(x.shape, generator=g).to(dev)
+    opt = _build(p, head)
+    for s in range(3):
+        grads(p + [head], s)
+        opt.step()
+    buf = io.BytesIO()
+    torch.save(opt.state_dict(), buf)
+    q = [torch.nn.Parameter(x.detach().clone()) for x in p]
+    head_q = torch.nn.Parameter(head.detach().clone())
+    opt_q = _build(q, head_q)
+    buf.seek(0)
+    opt_q.load_state_dict(torch.load(buf, weights_only=False))
+    assert all(G['exp_avg'].device.type == 'cuda' for G in opt_q.batches)
+    for s in range(3, 8):
+        grads(p + [head], s)
+        grads(q + [head_q], s)
+        opt.step()
+        opt_q.step()
+    _equal(p + [head], q + [head_q])
+
+
 def test_an_adam_state_is_refused():
     p = _params()
     adam = torch.optim.Adam(p, lr=1e-2)

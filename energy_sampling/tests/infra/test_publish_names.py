@@ -118,3 +118,11 @@ def test_level4_z_discovery_traj_gradient_names():
     assert P.published_name('gradclip/fused_tau') == 'opt/clip_threshold_fused'
     assert P.publish({'gradnorm/flow_model': 1.0, 'pooled/pooled_vg': 2.0}) == {}
     assert P.publish({'gradnorm/flow_model': 1.0}, detail=True) == {'opt/gradnorm_flow_model': 1.0}
+
+
+def test_unbuilt_figures_are_all_unpublished():
+    """A figure the crystal trainer stops building must be one it does not publish."""
+    for name in P.UNBUILT_FIGURES - {'Cond Frac'}:
+        assert P.published_name(name) is None, name
+    for name in ('Cond Reasonable Frac', 'Cond Nonthermal (equipartition) Frac'):
+        assert P.published_name(name) is None, name

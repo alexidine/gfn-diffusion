@@ -237,13 +237,18 @@ class SOAP(torch.optim.Optimizer):
         for G in self.batches:
             for i, p in enumerate(G['params']):
                 # exp_avg first and at the parameter's shape (checkpointing._grown_optimizer_state reads the first
-                # shaped entry as the parameter's shape); the rest as their batch slices, strides kept by clone():
-                # eigh / qr return column-major bases, and a restored basis of another layout changes the matmul
-                # kernels' rounding, so a resumed run would drift from the uninterrupted one in the last bits
-                e = {'exp_avg': G['exp_avg'][i].reshape(p.shape).clone(), 'exp_avg_sq': G['exp_avg_sq'][i].clone()}
+                # shaped entry as the parameter's shape); the rest as their batch slices, strides kept by the copy
+                # (to() preserves a dense tensor's layout): eigh / qr return column-major bases, and a restored basis
+                # of another layout changes the matmul kernels' rounding, so a resumed run would drift from the
+                # uninterrupted one in the last bits. Copied to the CPU, not cloned on the parameter's device: a
+                # clone of every slice doubled the state on the GPU at each checkpoint save and ran out of memory
+                # under a cuda_memory_fraction cap (2026-12-12); torch's load casts each entry back to its parameter's
+                # device
+                cpu = lambda t: t.detach().to('cpu', copy=True)
+                e = {'exp_avg': cpu(G['exp_avg'][i].reshape(p.shape)), 'exp_avg_sq': cpu(G['exp_avg_sq'][i])}
                 for k in ('L', 'R', 'QL', 'QR'):
                     if G[k] is not None:
-                        e[k] = G[k][i].clone()
+                        e[k] = cpu(G[k][i])
                 e['soap_step'], e['soap_cohort'] = int(G['t']), int(G['cohort'])
                 sliced[p] = e
         self.state.update(sliced)

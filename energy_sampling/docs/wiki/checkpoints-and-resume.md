@@ -1,6 +1,6 @@
 # Checkpoints and resume
 
-*Drift: **C** (code-bound). Verified against commit `e17167e`, 2026-09-19; the flow-policy paragraph written 2026-10-28 against commit `1f110d37` plus uncommitted working-tree changes; the `step_offset` sentences 2026-11-17 against commit `70451367` plus the working-tree change that adds it; the crystal store's sidecar entry 2026-11-23 against commit `52fca5a9` plus the change that adds it; the store's term columns 2026-11-26 against commit `f29801ab` plus the change that adds them. Sources at the end; the Fourier-feature sentence 2026-11-29 against `735d2392` plus the working-tree change that adds it; the `weight_average` entry and its load and rewind sentences 2026-12-11 against `db67d8e5` plus the working-tree change that adds them.*
+*Drift: **C** (code-bound). Verified against commit `e17167e`, 2026-09-19; the flow-policy paragraph written 2026-10-28 against commit `1f110d37` plus uncommitted working-tree changes; the `step_offset` sentences 2026-11-17 against commit `70451367` plus the working-tree change that adds it; the crystal store's sidecar entry 2026-11-23 against commit `52fca5a9` plus the change that adds it; the store's term columns 2026-11-26 against commit `f29801ab` plus the change that adds them. Sources at the end; the Fourier-feature sentence 2026-11-29 against `735d2392` plus the working-tree change that adds it; the `weight_average` entry and its load and rewind sentences 2026-12-11 against `db67d8e5` plus the working-tree change that adds them.; the `optimizers` row's SOAP clause written 2026-12-13 against commit `3463847e` plus the change that adds it*
 
 A *checkpoint* is one `.pt` file holding everything needed to continue a run except the buffers, which live beside it in a *sidecar*. A *tag* is the short name at the end of the filename (`running`, `best`, `phase1_exit`, `step40000`) and is the only thing distinguishing two checkpoints of one run.
 
@@ -17,7 +17,7 @@ Checkpoints carry position and the config carries behaviour. A checkpoint record
 | `model_eval` | written only for a ConformerModeller (`utils.py::keeps_ema_copy`): its EMA copy, `ema_model`. Every other modeller has none (`ema_model` is `gfn_model`), and `checkpointing.py::Checkpointer._install_ema` ignores the key in an older checkpoint |
 | `weight_average` | written only under the flow policy's weight average (`cfg:model.kind` `nf` with a non-null `cfg:ema_decay`; `utils.py::WeightAverage.state_dict`): `decay`, `steps` (the updates since the average last restarted) and `state`, the policy's state dict with each averaged parameter replaced by its average |
 | `pb_frozen` | P_B's frozen snapshot under a full freeze, or `None`, which also *lifts* a freeze on restore |
-| `optimizers` | every optimizer's state, including Adam's step counter |
+| `optimizers` | every optimizer's state, including Adam's step counter; a SOAP optimizer's per-parameter slices are CPU copies (`soap_optim.py::SOAP.state_dict`), which torch's load casts back to each parameter's device |
 | `metrics` | the running metric tracker's EMAs |
 | `condition_log_z` | the per-condition empirical log Z table |
 | `energy_reference` | the mode and table of the energy function's per-condition energy reference (`energies/molecular_crystal.py::MolecularCrystal.energy_reference_state`), or `None` on an energy function without that method |
