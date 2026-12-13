@@ -8,11 +8,11 @@
 #SBATCH --mail-type=END,FAIL
 #SBATCH --account=torch_pr_226_chemistry
 #SBATCH --job-name=exp6_dec11
-#SBATCH --array=0-3
+#SBATCH --array=0-5
 #SBATCH --output=/scratch/mk8347/projects/gfn_cond/gfn-diffusion/energy_sampling/configs/exp6_dec11/joblogs/%x_%A_%a.out
 
-# exp6_dec11 (make.py, from submit_template.sbatch): one arm per array index: tbctl_ctl tbctl_k5 tbctl_f10 tbctl_f30 (settings in each arm yaml).
-# Submit: sbatch --array=0-3. Each arm's prior, conditions and test file are read from
+# exp6_dec11 (make.py, from submit_template.sbatch): one arm per array index: tbctl_ctl tbctl_k5 tbctl_f10 tbctl_f30 tbctl_r05 tbctl_r50 (settings in each arm yaml).
+# Submit: sbatch --array=0-5. Each arm's prior, conditions and test file are read from
 # its own yaml and checked here; an arm naming a source checkpoint stops here if the file is missing.
 module purge
 
@@ -25,7 +25,7 @@ GROUP_SH=${WORKDIR}/configs/cap_size_nov01/run_group.sh
 LOGS=${ARMS}/joblogs
 mkdir -p ${LOGS}
 
-ARM_LIST=(tbctl_ctl tbctl_k5 tbctl_f10 tbctl_f30)
+ARM_LIST=(tbctl_ctl tbctl_k5 tbctl_f10 tbctl_f30 tbctl_r05 tbctl_r50)
 GROUP="${ARM_LIST[${SLURM_ARRAY_TASK_ID:?array task id}]}"
 CKDIR=${WORKDIR}/checkpoints
 
@@ -33,8 +33,8 @@ if [ ! -s ${GROUP_SH} ]; then echo "FATAL: ${GROUP_SH} is missing" >&2; exit 1; 
 if ! grep -q _molecule_table ${WORKDIR}/models/nf_policy.py || ! grep -q apply_compact_store ${WORKDIR}/checkpointing.py; then
     echo "FATAL: ${WORKDIR} lacks the nov05 molecule table / compact sidecar -- git pull gfn-diffusion" >&2; exit 1
 fi
-if [ ! -s ${WORKDIR}/overfit_control.py ] || ! grep -q twin_readout ${WORKDIR}/train.py || ! grep -q growth_per_step ${WORKDIR}/train.py; then
-    echo "FATAL: ${WORKDIR} lacks overfit_control.py / stage.twin_readout / buffers.store.growth_per_step -- git pull gfn-diffusion" >&2; exit 1
+if [ ! -s ${WORKDIR}/overfit_control.py ] || ! grep -q twin_readout ${WORKDIR}/train.py || ! grep -q growth_per_step ${WORKDIR}/train.py || ! grep -q store_refresh ${WORKDIR}/train.py; then
+    echo "FATAL: ${WORKDIR} lacks overfit_control.py / stage.twin_readout / buffers.store.growth_per_step / stage.store_refresh -- git pull gfn-diffusion" >&2; exit 1
 fi
 for ARM in ${GROUP}; do
     if [ ! -f ${ARMS}/${ARM}.yaml ]; then echo "FATAL: missing config ${ARMS}/${ARM}.yaml" >&2; exit 1; fi
