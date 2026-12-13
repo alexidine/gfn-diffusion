@@ -40,9 +40,17 @@ MODELLER_STATE_DEFAULTS = {
     # a block the resumed config no longer sets, restarts it at fwd_rollout_every. A divergence rewind restores the
     # value the checkpoint carried.
     '_rp_tether': None,
-    # the twin readout's cumulative energy-row count (store/twin_rows), so a resumed or requeued arm reports its whole
-    # cost, not the cost since its last launch
+    # the store refresh (train.py::Modeller._refresh_state): {'stage', 'n', 'prev', 'carry'} (the re-kick rate, the last
+    # finite twin reading, the re-kicks owed), None until a stage with store_refresh first reads it. A resume keeps the
+    # rate and the owed count the run had reached; a state of another stage, or a block the resumed config no longer
+    # sets, restarts it at the block's n with nothing owed. A divergence rewind restores the values the checkpoint
+    # carried.
+    '_store_refresh_ctl': None,
+    # the twin readout's cumulative energy-row count (store/twin_rows) and the store refresh's cumulative counters
+    # (store/refresh_rows and the rest of train.py::Modeller._refresh_counts), so a resumed or requeued arm reports its
+    # whole cost, not the cost since its last launch
     '_twin_rows': 0,
+    '_refresh_tally': None,
     # z_level_fill's absorber (z_calibration.fill_mode: absorb): the running
     # uncertainty of log Z and the step of the last applied measurement. They
     # ride in the checkpoint so a resume or a rewind does not re-snap to the

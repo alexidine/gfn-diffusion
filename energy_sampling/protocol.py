@@ -202,6 +202,13 @@ REPLAY_TETHER_DEFAULTS = {'floor': 0.0, 'floor_rel': 0.0}
 TWIN_READOUT_DEFAULTS = {'rows': 0}
 #: the fewest twin_readout rows (overfit_control.PANEL_MIN_ROWS): below it the reading never arrives
 TWIN_READOUT_MIN_ROWS = 64
+#: stage `store_refresh` (null = off): the row store's re-kick controller (overfit_control.refresh_update,
+#: train.py::Modeller._store_refresh), whose sensor is the same stage's twin_readout. n: re-kicks owed per fused training
+#: step at the stage's start (>= 0); target: tau (nats) of store/overfit_nats, > 0; n_max: n's upper bound (> 0, >= n)
+STORE_REFRESH_DEFAULTS = {'n': 0.0, 'target': 0.0, 'n_max': 0.0}
+#: store_refresh keys of the 2026-12-13 version, refused with a message: the sensor is now stage.twin_readout and the
+#: target is absolute
+STORE_REFRESH_RETIRED_KEYS = ('sensor_rows', 'target_rel')
 STAGE_FLAGS =('update_log_z', 'scramble_conditions', 'weighted_condition_sampling',
                'buffers_active', 'weighted_bwd_sampling', 'z_calibration')
 
@@ -390,10 +397,7 @@ class Stage:
                                'fwd_rollout_triggers', 'z_pin_rollout_every',
                                'fwd_z_sidecar', 'replay_warmup_rows',
                                'condition_draw', 'temperatures', 'grad_clip',
-                               'replay_tether', 'twin_readout',
-                               # RETIRED 2026-12-13, accepted here ONLY so
-                               # _parse_overfit_controllers reports the deletion
-                               'store_refresh',
+                               'replay_tether', 'twin_readout', 'store_refresh',
                                # accepted here ONLY so Stage.__init__'s own check
                                # reports the rename; the generic unknown-key error
                                # would otherwise fire first and say nothing useful
@@ -596,12 +600,12 @@ class Stage:
         self._parse_replay_seat(spec)
         self._parse_condition_draw(spec)
         self.temperatures = self._parse_temperatures(spec.get('temperatures'))
-        self.replay_tether, self.twin_readout = self._parse_overfit_controllers(spec)
+        self.replay_tether, self.twin_readout, self.store_refresh = self._parse_overfit_controllers(spec)
 
     # ------------------------------------------------------------ sub-parsers
 
     def _overfit_block(self, spec, key, defaults, whole):
-        """A `replay_tether` / `twin_readout` block merged over its defaults, or None (absent or null). Refuses a
+        """A `replay_tether` / `twin_readout` / `store_refresh` block merged over its defaults, or None (absent or null). Refuses a
         non-mapping, an unknown sub-key, a value that is not a finite number, and a non-integer in `whole`."""
         node = spec.get(key)
         if node is None:
@@ -622,17 +626,21 @@ class Stage:
         return out
 
     def _parse_overfit_controllers(self, spec):
-        """(replay_tether, twin_readout), each a dict over REPLAY_TETHER_DEFAULTS / TWIN_READOUT_DEFAULTS or None.
-        The rules each block's values must satisfy on their own and against this stage's cadence and temperatures;
-        config_invariants.overfit_controller_problems judges them against the rest of the config. Refuses the retired
-        `store_refresh` key, set or null."""
-        if 'store_refresh' in spec:
-            raise ValueError(f"stage '{self.name}': store_refresh is RETIRED (2026-12-13): the re-kick actuator is "
-                             f"deleted; the held-out-twin reading is now the readout stage.twin_readout {{rows: N}} "
-                             f"(no controller). Remove store_refresh")
+        """(replay_tether, twin_readout, store_refresh), each a dict over REPLAY_TETHER_DEFAULTS / TWIN_READOUT_DEFAULTS
+        / STORE_REFRESH_DEFAULTS or None. The rules each block's values must satisfy on their own and against this
+        stage's cadence, temperatures and other blocks; config_invariants.overfit_controller_problems judges them
+        against the rest of the config. store_refresh's keys of the earlier version (STORE_REFRESH_RETIRED_KEYS) are
+        refused by name."""
+        node = spec.get('store_refresh')
+        old = sorted(set(node) & set(STORE_REFRESH_RETIRED_KEYS)) if isinstance(node, dict) else []
+        if old:
+            raise ValueError(f"stage '{self.name}': store_refresh {old} RETIRED (2026-12-13): the refresh reads the "
+                             f"same stage's twin_readout {{rows: N}} (no sensor_rows) against an absolute target in "
+                             f"nats (no target_rel). store_refresh takes {sorted(STORE_REFRESH_DEFAULTS)}")
         tether = self._overfit_block(spec, 'replay_tether', REPLAY_TETHER_DEFAULTS, ())
         twin = self._overfit_block(spec, 'twin_readout', TWIN_READOUT_DEFAULTS, ('rows',))
-        for key, block in (('replay_tether', tether), ('twin_readout', twin)):
+        refresh = self._overfit_block(spec, 'store_refresh', STORE_REFRESH_DEFAULTS, ())
+        for key, block in (('replay_tether', tether), ('twin_readout', twin), ('store_refresh', refresh)):
             if block is None:
                 continue
             if self.temperatures is not None:
@@ -659,7 +667,24 @@ class Stage:
             if n < TWIN_READOUT_MIN_ROWS:
                 raise ValueError(f"stage '{self.name}': twin_readout.rows {n} is below {TWIN_READOUT_MIN_ROWS}, the "
                                  f"fewest pairs a reading takes: the reading would never arrive")
-        return tether, twin
+        if refresh is not None:
+            r = refresh
+            if twin is None:
+                raise ValueError(f"stage '{self.name}': store_refresh moves n by store/overfit_nats, the reading of "
+                                 f"this stage's twin_readout: set twin_readout {{rows: N}} on the stage")
+            if self.fwd_rollout_every <= 0:
+                raise ValueError(f"stage '{self.name}': store_refresh pays its re-kicks on the cadence's rollout "
+                                 f"steps: needs fwd_rollout_every > 0")
+            if not r['target'] > 0:
+                raise ValueError(f"stage '{self.name}': store_refresh.target={r['target']:g} must be > 0 (nats of "
+                                 f"store/overfit_nats; the block is a controller: for no re-kicks set it null)")
+            if r['n'] < 0:
+                raise ValueError(f"stage '{self.name}': store_refresh.n={r['n']:g} must be >= 0 (re-kicks per "
+                                 f"training step at the stage's start)")
+            if not r['n_max'] > 0 or r['n_max'] < r['n']:
+                raise ValueError(f"stage '{self.name}': store_refresh.n_max={r['n_max']:g} must be > 0 and >= n "
+                                 f"({r['n']:g})")
+        return tether, twin, refresh
 
     def _parse_temperatures(self, node):
         """`temperatures`: the kT values (energy units, as energy_config.temperature) a store-route TB stage draws its

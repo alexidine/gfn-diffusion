@@ -159,16 +159,22 @@ def tb(store, smiles, name, peak, source, batch=uni.BATCH, tb_steps=TB_STEPS, ra
 
 
 #: the overfit-reading battery (--tb-ctl-from): the TB arm at one peak LR, every arm with the held-out-twin readout
-#: (stage.twin_readout) and growth decoupled from the cadence (buffers.store.growth_per_step = tb_growth_per_step); each
-#: arm's stage.replay_tether block and stage.fwd_rollout_every. ctl and k5 read the tether at floor 0 (sensor only) at
-#: periods 20 and 5; f10 and f30 run the tether controller.
+#: (stage.twin_readout), growth decoupled from the cadence (buffers.store.growth_per_step = tb_growth_per_step) and
+#: log_detail on; each arm's stage.replay_tether block, stage.fwd_rollout_every and stage.store_refresh block (None =
+#: off). ctl and k5 read the tether at floor 0 (sensor only) at periods 20 and 5; f10 and f30 run the tether controller;
+#: r05 and r50 run the store refresh at targets 0.05 and 0.50 nats with the tether at floor 0.
 TB_CTL_PEAK = 8e-5
 TB_CTL_TWIN_ROWS = 4096
+#: store_refresh.n_max, re-kicks per training step: 4 x the arms' growth rate of 100 kicks per step
+TB_CTL_REFRESH_N_MAX = 400.0
+_SENSOR = {'floor': 0.0, 'floor_rel': 0.0}
 TB_CTL_ARMS = {
-    'tbctl_ctl': ({'floor': 0.0, 'floor_rel': 0.0}, 20),
-    'tbctl_k5': ({'floor': 0.0, 'floor_rel': 0.0}, 5),
-    'tbctl_f10': ({'floor': -0.1, 'floor_rel': 0.10}, 20),
-    'tbctl_f30': ({'floor': -0.1, 'floor_rel': 0.30}, 20),
+    'tbctl_ctl': (_SENSOR, 20, None),
+    'tbctl_k5': (_SENSOR, 5, None),
+    'tbctl_f10': ({'floor': -0.1, 'floor_rel': 0.10}, 20, None),
+    'tbctl_f30': ({'floor': -0.1, 'floor_rel': 0.30}, 20, None),
+    'tbctl_r05': (_SENSOR, 20, {'n': 0.0, 'target': 0.05, 'n_max': TB_CTL_REFRESH_N_MAX}),
+    'tbctl_r50': (_SENSOR, 20, {'n': 0.0, 'target': 0.50, 'n_max': TB_CTL_REFRESH_N_MAX}),
 }
 
 
@@ -186,27 +192,31 @@ def tb_growth_per_step(cfg):
     return float(cfg['batch_size']) * float(reps) / float(t['fwd_rollout_every'])
 
 
-def controllers(cfg, tether, every, twin_rows=TB_CTL_TWIN_ROWS):
-    """On a tb() config: the TB stage's replay_tether (None = off), fwd_rollout_every and twin_readout {rows}, and
-    buffers.store.growth_per_step at the config's rate before the period changes (tb_growth_per_step)."""
+def controllers(cfg, tether, every, refresh=None, twin_rows=TB_CTL_TWIN_ROWS):
+    """On a tb() config: the TB stage's replay_tether (None = off), fwd_rollout_every, store_refresh (None = off) and
+    twin_readout {rows}, and buffers.store.growth_per_step at the config's rate before the period changes
+    (tb_growth_per_step)."""
     r = tb_growth_per_step(cfg)
     t = tb_stage(cfg)
     t['replay_tether'] = None if tether is None else dict(tether)
     t['fwd_rollout_every'] = int(every)
     t['twin_readout'] = {'rows': int(twin_rows)}
+    t['store_refresh'] = None if refresh is None else dict(refresh)
     cfg['buffers']['store']['growth_per_step'] = r
     return cfg
 
 
 def tb_ctl(store, smiles, name, source, batch=uni.BATCH, tb_steps=TB_STEPS, ram_gb=RAM_GB):
-    """An overfit-reading arm: tb() at TB_CTL_PEAK with the settings TB_CTL_ARMS[name]."""
-    return controllers(tb(store, smiles, name, TB_CTL_PEAK, source, batch=batch, tb_steps=tb_steps, ram_gb=ram_gb),
-                       *TB_CTL_ARMS[name])
+    """An overfit-reading arm: tb() at TB_CTL_PEAK with the settings TB_CTL_ARMS[name], log_detail on."""
+    cfg = controllers(tb(store, smiles, name, TB_CTL_PEAK, source, batch=batch, tb_steps=tb_steps, ram_gb=ram_gb),
+                      *TB_CTL_ARMS[name])
+    cfg['log_detail'] = True
+    return cfg
 
 
 #: the tbctl sbatch's extra preflight: the code its arms' keys need, in the style of the template's own checks
-TBCTL_PREFLIGHT = """if [ ! -s ${WORKDIR}/overfit_control.py ] || ! grep -q twin_readout ${WORKDIR}/train.py || ! grep -q growth_per_step ${WORKDIR}/train.py; then
-    echo "FATAL: ${WORKDIR} lacks overfit_control.py / stage.twin_readout / buffers.store.growth_per_step -- git pull gfn-diffusion" >&2; exit 1
+TBCTL_PREFLIGHT = """if [ ! -s ${WORKDIR}/overfit_control.py ] || ! grep -q twin_readout ${WORKDIR}/train.py || ! grep -q growth_per_step ${WORKDIR}/train.py || ! grep -q store_refresh ${WORKDIR}/train.py; then
+    echo "FATAL: ${WORKDIR} lacks overfit_control.py / stage.twin_readout / buffers.store.growth_per_step / stage.store_refresh -- git pull gfn-diffusion" >&2; exit 1
 fi
 """
 

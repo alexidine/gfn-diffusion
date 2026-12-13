@@ -1,6 +1,6 @@
-"""The row store's overfit readings as pure rules (overfit_control.py): the toy trainer's tether table
-(analysis/toy_ladder/run.py _tether_control), its bounds, its hold on a missing reading, the step counts of its
-termination proof, the relative floor, and the readings' minimum row counts.
+"""The row store's overfit controllers as pure rules (overfit_control.py): the toy trainer's tether and refresh tables
+(analysis/toy_ladder/run.py _tether_control, _ovf_control), their bounds, their holds on a missing reading, the step
+counts of their termination proofs, the relative floor, the owed-count cap, and the readings' minimum row counts.
 
     python -m pytest -q tests/crystal/test_overfit_control.py
 """
@@ -54,6 +54,42 @@ def test_tether_floor_widens_with_the_misfit_and_keeps_its_smallest_size():
     assert OC.tether_floor(-0.1, 0.1, 0.5) == pytest.approx(-0.1)      # |floor| is the smallest size
     assert OC.tether_floor(-0.1, 0.0, 15.0) == -0.1                    # no scaling
     assert OC.tether_floor(-0.1, 0.1, None) == -0.1                    # no misfit reading yet
+
+
+@pytest.mark.parametrize('o, prev, n_out, act', [
+    (2.0, None, 13.0, 1),          # above tau, no previous reading: attack
+    (2.0, 1.5, 13.0, 1),           # above tau and rising: attack
+    (2.0, 2.5, 10.0, 0),           # above tau but falling: hold
+    (0.4, 2.0, 10.0 / 1.1, -1),    # below tau / 2: release
+    (0.7, 2.0, 10.0, 0),           # between tau / 2 and tau: hold
+])
+def test_refresh_rule_table(o, prev, n_out, act):
+    assert OC.refresh_update(10.0, o, prev, 1.0, 1000) == pytest.approx((n_out, act))
+
+
+def test_refresh_attack_from_zero_takes_one_then_is_capped():
+    assert OC.refresh_update(0.0, 5.0, None, 1.0, 1000) == (1.0, 1)
+    assert OC.refresh_update(900.0, 5.0, None, 1.0, 1000) == (1000.0, 1)
+
+
+@pytest.mark.parametrize('o', [None, float('nan'), float('inf')])
+def test_refresh_holds_on_a_missing_reading(o):
+    assert OC.refresh_update(3.0, o, 1.0, 1.0, 1000) == (3.0, 0)
+
+
+def test_refresh_proof_step_counts():
+    n, steps = 0.0, 0
+    while n < 20000:
+        n, _ = OC.refresh_update(n, 5.0, None, 1.0, 20000)
+        steps += 1
+        assert 0.0 <= n <= 20000
+    assert steps == 1 + math.ceil(math.log(20000) / math.log(1.3)) == 39
+
+
+def test_owed_cap():
+    assert OC.owed_cap(2.5, 3) == pytest.approx(2.5 * 5 + 1)
+    assert OC.owed_cap(2.5, 0) == OC.owed_cap(2.5, 1) == pytest.approx(3.5)
+    assert OC.owed_cap(0.0, 20) == 1.0
 
 
 def test_readings_need_enough_finite_rows():

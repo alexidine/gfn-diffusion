@@ -1991,13 +1991,15 @@ def live_temperature_range_is_well_formed(cfg: dict) -> list[Violation]:
 
 
 def overfit_controller_problems(cfg: dict) -> list[str]:
-    """Why an active stage's `replay_tether` or `twin_readout` block (protocol.Stage, overfit_control.py) cannot run in
-    this config, or why it still sets the retired `store_refresh`, one message each; [] when no active stage sets any of
-    them. `cfg` is a raw config dict in the resolved model form (canonical_model_section). Refused: a stage that does
-    not parse (the retired key included); either block off the row store (buffers.store enabled, policy.kind nf);
-    either block on a stage with no evaluation inside it (0 < eval_period < max_steps, or 0 < eval_period < epochs for a
-    stage with max_steps null, which runs until the epochs are spent), since the tether moves and the readout reads only
-    at evaluations; replay_tether on a stage that is not train_mode fused (its sensor runs in fused_train_step) or whose
+    """Why an active stage's `replay_tether`, `twin_readout` or `store_refresh` block (protocol.Stage,
+    overfit_control.py) cannot run in this config, one message each; [] when no active stage sets any of them. `cfg` is
+    a raw config dict in the resolved model form (canonical_model_section). Refused: a stage that does not parse
+    (store_refresh's retired sensor_rows / target_rel included, and store_refresh without twin_readout on the stage);
+    any block off the row store (buffers.store enabled, policy.kind nf); any block on a stage with no evaluation inside
+    it (0 < eval_period < max_steps, or 0 < eval_period < epochs for a stage with max_steps null, which runs until the
+    epochs are spent), since the controllers move and the readout reads only at evaluations; replay_tether or
+    store_refresh on a stage that is not train_mode fused (the tether's sensor runs in fused_train_step, and the
+    refresh's re-kicks are owed there); replay_tether on a stage whose
     effective replay fraction is not above 0 (no stored on-policy row is trained on, so there is no gap to read);
     twin_readout on a stage whose backward branch does not draw stored children (bwd_sampling_mode dataset, or an
     effective backward fraction not above 0), since its stored twins are trained on only through that draw. The
@@ -2008,8 +2010,8 @@ def overfit_controller_problems(cfg: dict) -> list[str]:
     out = []
     stages = active_stages(cfg)
     for i, spec in enumerate(stages):
-        if not isinstance(spec, dict) or (spec.get('replay_tether') is None and spec.get('twin_readout') is None
-                                          and 'store_refresh' not in spec):
+        if not isinstance(spec, dict) or all(spec.get(k) is None
+                                             for k in ('replay_tether', 'twin_readout', 'store_refresh')):
             continue
         name = spec.get('name')
         try:
@@ -2017,7 +2019,7 @@ def overfit_controller_problems(cfg: dict) -> list[str]:
         except Exception as e:
             out.append(f"stage {name!r}: {type(e).__name__}: {e}")
             continue
-        blocks = [k for k in ('replay_tether', 'twin_readout') if getattr(st, k) is not None]
+        blocks = [k for k in ('replay_tether', 'twin_readout', 'store_refresh') if getattr(st, k) is not None]
         try:
             store_on = row_store_settings(cfg) is not None
         except ValueError:
@@ -2034,9 +2036,10 @@ def overfit_controller_problems(cfg: dict) -> list[str]:
             out.append(f"stage {name!r}: {' and '.join(blocks)} move or read only at evaluations: need 0 < eval_period "
                        f"< {bound} (eval_period {_get(cfg, 'eval_period')}, max_steps {spec.get('max_steps')}, epochs "
                        f"{_get(cfg, 'epochs')})")
-        if st.replay_tether is not None and st.train_mode != 'fused':
-            out.append(f"stage {name!r}: replay_tether runs in the fused training step: need train_mode fused, got "
-                       f"{st.train_mode!r}")
+        for key in ('replay_tether', 'store_refresh'):
+            if getattr(st, key) is not None and st.train_mode != 'fused':
+                out.append(f"stage {name!r}: {key} runs in the fused training step: need train_mode fused, got "
+                           f"{st.train_mode!r}")
         fracs = {}
         for prev in reversed(stages[:i + 1]):
             if isinstance(prev, dict) and prev.get('fracs'):

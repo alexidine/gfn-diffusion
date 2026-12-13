@@ -1,5 +1,6 @@
-"""stage.replay_tether, stage.twin_readout and buffers.store.growth_per_step: the values protocol.Stage refuses, the
-retired stage.store_refresh, and the pairings config_invariants.overfit_controller_problems and
+"""stage.replay_tether, stage.twin_readout, stage.store_refresh and buffers.store.growth_per_step: the values
+protocol.Stage refuses (store_refresh's keys of its earlier version by name), and the pairings
+config_invariants.overfit_controller_problems and
 config_invariants.growth_per_step_is_well_formed refuse (which train.py::Modeller.init_row_store raises on). Each
 refusal is a mutation of one clean store-route TB stage, which must stay clean.
 
@@ -8,12 +9,13 @@ refusal is a mutation of one clean store-route TB stage, which must stay clean.
 import pytest
 
 from energy_sampling import config_invariants as ci
-from energy_sampling.protocol import REPLAY_TETHER_DEFAULTS, TWIN_READOUT_DEFAULTS, Stage
+from energy_sampling.protocol import REPLAY_TETHER_DEFAULTS, STORE_REFRESH_DEFAULTS, TWIN_READOUT_DEFAULTS, Stage
 
 pytestmark = pytest.mark.fast
 
 TETHER = {'floor': -0.1, 'floor_rel': 0.1}
 TWIN = {'rows': 4096}
+REFRESH = {'n': 0.0, 'target': 0.1, 'n_max': 400.0}
 
 
 def _stage(**over):
@@ -49,11 +51,20 @@ def test_absent_or_null_blocks_are_off():
     assert ci.overfit_controller_problems(_cfg(spec, buffers={}, policy={'kind': 'sde'}, eval_period=0)) == []
 
 
-@pytest.mark.parametrize('value', [None, {'sensor_rows': 4096}, {}])
-def test_the_retired_store_refresh_fails_loudly_set_or_null(value):
-    with pytest.raises(ValueError, match='store_refresh is RETIRED.*twin_readout'):
-        Stage(_stage(store_refresh=value), 0)
-    msgs = ci.overfit_controller_problems(_cfg(_stage(replay_tether=None, twin_readout=None, store_refresh=value)))
+def test_store_refresh_parses_null_is_off_and_the_clean_config_passes():
+    st = Stage(_stage(store_refresh=dict(REFRESH)), 0)
+    assert st.store_refresh == {**STORE_REFRESH_DEFAULTS, **REFRESH}
+    assert ci.overfit_controller_problems(_cfg(_stage(store_refresh=dict(REFRESH)))) == []
+    assert Stage(_stage(store_refresh=None), 0).store_refresh is None
+    assert Stage(_stage(), 0).store_refresh is None
+    assert ci.overfit_controller_problems(_cfg(_stage(store_refresh=None))) == []
+
+
+@pytest.mark.parametrize('old', [{'sensor_rows': 4096}, {'target_rel': 0.1}, {'sensor_rows': 64, 'target_rel': 0.1}])
+def test_store_refresh_keys_of_the_earlier_version_are_refused_by_name(old):
+    with pytest.raises(ValueError, match='RETIRED.*twin_readout'):
+        Stage(_stage(store_refresh={**REFRESH, **old}), 0)
+    msgs = ci.overfit_controller_problems(_cfg(_stage(store_refresh={**REFRESH, **old})))
     assert any('RETIRED' in m for m in msgs), msgs
 
 
@@ -74,6 +85,18 @@ def test_the_retired_store_refresh_fails_loudly_set_or_null(value):
     ({'twin_readout': {}}, 'set it null'),
     ({'twin_readout': {'rows': 64.5}}, 'integer'),
     ({'twin_readout': {'rows': 64, 'n': 3}}, 'unknown keys'),
+    ({'twin_readout': None, 'store_refresh': REFRESH}, 'set twin_readout'),
+    ({'store_refresh': {**REFRESH, 'target': 0.0}}, 'target=0 must be > 0'),
+    ({'store_refresh': {'n': 1.0, 'n_max': 10.0}}, 'target=0 must be > 0'),
+    ({'store_refresh': {**REFRESH, 'target': -0.1}}, 'must be > 0'),
+    ({'store_refresh': {**REFRESH, 'n': -1.0}}, 'n=-1 must be >= 0'),
+    ({'store_refresh': {**REFRESH, 'n_max': 0.0}}, 'n_max=0 must be > 0'),
+    ({'store_refresh': {**REFRESH, 'n': 5.0, 'n_max': 4.0}}, '>= n'),
+    ({'store_refresh': {**REFRESH, 'gain': 2}}, 'unknown keys'),
+    ({'store_refresh': [0.1]}, 'mapping'),
+    ({'store_refresh': REFRESH, 'replay_tether': None, 'fwd_rollout_every': 0}, 'store_refresh pays'),
+    ({'store_refresh': REFRESH, 'replay_tether': None, 'twin_readout': None, 'temperatures': [2.5, 5.0]},
+     'store_refresh with temperatures'),
 ])
 def test_stage_refuses(over, match):
     with pytest.raises(ValueError, match=match):
@@ -97,6 +120,10 @@ def test_twin_readout_needs_no_cadence():
     ({'fracs': {'fwd': 0.0, 'bwd': 1.0, 'replay': 0.0}, 'twin_readout': None}, {}, 'needs fracs.replay > 0'),
     ({'fracs': {'fwd': 0.0, 'bwd': 0.0, 'replay': 1.0}, 'replay_tether': None}, {}, 'fracs.bwd > 0'),
     ({'bwd_sampling_mode': 'dataset', 'replay_tether': None}, {}, 'bwd_sampling_mode prior'),
+    ({'replay_tether': None, 'store_refresh': REFRESH, 'train_mode': 'bwd'}, {}, 'store_refresh runs in the fused'),
+    ({'replay_tether': None, 'store_refresh': REFRESH}, {'policy': {'kind': 'sde'}}, 'twin_readout and store_refresh '
+                                                                                    'act on the row store'),
+    ({'replay_tether': None, 'store_refresh': REFRESH}, {'eval_period': 0}, 'only at evaluations'),
 ])
 def test_config_refuses(stage_over, top, match):
     msgs = ci.overfit_controller_problems(_cfg(_stage(**stage_over), **top))

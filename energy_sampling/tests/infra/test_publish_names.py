@@ -129,21 +129,26 @@ def test_unbuilt_figures_are_all_unpublished():
 
 
 def test_overfit_reading_keys():
-    """The row store's overfit readings (overfit_control.py): tether keys under cost/rollout/ without the rollout/
-    gate, the readings under replay/, fwd/ and store/, counts and the stored side's draw and age in detail."""
+    """The row store's overfit readings and controllers (overfit_control.py): tether keys under cost/rollout/ without
+    the rollout/ gate, the readings under replay/, fwd/ and store/, the store refresh's rate, action, target and energy
+    rows under store/, counts and the stored side's draw and age in detail."""
     out = P.publish({'tether/k_eff': 15.4, 'tether/act': 1.0, 'replay/gap_nats': -2.0, 'replay/misfit_med_nats': 9.0,
                      'fwd/misfit_med_nats': 11.0, 'replay/gap_floor_nats': -1.1, 'replay/gap_readings': 25.0,
                      'replay/gap_stored_drawn_share': 0.4, 'replay/gap_stored_age_steps': 300.0,
                      'store/overfit_nats': 0.3, 'store/overfit_drawn_share': 0.2, 'store/overfit_drawn_nats': 0.6,
                      'store/twin_rows': 8192.0, 'store/overfit_pairs': 4000.0, 'store/growth_dropped': 0.0,
-                     'energy/rows': 2200.0})
+                     'store/refresh_n': 41.6, 'store/refresh_act': 1.0, 'store/overfit_target_nats': 0.1,
+                     'store/refresh_rows': 9000.0, 'store/refresh_kept': 3.0, 'store/refresh_dropped': 0.0,
+                     'store/refresh_replaced': 8000.0, 'store/refresh_twins': 900.0, 'energy/rows': 2200.0})
     assert out == {'cost/rollout/k_eff': 15.4, 'cost/rollout/tether_act': 1.0, 'replay/gap_nats': -2.0,
                    'replay/misfit_med_nats': 9.0, 'fwd/misfit_med_nats': 11.0, 'replay/gap_floor_nats': -1.1,
                    'store/overfit_nats': 0.3, 'store/overfit_drawn_share': 0.2, 'store/twin_rows': 8192.0,
-                   'cost/energy/rows': 2200.0}
+                   'store/refresh_n': 41.6, 'store/refresh_act': 1.0, 'store/overfit_target_nats': 0.1,
+                   'store/refresh_rows': 9000.0, 'cost/energy/rows': 2200.0}
     for k in ('replay/gap_readings', 'replay/gap_stored_drawn_share', 'replay/gap_stored_age_steps',
               'store/overfit_drawn_nats', 'store/overfit_pairs', 'store/growth_dropped', 'fwd/resid_signed_med_nats',
-              'replay/resid_signed_med_nats'):
+              'replay/resid_signed_med_nats', 'store/refresh_kept', 'store/refresh_dropped', 'store/refresh_replaced',
+              'store/refresh_twins'):
         assert P.published_name(k) == k                                              # detail
         assert k not in P.publish({k: 1.0})
         assert P.publish({k: 1.0}, detail=True) == {k: 1.0}

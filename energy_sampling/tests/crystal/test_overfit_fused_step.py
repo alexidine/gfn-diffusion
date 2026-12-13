@@ -1,12 +1,14 @@
 """The row store's per-step hooks inside the real fused step (train.py::Modeller.fused_train_step ->
-_replay_gap_sensor and _owe_growth_per_step, and the main loop's _store_grow after the step), on a Modeller built
+_replay_gap_sensor, _owe_growth_per_step and _owe_refresh, and the main loop's _store_grow after the step, which ends
+with the store refresh's payment), on a Modeller built
 without __init__ around a real CrystalStore (store_stub). The branch steps are stubbed (fwd returns a scored rollout,
 bwd and replay a scalar loss), and the rollout is admitted through the real Modeller._store_admit, so what is pinned is
 the wiring: the tether's sensor runs on rollout steps only, before admission; with replay_tether and
 buffers.store.growth_per_step absent the step and the growth after it are the identity on the store, its generator,
 the kick generator, the energy calls and the loss against the code before the change (the sensor a no-op and the
 growth a frozen copy of the earlier _store_grow); with growth_per_step set the kicks owed depend on the steps run, not
-on the cadence, and are paid in variable batches on rollout steps. CPU.
+on the cadence, and are paid in variable batches on rollout steps; with stage.store_refresh set its re-kicks are owed
+the same way, paid after the growth on the same steps, and neither owed count reads or writes the other. CPU.
 
     python -m pytest -q tests/crystal/test_overfit_fused_step.py
 """
@@ -55,7 +57,7 @@ def legacy_store_grow(self):
                                             energy_phys=None if energy_phys is None else energy_phys[finite])
 
 
-def fused_modeller(monkeypatch, tether=None, hook=True, every=K, growth_per_step=None, legacy=False):
+def fused_modeller(monkeypatch, tether=None, hook=True, every=K, growth_per_step=None, legacy=False, refresh=None):
     """A store-route modeller whose fused step rolls out on 1 step in `every` (fwd 0 / bwd 0.2 / replay 0.8). legacy:
     the sensor, the per-step owing and the growth are the code before the change."""
     m = S.build()
@@ -68,6 +70,8 @@ def fused_modeller(monkeypatch, tether=None, hook=True, every=K, growth_per_step
             'fracs': {'fwd': 0.0, 'bwd': 0.2, 'replay': 0.8}}
     if tether is not None:
         spec['replay_tether'] = tether
+    if refresh is not None:     # with its sensor; the panel's 64 kicked children are what the re-kicks draw from
+        spec['store_refresh'], spec['twin_readout'] = refresh, {'rows': 64}
     m.protocol = SimpleNamespace(stage=Stage(spec, 0), mode_boostable=lambda k: True, mode_dormant=lambda k: False)
     m.args.controller = SimpleNamespace(deactivate_threshold=0.01, refresh_every=10 ** 6)
     m.args.fwd_loss_coeffs = SimpleNamespace(pooled_source='fwd', pooled_vg=0.0)
@@ -119,6 +123,8 @@ def fused_modeller(monkeypatch, tether=None, hook=True, every=K, growth_per_step
     fwd, batch = S.rollout(torch.arange(24) % 4)
     m._store_admit(fwd, batch, ORIGIN_ROLLOUT)
     m._growth_owed = 0
+    if refresh is not None:
+        m._twin_panel()
     return m
 
 
@@ -252,3 +258,105 @@ def test_a_period_change_between_rollouts_drops_no_kick(monkeypatch):
     assert [s for s, _ in rolled] == [0, 6, 12, 18, 24, 30, 40]
     assert dict(rolled)[40] == 10 > 1.0 * 6 + 1
     assert float(getattr(m, '_growth_dropped', 0.0)) == 0.0 and m._store_growth['kicks'] == 41
+
+
+# ---- stage.store_refresh ------------------------------------------------------------------------------------------
+
+def refresh_block(n):
+    return {'n': n, 'target': 0.1, 'n_max': 400.0}
+
+
+@pytest.mark.parametrize('every', [1, 2, 3, 6])
+def test_refresh_owes_by_the_step_and_pays_on_rollout_steps(monkeypatch, every):
+    """n = 2.5 re-kicks per step over steps 0..6 with growth_per_step 0 (no growth kick): every period divides 6, so by
+    step 6 every arm has paid floor(7 x 2.5) = 17 re-kicks, each payment the whole owed count on a rollout step,
+    whatever the period."""
+    m = fused_modeller(monkeypatch, every=every, growth_per_step=0.0, refresh=refresh_block(2.5))
+    _, calls = run(m, 7)
+    rolled = [s for s in range(7) if s % every == 0]
+    expect, owed = [], 0.0
+    for s in range(7):
+        owed += 2.5
+        if s in rolled:
+            expect.append(int(owed))
+            owed -= int(owed)
+    # each payment is one energy call of its children plus the new twins of the panel slots among them
+    picked = [c[0] for s, c in enumerate(calls) if c]
+    assert [len(c) == 1 for c in calls] == [s in rolled for s in range(7)]
+    t = m._refresh_tally
+    assert t['picked'] == 17 and t['replaced'] == 17 and sum(picked) == t['rows'] == 17 + t['twins']
+    assert m._store_refresh_ctl['carry'] == pytest.approx(0.5) and t['dropped'] == 0.0
+    assert m._store_growth['kicks'] == 0 and m._growth_owed == 0
+    m.row_store.check()
+
+
+def test_growth_and_refresh_owe_and_pay_independently(monkeypatch):
+    """growth_per_step 1.5 and refresh n 2.5 at period 3, steps 0..6: growth pays 1, 5 and 4 (10 kicks, 0.5 carried);
+    the refresh pays 2, 8 and 7 (17, 0.5 carried), each after the growth on the same step. Growth appends rows, the
+    refresh replaces them."""
+    m = fused_modeller(monkeypatch, growth_per_step=1.5, refresh=refresh_block(2.5))
+    st = m.row_store
+    kicked = lambda: int((st.origin[:st.high_water] == crystal_store.ORIGIN_KICK).sum())
+    k0 = kicked()
+    _, calls = run(m, 7)
+    growth = [c[0] for c in calls if c]
+    assert [len(c) for c in calls] == [2, 0, 0, 2, 0, 0, 2]
+    assert growth == [1, 5, 4] and m._store_growth['kicks'] == 10 and m._growth_owed == pytest.approx(0.5)
+    assert m._refresh_tally['picked'] == 17 and m._store_refresh_ctl['carry'] == pytest.approx(0.5)
+    assert kicked() == k0 + 10                                 # the 3 rollouts' on-policy rows aside
+    st.check()
+
+
+def test_refresh_caps_the_owed_count_when_no_rollout_comes(monkeypatch):
+    m = fused_modeller(monkeypatch, refresh=refresh_block(2.5))
+    cap = 2.5 * (2 * K - 1) + 1
+    for step in range(10):
+        m.step_ind = step
+        m._owe_refresh(False)
+        m._store_grow()
+        assert m._store_refresh_ctl['carry'] <= cap
+    assert m._store_refresh_ctl['carry'] == pytest.approx(cap)
+    assert m._refresh_tally['dropped'] == pytest.approx(2.5 * 10 - cap) and m._refresh_tally['picked'] == 0
+    m._owe_refresh(True)
+    m._store_grow()
+    t = m._refresh_tally
+    assert t['picked'] == int(cap) and m._growth_owed == 0
+    assert t['owed'] == pytest.approx(2.5 * 11)                # owed = picked + dropped + carry
+    assert t['owed'] == pytest.approx(t['picked'] + t['dropped'] + m._store_refresh_ctl['carry'])
+
+
+def test_a_period_change_between_rollouts_drops_no_rekick(monkeypatch):
+    """test_a_period_change_between_rollouts_drops_no_kick with the refresh at n 1: all 41 re-kicks owed over steps
+    0..40 are paid, none dropped, and the growth beside it pays its own 41."""
+    m = fused_modeller(monkeypatch, every=6, tether={'floor': -0.1, 'floor_rel': 0.1}, growth_per_step=1.0,
+                       refresh=refresh_block(1.0))
+    m._rp_tether = {'stage': 'tb', 'k_eff': 6.0}
+    paid = []
+    for step in range(41):
+        m.step_ind = step
+        Modeller.fused_train_step(m, discretizer=None, report_losses=False)
+        if m._refresh_pay:
+            paid.append((step, int(m._store_refresh_ctl['carry'])))
+        m._store_grow()
+        if step == 35:
+            m._rp_tether['k_eff'] = 5.0
+    assert [s for s, _ in paid] == [0, 6, 12, 18, 24, 30, 40] and dict(paid)[40] == 10
+    assert m._refresh_tally['dropped'] == 0.0 and m._refresh_tally['picked'] == 41
+    assert m._refresh_tally['owed'] == pytest.approx(41.0) and m._store_refresh_ctl['carry'] == pytest.approx(0.0)
+    assert m._store_growth['kicks'] == 41 and float(getattr(m, '_growth_dropped', 0.0)) == 0.0
+    m.row_store.check()
+
+
+def test_a_rate_change_at_an_evaluation_moves_the_owed_rate(monkeypatch):
+    """n moved from 1 to 4 after step 2 (an evaluation; period 3): the payment at step 3 is 2 x 1 + 4 = 6."""
+    m = fused_modeller(monkeypatch, growth_per_step=0.0, refresh=refresh_block(1.0))
+    paid = []
+    for step in range(4):
+        m.step_ind = step
+        Modeller.fused_train_step(m, discretizer=None, report_losses=False)
+        before = m._refresh_tally['picked'] if getattr(m, '_refresh_tally', None) else 0
+        m._store_grow()
+        paid.append((getattr(m, '_refresh_tally', None) or {'picked': 0})['picked'] - before)
+        if step == 2:
+            m._store_refresh_ctl['n'] = 4.0
+    assert paid == [1, 0, 0, 6] and m._store_refresh_ctl['carry'] == pytest.approx(0.0)

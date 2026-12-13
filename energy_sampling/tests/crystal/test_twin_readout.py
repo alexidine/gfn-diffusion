@@ -333,7 +333,7 @@ def test_the_cadence_follows_round_k_eff_only_under_a_controller(tether, k_eff, 
 def test_the_tether_state_rides_the_checkpoint_and_the_panel_the_sidecar(monkeypatch):
     from energy_sampling.checkpointing import Checkpointer, MODELLER_STATE_DEFAULTS
     assert MODELLER_STATE_DEFAULTS['_rp_tether'] is None and MODELLER_STATE_DEFAULTS['_twin_rows'] == 0
-    assert '_store_refresh_ctl' not in MODELLER_STATE_DEFAULTS and '_refresh_tally' not in MODELLER_STATE_DEFAULTS
+    assert MODELLER_STATE_DEFAULTS['_store_refresh_ctl'] is None and MODELLER_STATE_DEFAULTS['_refresh_tally'] is None
     m = modeller(monkeypatch)
     m.protocol.stage = stage(twin={'rows': 64})
     panel = m._twin_panel()
