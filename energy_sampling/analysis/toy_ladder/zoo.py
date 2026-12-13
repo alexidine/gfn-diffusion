@@ -102,6 +102,10 @@ def start_path(cfg):
     if cfg.get('anchor_src', 'minima') != 'minima':   # band anchors replace the MLE centres: their knobs set the start
         for k in ('anchor_src', 'band_starts', 'band_steps', 'band_every', 'band_kT', 'band_net'):
             vals[k] = cfg.get(k)
+        if cfg.get('band_from', 'uniform') != 'uniform':   # kicked-draw starts: hashed only off the default, so every
+            # existing band start keeps its hash
+            for k in ('band_from', 'band_kick_lo', 'band_kick_hi'):
+                vals[k] = cfg.get(k)
     h = hashlib.sha1(json.dumps(vals, sort_keys=True, default=str).encode()).hexdigest()
     return f'{OUT}/starts/{h[:12]}.pt'
 # ZOO_MEM_BUDGET = b (fraction of the card, > 0): the summed memory caps (mem_frac, run_cfg) of this sampler's running

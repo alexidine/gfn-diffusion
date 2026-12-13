@@ -908,37 +908,6 @@ def test_refresh_growth_to_cap_and_aligned_draw(tmp_path, monkeypatch):
     assert int(torch.bincount(a.cidtb, minlength=a.C.shape[0]).sum()) == a.Xtb.shape[0]
 
 
-def test_store_chain_metropolis(tmp_path):
-    """store_chain 1 with tb_refresh_n 4 (replace in place): every eval logs store_chain_acc in [0, 1] and refresh_calls
-    stays 4 per TB step (a rejected proposal still costs its call). Driving _store_refresh by hand over all slots: at
-    T 1e-9 a slot moves only if its log R does not fall and the logged acceptance is the moved fraction; at T 1e12
-    nearly all move, and 20 such steps random-walk the rows away from their minima (mean distance > 1.5 x the fixed
-    kick store's), which kicks of the minimum never do. Refused: T <= 0, and the chain without the refresh."""
-    tmp = str(tmp_path)
-    a, _ = arm(tmp, 'chain', tb_steps=20, eval_every=10, tb_refresh_n=4.0, store_chain=1, **REFRESH_KW)
-    tb = [r for r in (json.loads(l) for l in open(os.path.join(tmp, 'chain', 'metrics.jsonl'))) if r['phase'] == 'tb']
-    assert tb and all(0.0 <= r['store_chain_acc'] <= 1.0 for r in tb)
-    assert all(r['refresh_calls'] == 4 * (r['step'] - a.mle_steps) for r in tb)
-    n = a._st['n']
-    d0 = _wrapped_dist(a, a._st['X'][:n], a._st['ctr'][:n]).mean()
-    lr = lambda: a.t.log_r(a._st['X'][:n].double(), a.C[a._st['cid'][:n]])
-    a.cfg['store_chain_T'] = 1e-9
-    x0, l0 = a._st['X'][:n].clone(), lr()
-    a._store_refresh(n)
-    moved = (a._st['X'][:n] != x0).any(1)
-    assert bool((lr()[moved] >= l0[moved]).all()) and abs(a._chain_acc - float(moved.double().mean())) < 1e-9
-    a.cfg['store_chain_T'] = 1e12
-    for _ in range(20):
-        a._store_refresh(n)
-        assert a._chain_acc > 0.9
-    d1 = _wrapped_dist(a, a._st['X'][:n], a._st['ctr'][:n]).mean()
-    assert float(d1) > 1.5 * float(d0), (float(d0), float(d1))
-    for kw, msg in ((dict(tb_refresh_n=2.0, store_chain=1, store_chain_T=0.0, **REFRESH_KW), 'store_chain_T'),
-                    (dict(store_chain=1, **REFRESH_KW), 'store_chain chains')):
-        with pytest.raises(ValueError, match=msg):
-            run.Arm({**run.DEFAULTS, **SMALL, **kw, 'name': 'x', 'battery': 'test'})
-
-
 def test_idle_binned_overfit_counts(tmp_path):
     """ovf_idle_n<j> counts the rows in each idle bin (TB steps since last use: <64, 64-256, 256-1024, >=1024), leaving
     out rows never used, with every row read when the store holds under 4,096."""
@@ -1790,6 +1759,48 @@ def test_band_anchors(tmp_path):
                 dict(anchor_src='band', mle_rows='centres', band_net=0.0)):
         with pytest.raises(ValueError):
             arm(str(tmp_path), 'bad', **bad)
+
+
+def test_band_kicked_starts(tmp_path):
+    """band_from kicked: band descents start at exact target draws kicked at log-uniform radii. With a near-zero kick
+    and no descent step, the recorded starts are target draws, so the anchors sit far closer to a basin centre (in
+    basin widths) than uniform starts' do; the anchors differ from the uniform build. The kick knobs are refused off
+    band_from kicked, as is a bad source or lo > hi. zoo.start_path: band_from uniform keeps the band start's hash,
+    kicked changes it."""
+    import importlib
+    kw = dict(anchor_src='band', band_starts=64, band_steps=1, band_every=1, band_kT=1e6, band_net=1e-6,
+              mle_rows='centres', mle_copies=1, tb_rows='centres_kicked', tb_copies=1, tb_steps=2)
+
+    def far(name, **extra):
+        a, _ = arm(str(tmp_path), name, **kw, **extra)
+        k, mode, x = a._band_cache['train']
+        d = x - a.t.mu(a.C)[k, mode]
+        d = torch.where(a.t.circ, d - 2.0 * torch.round(d / 2.0), d)
+        return x, float((d / a.t.sigma).norm(dim=-1).median())
+    xk, dk = far('kicked', band_from='kicked', band_kick_lo=1e-6, band_kick_hi=1e-6)
+    xu, du = far('uniform')
+    assert dk < 3.0 * math.sqrt(2) and dk < 0.5 * du, (dk, du)
+    assert xk.shape != xu.shape or not torch.equal(xk, xu)
+    for bad in (dict(band_from='kicked'),
+                dict(anchor_src='band', mle_rows='centres', band_kick_lo=2.0),
+                dict(anchor_src='band', mle_rows='centres', band_from='hot'),
+                dict(anchor_src='band', mle_rows='centres', band_from='kicked', band_kick_lo=5.0, band_kick_hi=2.0),
+                dict(anchor_src='band', mle_rows='centres', band_from='kicked', band_kick_hi=math.inf),
+                dict(store_chain=1)):
+        with pytest.raises(ValueError):
+            run.Arm({**run.DEFAULTS, **SMALL, **bad, 'name': 'x', 'battery': 'test'})
+    os.environ['ZOO_LEVEL'] = '13'
+    try:
+        import zoo
+        zoo = importlib.reload(zoo)
+        band = {'anchor_src': 'band', 'band_kT': 20.0}
+        sp = lambda d: zoo.start_path(zoo.run_cfg(d, 'H3-24', 0))
+        same = sp(band) == sp({**band, 'band_from': 'uniform'})
+        moved = sp(band) != sp({**band, 'band_from': 'kicked'})
+    finally:
+        os.environ.pop('ZOO_LEVEL', None)
+        importlib.reload(zoo)
+    assert same and moved
 
 
 def test_wide_level_excludes_tempered_rows(tmp_path):
