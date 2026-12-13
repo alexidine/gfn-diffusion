@@ -217,3 +217,28 @@ def test_a_molecule_missing_from_a_space_group_is_not_listed():
     b.sg_ind[18:] = 2                                                            # molecule 9: both rows in group 2
     batch, rows = m._eval_panels()['train']
     assert 9 not in b.mol_id[rows].tolist() and rows.numel() == 18
+
+
+def test_a_conditions_file_without_chart_points_is_scored_on_a_copy():
+    """On the FD chart a test_molecules_path file carries no fd_state: its seed energies are read on a copy with the
+    chart reference attached (the resident batch is a template and must not carry it), and a row without a chart
+    point is never listed (2026-12-12: the store-file route crashed at its first eval on fd_log_reference)."""
+    m = _modeller(n_held=0, n_train=8, n_test=8)
+    m.energy_function.crystal_coordinates = 'fd'
+    m.prior_dataset.batch.fd_state = m.prior_dataset.batch.x                    # stored rows carry their chart row
+    seen = []
+
+    def attach(b):
+        b.fd_state, b.fd_log_reference = b.x, torch.zeros(int(b.num_graphs))
+        ok = torch.ones(int(b.num_graphs), dtype=torch.bool)
+        ok[0] = False
+        return ok
+
+    def terms(b):
+        seen.append(hasattr(b, 'fd_log_reference'))
+        return -b.log_r.double(), b.log_r.double()
+    m._attach_fd_reference, m._stored_reward_terms = attach, terms
+    test = m.test_mol_dataset.batch
+    batch, rows = m._eval_panels()['test']
+    assert batch is test and not hasattr(test, 'fd_state')                       # the resident batch is untouched
+    assert seen == [False, True] and 0 not in rows.tolist()                     # train as stored; test on a copy

@@ -21,7 +21,7 @@ defaults:
     figs_every_n_evals: 0
     # the cost keys a benchmark reads behind the trainer's detail switch (publish_names DETAIL): batch-controller
     # internals, VRAM, and the MLIP phase split
-    log_cost_detail: true
+    log_detail: true
     # NO z_calibration ENTRY, and none is possible -- the same story as
     # ray_calibration below, and it cost a retracted floor to learn twice.
     # `z_calibration.enabled` was the switch until state 6 made it a STAGE FLAG

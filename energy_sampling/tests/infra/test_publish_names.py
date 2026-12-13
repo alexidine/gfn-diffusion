@@ -76,3 +76,25 @@ def test_tb_statistics_one_list_estimator_in_the_log_z_name():
 def test_logw_std_gives_way_to_the_within_condition_spread():
     out = P.publish({'eval_fwd/logw_std': 1.0, 'eval_fwd/logw_std_within': 2.0, 'fwd/logw_std': 3.0})
     assert out == {'eval_fwd_train/logw_std_within': 2.0, 'fwd/logw_std': 3.0}
+
+
+def test_level3_sample_match_store_xcond_names():
+    assert P.published_name('Excess Energy Nats P50') == 'sample/excess_kT_p50'
+    assert P.published_name('sg14/Reasonable Sample Fraction') == 'sg14/sample/reasonable_frac'
+    assert P.published_name('Cond Reasonable Worst') == 'sample/reasonable_worst_cond'
+    assert P.published_name('eval_test/Cond Reasonable Worst') == 'eval_fwd_test/reasonable_worst_cond'
+    assert P.published_name('eval_test/Reasonable Sample Fraction') == 'eval_fwd_test/reasonable_frac'
+    assert P.published_name('Total Var') == 'sample/latent_var'
+    assert P.published_name('Effective Dimension') == 'sample/effective_dim'
+    assert P.published_name('wass_debiased') == 'match/wass'
+    assert P.published_name('w1r/worst') == 'match/w1r_worst'
+    assert P.published_name('store/child/excess_kT_p90') == 'store/child/excess_kT_p90'
+    assert P.published_name('data/mle_passes') == 'store/mle_passes'
+    assert P.published_name('xcond/accuracy') == 'xcond/accuracy'
+    for dropped in ('wass', 'wass_null', 'w1r/n_live', 'w1e/median', 'E/ref_median', 'Nonthermal Fraction',
+                    'Cond Reasonable Bar', 'Forward TB Residual vs R', 'Backward VG Error', 'Reduction Energy'):
+        assert P.published_name(dropped) is None, dropped
+    detail = {'store/anchors': 1, 'xcond/row_frac': 0.1, 'Mean density_energy': 2.0, 'live_kernel/physical_redrawn': 3}
+    assert P.publish(detail) == {}
+    assert set(P.publish(detail, detail=True)) == {'store/anchors', 'xcond/row_frac', 'sample/mean_density_energy',
+                                                   'store/live_kernel_physical_redrawn'}

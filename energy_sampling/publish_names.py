@@ -3,7 +3,7 @@
 The trainer's writers keep their own key names (the tracker, protocol terms and
 every in-memory reader use those). `publish` turns one metrics dict into what
 `Modeller._log_metrics` sends to wandb: each key is renamed, dropped, published
-only under `log_cost_detail`, or summed into a merged key, by the first rule in
+only under `log_detail`, or summed into a merged key, by the first rule in
 `RULES` whose pattern matches the whole key. A key no rule matches is published
 unchanged.
 
@@ -25,6 +25,10 @@ branches fwd/, bwd/, replay/ and five eval sets,
   eval_bwd_test/     stored crystals of held-out molecules    (writer eval_bwd_test/, eval_test/mle*)
   eval_bwd_test_random/, eval_bwd_test_scaffold/   the same under cfg:test_crystals_path, by the molecules' split
 and sg<g>/<set>/<stat> for the space-group splits.
+Level 3 (owner, 2026-12-12): eval-time observables. The forward draws' sample
+quality under sample/, their match to the stored crystals under match/, the
+store under store/ (its energy quantiles by row kind among the kept keys), xcond/
+cut to its readable keys; figures that repeat another are not published.
 """
 
 from __future__ import annotations
@@ -34,7 +38,7 @@ from typing import Optional
 
 DROP = 'drop'
 RENAME = 'rename'
-DETAIL = 'detail'    # renamed, published only when log_cost_detail is true
+DETAIL = 'detail'    # renamed, published only when log_detail is true
 MERGE = 'merge'      # summed into the named key with every other key naming it
 
 #: (pattern, action, target). Patterns match the whole key; targets may use the
@@ -82,6 +86,55 @@ RULES = (
     (r'protocol/max_steps_frac', DROP, None),
     (r'gates/progress_done|progress/.+|heldout_gate/.+', DROP, None),
     (r'rollout/(.+)', RENAME, r'cost/rollout/\1'),
+    # ---- level 3: sample quality of the forward draws (sample/)
+    (r'Excess Energy Nats P(50|90)', RENAME, r'sample/excess_kT_p\1'),
+    (r'sg(\d+)/Excess Energy Nats P50', RENAME, r'sg\1/sample/excess_kT_p50'),
+    (r'sg\d+/Excess Energy Nats Mean', DROP, None),
+    (r'Excess Energy Nats (Mean|Max|P99)', DETAIL, r'sample/excess_kT_\1'),
+    (r'Excess Energy Nats Per DoF (Mean|P50)', DETAIL, r'sample/excess_kT_per_dof_\1'),
+    (r'Excess Energy Referenced Fraction', DETAIL, 'sample/excess_referenced_frac'),
+    (r'Nonthermal Fraction \(equipartition\)', RENAME, 'sample/nonthermal_frac'),
+    (r'Nonthermal Threshold \(equipartition\) Mean', DETAIL, 'sample/nonthermal_bar_mean'),
+    (r'Nonthermal Fraction|Nonthermal Threshold', DROP, None),
+    (r'Cond Nonthermal \(equipartition\) Worst', RENAME, 'sample/nonthermal_worst_cond'),
+    (r'Cond Reasonable Worst', RENAME, 'sample/reasonable_worst_cond'),
+    (r'eval_test/Cond Reasonable Worst', RENAME, 'eval_fwd_test/reasonable_worst_cond'),
+    (r'(eval_test/)?Cond .+', DROP, None),
+    (r'Reasonable Sample Fraction', RENAME, 'sample/reasonable_frac'),
+    (r'sg(\d+)/Reasonable Sample Fraction', RENAME, r'sg\1/sample/reasonable_frac'),
+    (r'eval_test/Reasonable Sample Fraction', RENAME, 'eval_fwd_test/reasonable_frac'),
+    (r'Mean mol_energy', RENAME, 'sample/energy_mean'),
+    (r'Mean Packing Coeff', RENAME, 'sample/packing_mean'),
+    (r'Mean Sample Energy', DETAIL, 'sample/gfn_energy_mean'),
+    (r'Mean Sample Reward', DETAIL, 'sample/log_r_mean'),
+    (r'Mean (.+)', DETAIL, r'sample/mean_\1'),
+    (r'Max (.+)', DETAIL, r'sample/max_\1'),
+    (r'Total Mean', RENAME, 'sample/latent_mean'),
+    (r'Total Var', RENAME, 'sample/latent_var'),
+    (r'Effective Dimension', RENAME, 'sample/effective_dim'),
+    (r'Reduced Valid Fraction|Crystal Mean Log Temperature', DROP, None),
+    # ---- level 3: the forward draws against the stored crystals (match/)
+    (r'wass_debiased', RENAME, 'match/wass'),
+    (r'wass|wass_null|wass_anchor.*', DROP, None),
+    (r'w1r/(median|worst)', RENAME, r'match/w1r_\1'),
+    (r'w1r/.+|w1e/.+', DROP, None),
+    (r'E/emarg_(w1_kT|overlap)', RENAME, r'match/emarg_\1'),
+    (r'E/.+', DROP, None),
+    # ---- level 3: the store (store/) and the data it is drawn from
+    (r'store/(rows|conditions|onpolicy|kicks_drawn|kicks_scored|kick_in_window_frac|onpolicy_cond_frac'
+     r'|conditions_improved|replay_draw_age_mean|replay_draw_reuse_mean)', RENAME, r'store/\1'),
+    (r'store/(anchor|child|onpolicy)/(n|excess_kT_p10|excess_kT_p50|excess_kT_p90|excess_kT_mean)', RENAME,
+     r'store/\1/\2'),
+    (r'data/mle_passes', RENAME, 'store/mle_passes'),
+    (r'store/(.+)', DETAIL, r'store/\1'),
+    (r'eval/pool_(.+)', DETAIL, r'store/eval_pool_\1'),
+    (r'live_kernel/(.+)', DETAIL, r'store/live_kernel_\1'),
+    # ---- level 3: cross-condition scoring (xcond/)
+    (r'xcond/(accuracy|diag_lift_nats|diag_lift_se|diag_lift_worst|interaction_frac)', RENAME, r'xcond/\1'),
+    (r'xcond/(.+)', DETAIL, r'xcond/\1'),
+    # ---- level 3: figures that repeat another or are not read
+    (r'(Forward|Backward) TB Residual vs R|(Forward|Backward) VG Error|Sample Scatter|Crystal Log Temperature'
+     r'|Reduction Energy', DROP, None),
     # ---- settings: the run config / run summary carry them (Modeller.log_metrics)
     (r'loss_coeffs/.+', DROP, None),
     (r'energy_func/.+', DROP, None),
@@ -155,7 +208,7 @@ def published_name(key: str) -> Optional[str]:
 
 
 def publish(metrics: dict, *, detail: bool = False, z_cal_on: bool = True) -> dict:
-    """The dict to send to wandb for one report. `detail` = config `log_cost_detail`.
+    """The dict to send to wandb for one report. `detail` = config `log_detail`.
     `z_cal_on` = the current stage runs z calibration; without it `z_cal/*` is not
     published."""
     out = {}

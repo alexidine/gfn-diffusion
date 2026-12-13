@@ -616,7 +616,7 @@ class Modeller:
             # the crystal trainer's published names (publish_names.RULES); the INN and
             # conformer trainers share this method and keep their writers' names
             metrics = publish_names.publish(
-                metrics, detail=bool(getattr(self.args, 'log_cost_detail', False)),
+                metrics, detail=bool(getattr(self.args, 'log_detail', False)),
                 z_cal_on=bool(self.protocol.flag('z_calibration')))
         try:
             wandb.log(metrics, step=self.step_ind, commit=True)
@@ -10799,6 +10799,42 @@ class Modeller:
             out['store/conditions_improved'] = int((torch.isfinite(s) & (b < s - self.STORE_IMPROVED_RTOL * s.abs())).sum())
         return out
 
+    #: rows per kind the store's energy quantiles read (_store_energy_readouts), a seeded uniform draw past it
+    STORE_ENERGY_ROWS = 200_000
+
+    def _store_energy_readouts(self):
+        """The store's energy distribution by row kind: store/<kind>/excess_kT_{p10,p50,p90,mean} and store/<kind>/n,
+        kind anchor, child or onpolicy, over the live rows of the kind (a seeded uniform draw of STORE_ENERGY_ROWS
+        when there are more). A row's excess is (E - E_floor(c)) / T, nats, with E = -T log R in the run's currency
+        and E_floor(c) its condition's best-known energy (_condition_energy_floor), as the forward draws'
+        sample/excess_kT reads it, not clamped. Rows of a condition with no floor or a non-finite log R are left out;
+        {} before any floor exists."""
+        st, out = self.row_store, {}
+        hw = st.high_water
+        if not hw:
+            return out
+        T = float(self.args.energy_config.temperature)
+        kinds = st.kind[:hw]
+        g = torch.Generator().manual_seed(int(self.args.seed) + self.STORE_PANEL_SEED)
+        for k, name in ((crystal_store.ANCHOR, 'anchor'), (crystal_store.CHILD, 'child'),
+                        (crystal_store.ONPOLICY, 'onpolicy')):
+            at = torch.nonzero(kinds == k).flatten()
+            if not at.numel():
+                continue
+            if at.numel() > self.STORE_ENERGY_ROWS:
+                at = at[torch.randperm(at.numel(), generator=g)[:self.STORE_ENERGY_ROWS]]
+            floor = self._condition_energy_floor(st.cid[at].long())
+            if floor is None:
+                return {}
+            u = -st.log_r[at].double() - floor.double().cpu().flatten() / T
+            u = u[torch.isfinite(u)]
+            out[f'store/{name}/n'] = int(at.numel())
+            if u.numel():
+                q = torch.quantile(u, torch.tensor([0.1, 0.5, 0.9], dtype=u.dtype))
+                out.update({f'store/{name}/excess_kT_p10': float(q[0]), f'store/{name}/excess_kT_p50': float(q[1]),
+                            f'store/{name}/excess_kT_p90': float(q[2]), f'store/{name}/excess_kT_mean': float(u.mean())})
+        return out
+
     def _store_metrics(self):
         """store/* readouts: the store's counters, the growth tally, the training-draw tally since the last read, the
         population readouts and its rows per space group."""
@@ -10811,6 +10847,7 @@ class Modeller:
             out['store/kick_in_window_frac'] = g['in_window'] / g['scored']
         out.update(self._store_draw_readouts())
         out.update(self._store_population_readouts())
+        out.update(self._store_energy_readouts())
         groups, n_zp = self._condition_group_axes()
         if len(groups) > 1 and st.n_rows:
             live = st.kind[:st.high_water] != crystal_store.FREE
@@ -11304,10 +11341,17 @@ class Modeller:
         crystals = getattr(self, 'test_crystal_batches', None) or {}
         src.update(crystals if crystals else {'test': getattr(getattr(self, 'test_mol_dataset', None), 'batch', None)})
         keyed = {}
+        fd = getattr(self.energy_function, 'crystal_coordinates', 'latent') == 'fd'
         for name, batch in src.items():
             if batch is None or int(batch.num_graphs) == 0:
                 continue
-            seed_e, _ = self._stored_reward_terms(batch)
+            scored, ok = batch, None
+            if fd and not hasattr(batch, 'fd_state'):   # a conditions file (test_molecules_path): on a copy only, a
+                scored = batch.subsample_new_batch(torch.arange(int(batch.num_graphs), device=batch.ptr.device))
+                ok = self._attach_fd_reference(scored).reshape(-1).cpu()   # template must not carry the chart row
+            seed_e, _ = self._stored_reward_terms(scored)
+            if ok is not None:   # a row with no FD chart point has no state to score: never listed
+                seed_e = torch.where(ok, seed_e, torch.full_like(seed_e, float('nan')))
             keyed[name] = (seed_e, torch.as_tensor(batch.sg_ind).reshape(-1).long().cpu(), self._row_molecules(batch))
         cap = int(self.args.eval_num_samples)
         sizes = {n: int(eval_panels.panel_rows(e, sg, cap, seed, molecule=m)[0].numel())
