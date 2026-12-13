@@ -188,7 +188,7 @@ Under `cfg:smoke`, `Modeller._store_check_currency` re-scores up to `Modeller.ST
 
 ## Owner choices
 
-*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
+- **Design choice (owner, 2026-12-13): no Monte Carlo moves on the stored rows.** Owner's words: while in some sense elegant, it is obscenely expensive and entirely defeats the purpose of the exercise.
 
 ## Config keys
 

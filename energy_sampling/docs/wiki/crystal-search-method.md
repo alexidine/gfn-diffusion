@@ -118,6 +118,7 @@ gfn_diffusion `eval/campaign_compack.py` measures, on a campaign's own shard sta
 ## Owner choices
 
 - **Design choice (owner decision, 2026-12-10): mode discovery comes from classical search, not from the trained sampler as its own walker.** Owner's words, on a CV-biased diffusion sampler (WT-ASBS, arXiv 2510.11923): using the model itself as the walker is a dead end for mode discovery; classical search is simply more efficient. As a way to get the PMF landscape and the total free-energy landscape, the owner finds such a sampler interesting.
+- **Working assumption (owner, 2026-12-13): on unconditional problems, search runs until the discovery curve saturates.** That is what licenses the standing assumption that the store holds at least the minimum of every significant thermal basin. On conditional problems the assumption can hold only in aggregate, and the owner says the rules for that are still being worked out.
 
 ## Config keys
 
