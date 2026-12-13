@@ -616,8 +616,7 @@ class Modeller:
             # the crystal trainer's published names (publish_names.RULES); the INN and
             # conformer trainers share this method and keep their writers' names
             metrics = publish_names.publish(
-                metrics, detail=bool(getattr(self.args, 'log_detail', False)),
-                z_cal_on=bool(self.protocol.flag('z_calibration')))
+                metrics, detail=bool(getattr(self.args, 'log_detail', False)))
         try:
             wandb.log(metrics, step=self.step_ind, commit=True)
         except Exception as e:  # noqa: BLE001 - telemetry only

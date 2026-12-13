@@ -209,7 +209,7 @@ def test_timing_and_occupancy_are_not_compared(name):
     'bwd/loss', 'bwd/mle', 'bwd/tbc', 'lr_bwd', 'lr_ctrl/peak_scale',
     'phase', 'gradnorm/nonfinite_steps', 'batch/oom_events', 'energy/calls',
     'Batch Size', 'opt/batch_size', 'opt/lr', 'stage/index', 'opt/oom_events', 'cost/energy/calls',
-    'cost/rollout/n', 'cost/energy/screened_rows',
+    'cost/rollout/n', 'cost/energy/screened_rows', 'opt/nonfinite_steps', 'opt/grad_norm',
 ])
 def test_deterministic_quantities_are_compared(name):
     assert not T.is_wallclock(name, T.registry_wallclock_metrics())

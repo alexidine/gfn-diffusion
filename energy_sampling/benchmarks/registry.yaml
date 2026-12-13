@@ -122,7 +122,7 @@ metrics:
     cost/batch/ceiling_expiries: {source: 'train.py:870'}
     cost/batch/oom_ceiling: {source: 'train.py:871'}
     cost/batch/oom_min: {source: 'train.py:889'}
-    gradnorm/nonfinite_steps: {source: 'train.py:802'}
+    opt/nonfinite_steps: {source: 'train.py:802'}
 
 # Metric-name patterns forbidden in `primary`. A benchmark's headline number may
 # not be a ratio against another run.
@@ -196,7 +196,7 @@ benchmarks:
     metrics:
       primary: [cost/time/step_s, cost/samples_per_s]
       secondary: [cost/vram/peak_reserved_mb, cost/gpu/util_recent, step_time_max10]
-      catastrophes: [opt/oom_events, gradnorm/nonfinite_steps]
+      catastrophes: [opt/oom_events, opt/nonfinite_steps]
       unusable:
         cost/gpu/util_policy: 'run is shorter than the 7200 s window'
         cost/energy/frac_of_step: 'analytic energy is a negligible share; the ratio is noise'
@@ -268,7 +268,7 @@ benchmarks:
     metrics:
       primary: [cost/time/step_s, cost/samples_per_s]
       secondary: [cost/vram/peak_reserved_mb, cost/gpu/util_recent]
-      catastrophes: [opt/oom_events, gradnorm/nonfinite_steps]
+      catastrophes: [opt/oom_events, opt/nonfinite_steps]
       unusable:
         cost/gpu/util_policy: 'run is shorter than the 7200 s window'
     liveness:
@@ -335,7 +335,7 @@ benchmarks:
     metrics:
       primary: [cost/time/step_s, cost/samples_per_s]
       secondary: [cost/vram/peak_reserved_mb]
-      catastrophes: [opt/oom_events, gradnorm/nonfinite_steps]
+      catastrophes: [opt/oom_events, opt/nonfinite_steps]
       unusable:
         cost/energy/ms_per_sample: 'this stage never calls the energy; the key is ABSENT, not zero'
         cost/energy/frac_of_step: 'same'
@@ -401,7 +401,7 @@ benchmarks:
     metrics:
       primary: [cost/time/step_s, cost/samples_per_s]
       secondary: [cost/energy/calls, cost/energy/ms_per_sample, cost/vram/peak_reserved_mb]
-      catastrophes: [opt/oom_events, gradnorm/nonfinite_steps]
+      catastrophes: [opt/oom_events, opt/nonfinite_steps]
       unusable:
         cost/gpu/util_policy: 'run is shorter than the 7200 s window'
     liveness:
@@ -468,7 +468,7 @@ benchmarks:
     metrics:
       primary: [cost/time/step_s, cost/samples_per_s, cost/energy/ms_per_sample]
       secondary: [cost/energy/frac_of_step, cost/energy/calls, cost/vram/peak_reserved_mb]
-      catastrophes: [opt/oom_events, gradnorm/nonfinite_steps]
+      catastrophes: [opt/oom_events, opt/nonfinite_steps]
       unusable:
         cost/gpu/util_policy: 'run is shorter than the 7200 s window'
     liveness:
@@ -535,7 +535,7 @@ benchmarks:
     metrics:
       primary: [cost/time/step_s, cost/samples_per_s]
       secondary: [cost/energy/calls, cost/vram/peak_reserved_mb]
-      catastrophes: [opt/oom_events, gradnorm/nonfinite_steps]
+      catastrophes: [opt/oom_events, opt/nonfinite_steps]
       unusable:
         cost/gpu/util_policy: 'run is shorter than the 7200 s window'
     liveness:
@@ -603,7 +603,7 @@ benchmarks:
     metrics:
       primary: [cost/time/step_s, cost/samples_per_s, cost/energy/frac_of_step]
       secondary: [cost/energy/ms_per_sample, cost/energy/calls, cost/gpu/util_recent, cost/vram/peak_reserved_mb, step_time_max10]
-      catastrophes: [opt/oom_events, cost/batch/ceiling_expiries, gradnorm/nonfinite_steps]
+      catastrophes: [opt/oom_events, cost/batch/ceiling_expiries, opt/nonfinite_steps]
       unusable:
         cost/gpu/util_policy: 'requires a run at least 7200 s long; see a100-batch-scaling-elj'
     liveness:
@@ -730,7 +730,7 @@ benchmarks:
     metrics:
       primary: [cost/time/step_s, cost/samples_per_s, cost/energy/frac_of_step]
       secondary: [cost/energy/ms_per_sample, cost/gpu/util_recent, cost/vram/peak_reserved_mb]
-      catastrophes: [opt/oom_events, cost/batch/oom_min, gradnorm/nonfinite_steps]
+      catastrophes: [opt/oom_events, cost/batch/oom_min, opt/nonfinite_steps]
       unusable:
         cost/gpu/util_policy: 'run is shorter than the 7200 s window'
     liveness:
@@ -805,7 +805,7 @@ benchmarks:
     metrics:
       primary: [cost/energy/ms_per_sample, cost/time/step_s, cost/samples_per_s, cost/energy/frac_of_step]
       secondary: [cost/energy/frac_outside_step, cost/energy/calls, cost/gpu/util_recent, cost/vram/peak_reserved_mb]
-      catastrophes: [opt/oom_events, cost/batch/ceiling_expiries, gradnorm/nonfinite_steps]
+      catastrophes: [opt/oom_events, cost/batch/ceiling_expiries, opt/nonfinite_steps]
       unusable:
         cost/gpu/util_policy: 'only meaningful on a run at least 7200 s long'
         cost/energy/mace_host_frac: 'the phase split is instrumented on the MACE route only; UMA has no equivalent'
@@ -925,7 +925,7 @@ benchmarks:
         - cost/energy/mace_xfer_s
         - cost/energy/mace_forward_s
         - cost/energy/mace_calls
-      catastrophes: [opt/oom_events, gradnorm/nonfinite_steps]
+      catastrophes: [opt/oom_events, opt/nonfinite_steps]
       unusable:
         cost/gpu/util_policy: 'only meaningful on a run at least 7200 s long'
     liveness:
@@ -1201,7 +1201,7 @@ benchmarks:
       secondary: [cost/gpu/util_recent, cost/time/eval_sampling_s, cost/time/eval_figs_s,
                   cost/time/eval_wrapup_s, cost/time/step_s, cost/energy/frac_outside_step,
                   cost/vram/peak_reserved_mb]
-      catastrophes: [opt/oom_events, cost/batch/oom_min, gradnorm/nonfinite_steps]
+      catastrophes: [opt/oom_events, cost/batch/oom_min, opt/nonfinite_steps]
       unusable:
         cost/samples_per_s: 'counts training samples only; eval sampling is not in the denominator'
         cost/energy/ms_per_sample: 'pools training and eval energy calls'

@@ -29,6 +29,10 @@ Level 3 (owner, 2026-12-12): eval-time observables. The forward draws' sample
 quality under sample/, their match to the stored crystals under match/, the
 store under store/ (its energy quantiles by row kind among the kept keys), xcond/
 cut to its readable keys; figures that repeat another are not published.
+Level 4 (owner, 2026-12-13): auxiliary observables. Of the Z bookkeeping only the
+space-group head's shares and entropy (zsg/, zsg_test/); the tracker's minima
+discovery under store/; the forward-backward trajectory diagnostics under traj/,
+one copy each; gradient norms and clipping under opt/ (per-module norms in detail).
 """
 
 from __future__ import annotations
@@ -135,6 +139,40 @@ RULES = (
     # ---- level 3: figures that repeat another or are not read
     (r'(Forward|Backward) TB Residual vs R|(Forward|Backward) VG Error|Sample Scatter|Crystal Log Temperature'
      r'|Reduction Energy', DROP, None),
+    # ---- level 4: Z bookkeeping, of which only the space-group head is read
+    (r'zsg(_test)?/head_(p_sg\d+|entropy_nats)', RENAME, r'zsg\1/head_\2'),
+    (r'zsg(_test)?/.+', DROP, None),
+    (r'tracker/.+|zmatch/.+|z_fill/.+|z_cal/.+|condition_log_z_.+', DROP, None),
+    (r'condition_(tb_err|z_bias|z_grad|logw_std)_(hist|median)|Condition Tracker Histograms', DROP, None),
+    (r'log Z learned|sg\d+/log_Z_learned', DROP, None),
+    (r'pooled/(.+)', DETAIL, r'pooled/\1'),
+    # ---- level 4: minima discovery (the tracker's per-condition best energies), under the store
+    (r'condition_minima_improved_last_window', RENAME, 'store/minima_improved'),
+    (r'condition_minima_rate_ema', RENAME, 'store/minima_rate'),
+    (r'condition_minima_depth_rate_ema', RENAME, 'store/minima_depth_rate'),
+    (r'condition_best_energy_median', RENAME, 'store/best_energy_median'),
+    (r'condition_minima_(.+)', DETAIL, r'store/minima_\1'),
+    (r'condition_best_energy_hist', DETAIL, 'store/best_energy_hist'),
+    # ---- level 4: forward-backward trajectory diagnostics (traj/), one copy of each
+    *((rf'{p} Mean {d} Drift', RENAME, f'traj/{p}_drift_{d.lower()}') for p in ('fwd', 'bwd') for d in ('F', 'B')),
+    *((rf'{p} Mean {d} Var', RENAME, f'traj/{p}_var_{d.lower()}') for p in ('fwd', 'bwd') for d in ('F', 'B')),
+    (r'(fwd|bwd) Mean F (Diag Var|Rho)', DROP, None),
+    (r'(mmd|nn_sep)_final', RENAME, r'traj/\1_final'),
+    (r'(mmd|nn_sep)_(mean|max)', DROP, None),
+    (r'delta_overlap', RENAME, 'traj/delta_overlap'),
+    (r'policy_ratio_mean', RENAME, 'traj/policy_ratio_mean'),
+    (r'policy_ratio_std', DROP, None),
+    (r'(fwd_outside_bwd|bwd_outside_fwd)_final', RENAME, r'traj/\1'),
+    (r'(fwd_outside_bwd|bwd_outside_fwd)_auc', DROP, None),
+    # ---- level 4: gradients (opt/); the per-module norms check for dead connections, on demand
+    (r'grad_norm_pre_clip', RENAME, 'opt/grad_norm'),
+    (r'gradclip/(fused|bwd)_fire_rate', RENAME, r'opt/clip_fire_rate_\1'),
+    (r'gradclip/(fused|bwd)_tau', RENAME, r'opt/clip_threshold_\1'),
+    (r'gradnorm/nonfinite_steps', RENAME, 'opt/nonfinite_steps'),
+    (r'gradnorm/(.+)', DETAIL, r'opt/gradnorm_\1'),
+    (r'gradclip/(.+)', DETAIL, r'opt/gradclip_\1'),
+    (r'lr_bracket/.+', DROP, None),
+    (r'Boltzmann Temp Estimate', RENAME, 'sample/boltzmann_T'),
     # ---- settings: the run config / run summary carry them (Modeller.log_metrics)
     (r'loss_coeffs/.+', DROP, None),
     (r'energy_func/.+', DROP, None),
@@ -207,10 +245,8 @@ def published_name(key: str) -> Optional[str]:
     return target if action in (RENAME, DETAIL) else key
 
 
-def publish(metrics: dict, *, detail: bool = False, z_cal_on: bool = True) -> dict:
-    """The dict to send to wandb for one report. `detail` = config `log_detail`.
-    `z_cal_on` = the current stage runs z calibration; without it `z_cal/*` is not
-    published."""
+def publish(metrics: dict, *, detail: bool = False) -> dict:
+    """The dict to send to wandb for one report. `detail` = config `log_detail`."""
     out = {}
     split_on = all(k in metrics for k in _STEP_SPLIT)
     rollouts_on = 'rollout/rate' in metrics   # present from the stage's first rollout on
@@ -218,8 +254,6 @@ def publish(metrics: dict, *, detail: bool = False, z_cal_on: bool = True) -> di
         if key in _STEP_SPLIT and not split_on:
             continue
         if key.startswith('rollout/') and not rollouts_on:
-            continue
-        if key.startswith('z_cal/') and not z_cal_on:
             continue
         if key.endswith('/logw_std') and key + '_within' in metrics:   # conditional: the within-condition spread
             continue

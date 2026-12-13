@@ -37,7 +37,7 @@ def test_gated_families():
     # no rollout yet this stage: the zero counts are not published
     assert P.publish({'rollout/n': 0.0, 'rollout/n_z_pin': 0.0}) == {}
     assert P.publish({'rollout/n': 2.0, 'rollout/rate': 0.2}) == {'cost/rollout/n': 2.0, 'cost/rollout/rate': 0.2}
-    assert P.publish({'z_cal/frac_of_step': 0.0}, z_cal_on=False) == {}
+    assert P.publish({'z_cal/frac_of_step': 0.0}) == {}                     # z bookkeeping: level 4
 
 
 def test_published_name_is_the_old_run_lookup():
@@ -98,3 +98,23 @@ def test_level3_sample_match_store_xcond_names():
     assert P.publish(detail) == {}
     assert set(P.publish(detail, detail=True)) == {'store/anchors', 'xcond/row_frac', 'sample/mean_density_energy',
                                                    'store/live_kernel_physical_redrawn'}
+
+
+def test_level4_z_discovery_traj_gradient_names():
+    assert P.published_name('zsg/head_p_sg14') == 'zsg/head_p_sg14'
+    assert P.published_name('zsg_test/head_entropy_nats') == 'zsg_test/head_entropy_nats'
+    for dropped in ('zsg/head_level_sg2', 'tracker/z_bias_rms', 'zmatch/delta_mean', 'z_fill/eval_refused_head',
+                    'condition_log_z_gap_hist', 'condition_tb_err_median', 'log Z learned', 'sg2/log_Z_learned',
+                    'mmd_mean', 'nn_sep_max', 'fwd_outside_bwd_auc', 'policy_ratio_std', 'fwd Mean F Rho',
+                    'lr_bracket/phase'):
+        assert P.published_name(dropped) is None, dropped
+    assert P.published_name('condition_minima_rate_ema') == 'store/minima_rate'
+    assert P.published_name('condition_best_energy_median') == 'store/best_energy_median'
+    assert P.published_name('bwd Mean B Drift') == 'traj/bwd_drift_b'
+    assert P.published_name('fwd Mean F Var') == 'traj/fwd_var_f'
+    assert P.published_name('nn_sep_final') == 'traj/nn_sep_final'
+    assert P.published_name('bwd_outside_fwd_final') == 'traj/bwd_outside_fwd'
+    assert P.published_name('grad_norm_pre_clip') == 'opt/grad_norm'
+    assert P.published_name('gradclip/fused_tau') == 'opt/clip_threshold_fused'
+    assert P.publish({'gradnorm/flow_model': 1.0, 'pooled/pooled_vg': 2.0}) == {}
+    assert P.publish({'gradnorm/flow_model': 1.0}, detail=True) == {'opt/gradnorm_flow_model': 1.0}
