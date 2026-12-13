@@ -46,3 +46,33 @@ def test_published_name_is_the_old_run_lookup():
     assert P.published_name('lr_fused') is None                          # dropped
     assert P.published_name('energy/uma_crash_rows') is None             # merged
     assert P.published_name('bwd/mle') == 'bwd/mle'
+
+
+def test_tb_sets_publish_under_the_five_eval_set_names():
+    """Level 2: forward draws on training / held-out molecules, and the three stored-crystal sets."""
+    assert P.published_name('eval_fwd/tb_err') == 'eval_fwd_train/tb_err'
+    assert P.published_name('eval_test/tb_err') == 'eval_fwd_test/tb_err'
+    assert P.published_name('eval_bwd/tb_err') == 'eval_bwd_train/tb_err'
+    assert P.published_name('eval_bwd/mle') == 'eval_bwd_train/mle'
+    assert P.published_name('eval_test/mle_ref') == 'eval_bwd_test/mle_ref'        # stored crystals, not draws
+    assert P.published_name('eval_bwd/mle_heldout_rows_p90') == 'eval_bwd_heldout/mle_p90'
+    assert P.published_name('eval_bwd/mle_heldout_gap') == 'eval_bwd_heldout/mle_gap'
+    assert P.published_name('eval_bwd_test/tb_resid') == 'eval_bwd_test/tb_resid'
+    assert P.published_name('sg14/eval_fwd/jensen_z') == 'sg14/eval_fwd_train/logz_meanlog'
+
+
+def test_tb_statistics_one_list_estimator_in_the_log_z_name():
+    assert P.published_name('fwd/emp_z') == 'fwd/logz_lme'
+    assert P.published_name('eval_bwd_heldout/jensen_z') == 'eval_bwd_heldout/logz_meanlog'
+    for kept in ('scatter_err', 'slope_err', 'intercept_err', 'r2', 'relative_under', 'relative_under_wcen',
+                 'relative_under_rise150', 'under_coverage_rise150', 'tb_err_worst', 'vg_lb', 'loss'):
+        assert P.published_name(f'bwd/{kept}') == f'bwd/{kept}'
+    for dropped in ('huber_z', 'tb_resid_clipped', 'z_gap', 'r2_unexplained', 'resid_p95', 'ess_frac', 'logpf_mean',
+                    'vg_n_groups', 'tb_train_rows', 'mle_anchors_ref', 'mle_mol_crystals'):
+        assert P.published_name(f'eval_bwd/{dropped}') is None, dropped
+    assert P.published_name('tb_gap') is None and P.published_name('tb_resid_std') is None
+
+
+def test_logw_std_gives_way_to_the_within_condition_spread():
+    out = P.publish({'eval_fwd/logw_std': 1.0, 'eval_fwd/logw_std_within': 2.0, 'fwd/logw_std': 3.0})
+    assert out == {'eval_fwd_train/logw_std_within': 2.0, 'fwd/logw_std': 3.0}

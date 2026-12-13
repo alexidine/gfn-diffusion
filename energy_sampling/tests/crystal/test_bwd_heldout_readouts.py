@@ -1,18 +1,19 @@
-"""train.py Modeller.bwd_heldout_readouts: backward TB residuals on held-out stored crystals against training ones,
-through the shared backward eval draw (Modeller._bwd_eval_draw), on a Modeller built without __init__ around stub
-rows, a stub energy function and a stub policy. What each test would catch:
+"""train.py Modeller's backward eval sets on frozen lists: _eval_panels cuts the training, held-out and test lists once
+by the one selection rule (eval_panels.panel_rows), bwd_eval_sampling reads the training list and bwd_heldout_readouts
+the two held-out lists, all through the shared backward eval draw (_panel_draws -> _bwd_eval_draw), on a Modeller built
+without __init__ around stub rows, a stub energy function and a stub policy. What each test would catch:
 
-  * the gap's sign or arithmetic wrong, or a key missing;
-  * the two sets read on different row counts, or n not capped at the eval draw;
+  * a held-out set's statistics missing, under the wrong set name, or at the wrong level;
+  * the lists read on different row counts, or not capped at eval_num_samples;
   * the rows redrawn between evals (the curve would carry row-sampling noise), including when the eval draw shrinks;
-  * the readout present on a run with no held-out rows;
+  * the training set read off anything but its frozen list;
+  * a held-out set present with no source rows;
   * an OOM that never shrinks the eval draw (step 0) spinning the readout forever;
   * a non-OOM error swallowed;
-  * the test molecules' crystals (eval_test/tb_rows) missing, read on the held-out/train row count, or their gap's
-    sign wrong; the test set dropped on a run with no held-out rows;
-  * the within-condition std mixing conditions (it must not see a per-condition log Z offset);
   * on a run over several space groups, a group's sg<g>/ mean taken over another group's rows, or the split shown on a
-    single-group run (train.group_split_means).
+    single-group run (train.group_split_means); a list without equal space-group shares, or holding a molecule
+    missing from a group;
+  * the frozen lists taken by a toy (non-crystal) run.
 
 CPU, synthetic rows, no energy computed.
 
@@ -32,19 +33,20 @@ DIM, LOG_Z = 3, 5.0
 
 
 class _Rows:
-    """Stored rows: latent x and prebuilt log R."""
+    """Stored rows: latent x, prebuilt log R, one molecule per row, space group 2, Z' 1."""
     device = torch.device('cpu')
 
-    def __init__(self, x, log_r):
+    def __init__(self, x, log_r, sg=None, mol=None):
         self.x, self.log_r = torch.as_tensor(x, dtype=torch.float32), torch.as_tensor(log_r, dtype=torch.float32)
         self.num_graphs = len(self.log_r)
         self.ptr = torch.arange(self.num_graphs + 1)
+        self.sg_ind = torch.full((self.num_graphs,), 2) if sg is None else torch.as_tensor(sg)
+        self.z_prime = torch.ones(self.num_graphs, dtype=torch.long)
+        self.mol_id = torch.arange(self.num_graphs) if mol is None else torch.as_tensor(mol)
+        self.packing_coeff = torch.full((self.num_graphs,), 0.7)
 
     def subsample_new_batch(self, idx):
-        out = _Rows(self.x[idx], self.log_r[idx])
-        if hasattr(self, 'sg_ind'):
-            out.sg_ind = self.sg_ind[idx]
-        return out
+        return _Rows(self.x[idx], self.log_r[idx], self.sg_ind[idx], self.mol_id[idx])
 
     def to(self, device):
         return self
@@ -52,6 +54,8 @@ class _Rows:
 
 class _Ef:
     """Condition id = x[:, 2] (0 unless a test sets it)."""
+    is_crystal = True
+
     def condition_samples(self, mol_batch, temperature, **kw):
         n = int(mol_batch.num_graphs)
         return mol_batch, torch.log10(temperature), torch.zeros(n, 1), mol_batch.x[:, 2].long()
@@ -63,6 +67,7 @@ class _Ef:
 class _Policy:
     """Backward rollout of two steps: sum log P_F = x[:, 0], sum log P_B = 0, log Z = LOG_Z on every row."""
     device = torch.device('cpu')
+    conditional = True
 
     def __init__(self, fail=None):
         self.fail, self.seen = fail, []
@@ -86,15 +91,18 @@ def _rows(n, delta, offset):
     return _Rows(x, log_r)
 
 
-def _modeller(n_held=7, n_train=20, batch_size=16, fail=None, step_ind=5, n_test=0):
+def _modeller(n_held=7, n_train=20, batch_size=16, fail=None, step_ind=5, n_test=0, eval_num_samples=1000):
     m = Modeller.__new__(Modeller)
-    m.args = SimpleNamespace(seed=0, energy_config=SimpleNamespace(temperature=1.0), oom_batch_shrink_factor=0.5)
+    m.args = SimpleNamespace(seed=0, energy_config=SimpleNamespace(temperature=10.0), oom_batch_shrink_factor=0.5,
+                             eval_num_samples=eval_num_samples, conditional_worst_quantile=0.9,
+                             bwd_loss_coeffs=SimpleNamespace(beta=None))
     m.gfn_model = _Policy(fail)
     m.energy_function = _Ef()
     m.device = torch.device('cpu')
     m.batch_size, m.step_ind = batch_size, step_ind
     m.optimizers = {}
     m._batch_latents = lambda b: b.x
+    m._stored_reward_terms = lambda b: (-b.log_r.double(), b.log_r.double())   # seed energy = -log R (T = 1)
     m.prior_heldout_batch = _rows(n_held, -2.0, 1000.0) if n_held else None
     m.prior_dataset = SimpleNamespace(batch=_rows(n_train, 0.0, 0.0))
     if n_test:
@@ -102,32 +110,43 @@ def _modeller(n_held=7, n_train=20, batch_size=16, fail=None, step_ind=5, n_test
     return m
 
 
-def test_gap_is_train_minus_heldout_on_equal_row_counts():
-    m = _modeller()
+def test_heldout_sets_publish_the_full_statistics_at_their_level():
+    m = _modeller(n_test=11)
     out = m.bwd_heldout_readouts(None)
-    assert set(out) == {'eval_bwd/tb_heldout_rows', 'eval_bwd/tb_heldout_rows_std',
-                        'eval_bwd/tb_heldout_rows_std_within', 'eval_bwd/tb_train_rows', 'eval_bwd/tb_train_rows_std',
-                        'eval_bwd/tb_train_rows_std_within', 'eval_bwd/tb_heldout_gap'}
-    assert math.isclose(out['eval_bwd/tb_heldout_rows'], -2.0, abs_tol=1e-5)
-    assert math.isclose(out['eval_bwd/tb_train_rows'], 0.0, abs_tol=1e-5)
-    assert math.isclose(out['eval_bwd/tb_heldout_gap'], 2.0, abs_tol=1e-5)      # > 0: held-out rows fit worse
-    assert out['eval_bwd/tb_heldout_rows_std'] < 1e-5
-    held, train = m.gfn_model.seen
-    assert held.shape[0] == train.shape[0] == 7                                  # n = min(draw 16, 7, 20)
-    assert bool((held[:, 1] >= 1000).all()) and bool((train[:, 1] < 1000).all())
+    for prefix, level in (('eval_bwd_heldout/', -2.0), ('eval_bwd_test/', -3.0)):
+        assert math.isclose(out[prefix + 'tb_resid'], level, abs_tol=1e-5)
+        assert {prefix + k for k in ('tb_err', 'scatter_err', 'jensen_z', 'emp_z', 'under_coverage',
+                                     'over_coverage', 'relative_under', 'slope_err', 'intercept_err')} <= set(out)
+    held, test = m.gfn_model.seen
+    assert held.shape[0] == test.shape[0] == 7                                   # n = the smallest list's
+    assert bool((held[:, 1] >= 1000).all() & (held[:, 1] < 2000).all()) and bool((test[:, 1] >= 2000).all())
 
 
-def test_n_is_capped_at_the_eval_draw_and_rows_stay_fixed_when_the_draw_shrinks():
+def test_training_set_reads_its_frozen_list_on_the_shared_row_count():
+    m = _modeller(n_test=11)
+    pooled = m.bwd_eval_sampling(None)
+    train, = m.gfn_model.seen
+    assert train.shape[0] == 7 and bool((train[:, 1] < 1000).all())
+    d = Modeller._panel_deltas(pooled)
+    assert torch.allclose(d, torch.zeros_like(d), atol=1e-5)
+
+
+def test_lists_are_capped_at_eval_num_samples():
+    m = _modeller(n_held=0, n_train=20, eval_num_samples=6)
+    m.bwd_eval_sampling(None)
+    assert m.gfn_model.seen[0].shape[0] == 6
+
+
+def test_rows_stay_fixed_when_the_draw_shrinks():
     m = _modeller(batch_size=5)
     m.bwd_heldout_readouts(None)
-    first = [s[:, 1] for s in m.gfn_model.seen]
-    assert [len(s) for s in first] == [5, 5]
+    first = torch.cat(m.gfn_model.seen)[:, 1]
+    assert [len(s) for s in m.gfn_model.seen] == [5, 2]                          # chunked at the eval draw
     m.gfn_model.seen.clear()
     m.eval_batch_cap = 2                                                         # an eval OOM cut the draw
     m.bwd_heldout_readouts(None)
-    assert [len(s) for s in m.gfn_model.seen] == [2, 2, 1, 2, 2, 1]               # chunked at the new draw
-    again = [torch.cat(m.gfn_model.seen[:3])[:, 1], torch.cat(m.gfn_model.seen[3:])[:, 1]]
-    assert all(torch.equal(a, b) for a, b in zip(first, again))                  # the same rows, in the same order
+    assert [len(s) for s in m.gfn_model.seen] == [2, 2, 2, 1]
+    assert torch.equal(torch.cat(m.gfn_model.seen)[:, 1], first)                # the same rows, in the same order
 
 
 def test_absent_without_heldout_rows():
@@ -136,11 +155,18 @@ def test_absent_without_heldout_rows():
     assert m.gfn_model.seen == []
 
 
+def test_toy_runs_keep_their_own_draws():
+    m = _modeller()
+    m.energy_function.is_crystal = False
+    assert m.bwd_heldout_readouts(None) == {}
+    assert not hasattr(m, '_eval_panel_rows')
+
+
 @pytest.mark.parametrize('step_ind', [0, 5])
 def test_an_oom_that_never_fits_drops_the_readout_at_a_draw_of_1(step_ind):
-    """each OOM halves the eval draw (16 8 4 2 1); at 1 the first set is dropped, and the second set, starting at the
+    """each OOM halves the eval draw (16 8 4 2 1); at 1 the held-out set is dropped, and the test set, starting at the
     draw of 1 the first left, drops on its first OOM. Step 0 as any other: the draw shrinks there too"""
-    m = _modeller(fail=RuntimeError('CUDA out of memory. Tried to allocate'), step_ind=step_ind)
+    m = _modeller(fail=RuntimeError('CUDA out of memory. Tried to allocate'), step_ind=step_ind, n_test=5)
     assert m.bwd_heldout_readouts(None) == {}
     assert m.batch_oom_events == 5 + 1
     assert m.eval_draw_size() == 1 and m.batch_size == 16                     # the train batch is untouched
@@ -150,38 +176,6 @@ def test_a_non_oom_error_is_raised():
     m = _modeller(fail=ValueError('bad condition'))
     with pytest.raises(ValueError, match='bad condition'):
         m.bwd_heldout_readouts(None)
-
-
-def test_test_molecules_read_on_their_own_rows_with_their_gap():
-    m = _modeller(n_test=11)
-    out = m.bwd_heldout_readouts(None)
-    assert math.isclose(out['eval_test/tb_rows'], -3.0, abs_tol=1e-5)
-    assert math.isclose(out['eval_test/tb_rows_gap'], 3.0, abs_tol=1e-5)       # > 0: held-out molecules worse
-    assert math.isclose(out['eval_bwd/tb_heldout_gap'], 2.0, abs_tol=1e-5)      # the pair is unchanged by the third set
-    held, train, test = m.gfn_model.seen
-    assert held.shape[0] == train.shape[0] == 7                                  # the pair's n ignores the test set
-    assert test.shape[0] == 11 and bool((test[:, 1] >= 2000).all())              # n = min(draw 16, 11)
-
-
-def test_test_molecules_read_without_heldout_rows():
-    m = _modeller(n_held=0, n_test=5)
-    out = m.bwd_heldout_readouts(None)
-    assert set(out) == {'eval_test/tb_rows', 'eval_test/tb_rows_std', 'eval_test/tb_rows_std_within'}
-    assert len(m.gfn_model.seen) == 1
-
-
-def test_std_within_ignores_a_per_condition_offset():
-    """Two conditions whose residuals sit 10 nats apart (a per-condition log Z error), each with an internal spread of
-    exactly 1: the pooled std sees the offset, std_within does not."""
-    m = _modeller(n_held=0, n_test=8)
-    b = m.test_mol_dataset.batch
-    b.x[:, 2] = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.float32)
-    spread = torch.tensor([-1.0, 1.0, -1.0, 1.0, 9.0, 11.0, 9.0, 11.0])        # condition 1 sits 10 nats higher
-    b.x[:, 0] = b.log_r - LOG_Z + spread
-    out = m.bwd_heldout_readouts(None)
-    within = float(torch.tensor([-1.0, 1.0, -1.0, 1.0]).std())
-    assert math.isclose(out['eval_test/tb_rows_std_within'], within, abs_tol=1e-5)
-    assert out['eval_test/tb_rows_std'] > 4.0
 
 
 def test_group_split_means_is_per_space_group_and_only_on_multi_group_runs():
@@ -198,12 +192,28 @@ def test_group_split_means_is_per_space_group_and_only_on_multi_group_runs():
 
 
 def test_tb_readouts_split_by_space_group_on_a_multi_group_run():
-    m = _modeller(n_test=6)
+    m = _modeller(n_held=8, n_test=8)
     m.args.space_groups = [2, 14]
-    for b, sgs in ((m.prior_heldout_batch, [2] * 7), (m.prior_dataset.batch, [2] * 10 + [14] * 10),
-                   (m.test_mol_dataset.batch, [14] * 6)):
-        b.sg_ind = torch.tensor(sgs)
+    for b in (m.prior_heldout_batch, m.prior_dataset.batch, m.test_mol_dataset.batch):
+        b.sg_ind = torch.tensor([2, 14] * (int(b.num_graphs) // 2))
+        b.mol_id = torch.arange(int(b.num_graphs)) // 2                          # each molecule in both groups
     out = m.bwd_heldout_readouts(None)
-    assert math.isclose(out['sg2/eval_bwd/tb_heldout_rows'], -2.0, abs_tol=1e-5)
-    assert math.isclose(out['sg14/eval_test/tb_rows'], -3.0, abs_tol=1e-5)
-    assert {k for k in out if k.startswith('sg')} >= {'sg2/eval_bwd/tb_train_rows', 'sg14/eval_bwd/tb_train_rows'}
+    assert math.isclose(out['sg2/eval_bwd_heldout/tb_resid'], -2.0, abs_tol=1e-5)
+    assert math.isclose(out['sg14/eval_bwd_test/tb_resid'], -3.0, abs_tol=1e-5)
+    assert {k for k in out if k.startswith('sg')} == {'sg2/eval_bwd_heldout/tb_resid', 'sg14/eval_bwd_heldout/tb_resid',
+                                                      'sg2/eval_bwd_test/tb_resid', 'sg14/eval_bwd_test/tb_resid'}
+    rows = m._eval_panels()
+    for name in ('train', 'heldout', 'test'):                                    # equal space-group shares per list
+        b, r = rows[name]
+        assert int((b.sg_ind[r] == 2).sum()) == int((b.sg_ind[r] == 14).sum()) == 4
+
+
+def test_a_molecule_missing_from_a_space_group_is_not_listed():
+    m = _modeller(n_held=0, n_train=20)
+    m.args.space_groups = [2, 14]
+    b = m.prior_dataset.batch
+    b.sg_ind = torch.tensor([2, 14] * 10)
+    b.mol_id = torch.arange(20) // 2
+    b.sg_ind[18:] = 2                                                            # molecule 9: both rows in group 2
+    batch, rows = m._eval_panels()['train']
+    assert 9 not in b.mol_id[rows].tolist() and rows.numel() == 18

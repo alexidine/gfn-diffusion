@@ -66,6 +66,7 @@ from energy_sampling.grad_clip_guard import GradClipGuard
 from energy_sampling.protocol import StageProtocol, TRAIN_MODES, POOLED_SOURCES, \
     ROLLOUT_CONDITION_DRAWS, TB_Z_SOURCES
 from energy_sampling import publish_names
+from energy_sampling import eval_panels
 from energy_sampling.ray_calibration import RayCalibration
 from energy_sampling.lr_larder import Harvested, Larder, LarderScorer, to_host
 from energy_sampling.eval.utils import sample_eval_fwd_trajs
@@ -212,15 +213,16 @@ def frame_readouts(key, f_std, f_all) -> dict:
 def generalisation_gaps(out, trained=None) -> dict:
     """The generalisation gaps of Modeller.density_readouts' readouts `out` (nats; one chart, so no reference term),
     each readout minus its reference, where both are present:
-      eval_test/mle_gap               held-out molecules against the training molecules' crystals: a pre-noised
-                                      prior's clean training anchors (eval_bwd/mle_anchors) where it has them -- the
-                                      like-for-like set to a held-out file of anchors, since molecules_path may hold
-                                      one crystal per molecule -- else the molecules_path crystals
+      eval_test/mle_gap               held-out molecules against the training molecules' crystals: on the crystal
+                                      trainer's frozen lists (Modeller._eval_panels) the training list, cut by the
+                                      same rule; otherwise a pre-noised prior's clean training anchors
+                                      (eval_bwd/mle_anchors) where it has them, else the molecules_path crystals
       eval_bwd/mle_heldout_gap        held-out anchor groups against the training rows
       eval_bwd/mle_kernel_heldout_gap held-out basins' kernel draws against the training basins'
       eval_bwd/mle_fresh_gap          fresh kernel draws against the points trained on (`trained`, only where those
                                       are draws of the readout kernel itself: Modeller._fresh_gap_source)"""
-    test_ref = 'eval_bwd/mle_anchors' if 'eval_bwd/mle_anchors' in out else 'eval_bwd/mle_mol_crystals'
+    test_ref = next((k for k in ('eval_bwd/mle_anchors', 'eval_bwd/mle_mol_crystals', 'eval_bwd/mle') if k in out),
+                    'eval_bwd/mle')
     gaps = {'eval_test/mle_gap': ('eval_test/mle', test_ref),
             'eval_bwd/mle_heldout_gap': ('eval_bwd/mle_heldout_rows', 'eval_bwd/mle'),
             'eval_bwd/mle_kernel_heldout_gap': ('eval_bwd/mle_kernel_heldout', 'eval_bwd/mle_kernel')}
@@ -5235,6 +5237,7 @@ class Modeller:
             cached_scan = self._prior_scan_from_cache(prior) if use_scan_cache else None
             if store_rows:
                 energy, prior = self._load_store_file(prior_data)
+                self._load_test_crystals()
             elif noised_manifest is not None:
                 energy, prior = self._load_noised_prior(prior, noised_manifest)
             elif cached_scan is not None:
@@ -5485,6 +5488,7 @@ class Modeller:
         # a pre-noised prior's held-out anchor groups and clean anchors (_load_noised_prior), read by density_readouts
         batches += [b for b in (getattr(self, 'prior_heldout_batch', None), getattr(self, 'prior_anchor_batch', None))
                     if b is not None]
+        batches += list((getattr(self, 'test_crystal_batches', None) or {}).values())   # cfg:test_crystals_path
         load = getattr(self, '_store_load', None)
         if load is not None:   # one template per file condition: the rows the store's molecules are read from
             batches.append(load['templates'])
@@ -9535,7 +9539,8 @@ class Modeller:
         training row inside the load windows, with the parent anchor of each kept child (an anchor outside the window
         is stored undrawn, so it holds the link and is never kicked). A child whose parent has no chart point is
         dropped and counted. Holds the file batch and the row tables in self._store_load until init_row_store; the
-        frozen readout panels (prior_dataset, prior_heldout_batch, prior_anchor_batch) are cut here, each capped at
+        frozen readout panels (prior_dataset, prior_heldout_batch, prior_anchor_batch) are cut here by the eval lists'
+        one selection rule (eval_panels.panel_rows: equal space-group shares, drawn uniformly), each at most
         4 * eval_num_samples rows, deterministic in the file and seed.
         Under cfg:noised_prior.train_molecules only the rows of the chosen molecules are stored and cut into panels
         (_train_molecule_rows, noised_prior.cut_masks; the file's rows keep their indices, which noised_parent reads),
@@ -9591,12 +9596,15 @@ class Modeller:
         floor_of = torch.full((n_groups,), float('inf'), dtype=torch.float64).scatter(0, groups, floor.double())
 
         cap = 4 * int(self.args.eval_num_samples)
-        g = torch.Generator().manual_seed(int(self.args.seed) + self.STORE_PANEL_SEED)
+        row_sg = torch.as_tensor(prior.sg_ind).reshape(-1).long().cpu()
+        row_mol = self._row_molecules(prior)
 
-        def panel(mask):
+        def panel(mask):   # the eval lists' one selection rule (eval_panels.panel_rows), over the masked rows
             at = torch.nonzero(mask).flatten()
-            if at.numel() > cap:
-                at = at[torch.randperm(at.numel(), generator=g)[:cap]].sort().values
+            if at.numel():
+                pick, _ = eval_panels.panel_rows(seed_e[at], row_sg[at], cap,
+                                                 int(self.args.seed) + self.STORE_PANEL_SEED, molecule=row_mol[at])
+                at = at[pick]
             return prior.subsample_new_batch(at.to(prior.ptr.device)) if at.numel() else None
         train_panel = panel(keep & ~is_anchor)
         self.prior_heldout_batch = panel(masks['heldout_children'] & finite)
@@ -9669,7 +9677,8 @@ class Modeller:
            a mol_energy further than STORE_FILE_E_TOL + STORE_FILE_E_REL |E| from the stored E, or a log R further than
            STORE_CURRENCY_TOL nats plus that energy bar / T from the stored-terms rebuild, raises (a file scored under another energy, chart or
            frame);
-        4. the panel (at most 4 x eval_num_samples in-window anchors, deterministic in the file and seed) is the
+        4. the panel (at most 4 x eval_num_samples in-window anchors cut by eval_panels.panel_rows, equal
+           space-group shares drawn uniformly, deterministic in the file and seed) is the
            prior_dataset batch, read as eval_bwd/mle; there are no held-out or anchor panels (held-out molecules are
            test_molecules_path's).
         Refuses a run without buffers.store, off the FD chart, or with an energy reference (log_r_from_terms does not
@@ -9691,6 +9700,129 @@ class Modeller:
                              f"{self.args.energy_function!r}")
         t0 = time()
         keys = self._store_file_keys
+        r = self._store_file_read(data, keys)
+        rows, groups, sg, E, terms = r['rows'], r['groups'], r['sg'], r['E'], r['terms']
+        seed_e, log_r, in_pack, finite = r['seed_e'], r['log_r'], r['in_pack'], r['finite']
+        # the held-out crystals of training molecules: eval_panels.HELDOUT_FRAC of each condition's in-window rows,
+        # never its lowest, out of training and scored as eval_bwd_heldout (build_noised_prior.heldout_mask's rule)
+        held_m = torch.zeros_like(r['in_load'])
+        cand = torch.nonzero(r['in_load']).flatten()
+        held_m[cand] = eval_panels.heldout_rows(groups[cand], seed_e[cand], eval_panels.HELDOUT_FRAC,
+                                                int(self.args.seed) + self.STORE_HELDOUT_SEED)
+        keep = self._store_seed_keep(r['in_load'] & ~held_m)
+        kept = torch.nonzero(keep).flatten()
+        held = torch.nonzero(held_m & ~keep).flatten()
+        if not kept.numel():
+            raise ValueError(f"store file {path}: no row survives the load windows")
+        x = store_file.pack(ef.fd_layout, torch.as_tensor(data['s'])[rows[kept]], sg[kept])
+        t_read = time() - t0
+
+        # 3. the check and the panels, scored through the run's own energy
+        cap = 4 * int(self.args.eval_num_samples)
+        g = torch.Generator().manual_seed(int(self.args.seed) + self.STORE_PANEL_SEED)
+        mol = torch.as_tensor(data['mol_of_key']).long()[keys][groups]
+        panel, _ = eval_panels.panel_rows(seed_e[kept], sg[kept], cap, int(self.args.seed) + self.STORE_PANEL_SEED,
+                                          molecule=mol[kept])   # the eval lists' one rule
+        held_panel, _ = eval_panels.panel_rows(seed_e[held], sg[held], cap,
+                                               int(self.args.seed) + self.STORE_PANEL_SEED, molecule=mol[held])
+        n_chk = min(int(s['check_rows']), kept.numel())
+        chk = torch.randperm(kept.numel(), generator=g)[:n_chk]
+        lowest = torch.topk(-seed_e[kept], min(self.STORE_FILE_CHECK_LOWEST, kept.numel())).indices
+        at = torch.unique(torch.cat([kept[torch.cat([panel, chk, lowest])], held[held_panel]]))
+        scored = self._store_file_score(data, self._store_file_tmpl, r, at, path,
+                                        f"{n_chk} random, {lowest.numel()} lowest, the training and held-out panels")
+        pick = lambda at_rows: scored.subsample_new_batch(torch.searchsorted(at, at_rows).to(scored.ptr.device))
+        train_panel = pick(kept[panel])
+        heldout_panel = pick(held[held_panel]) if held_panel.numel() else None
+
+        t_groups = torch.unique(groups[kept])
+        floor_of = torch.full((keys.numel(),), float('inf'), dtype=torch.float64).scatter_reduce(
+            0, groups, torch.where(in_pack & finite, seed_e, torch.full_like(seed_e, float('inf'))), reduce='amin')
+        templates = self._store_template_batch(self._store_file_tmpl.subsample_new_batch(t_groups).clone())
+        self.prior_heldout_batch = None if heldout_panel is None else heldout_panel.to(self.device)
+        self.prior_anchor_batch = None
+        self.prior_is_prenoised = True
+        self._prior_buffer_rows = None
+        n = kept.numel()
+        self._store_load = dict(route='file', rows=kept, x=x, E=E[kept], terms=terms[kept], groups=groups[kept],
+                                kinds=torch.full((n,), noised_prior.KIND_ANCHOR, dtype=torch.long),
+                                parent=torch.full((n,), -1, dtype=torch.long), undrawn=torch.zeros(n, dtype=torch.bool),
+                                seed_e=seed_e[kept], t_groups=t_groups, templates=templates, floor=floor_of[t_groups])
+        self._physical = dict(kits=physical_kick.group_kits(ef.fd_layout), no_parent=0, rows=0, full_route=0,
+                              redrawn=0, kept=0, mle_kept_dropped=0)
+        rng = self._physical_log_range(s, {})
+        self._physical.update(lo=float(rng[0]), hi=float(rng[1]))
+        window = 'no energy window' if s['window_kT'] is None else f"{s['window_kT']} kT (T {T:g}) of the condition floor"
+        print(f"store file load: {len(data['keys'])} file conditions, {keys.numel()} in this run; {rows.numel()} rows "
+              f"read, {n} stored as anchors over {t_groups.numel()} conditions inside {window} and packing "
+              f"{s['packing_window']}; read in {t_read:.1f} s, checked in {time() - t0 - t_read:.1f} s. MLE trains on "
+              f"fresh kicks of the anchors, 10^U({rng[0]:g}, {rng[1]:g}) A. {held.numel()} in-window rows held out of "
+              f"training ({eval_panels.HELDOUT_FRAC:g} of each condition's, never its lowest). Panels: "
+              f"{int(train_panel.num_graphs)} training anchors, "
+              f"{0 if heldout_panel is None else int(heldout_panel.num_graphs)} held-out", flush=True)
+        return (-log_r[kept] * T).float().to(self.device), train_panel.to(self.device)
+
+    #: cfg:test_crystals_path's backward eval lists, by the split table's label of the molecule (net_to_store.py)
+    TEST_CRYSTAL_SPLITS = {'heldout_random': 'test_random', 'heldout_scaffold': 'test_scaffold'}
+
+    def _load_test_crystals(self):
+        """cfg:test_crystals_path, a store file of held-out molecules' rows (net_to_store.py's store_heldout.pt): the
+        stored crystals the held-out-molecule backward eval sets are cut from, by the training list's rule, so the
+        between-molecule gap is matched. Read as the training store file is (_store_file_read: the run's space groups,
+        Z' and load windows), restricted to the cfg:test_molecules_path molecules (the leak-filtered held-out list),
+        split by each molecule's split label into test_random and test_scaffold (TEST_CRYSTAL_SPLITS), each cut by
+        eval_panels.panel_rows (molecules with rows in every space group, equal space-group shares, uniform, at most
+        4 * eval_num_samples rows) and built and checked through the run's own energy (_store_file_score). Sets
+        self.test_crystal_batches {name: batch}; {} when the key is null. Refuses a run without test_molecules_path or
+        without a store file at prior_path."""
+        self.test_crystal_batches = {}
+        path = getattr(self.args, 'test_crystals_path', None)
+        if path is None:
+            return
+        test = getattr(self, 'test_mol_dataset', None)
+        if test is None:
+            raise ValueError(f"test_crystals_path {path}: needs test_molecules_path, whose molecules it reads")
+        if (getattr(self, '_store_load', None) or {}).get('route') != 'file':
+            raise ValueError(f"test_crystals_path {path}: needs a store file at prior_path, whose load windows it reads")
+        data = store_file.load(path)
+        if data is None:
+            raise ValueError(f"test_crystals_path {path}: not a store file (store_file.py)")
+        wanted = {str(i) for i in test.batch.identifier}
+        groups, zps = {int(g) for g in self.args.space_groups}, {int(z) for z in self.args.z_primes}
+        keys = torch.tensor([i for i, k in enumerate(data['keys']) if int(k[1]) in groups and int(k[2]) in zps
+                             and str(k[0]) in wanted], dtype=torch.long)
+        if not keys.numel():
+            raise ValueError(f"test_crystals_path {path}: no condition of a test_molecules_path molecule in this run's "
+                             f"space groups {sorted(groups)} and Z' {sorted(zps)}")
+        tmpl = store_file.condition_templates(data, keys)
+        check_exp6 = getattr(self.energy_function, 'check_exp6_smiles', None)
+        if check_exp6 is not None:
+            check_exp6([tmpl])
+        r = self._store_file_read(data, keys)
+        mol = torch.as_tensor(data['mol_of_key']).long()[keys][r['groups']]
+        labels = sorted(self.TEST_CRYSTAL_SPLITS)
+        code = torch.tensor([labels.index(str(v)) if str(v) in labels else -1 for v in data['split']], dtype=torch.long)
+        cap, seed = 4 * int(self.args.eval_num_samples), int(self.args.seed) + self.STORE_PANEL_SEED
+        for i, label in enumerate(labels):
+            sel = torch.nonzero(r['in_load'] & (code[mol] == i)).flatten()
+            pick, info = eval_panels.panel_rows(r['seed_e'][sel], r['sg'][sel], cap, seed, molecule=mol[sel])
+            name = self.TEST_CRYSTAL_SPLITS[label]
+            if not pick.numel():
+                print(f"test_crystals_path: no {label} row passes the load windows and the list rule; no {name} set",
+                      flush=True)
+                continue
+            self.test_crystal_batches[name] = self._store_file_score(data, tmpl, r, sel[pick], path,
+                                                                     f"the {name} panel").to(self.device)
+            print(f"test_crystals_path: {name} panel of {info['rows']} rows from {info['eligible_molecules']} {label} "
+                  f"molecules with rows in every space group ({int(sel.numel())} in-window rows)", flush=True)
+
+    def _store_file_read(self, data, keys):
+        """The rows of a store file's conditions `keys` (key indices) with finite columns, read as _load_store_file
+        reads them, all over those rows: rows (file row indices), groups (index into keys), sg, E (screened by
+        energy_config.implausible_energy_below), terms (store_file.row_terms), seed_e, log_r (at the run's temperature),
+        in_pack, finite, and in_load: inside cfg:noised_prior.packing_window and within window_kT x T of the condition
+        floor (noised_prior.condition_floor over the in-packing rows)."""
+        ef, T, s = self.energy_function, float(self.args.energy_config.temperature), self._noised_prior_settings
         n_keys = len(data['keys'])
         local = torch.full((n_keys,), -1, dtype=torch.long)
         local[keys] = torch.arange(keys.numel())
@@ -9719,27 +9851,22 @@ class Modeller:
         finite = torch.isfinite(seed_e) & torch.isfinite(log_r)
         floor = noised_prior.condition_floor(seed_e, groups, in_pack & finite)
         in_window = finite if s['window_kT'] is None else finite & (seed_e - floor <= s['window_kT'] * T)
-        keep = self._store_seed_keep(in_pack & in_window & finite)
-        kept = torch.nonzero(keep).flatten()
-        if not kept.numel():
-            raise ValueError(f"store file {path}: no row survives the load windows")
-        x = store_file.pack(ef.fd_layout, torch.as_tensor(data['s'])[rows[kept]], sg[kept])
-        t_read = time() - t0
+        return dict(rows=rows, groups=groups, sg=sg, E=E, terms=terms, seed_e=seed_e, log_r=log_r, in_pack=in_pack,
+                    finite=finite, in_load=in_pack & in_window & finite)
 
-        # 3. the check and the panel, scored through the run's own energy
-        cap = 4 * int(self.args.eval_num_samples)
-        g = torch.Generator().manual_seed(int(self.args.seed) + self.STORE_PANEL_SEED)
-        panel = torch.randperm(kept.numel(), generator=g)[:cap].sort().values
-        n_chk = min(int(s['check_rows']), kept.numel())
-        chk = torch.randperm(kept.numel(), generator=g)[:n_chk]
-        lowest = torch.topk(-seed_e[kept], min(self.STORE_FILE_CHECK_LOWEST, kept.numel())).indices
-        at, inv = torch.unique(torch.cat([panel, chk, lowest]), return_inverse=True)
+    def _store_file_score(self, data, tmpl, r, at, path, what):
+        """Crystals of the read rows (_store_file_read's `r`) at the sorted positions `at`, built on the condition
+        templates `tmpl` and scored through the run's own energy (analyze_crystal_batch), in `at`'s order, as one batch.
+        The load check: a row whose mol_energy is further than STORE_FILE_E_TOL + STORE_FILE_E_REL |E| from its stored
+        E, or whose log R is further than STORE_CURRENCY_TOL nats plus that energy bar / T from its stored-terms log R
+        (both wider on the uma route), raises: the file was scored under another energy, chart or molecule frame."""
+        ef, T = self.energy_function, float(self.args.energy_config.temperature)
         scored, live_e, live_lr = [], [], []
-        tmpl = self._store_file_tmpl
         for i in range(0, at.numel(), 1024):
             a = at[i:i + 1024]
-            mol = tmpl.subsample_new_batch(groups[kept[a]]).to(self.device)
-            en, b = ef.analyze_crystal_batch(x[a].to(self.device), mol,
+            x = store_file.pack(ef.fd_layout, torch.as_tensor(data['s'])[r['rows'][a]], r['sg'][a])
+            mol = tmpl.subsample_new_batch(r['groups'][a]).to(self.device)
+            en, b = ef.analyze_crystal_batch(x.to(self.device), mol,
                                              T * torch.ones(a.numel(), device=self.device), return_batch=True)
             scored.append(b)
             live_e.append(torch.as_tensor(b.mol_energy).double().flatten().cpu())
@@ -9747,50 +9874,23 @@ class Modeller:
         live_e, live_lr = torch.cat(live_e), torch.cat(live_lr)
         uma = getattr(self.args, 'energy_function', None) == 'uma'
         scale = noised_prior.UMA_TOL_SCALE if uma else 1.0
-        e_ref, lr_ref = E[kept[at]].double(), log_r[kept[at]]
+        e_ref, lr_ref = r['E'][at].double(), r['log_r'][at]
         e_gap = (live_e - e_ref).abs()
         e_bar = scale * (self.STORE_FILE_E_TOL + self.STORE_FILE_E_REL * e_ref.abs())
         lr_gap = (live_lr - lr_ref).abs()
         lr_bar = self.STORE_CURRENCY_TOL * (self.STORE_CURRENCY_UMA if uma else 1.0) + e_bar / T
         off = ~(e_gap <= e_bar) | ~(lr_gap <= lr_bar)
-        print(f"store file check: {at.numel()} rows re-scored ({n_chk} random, {lowest.numel()} lowest, the panel); "
-              f"worst |mol_energy - stored E| {float(e_gap.max()):.3g} (bar {self.STORE_FILE_E_TOL:g} + "
-              f"{self.STORE_FILE_E_REL:g} |E|), worst |log R - stored-terms log R| {float(lr_gap.max()):.3g} nats "
-              f"(bar {self.STORE_CURRENCY_TOL:g} + energy bar / T)", flush=True)
+        print(f"store file check {path}: {at.numel()} rows re-scored ({what}); worst |mol_energy - stored E| "
+              f"{float(e_gap.max()):.3g} (bar {self.STORE_FILE_E_TOL:g} + {self.STORE_FILE_E_REL:g} |E|), worst |log R - "
+              f"stored-terms log R| {float(lr_gap.max()):.3g} nats (bar {self.STORE_CURRENCY_TOL:g} + energy bar / T)",
+              flush=True)
         if bool(off.any()):
             w = int(torch.nan_to_num(e_gap / e_bar + lr_gap / lr_bar, nan=math.inf).argmax())
             raise ValueError(f"store file {path}: {int(off.sum())} of {at.numel()} re-scored rows miss their stored "
                              f"values (worst: stored E {float(e_ref[w]):.6g}, live {float(live_e[w]):.6g}; stored-terms "
                              f"log R {float(lr_ref[w]):.6g}, live {float(live_lr[w]):.6g}): the file was scored under "
                              f"another energy, chart or molecule frame")
-        scored = merge_batches(scored) if len(scored) > 1 else scored[0]
-        pos = torch.searchsorted(at, panel)
-        train_panel = scored.subsample_new_batch(pos.to(scored.ptr.device))
-
-        t_groups = torch.unique(groups[kept])
-        floor_of = torch.full((keys.numel(),), float('inf'), dtype=torch.float64).scatter_reduce(
-            0, groups, torch.where(in_pack & finite, seed_e, torch.full_like(seed_e, float('inf'))), reduce='amin')
-        templates = self._store_template_batch(tmpl.subsample_new_batch(t_groups).clone())
-        self.prior_heldout_batch = None
-        self.prior_anchor_batch = None
-        self.prior_is_prenoised = True
-        self._prior_buffer_rows = None
-        n = kept.numel()
-        self._store_load = dict(route='file', rows=kept, x=x, E=E[kept], terms=terms[kept], groups=groups[kept],
-                                kinds=torch.full((n,), noised_prior.KIND_ANCHOR, dtype=torch.long),
-                                parent=torch.full((n,), -1, dtype=torch.long), undrawn=torch.zeros(n, dtype=torch.bool),
-                                seed_e=seed_e[kept], t_groups=t_groups, templates=templates, floor=floor_of[t_groups])
-        self._physical = dict(kits=physical_kick.group_kits(ef.fd_layout), no_parent=0, rows=0, full_route=0,
-                              redrawn=0, kept=0, mle_kept_dropped=0)
-        rng = self._physical_log_range(s, {})
-        self._physical.update(lo=float(rng[0]), hi=float(rng[1]))
-        window = 'no energy window' if s['window_kT'] is None else f"{s['window_kT']} kT (T {T:g}) of the condition floor"
-        print(f"store file load: {len(data['keys'])} file conditions, {keys.numel()} in this run; {rows.numel()} rows "
-              f"read, {n} stored as anchors over {t_groups.numel()} conditions inside {window} and packing "
-              f"{s['packing_window']}; read in {t_read:.1f} s, checked in {time() - t0 - t_read:.1f} s. MLE trains on "
-              f"fresh kicks of the anchors, 10^U({rng[0]:g}, {rng[1]:g}) A. Panel: {int(train_panel.num_graphs)} "
-              f"anchors", flush=True)
-        return (-log_r[kept] * T).float().to(self.device), train_panel.to(self.device)
+        return merge_batches(scored) if len(scored) > 1 else scored[0]
 
     def _store_file_self_children(self, load, log_r, energy, x, cid, terms, room):
         """A store file's seed rows with each anchor also written as a child of itself (build_noised_prior.py
@@ -11168,108 +11268,165 @@ class Modeller:
             terminal_state, discretizer, condition, mol_batch, return_gauss_params=True)
         return mol_batch, condition_id, flow_states, log_pfs, log_pbs, log_flow[:, 0], gauss_params, log_r
 
-    @torch.no_grad()
-    def bwd_heldout_readouts(self, discretizer):
-        """Backward TB residuals on held-out stored crystals against training ones, the TB route's counterpart of
-        density_readouts' eval_bwd/mle_heldout_gap (which needs an exact density). Per row,
-            delta = log_Z + sum log P_F(tau) - log R(x) - sum log P_B(tau | x),   tau ~ P_B(. | x),
-        through _bwd_eval_draw (bwd_eval_sampling's path). Two sets of the same size n = min(the eval draw at the
-        first readout, held-out rows, training rows), each drawn once (seed + 7) and read at every eval:
-          eval_bwd/tb_heldout_rows      mean delta over prior_heldout_batch rows (a pre-noised prior's held-out anchor
-                                        groups: training molecules, crystals never trained on)
-          eval_bwd/tb_train_rows        mean delta over prior_dataset rows
-          eval_bwd/tb_{heldout,train}_rows_std   std of delta over the same rows (mixes conditions, so on a
-                                        conditional run it carries the spread of per-condition log Z)
-          eval_bwd/tb_{heldout,train}_rows_std_within   mean over conditions holding >= 2 of the rows of the std of
-                                        delta within the condition (log Z-invariant on any run)
-          eval_bwd/tb_heldout_gap       tb_train_rows - tb_heldout_rows, nats; > 0 = held-out crystals worse fit
-        And, when the run has test molecules (test_molecules_path), the same on their stored crystals -- molecules never
-        trained on, so log Z is whatever the policy's Z(c) head gives a new condition -- on its own fixed rows
-        (n = min(the eval draw at the first readout, the test rows), seed + 7):
-          eval_test/tb_rows, eval_test/tb_rows_std, eval_test/tb_rows_std_within   as above
-          eval_test/tb_rows_gap         tb_train_rows - eval_test/tb_rows, nats; > 0 = held-out molecules worse fit
-        On an unconditional run log Z is one number, so the gap does not depend on it; on a conditional run the sets
-        mix conditions differently and per-condition log Z does not cancel (std_within is the part that does not see
-        it). log Z is the policy's own (log_flow at the source), as bwd_eval_sampling reads it. tau is drawn afresh
-        each eval, so the curves carry rollout noise on fixed rows. The held-out/train pair is absent without held-out
-        rows (a prior that is not a pre-noised build with held-out groups); the test set without test molecules."""
-        held = getattr(self, 'prior_heldout_batch', None)
-        test = getattr(getattr(self, 'test_mol_dataset', None), 'batch', None)
-        sets = {}
-        if held is not None and int(held.num_graphs) > 0:
-            sets.update(heldout_rows=held, train_rows=self.prior_dataset.batch)
-        if test is not None and int(test.num_graphs) > 0:
-            sets['test_rows'] = test
-        if not sets:
-            return {}
-        if getattr(self, '_bwd_readout_rows', None) is None:
-            self._bwd_readout_rows = {}
-        rows = self._bwd_readout_rows
-        pair = [k for k in ('heldout_rows', 'train_rows') if k in sets and k not in rows]
-        if pair:   # the held-out and training sets on one row count, so their means compare
-            n = min(int(self.eval_draw_size()), *(int(sets[k].num_graphs) for k in pair))
-            g = torch.Generator().manual_seed(int(self.args.seed) + 7)
-            rows.update({k: torch.randperm(int(sets[k].num_graphs), generator=g)[:n].sort().values for k in pair})
-        if 'test_rows' in sets and 'test_rows' not in rows:
-            g = torch.Generator().manual_seed(int(self.args.seed) + 7)
-            n = min(int(self.eval_draw_size()), int(test.num_graphs))
-            rows['test_rows'] = torch.randperm(int(test.num_graphs), generator=g)[:n].sort().values
-        fd = getattr(self.energy_function, 'crystal_coordinates', 'latent') == 'fd'
-        keys = {'heldout_rows': 'eval_bwd/tb_heldout_rows', 'train_rows': 'eval_bwd/tb_train_rows',
-                'test_rows': 'eval_test/tb_rows'}
-        out = {}
-        for name, batch in sets.items():
-            idx = rows[name]
-            deltas, cids, sgs, i = [], [], [], 0
-            while i < idx.numel():
-                chunk = max(1, int(self.eval_draw_size()))
-                try:
-                    sub = batch.subsample_new_batch(idx[i:i + chunk].to(batch.ptr.device))
-                    ok = None
-                    if fd and not hasattr(sub, 'fd_state'):
-                        ok = self._attach_fd_reference(sub).reshape(-1).cpu()   # on this sub-batch only
-                    _, cid, _, log_pfs, log_pbs, log_z, _, log_r = self._bwd_eval_draw(sub, discretizer)
-                except (RuntimeError, ValueError) as e:
-                    try:   # re-raises anything but a CUDA OOM; shrinks the eval draw, or raises EvalDrawFloor at 1
-                        self.handle_train_epoch_error(e, 'eval_bwd')
-                    except EvalDrawFloor:
-                        print(f"bwd_heldout_readouts: {name} dropped this eval: OOM at an eval draw of 1", flush=True)
-                        deltas = None
-                        break
-                    continue
-                d = (log_z.reshape(-1) + log_pfs.sum(-1) - log_r.reshape(-1) - log_pbs.sum(-1)).float().flatten().cpu()
-                c = torch.as_tensor(cid).reshape(-1).cpu().long()
-                s = torch.as_tensor(getattr(sub, 'sg_ind', torch.zeros(d.numel()))).reshape(-1).cpu().long()
-                if ok is not None:   # a row with no FD chart point has no state to score
-                    d, c, s = d[ok], c[ok], s[ok]
-                deltas.append(d)
-                cids.append(c)
-                sgs.append(s)
-                i += chunk
-            if not deltas:
+    #: the frozen backward eval lists' seed offset (_eval_panels)
+    EVAL_PANEL_SEED = 41
+
+    @staticmethod
+    def _row_molecules(batch):
+        """[n] long: each row's molecule, by mol_id where init_identifiers has attached it, else numbered by
+        identifier in order of first appearance."""
+        if hasattr(batch, 'mol_id'):
+            return torch.as_tensor(batch.mol_id).reshape(-1).long().cpu()
+        table = {}
+        return torch.tensor([table.setdefault(str(m), len(table)) for m in batch.identifier], dtype=torch.long)
+
+    def _frozen_eval_panels(self) -> bool:
+        """The backward eval sets read frozen lists cut by the one selection rule (_eval_panels): the crystal trainer
+        only. The conformer and INN trainers and the toy routes keep their own eval draws."""
+        return type(self) is Modeller and bool(getattr(self.energy_function, 'is_crystal', False))
+
+    def _eval_panels(self):
+        """{name: (batch, rows)}: the backward eval lists, cut at the first eval and frozen for the run, so every eval
+        scores the same crystals and a held-out list compares with the training list like for like:
+          train    prior_dataset: the stored training crystals (on the store route, its load-time panel)
+          heldout  prior_heldout_batch: held-out crystals of training molecules, where the prior holds them out
+          test     test_mol_dataset: the stored crystals of held-out molecules (test_molecules_path), or, under
+                   cfg:test_crystals_path, test_random and test_scaffold (_load_test_crystals)
+        Each set goes through eval_panels.panel_rows (molecules with rows in every space group, equal space-group
+        shares, a uniform draw over the rows with a finite seed energy, _stored_reward_terms), at most eval_num_samples rows, then all are cut again at the smallest
+        list's row count, so the sets carry the same number of rows. A set with no source on this route, or no row
+        left, is absent."""
+        panels = getattr(self, '_eval_panel_rows', None)
+        if panels is not None:
+            return panels
+        seed = int(self.args.seed) + self.EVAL_PANEL_SEED
+        src = {'train': self.prior_dataset.batch, 'heldout': getattr(self, 'prior_heldout_batch', None)}
+        crystals = getattr(self, 'test_crystal_batches', None) or {}
+        src.update(crystals if crystals else {'test': getattr(getattr(self, 'test_mol_dataset', None), 'batch', None)})
+        keyed = {}
+        for name, batch in src.items():
+            if batch is None or int(batch.num_graphs) == 0:
                 continue
-            d, c, s = torch.cat(deltas), torch.cat(cids), torch.cat(sgs)
-            fin = torch.isfinite(d)
-            d, c, s = d[fin], c[fin], s[fin]
-            if d.numel() == 0:
-                continue
-            key = keys[name]
-            out[key] = float(d.mean())
-            out.update(group_split_means(key, d, s, None, self.args))
-            out[f'{key}_std'] = float(d.std()) if d.numel() > 1 else 0.0
-            stds = [float(d[c == u].std()) for u in torch.unique(c) if int((c == u).sum()) >= 2]
-            if stds:
-                out[f'{key}_std_within'] = sum(stds) / len(stds)
-        if 'eval_bwd/tb_heldout_rows' in out and 'eval_bwd/tb_train_rows' in out:
-            out['eval_bwd/tb_heldout_gap'] = out['eval_bwd/tb_train_rows'] - out['eval_bwd/tb_heldout_rows']
-        if 'eval_test/tb_rows' in out and 'eval_bwd/tb_train_rows' in out:
-            out['eval_test/tb_rows_gap'] = out['eval_bwd/tb_train_rows'] - out['eval_test/tb_rows']
-        return out
+            seed_e, _ = self._stored_reward_terms(batch)
+            keyed[name] = (seed_e, torch.as_tensor(batch.sg_ind).reshape(-1).long().cpu(), self._row_molecules(batch))
+        cap = int(self.args.eval_num_samples)
+        sizes = {n: int(eval_panels.panel_rows(e, sg, cap, seed, molecule=m)[0].numel())
+                 for n, (e, sg, m) in keyed.items()}
+        sizes = {n: v for n, v in sizes.items() if v > 0}
+        if 'train' not in sizes:
+            raise ValueError("eval lists: no training row passes the list rule (eval_panels.panel_rows: a finite seed "
+                             "energy, of a molecule with rows in every space group)")
+        m = min(sizes.values())
+        panels = {}
+        for name in sizes:
+            e, sg, mol = keyed[name]
+            rows, info = eval_panels.panel_rows(e, sg, m, seed, molecule=mol)
+            panels[name] = (src[name], rows)
+            print(f"eval list {name}: {info['rows']} of {int(src[name].num_graphs)} rows, {info['per_group']} per space "
+                  f"group over {info['groups']} (limited by group {info['limiting_group']}: {info['available']}), "
+                  f"mean seed energy {info['mean_energy']:.3g}; frozen for the run",
+                  flush=True)
+        self._eval_panel_rows = panels
+        return panels
 
     @torch.no_grad()
-    def bwd_eval_sampling(
-            self,
-            discretizer, ):
+    def _panel_draws(self, batch, rows, discretizer, name, drop_on_floor):
+        """Backward eval rollouts (_bwd_eval_draw) over a frozen list's rows, in chunks of the eval draw, pooled per
+        row: the trajectory tensors, log_r, log_Z_learned (one number on an unconditional run), the extra columns and
+        condition_id. A row with no FD chart point is left out. On a CUDA OOM the eval draw shrinks
+        (handle_train_epoch_error); at a draw of 1, drop_on_floor returns None (the list is dropped this eval), else
+        EvalDrawFloor propagates."""
+        acc = defaultdict(list)
+        fd = getattr(self.energy_function, 'crystal_coordinates', 'latent') == 'fd'
+        cpu = lambda t: t.cpu().detach()
+        i = 0
+        while i < rows.numel():
+            chunk = max(1, int(self.eval_draw_size()))
+            try:
+                sub = batch.subsample_new_batch(rows[i:i + chunk].to(batch.ptr.device))
+                ok = None
+                if fd and not hasattr(sub, 'fd_state'):
+                    ok = self._attach_fd_reference(sub).reshape(-1).cpu()   # on this sub-batch only
+                (mol_batch, condition_id, flow_states, log_pfs, log_pbs, log_z, gauss_params,
+                 log_r) = self._bwd_eval_draw(sub, discretizer)
+            except (RuntimeError, ValueError) as e:
+                try:   # re-raises anything but a CUDA OOM; shrinks the eval draw, or raises EvalDrawFloor at 1
+                    self.handle_train_epoch_error(e, 'eval_bwd')
+                except EvalDrawFloor:
+                    if not drop_on_floor:
+                        raise
+                    print(f"eval list {name}: dropped this eval: OOM at an eval draw of 1", flush=True)
+                    return None
+                continue
+            cols = dict(flow_states=flow_states, log_pfs=log_pfs, log_pbs=log_pbs, log_r=log_r,
+                        log_Z_learned=log_z, condition_id=torch.as_tensor(condition_id), **gauss_params,
+                        **self._eval_extra_stats(mol_batch))
+            for k, v in cols.items():
+                v = cpu(torch.as_tensor(v))
+                if ok is not None and v.dim() > 0 and v.shape[0] == ok.numel():
+                    v = v[ok]
+                acc[k].append(v)
+            i += chunk
+        pooled = {k: torch.cat(v, dim=0) for k, v in acc.items()}
+        if pooled and not self.gfn_model.conditional:
+            pooled['log_Z_learned'] = torch.mean(pooled['log_Z_learned'])
+        return pooled
+
+    @torch.no_grad()
+    def bwd_heldout_readouts(self, discretizer):
+        """The TB statistics of the two held-out backward eval sets, under the same quick_tb_stats call as the
+        training set's (_eval_conditional_stats; the training set's are log_metrics' eval_bwd/):
+          eval_bwd_heldout/<stat>   held-out crystals of training molecules (where the prior holds them out)
+          eval_bwd_test/<stat>      stored crystals of held-out molecules (test_molecules_path)
+          eval_bwd_test_random/<stat>, eval_bwd_test_scaffold/<stat>   the same under cfg:test_crystals_path, split by
+                                    the molecules' split label
+        each over its frozen list (_eval_panels), with per-row residual
+            delta = log_Z + sum log P_F(tau) - log R(x) - sum log P_B(tau | x),   tau ~ P_B(. | x),
+        drawn afresh each eval (so the curves carry rollout noise on fixed rows), plus sg<g>/<set>/tb_resid on a run
+        over several space groups. log Z is the one the eval centres on (_eval_conditional_stats): a held-out molecule
+        is a condition the tracker never saw, so it takes the untrusted fallback or the policy's Z(c) head."""
+        if not self._frozen_eval_panels():
+            return {}
+        panels = self._eval_panels()
+        out = {}
+        for name, prefix in (('heldout', 'eval_bwd_heldout/'), ('test', 'eval_bwd_test/'),
+                             ('test_random', 'eval_bwd_test_random/'), ('test_scaffold', 'eval_bwd_test_scaffold/')):
+            if name not in panels:
+                continue
+            pooled = self._panel_draws(*panels[name], discretizer, name, drop_on_floor=True)
+            if not pooled:
+                continue
+            out.update({f'{prefix}{k}': v for k, v in
+                        self._eval_conditional_stats(pooled, self.args.bwd_loss_coeffs).items()})
+            out.update(group_split_means(f'{prefix}tb_resid', self._panel_deltas(pooled), pooled['sg_ind'], None,
+                                         self.args))
+        return out
+
+    @staticmethod
+    def _panel_deltas(pooled):
+        """[n] per-row TB residual delta = log Z + log P_F - log R - log P_B of pooled backward eval draws."""
+        return (pooled['log_Z_learned'].reshape(-1) + pooled['log_pfs'].sum(-1) - pooled['log_r'].reshape(-1)
+                - pooled['log_pbs'].sum(-1)).float().flatten()
+
+    @torch.no_grad()
+    def bwd_eval_sampling(self, discretizer):
+        """The training backward eval set (eval_bwd/, published as eval_bwd_train/): backward eval draws over the
+        frozen training list (_eval_panels), pooled per row for log_metrics and the figures. Off the frozen lists
+        (_frozen_eval_panels), fresh draws of eval_num_samples training rows (_bwd_eval_sampling_draws).
+
+        Deliberately NO tracker update() here (there used to be a phase-gated one): eval-time backward sampling (fixed
+        eval temperature) is a different measurement protocol from the train-step bwd stream that feeds the tracker,
+        and mixing protocols inflates the tracker's second moment by the between-stream mean shift, spiking the
+        terminal stage's logw_std gate (and the ema_logw sawblade) at every eval. The train-time bwd/replay update()
+        calls (phase-gated, in get_gfn_backward_loss) are untouched."""
+        if not self._frozen_eval_panels():
+            return self._bwd_eval_sampling_draws(discretizer)
+        return self._panel_draws(*self._eval_panels()['train'], discretizer, 'train', drop_on_floor=False)
+
+    @torch.no_grad()
+    def _bwd_eval_sampling_draws(self, discretizer):
+        """bwd_eval_sampling off the frozen lists (a conformer or toy run, which has no seed energies or space
+        groups to cut them by): eval_num_samples rows drawn afresh from the training rows at every eval."""
         acc = defaultdict(list)
         samples = 0
         while samples < self.args.eval_num_samples:
@@ -11749,6 +11906,9 @@ class Modeller:
         # quantile and the fwd/bwd parity read is a like-for-like one
         metrics.update({f'eval_bwd/{k}': v for k, v in
                         self._eval_conditional_stats(bwd_stats, self.args.bwd_loss_coeffs).items()})
+        if 'sg_ind' in bwd_stats:   # the space-group view of the training set's level, as the held-out sets publish
+            metrics.update(group_split_means('eval_bwd/tb_resid', self._panel_deltas(bwd_stats), bwd_stats['sg_ind'],
+                                             None, self.args))
         bwd_log_pf = bwd_stats['log_pfs'].sum(-1)  # log_dist_stats reads the BWD stream
 
         def dump_numeric(metrics, prefix, obj):
@@ -12547,7 +12707,11 @@ class Modeller:
 
     def _density_readouts(self, n_rows: int, chunk: int):
         """-log q of stored crystals under a policy with an exact density (policy.log_density; the NF), mean and P90
-        per set, under InnModeller's names so the two trainers' curves read alike:
+        per set. On the crystal trainer (_frozen_eval_panels) the sets are the backward eval sets' frozen lists
+        (_eval_panels), the same rows their TB statistics read: eval_bwd/mle the training list,
+        eval_bwd/mle_heldout_rows the held-out crystals of training molecules, eval_test/mle the held-out molecules'
+        crystals (published as eval_bwd_train/mle, eval_bwd_heldout/mle, eval_bwd_test/mle; publish_names.py).
+        Otherwise, under InnModeller's names so the two trainers' curves read alike:
           eval_bwd/mle               the training rows (prior_dataset as loaded and filtered)
           eval_bwd/mle_heldout_rows  a pre-noised prior's held-out anchor groups (training molecules, crystals never
                                      trained on): their gap to eval_bwd/mle is memorisation within a molecule
@@ -12559,7 +12723,8 @@ class Modeller:
         draw, which is fresh unfiltered kicks of anchors (Modeller._store_draw); eval_bwd/mle_heldout_rows reads
         prior_heldout_batch, the held-out children; eval_bwd/mle_anchors reads prior_anchor_batch, the in-window
         training anchors, which MLE kicks and never trains on directly.
-        Each set is read on the same up to n_rows rows at every eval (drawn once, seed + 3), through the backward
+        Off the frozen lists, each set is read on the same up to n_rows rows at every eval (drawn once, seed + 3),
+        through the backward
         draw's own path (the stored latent, the condition built from the row's own space group and Z'). A policy
         without an exact density reports nothing.
         `<key>_ref` is the same -log q against the common reference measure, -log q + log rho, with log rho the
@@ -12572,13 +12737,19 @@ class Modeller:
         policy = self.gfn_model
         if not hasattr(policy, 'log_density'):
             return {}
-        sets = {'eval_bwd/mle': self.prior_dataset.batch,
-                'eval_bwd/mle_heldout_rows': getattr(self, 'prior_heldout_batch', None),
-                'eval_bwd/mle_anchors': getattr(self, 'prior_anchor_batch', None),
-                'eval_bwd/mle_mol_crystals': self.mol_dataset.batch,
-                'eval_test/mle': getattr(getattr(self, 'test_mol_dataset', None), 'batch', None)}
         if not hasattr(self, '_readout_rows'):
             self._readout_rows = {}
+        if self._frozen_eval_panels():   # the backward eval sets' frozen lists, the rows their TB statistics read
+            keys = {'train': 'eval_bwd/mle', 'heldout': 'eval_bwd/mle_heldout_rows', 'test': 'eval_test/mle',
+                    'test_random': 'eval_bwd_test_random/mle', 'test_scaffold': 'eval_bwd_test_scaffold/mle'}
+            sets = {keys[k]: b for k, (b, rows) in self._eval_panels().items()}
+            self._readout_rows.update({keys[k]: rows for k, (b, rows) in self._eval_panels().items()})
+        else:
+            sets = {'eval_bwd/mle': self.prior_dataset.batch,
+                    'eval_bwd/mle_heldout_rows': getattr(self, 'prior_heldout_batch', None),
+                    'eval_bwd/mle_anchors': getattr(self, 'prior_anchor_batch', None),
+                    'eval_bwd/mle_mol_crystals': self.mol_dataset.batch,
+                    'eval_test/mle': getattr(getattr(self, 'test_mol_dataset', None), 'batch', None)}
         was_training = policy.training
         policy.eval()
         out = {}
@@ -12658,6 +12829,9 @@ class Modeller:
         finally:
             policy.train(was_training)
         out.update(generalisation_gaps(out, self._fresh_gap_source()))
+        for key in ('eval_bwd_test_random/mle', 'eval_bwd_test_scaffold/mle'):   # cfg:test_crystals_path's sets
+            if key in out and 'eval_bwd/mle' in out:
+                out[f'{key}_gap'] = out[key] - out['eval_bwd/mle']
         print(f"density readouts at step {int(getattr(self, 'step_ind', 0))} (-log q, nats, mean over fixed rows): "
               + ', '.join(f"{k} {v:.3f}" for k, v in out.items() if k.count('/') == 1 and k.endswith(
                   ('mle', 'mle_heldout_rows', 'mle_anchors', 'mle_mol_crystals', 'mle_kernel', 'mle_kernel_heldout',

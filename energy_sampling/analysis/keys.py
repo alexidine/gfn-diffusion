@@ -88,17 +88,16 @@ TOPLINE_TB = (
 #   3. per-condition fractions -- Cond * Spread form ONLY (a thresholded
 #      per-condition fraction is biased by n_c and does not compare across
 #      streams)
-#   4. held-out eval (R17): read `eval_test` BEFORE `eval_fwd`, because train
+#   4. held-out eval (R17): read `eval_fwd_test` BEFORE `eval_fwd_train`, because train
 #      r2/tb_err/scatter_err can all improve on the same evaluation where the
 #      held-out set blows up
 # The per-parameter subtleties within these are deliberately NOT encoded -- they
 # are judgment, and this package does not emit judgment.
 TOPLINE_VARGRAD = (
-    'eval_test/logw_std_within', 'eval_test/over_coverage', 'eval_test/jensen_z',
+    'eval_fwd_test/logw_std_within', 'eval_fwd_test/over_coverage', 'eval_fwd_test/logz_meanlog',
     'fwd/logw_std_within', 'bwd/logw_std_within',
     'fwd/vg_lb', 'bwd/vg_lb',
     'zmatch/delta_worst', 'zmatch/delta_mean',
-    'bwd/condition_log_z_visited_frac',
 )
 
 TOPLINE_MLE = (
@@ -132,13 +131,14 @@ READ_ORDER = (
     ('STAGE', ('protocol/stage_index', 'gates/mle_flat')),
     ('FIT', ('fwd/tb_err_worst', 'bwd/tb_err_worst', 'replay/tb_err_worst',
              'fwd/scatter_err', 'bwd/scatter_err', 'replay/scatter_err')),
-    ('PARTITION', ('bwd/log_Z_learned', 'fwd/jensen_z')),
+    ('PARTITION', ('bwd/log_Z_learned', 'fwd/logz_meanlog')),
     ('ALLOCATION', ('stage/w_fwd', 'stage/w_bwd', 'stage/w_replay', 'opt/lr')),
     ('VARIANCE', ('fwd/logw_std_within', 'bwd/logw_std_within', 'fwd/vg_lb',
-                  'bwd/vg_lb', 'fwd/z_gap', 'zmatch/delta_mean', 'zmatch/delta_worst')),
-    ('COVERAGE', ('fwd/over_coverage', 'bwd/under_coverage', 'fwd/tb_resid_clipped')),
-    ('HELD_OUT', ('eval_test/logw_std_within', 'eval_test/over_coverage',
-                  'eval_test/jensen_z', 'eval_test/cond_tb_err')),
+                  'bwd/vg_lb', 'zmatch/delta_mean', 'zmatch/delta_worst')),
+    ('COVERAGE', ('fwd/over_coverage', 'bwd/under_coverage', 'bwd/relative_under')),
+    ('HELD_OUT', ('eval_fwd_test/logw_std_within', 'eval_fwd_test/over_coverage',
+                  'eval_fwd_test/logz_meanlog', 'eval_fwd_test/tb_err_worst',
+                  'eval_bwd_heldout/tb_resid', 'eval_bwd_test/tb_resid')),
     ('SDE', ('fwd/step_var', 'fwd/terminal_var')),
     ('COST', ('cost/gpu/util_recent', 'cost/gpu/util_policy', 'opt/batch_size', 'cost/time/step_s',
               'cost/time/train_share', 'cost/time/eval_share')),

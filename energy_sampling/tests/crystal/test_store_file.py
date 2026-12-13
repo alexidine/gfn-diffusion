@@ -17,6 +17,7 @@ The real-data tests read a local pool8x6_dec03 net file (skipped when absent) cu
 """
 import math
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -179,7 +180,8 @@ def test_loader_seeds_the_file_rows_and_refuses_a_file_that_does_not_rescore(tmp
     energy, panel = m._load_store_file(data)
     load = m._store_load
     n = part['E'].numel()
-    assert load['rows'].numel() == n and int(panel.num_graphs) == min(n, 16)
+    # the panel is cut by the eval lists' rule (eval_panels.panel_rows; tests/infra/test_eval_panels.py), at most 16
+    assert load['rows'].numel() == n and 0 < int(panel.num_graphs) <= min(n, 16)
     sg = SF.key_space_groups(part)[part['condition'].long()]
     assert torch.equal(load['x'], SF.pack(m.energy_function.fd_layout, part['s'], sg))
     assert torch.equal(load['E'], part['E']) and bool((load['kinds'] == NP.KIND_ANCHOR).all())
@@ -234,3 +236,31 @@ def test_a_row_on_a_chart_face_reads_the_live_open_box_log_reference(tmp_path, c
     live = ef.store_terms_from(b)[0, 3]
     assert abs(float(lr[r]) - float(live)) < 1e-3
     assert abs(float(unclamped[0]) - float(live)) > 0.1   # the stored unclamped value was off
+
+
+def test_test_crystals_are_read_from_a_heldout_store_file_by_split(tmp_path, capsys):
+    """cfg:test_crystals_path: the held-out molecules' rows, through the training store's read and load check, cut
+    into the split's list (heldout_random -> test_random), restricted to the test_molecules_path molecules."""
+    path, net, split, table = _tiny_net(tmp_path)
+    parts, _ = NS.shard(str(path), split, radius=None, window_kT=1e9)
+    store, held = tmp_path / 'store_train.pt', tmp_path / 'store_heldout.pt'
+    torch.save(parts['train'], store)
+    torch.save(parts['heldout'], held)
+    args = _args(capsys, table, store)
+    args.test_crystals_path = str(held)
+    m = _modeller(args)
+    data = SF.load(str(store))
+    m._store_file_templates(data)
+    m._load_store_file(data)
+    ident = str(parts['heldout']['keys'][0][0])
+    m.test_mol_dataset = SimpleNamespace(batch=SimpleNamespace(identifier=[ident]))
+    m._load_test_crystals()
+    assert set(m.test_crystal_batches) == {'test_random'}
+    b = m.test_crystal_batches['test_random']
+    assert 0 < int(b.num_graphs) <= 16 and set(map(str, b.identifier)) == {ident}
+    m.test_mol_dataset = SimpleNamespace(batch=SimpleNamespace(identifier=['not_a_test_molecule']))
+    with pytest.raises(ValueError, match='no condition of a test_molecules_path molecule'):
+        m._load_test_crystals()
+    m.test_mol_dataset = None
+    with pytest.raises(ValueError, match='needs test_molecules_path'):
+        m._load_test_crystals()

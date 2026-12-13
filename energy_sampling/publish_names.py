@@ -14,7 +14,17 @@ Applied to the crystal trainer only (`Modeller._log_metrics` checks the class):
 the INN and conformer trainers share the publish code and keep their own names.
 
 Level 1 of the key review (owner, 2026-12-12): timing, throughput, batch, GPU,
-energy-call cost, learning rate, stage weights and settings echoes.
+energy-call cost, learning rate, stage weights and settings echoes (RULES).
+Level 2 (owner, 2026-12-12): TB statistics. Every set a TB statistic is read on
+publishes one list of statistics under its set's name (_tb_rule): the training
+branches fwd/, bwd/, replay/ and five eval sets,
+  eval_fwd_train/    forward draws on training molecules      (writer eval_fwd/)
+  eval_fwd_test/     forward draws on held-out molecules      (writer eval_test/)
+  eval_bwd_train/    stored training crystals, frozen list    (writer eval_bwd/)
+  eval_bwd_heldout/  held-out crystals of training molecules  (writer eval_bwd_heldout/, eval_bwd/mle_heldout_rows*)
+  eval_bwd_test/     stored crystals of held-out molecules    (writer eval_bwd_test/, eval_test/mle*)
+  eval_bwd_test_random/, eval_bwd_test_scaffold/   the same under cfg:test_crystals_path, by the molecules' split
+and sg<g>/<set>/<stat> for the space-group splits.
 """
 
 from __future__ import annotations
@@ -80,6 +90,47 @@ RULES = (
 
 _COMPILED = tuple((re.compile(p + r'\Z'), action, target) for p, action, target in RULES)
 
+#: level 2: writer set prefix -> published set prefix
+_TB_SETS = {'fwd': 'fwd', 'bwd': 'bwd', 'replay': 'replay', 'eval_fwd': 'eval_fwd_train', 'eval_test': 'eval_fwd_test',
+            'eval_bwd': 'eval_bwd_train', 'eval_bwd_heldout': 'eval_bwd_heldout', 'eval_bwd_test': 'eval_bwd_test',
+            'eval_bwd_test_random': 'eval_bwd_test_random', 'eval_bwd_test_scaffold': 'eval_bwd_test_scaffold'}
+#: level 2: statistics no set publishes (Huber-beta copies, identities and derivable differences, tail percentiles,
+#: bookkeeping), and the held-out panels' old names (the backward eval sets replace them)
+_TB_DROP = re.compile(
+    r'(cond_tb_err|tb_resid_clipped|z_grad_worst|huber_z|huber_z_se|huber_z_frac_unclipped|z_gap|emp_z_err'
+    r'|jensen_z_err|r2_unexplained|resid_p05|resid_p95|resid_skew|under_coverage_uniform|ess_frac|logpf_mean'
+    r'|logpb_mean|logr_mean|box_violation|box_contact_frac|condition_log_z_visited_frac|vg_live_frac|vg_n_groups'
+    r'|vg_group_size_mean'
+    r'|tb_(?:train|heldout)_rows(?:_std|_std_within)?|tb_heldout_gap|tb_rows(?:_std|_std_within|_gap)?'
+    r'|mle_anchors.*|mle_mol_crystals.*)\Z')
+#: level 2: statistic renames (the estimator in the name)
+_TB_STAT = {'emp_z': 'logz_lme', 'jensen_z': 'logz_meanlog'}
+_TB_KEY = re.compile(r'(sg\d+/)?(fwd|bwd|replay|eval_fwd|eval_test|eval_bwd|eval_bwd_heldout|eval_bwd_test'
+                     r'|eval_bwd_test_random|eval_bwd_test_scaffold)/(.+)\Z')
+#: bare duplicates of eval_fwd_train/tb_resid and eval_fwd_train/logw_std
+_TB_BARE_DROP = ('tb_gap', 'tb_resid_std')
+
+
+def _tb_rule(key: str):
+    """(action, target) of a TB-statistic key (level 2), or None for a key outside the TB sets."""
+    if key in _TB_BARE_DROP:
+        return DROP, None
+    m = _TB_KEY.match(key)
+    if m is None:
+        return None
+    sg, writer, stat = m.group(1) or '', m.group(2), m.group(3)
+    if _TB_DROP.match(stat):
+        return DROP, None
+    out_set = _TB_SETS[writer]
+    if writer == 'eval_test' and stat.startswith('mle'):        # the held-out molecules' stored crystals
+        out_set = 'eval_bwd_test'
+    elif writer == 'eval_bwd' and stat.startswith('mle_heldout_'):   # held-out crystals of training molecules
+        out_set, stat = 'eval_bwd_heldout', 'mle' + stat[len('mle_heldout_rows'):] if stat.startswith(
+            'mle_heldout_rows') else 'mle_gap'
+    stat = _TB_STAT.get(stat, stat)
+    target = f'{sg}{out_set}/{stat}'
+    return (RENAME, target) if target != key else (None, key)
+
 #: Published only while every source key of the pair is present: one alone means
 #: every step in the window was of one kind, and it then equals cost/time/step_s.
 _STEP_SPLIT = ('train_step_time_rollout', 'train_step_time_replay')
@@ -90,7 +141,7 @@ def _rule(key: str):
         m = rx.match(key)
         if m:
             return action, (m.expand(target) if target else None)
-    return None, key
+    return _tb_rule(key) or (None, key)
 
 
 def published_name(key: str) -> Optional[str]:
@@ -116,6 +167,8 @@ def publish(metrics: dict, *, detail: bool = False, z_cal_on: bool = True) -> di
         if key.startswith('rollout/') and not rollouts_on:
             continue
         if key.startswith('z_cal/') and not z_cal_on:
+            continue
+        if key.endswith('/logw_std') and key + '_within' in metrics:   # conditional: the within-condition spread
             continue
         action, target = _rule(key)
         if action == DROP or (action == DETAIL and not detail):

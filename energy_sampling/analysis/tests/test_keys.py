@@ -243,7 +243,7 @@ def test_vargrad_topline_carries_held_out_series():
     """R17: on conditional runs the held-out set is read FIRST -- train r2,
     tb_err and scatter_err can all improve on the same evaluation where held-out
     blows up."""
-    assert any(k.startswith('eval_test/') for k in K.TOPLINE[Route.VARGRAD_CONDITIONAL])
+    assert any(k.startswith('eval_fwd_test/') for k in K.TOPLINE[Route.VARGRAD_CONDITIONAL])
 
 
 def test_vargrad_topline_contains_no_na_keys():
