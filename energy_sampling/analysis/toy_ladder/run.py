@@ -105,6 +105,8 @@ RETIRED = {k: 'retired 2026-12-10 with the refresh controller (owner: a clear k 
               'its rp_memo / rp_stale readings were replaced by the age-binned rp_gap_a* / rp_drift_a*). Set replay_live_every and '
               'tb_reuse_cap directly; code before this change is in git history'
            for k in ('refresh_ctl', 'ctl_start', 'ctl_memo_max', 'ctl_stale_max', 'ctl_hold_max', 'ctl_window')}
+RETIRED.update({k: 'retired 2026-12-13 (owner: Monte Carlo moves on the stored rows are obscenely expensive and defeat '
+                   'the purpose); code before this change is in git history' for k in ('store_chain', 'store_chain_T')})
 DEFAULTS = dict(
     seed=0,
     # target (target.py)
@@ -173,6 +175,9 @@ DEFAULTS = dict(
     # condition's best recorded log R kept, thinned greedily (highest log R first) to >= band_net x sigma apart
     # (minimum image); then only those in a found basin of the condition (resp argmax in cov)
     anchor_src='minima', band_starts=2048, band_steps=300, band_every=5, band_kT=10.0, band_net=0.5,
+    # band descents' starts: 'uniform' = uniform in the box; 'kicked' = exact target draws (target.sample, basins by
+    # mass) each kicked in a uniform direction at radius sigma x 10^U(log10 band_kick_lo, log10 band_kick_hi)
+    band_from='uniform', band_kick_lo=3.0, band_kick_hi=100.0,
     # flow
     blocks=2, bins=8, hidden=64, depth=2, context_dim=32, context_hidden=64, level_hidden=64,
     # conditioner: 'made' (hidden x depth) or 'transformer' (the crystal NF's causal transformer: tf_width, tf_layers,
@@ -339,11 +344,6 @@ DEFAULTS = dict(
     #                    tb_live kicks. The held-out kicks (ovf_tb_ho) and mirrors (ovf_tb) follow the store
     tb_refresh_n=0.0,  # > 0 (tb_rows centres_kicked, tb_live off, tb_reuse_cap 0): stored rows re-kicked from their own minima per live TB step (float, accumulated; most-used rows first; _store_refresh)
     tb_store_cap=0,    # with tb_refresh_n / ovf_target: store row limit; new rows are appended below it, replace the chosen rows at it. 0 = the initial size
-    store_chain=0,     # 1 (with tb_refresh_n / ovf_target): a replaced slot's proposal is a kick of its own current row (same
-    #                    law), accepted with probability min(1, exp((log R(new) - log R(old)) / store_chain_T)), else the
-    #                    slot keeps its row (the proposal still costs one call). Appended rows and the minima are unchanged.
-    #                    Logged: store_chain_acc (acceptance fraction of the last refresh). 0 = every refresh kicks the minimum
-    store_chain_T=1.0,  # store_chain's Metropolis temperature (> 0)
     ovf_target=0.0,    # > 0: tau (nats) for ovf_tb_ho; at each eval the refresh count n is moved by _ovf_control. 0 = n fixed at tb_refresh_n
     ovf_n_max=0,       # upper bound on the controller's n; 0 = bwd_per_cond x conds_per_step x (replay_live_every with replay, else 1)
     ovf_target_rel=0.0,  # > 0 (with ovf_target, replay): the controller's target at each eval is
@@ -838,8 +838,9 @@ class Arm:
 
     @torch.no_grad()
     def _band(self, C):
-        """Band anchors of the conditions C (the crystal's anchor type): band_starts uniform starts per condition in the
-        box (circular rows in [-1, 1)), band_steps Rprop steps on -log R (float64; after each step circular rows wrapped,
+        """Band anchors of the conditions C (the crystal's anchor type): band_starts starts per condition (band_from
+        'uniform': uniform in the box, circular rows in [-1, 1); 'kicked': exact target draws kicked at log-uniform
+        radii sigma x [band_kick_lo, band_kick_hi]), band_steps Rprop steps on -log R (float64; after each step circular rows wrapped,
         bounded rows clamped), every band_every-th state and the last recorded with its log R; per condition the
         records within band_kT of the best, thinned greedily (highest log R first, keep if no kept state lies within
         band_net x sigma, minimum image). Own generator (seed + 50,000): self.gen untouched. Returns (condition index
@@ -856,7 +857,13 @@ class Arm:
             Cc = C[i0:i0 + per]
             n = Cc.shape[0]
             cr = Cc.repeat_interleave(S, 0)
-            x = (2.0 * torch.rand(n * S, t.N, dtype=torch.float64, generator=g, device=self.dev) - 1.0)
+            if c['band_from'] == 'kicked':   # exact target draws (basins by mass), each kicked at a log-uniform radius
+                x, _ = t.sample(cr, gen=g)
+                a, b = math.log10(float(c['band_kick_lo'])), math.log10(float(c['band_kick_hi']))
+                u = torch.rand(n * S, dtype=torch.float64, generator=g, device=self.dev)
+                x = t.kick_radius(x.double(), t.sigma * 10.0 ** (a + (b - a) * u), gen=g)
+            else:
+                x = (2.0 * torch.rand(n * S, t.N, dtype=torch.float64, generator=g, device=self.dev) - 1.0)
             x = onto(x).requires_grad_(True)
             opt = torch.optim.Rprop([x], step_sizes=(1e-9, 0.25))
             rx, rl = [], []
@@ -1395,12 +1402,14 @@ class Arm:
         label): optimiser betas for an optimiser the TB phase does not build, clip-reference knobs with the adaptive
         clip off, and a stored-row kick law on the path that does not read it."""
         bad = []
-        band_keys = ('band_starts', 'band_steps', 'band_every', 'band_kT', 'band_net')
+        band_keys = ('band_starts', 'band_steps', 'band_every', 'band_kT', 'band_net', 'band_from', 'band_kick_lo',
+                     'band_kick_hi')
         if c['anchor_src'] not in ('minima', 'band'):
             bad.append(f"anchor_src {c['anchor_src']!r}: minima or band")
         elif c['anchor_src'] == 'minima':
             if any(c[k] != DEFAULTS[k] for k in band_keys):
-                bad.append('band_starts / band_steps / band_every / band_kT / band_net act only with anchor_src band')
+                bad.append('band_starts / band_steps / band_every / band_kT / band_net / band_from / band_kick_lo / '
+                           'band_kick_hi act only with anchor_src band')
         else:
             if int(c['band_starts']) < 1 or int(c['band_steps']) < 1:
                 bad.append(f"anchor_src band: band_starts {c['band_starts']} and band_steps {c['band_steps']} must be >= 1")
@@ -1408,6 +1417,14 @@ class Arm:
                 bad.append(f"anchor_src band: band_every {c['band_every']} must lie in [1, band_steps]")
             if not float(c['band_kT']) >= 0 or not float(c['band_net']) > 0:
                 bad.append(f"anchor_src band: band_kT {c['band_kT']} must be >= 0 and band_net {c['band_net']} > 0")
+            if c['band_from'] not in ('uniform', 'kicked'):
+                bad.append(f"band_from {c['band_from']!r}: uniform or kicked")
+            elif c['band_from'] == 'uniform':
+                if float(c['band_kick_lo']) != DEFAULTS['band_kick_lo'] or float(c['band_kick_hi']) != DEFAULTS['band_kick_hi']:
+                    bad.append('band_kick_lo / band_kick_hi act only with band_from kicked')
+            elif not 0 < float(c['band_kick_lo']) <= float(c['band_kick_hi']) < math.inf:
+                bad.append(f"band_from kicked: need 0 < band_kick_lo ({c['band_kick_lo']}) <= band_kick_hi "
+                           f"({c['band_kick_hi']}), finite")
             if c['mle_rows'] != 'centres' and c['tb_rows'] not in ('centres', 'centres_kicked'):
                 bad.append("anchor_src band replaces basin centres: needs mle_rows centres or tb_rows centres / "
                            "centres_kicked (nothing else reads them)")
@@ -1508,13 +1525,6 @@ class Arm:
         o_tau, o_max = float(c.get('ovf_target', 0.0)), int(c.get('ovf_n_max', 0))
         if min(rf_n, rf_cap, o_tau, o_max) < 0:
             bad.append('tb_refresh_n / tb_store_cap / ovf_target / ovf_n_max must be >= 0')
-        sc_on, sc_T = int(c.get('store_chain', 0)), float(c.get('store_chain_T', 1.0))
-        if sc_on not in (0, 1):
-            bad.append(f'store_chain {sc_on}: 0 or 1')
-        if not sc_T > 0:
-            bad.append(f'store_chain_T {sc_T}: must be > 0')
-        if sc_on and not (rf_n > 0 or o_tau > 0):
-            bad.append('store_chain chains the continuous refresh: needs tb_refresh_n > 0 or ovf_target > 0')
         if rf_n > 0 or rf_cap > 0 or o_tau > 0 or o_max > 0:   # the continuous stored-row refresh (_store_refresh)
             if c['tb_rows'] != 'centres_kicked' or c['tb_live'] != 'off':
                 bad.append('tb_refresh_n / tb_store_cap / ovf_target / ovf_n_max refresh the centres_kicked store: '
@@ -1627,7 +1637,6 @@ class Arm:
         self._st_law = (self.cfg['tb_kick_law'], self.cfg['tb_noise'] * rm, self.cfg['tb_kick_lo'] * rm,
                         self.cfg['tb_kick_hi'] * rm)   # the store's own kick law and width (as tb_reuse_cap's)
         self._twin_gen = torch.Generator(device=self.dev).manual_seed(41_000 + max(self.cfg['tb_seed'], 0))
-        self._chain_acc = float('nan')   # store_chain: acceptance fraction of the last refresh with a replaced slot
         self._store_views()
 
     def _store_views(self):
@@ -1643,8 +1652,7 @@ class Arm:
         2026-12-10). Below the cap they are appended, each from the minimum of a row drawn uniformly from the store (so
         each basin keeps its share; no row's use count changes); at the cap each replaces one of the most-used rows
         (ties: lowest row index), kicked from that row's own minimum. Each new row gets uses 0, no last use, a held-out
-        twin (an independent kick of the same minimum, on its own generator) and its mirror. store_chain 1: a replaced
-        row's new value is a Metropolis step from its current row instead (see the knob). Returns (new rows, rows
+        twin (an independent kick of the same minimum, on its own generator) and its mirror. Returns (new rows, rows
         appended)."""
         st = self._st
         n = st['n']
@@ -1658,19 +1666,7 @@ class Arm:
         e = torch.cat([par, rep])
         law, noise, lo, hi = self._st_law
         ctr, mode, cid = st['ctr'][e], st['mode'][e], st['cid'][e]
-        if int(self.cfg['store_chain']) and m > k_app:   # store_chain: a replaced slot's proposal kicks its own current
-            # row (the appended rows still kick their minima); Metropolis accept at store_chain_T on self.gen, else keep
-            src = torch.cat([ctr[:k_app], st['X'][rep]]).double()
-            prop = self.kick_rows(src, law, noise, lo, hi, self.gen, modes=mode, conds=self.C[cid]).float()
-            old, pr = st['X'][rep], prop[k_app:]
-            cr = self.C[cid[k_app:]]
-            dlr = (self.t.log_r(pr.double(), cr) - self.t.log_r(old.double(), cr)) / float(self.cfg['store_chain_T'])
-            u = torch.rand(dlr.shape[0], dtype=torch.float64, generator=self.gen, device=self.dev)
-            ok = torch.log(u) < dlr   # min(1, exp(dlr)); a non-finite proposal (dlr nan / -inf) is rejected
-            new = torch.cat([prop[:k_app], torch.where(ok[:, None], pr, old)])
-            self._chain_acc = float(ok.double().mean())
-        else:
-            new = self.kick_rows(ctr.double(), law, noise, lo, hi, self.gen, modes=mode, conds=self.C[cid]).float()
+        new = self.kick_rows(ctr.double(), law, noise, lo, hi, self.gen, modes=mode, conds=self.C[cid]).float()
         twin = self.kick_rows(ctr.double(), law, noise, lo, hi, self._twin_gen, modes=mode, conds=self.C[cid]).float()
         dst = torch.cat([torch.arange(n, n + k_app, device=self.dev), rep])
         st['X'][dst] = new
@@ -3420,8 +3416,6 @@ class Arm:
                     # the initial twins' and the evaluations' draws, in neither calls nor stored_calls
                     extra.update(store_rows=self._st['n'], refresh_n=round(self._refresh_n, 4),
                                  refresh_calls=refresh_calls, twin_calls=getattr(self, '_twin_calls', 0))
-                    if int(c['store_chain']):
-                        extra['store_chain_acc'] = round(self._chain_acc, 4)
                 self._tb_s = s   # the eval's TB step (the idle-binned overfit reading)
                 for k in ('pooled_lambda_b', 'pooled_knee_frac', 'tail_dropped', 'pooled_mixed_frac', 'knee_f', 'knee_b',
                           'lvl_pos'):
