@@ -1816,3 +1816,144 @@ def test_wide_level_excludes_tempered_rows(tmp_path):
         cfg = {**run.DEFAULTS, **SMALL, **bad, 'name': 'x', 'battery': 'test'}
         with pytest.raises(ValueError, match='wide_level_excl'):
             run.Arm(cfg)
+
+
+# the two-point kick (tb_kick_law curv) and the forgetting readout (forget_probes), owner 2026-12-13
+class _Quad:
+    """A quadratic energy E(x) = b . x + sign x 1/2 sum_d (x_d / s_d)^2 (log R = -E), widths s_d log-uniform in
+    [0.5, 8] x sigma; with slope > 0 the centre (the origin) sits on a wall."""
+
+    def __init__(self, N, sigma, sign=1.0, slope=0.0, widths=None, seed=0):
+        g = torch.Generator().manual_seed(seed)
+        self.N, self.sigma, self.sign = N, sigma, sign
+        self.s = (sigma * 10.0 ** (torch.rand(N, generator=g, dtype=torch.float64) * 1.2 - 0.3) if widths is None
+                  else torch.full((N,), widths * sigma, dtype=torch.float64))
+        self.b = slope * torch.randn(N, generator=g, dtype=torch.float64) / sigma
+
+    def log_r(self, x, c):
+        x = x.double()
+        return -(x @ self.b + self.sign * 0.5 * ((x / self.s) ** 2).sum(-1))
+
+    def fold(self, y):
+        return y
+
+
+def _ray_cos(a, b, x0):
+    da, db = a - x0, b - x0
+    return (da * db).sum(-1) / (da.norm(dim=-1) * db.norm(dim=-1)).clamp_min(1e-300)
+
+
+def test_curv_kick_places_thermal_second_points():
+    """curv_kick on a quadratic energy whose centre sits on a wall (slope 3 / sigma per axis): the second point of each
+    pair lies on its trial's ray (cosine 1) and its quadratic energy 1/2 sum_d (r2 u_d / s_d)^2 has the chi2_N / 2 mean
+    and variance (N / 2 each, within 3% and 10% over 20,000 pairs, N 12). Without the slope taken out the same trials
+    would read a curvature off by more than 20% on average (so the test sees the correction). A concave energy (sign
+    -1): every second point is the mirror of its trial. Runs: rows A A A B B pair (A0, A1) and (B0, B1); A2 is a lone
+    trial. A near-flat basin: r2 is capped at CURV_CAP x sigma x hi."""
+    N, sig, P = 12, 0.01, 20000
+    t = _Quad(N, sig, slope=3.0)
+    g = torch.Generator().manual_seed(1)
+    x0 = torch.zeros(2 * P, N, dtype=torch.float64)
+    c = torch.zeros(2 * P, 1)
+    out = run.curv_kick(t, x0, 0.2, 8.0, g, c)
+    f, s = out[0::2], out[1::2]
+    assert float(_ray_cos(f, s, x0[0::2]).min()) > 1 - 1e-9
+    q2 = 0.5 * ((s / t.s) ** 2).sum(1)
+    assert abs(float(q2.mean()) / (N / 2) - 1) < 0.03 and abs(float(q2.var()) / (N / 2) - 1) < 0.10, (
+        float(q2.mean()), float(q2.var()))
+    r1 = f.norm(dim=1)
+    u = f / r1[:, None]
+    naive = 2 * (-t.log_r(f, None) + t.log_r(x0[0::2], None)) / r1 ** 2
+    true = (u ** 2 / t.s ** 2).sum(1)
+    assert float((naive / true - 1).abs().mean()) > 0.2
+    tc = _Quad(N, sig, sign=-1.0)
+    oc = run.curv_kick(tc, torch.zeros(8, N, dtype=torch.float64), 0.2, 8.0, g, torch.zeros(8, 1))
+    assert torch.allclose(oc[1::2], -oc[0::2])
+    A, B = torch.zeros(N, dtype=torch.float64), torch.full((N,), 0.1, dtype=torch.float64)
+    xs = torch.stack([A, A, A, B, B])
+    o = run.curv_kick(t, xs, 0.2, 8.0, g, torch.zeros(5, 1))
+    assert float(_ray_cos(o[0:1], o[1:2], A)) > 1 - 1e-9 and float(_ray_cos(o[3:4], o[4:5], B)) > 1 - 1e-9
+    r_lone = float((o[2] - A).norm())
+    assert 0.2 * sig <= r_lone <= 8.0 * sig
+    tf = _Quad(N, sig, widths=1e4)
+    of = run.curv_kick(tf, torch.zeros(64, N, dtype=torch.float64), 0.2, 1.0, g, torch.zeros(64, 1))
+    assert float(of[1::2].norm(dim=1).max()) <= run.CURV_CAP * sig * 1.0 * (1 + 1e-9)
+    assert float(of[1::2].norm(dim=1).min()) >= run.CURV_CAP * sig * (1 - 1e-6)
+
+
+CURV_KW = dict(tb_rows='centres_kicked', tb_copies=3, tb_kick_law='curv', tb_kick_lo=0.2, tb_kick_hi=4.0, M=6)
+BAND_KW = dict(anchor_src='band', band_starts=64, band_steps=1, band_every=1, band_kT=1e6, band_net=1e-6,
+               mle_rows='centres', mle_copies=1)
+
+
+def test_sensor_slots_alternate_under_curv():
+    """ovf_sensor_every 4: the sensor reads slots 0, 4, 8, ... ; under 'curv' 0, 5, 8, 13, ... (trial and second rows
+    alike, one slot per block of 4)."""
+    i = torch.arange(32)
+    assert i[run.sensor_slot(i, 4, False)].tolist() == [0, 4, 8, 12, 16, 20, 24, 28]
+    assert i[run.sensor_slot(i, 4, True)].tolist() == [0, 5, 8, 13, 16, 21, 24, 29]
+
+
+def test_curv_store_keeps_pairs_through_refresh(tmp_path):
+    """tb_kick_law curv, 3 copies per minimum (rounded up to 4), tb_refresh_n 3, ovf_sensor_every 4, at the cap (every
+    refresh replaces): after 20 TB steps every slot still holds the minimum it was built with (so no slot changed basin
+    or condition), the refresh made whole pairs only (refresh_calls even at every eval, > 0 at the end), and at least
+    90% of slot pairs (2j, 2j + 1) lie on one ray from their minimum (|cos| > 0.999; a reflecting wall bends the rest)."""
+    tmp = str(tmp_path)
+    a, _ = arm(tmp, 'curv', tb_steps=20, eval_every=10, tb_refresh_n=3.0, ovf_sensor_every=4, **CURV_KW)
+    cond, mode, xc = a._centres(a.C, a.cov)
+    assert torch.equal(a._tb_centres, xc.repeat_interleave(4, 0).to(a._tb_centres.dtype))
+    assert torch.equal(a.cidtb, cond.repeat_interleave(4, 0))
+    X, ctr = a.Xtb.double(), a._tb_centres.double()
+    d0, d1 = X[0::2] - ctr[0::2], X[1::2] - ctr[1::2]
+    d0 = torch.where(a.t.circ, d0 - 2.0 * torch.round(d0 / 2.0), d0)
+    d1 = torch.where(a.t.circ, d1 - 2.0 * torch.round(d1 / 2.0), d1)
+    cos = (d0 * d1).sum(1) / (d0.norm(dim=1) * d1.norm(dim=1)).clamp_min(1e-300)
+    assert float((cos.abs() > 0.999).double().mean()) >= 0.9, cos
+    tb = [r for r in (json.loads(l) for l in open(os.path.join(tmp, 'curv', 'metrics.jsonl'))) if r['phase'] == 'tb']
+    assert tb and all(r['refresh_calls'] % 2 == 0 for r in tb) and tb[-1]['refresh_calls'] > 0
+
+
+def test_forget_readout(tmp_path):
+    """forget_probes 4 on a band-anchor store (many anchors per condition): every TB eval reports the readout. Re-
+    initialised on the trained flow it reads no change; start log q jittered by U(-1, 1) nats per anchor flags nothing
+    (the anchors' own spread is the scale), though a standard-error-only scale would flag about half; one anchor
+    raised by a further 10 nats is flagged alone. With minima anchors (at most 6 per condition, below FORGET_MIN) no
+    condition is judged and every value is None."""
+    tmp = str(tmp_path)
+    a, _ = arm(tmp, 'band', tb_steps=10, eval_every=5, forget_probes=4, **{**CURV_KW, **BAND_KW})
+    tb = [r for r in (json.loads(l) for l in open(os.path.join(tmp, 'band', 'metrics.jsonl'))) if r['phase'] == 'tb']
+    assert tb and all(r['train']['forget_anchors'] > 0 for r in tb)
+    a.flow.eval()
+    a._forget_init()
+    z = a._forget_stats()
+    assert z['forget_n'] == 0 and abs(z['forget_drift']) < 1e-6 and abs(z['forget_rel_min']) < 1e-6
+    cnt = torch.bincount(a._fg['cid'])
+    assert int(cnt.max()) >= run.FORGET_MIN
+    g = torch.Generator().manual_seed(0)
+    jit = 2.0 * torch.rand(a._fg['a'], 1, generator=g, dtype=torch.float64) - 1.0
+    a._fg['lq0'] += jit.to(a._fg['lq0'].device)
+    z = a._forget_stats()
+    assert z['forget_n'] == 0, z
+    cc = int(cnt.argmax())
+    i = int((a._fg['cid'] == cc).nonzero()[0])
+    a._fg['lq0'][i] += 10.0
+    z = a._forget_stats()
+    assert z['forget_n'] == 1 and z['forget_rel_min'] < -8.0, z
+    b, _ = arm(tmp, 'few', tb_steps=6, eval_every=3, forget_probes=4, **CURV_KW)
+    tb = [r for r in (json.loads(l) for l in open(os.path.join(tmp, 'few', 'metrics.jsonl'))) if r['phase'] == 'tb']
+    assert tb and all(r['train']['forget_anchors'] == 0 and r['train']['forget_n'] is None for r in tb)
+
+
+def test_curv_and_forget_refusals():
+    """Refused: kick_law curv (a stored-row law); tb_kick_law curv off centres_kicked, with tb_live kicks or with
+    tb_reuse_cap; an unknown tb_kick_law; forget_probes 1 or negative, or without centres_kicked."""
+    for cfg, msg in ((dict(kick_law='curv'), "kick_law 'curv'"),
+                     (dict(tb_kick_law='curv'), 'tb_kick_law curv'),
+                     (dict(CURV_KW, tb_live='kicks'), 'tb_kick_law curv'),
+                     (dict(CURV_KW, tb_reuse_cap=2), 'tb_kick_law curv'),
+                     (dict(tb_kick_law='bogus'), 'tb_kick_law'),
+                     (dict(CURV_KW, forget_probes=1), 'forget_probes 1'),
+                     (dict(CURV_KW, forget_probes=-2), 'forget_probes -2'),
+                     (dict(forget_probes=4), 'forget_probes reads')):
+        _refused(_cfg(cfg), msg)

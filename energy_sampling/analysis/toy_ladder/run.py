@@ -99,6 +99,8 @@ condition_grouped_empirical_z, pooled_condition_vargrad = _lift(
     dict(math=math, np=np, torch=torch, F=F, POOLED_CENTERS=POOLED_CENTERS, HEAD_CENTERS=HEAD_CENTERS))
 
 REPLAY_AGE_EDGES = (32, 128, 512, 2048)   # replay sensor: row-age bins in TB steps (<32, 32-128, ..., >=2048)
+FORGET_ANCHORS = 4096   # forget_probes: at most this many anchors judged (a fixed-seed subset)
+FORGET_MIN = 8   # forget_probes: a condition is judged only with at least this many anchors (a robust spread needs them)
 OVF_IDLE_EDGES = (64, 256, 1024)   # ovf_idle_a<j>: stored-row idle bins in TB steps since last use (<64, ..., >=1024)
 # keys removed from DEFAULTS, refused with their reason (a config naming one would otherwise be a different run)
 RETIRED = {k: 'retired 2026-12-10 with the refresh controller (owner: a clear k x R map on a stable baseline first; '
@@ -274,7 +276,9 @@ DEFAULTS = dict(
     tb_rows='anchors',  # 'centres': TB's stored rows are instead the centre of each mode a condition's anchors drew
     #                    from (one row per found mode, like one search minimum per basin); overrides tb_noise.
     #                    'centres_kicked': tb_copies kicked copies of each found mode's centre (no centre itself), by
-    #                    tb_kick_law: 'gauss' at width tb_noise, or 'loguni' at radii sigma x 10^U(tb_kick_lo, tb_kick_hi)
+    #                    tb_kick_law: 'gauss' at width tb_noise, or 'loguni' at radii sigma x 10^U(tb_kick_lo, tb_kick_hi),
+    #                    or 'curv' (curv_kick): copies in pairs on one ray, a 'loguni' trial then a second point at the
+    #                    local thermal distance read from the trial's energy rise, the centre's slope taken out
     tb_copies=32, tb_kick_law='gauss', tb_kick_lo=0.1, tb_kick_hi=4.2,
     tb_copies_by='equal',   # centres_kicked: 'equal' copies per found basin, or 'mass' (in proportion to its mass)
     tb_copies_mult=1.0,   # centres_kicked: tb_copies x this (rounded, at least 1 per basin)
@@ -353,6 +357,13 @@ DEFAULTS = dict(
     ovf_sensor_every=1,  # > 1 (with tb_refresh_n / ovf_target): ovf_tb_ho reads only the store slots whose index is a
     #                    multiple of it (at most 4,096), so only those slots' held-out twins need an energy call
     #                    (twin_calls counts only them). 1 = a fixed random subset of 4,096 rows, every new row's twin counted
+    forget_probes=0,   # >= 2 (tb_rows centres_kicked; readout only, nothing acts on it): the forgetting readout
+    #                    (_forget_stats). Per anchor (the store's unique minima, at most FORGET_ANCHORS), fixed probe
+    #                    points chosen at TB start and never trained on: the anchor and forget_probes - 1 kicks by the
+    #                    store's law ('curv': its 'loguni' trial). At each TB eval: each anchor's mean change in log q over
+    #                    its probes since TB start, minus its condition's median change (log Z cancels: a fixed constant
+    #                    per condition), over the larger of its standard error and the condition's robust spread of
+    #                    that difference (MAD); flagged below -3: an outlier against the condition's other anchors
     level_kappa=0.0,  # center 'exact': L(c) = exact log Z(c) + level_kappa (nats)
     head_nf=0,         # > 0: the level head's regression target uses only the first head_nf draws per condition
     knee_mad=0.0,      # > 0 (own-level pooled loss only): each side's knee = knee_mad x its residual scale this step,
@@ -532,6 +543,64 @@ def schedule(lr, ramp, lr_from, hold_steps=None, decay_steps=0, lr_end=1.0):
     else:
         seg += [{'to': 1.0, 'steps': None, 'kind': 'hold'}]
     return seg
+
+
+def sensor_slot(idx, se, curv):
+    """ovf_sensor_every se > 1: is store slot idx one the held-out overfit sensor reads? Slot k x se, or under kick law
+    'curv' (slots 2j, 2j + 1 a pair on one ray) k x se + (k mod 2), so the sensor reads trial and second rows alike."""
+    k = torch.div(idx, se, rounding_mode='floor')
+    return idx == k * se + ((k % 2) if curv else 0)
+
+
+CURV_CAP = 3.0   # kick law 'curv': the second point's distance is at most CURV_CAP x the trial law's top radius
+
+
+def curv_kick(t, x, lo, hi, gen, conds, chunk=65536):
+    """Kick law 'curv', the two-point kick (owner 2026-12-13). Rows x [n, N] (float64) are taken in consecutive pairs
+    that share a centre and a condition (rows 2j, 2j + 1 of each run of identical (centre, condition) rows; a run of
+    odd length ends in a lone row). Both rows of a pair lie on one ray from the centre x0:
+      first: the trial, x0 + r1 u, u a uniform direction, r1 = sigma x 10^U(log10 lo, log10 hi) (the 'loguni' law);
+      second: x0 + r2 u, r2 = sqrt(2 eps / kappa), eps ~ chi2_N / 2 (the energy of an N-row local thermal draw), from the
+        curvature along u with the slope at x0 taken out: kappa = 2 (E1 - E0 - b r1) / r1^2, E = -log R (kT units),
+        b = grad E(x0) . u (the centre's force: the descent that produced it computed it, so no energy call here);
+        r2 capped at CURV_CAP x sigma x hi; kappa <= 0 (E bends down along u): the second is the mirror x0 - r1 u (that
+        pair's trial and second are then each other's held-out mirror, so the mirror overfit readout sees no gap there).
+    A lone row gets the trial only. Each row is one energy call, as for any kicked row: the second's placement reads
+    the first's energy, which scoring the first row pays. Rows off the chart are folded back (t.fold) after the step;
+    near a bounded row's wall the folded ray bends, and the curvature read along it is then approximate."""
+    n, N = x.shape
+    dev = x.device
+    x = x.double()
+    ar = torch.arange(n, device=dev)
+    same = torch.zeros(n, dtype=torch.bool, device=dev)
+    if n > 1:
+        same[1:] = (x[1:] == x[:-1]).all(1) & (conds[1:] == conds[:-1]).reshape(n - 1, -1).all(1)
+    start = torch.cummax(torch.where(same, torch.zeros_like(ar), ar), 0).values   # each row's run start
+    second = (ar - start) % 2 == 1
+    part = torch.where(second, ar - 1, ar)                                        # the pair's first row
+    u = torch.randn(n, N, dtype=torch.float64, generator=gen, device=dev)
+    u = (u / u.norm(dim=1, keepdim=True).clamp_min(1e-12))[part]
+    a, b = math.log10(lo), math.log10(hi)
+    r1 = (t.sigma * 10.0 ** (a + (b - a) * torch.rand(n, dtype=torch.float64, generator=gen, device=dev)))[part]
+    eps = 0.5 * (torch.randn(n, N, dtype=torch.float64, generator=gen, device=dev) ** 2).sum(1)
+    x1 = t.fold(x + r1[:, None] * u)
+    out = x1.clone()
+    s = second.nonzero().flatten()
+    for i in range(0, s.numel(), chunk):
+        j = s[i:i + chunk]
+        cj = conds[j]
+        with torch.enable_grad():
+            x0 = x[j].clone().requires_grad_(True)
+            lr0 = t.log_r(x0, cj)
+            g = torch.autograd.grad(lr0.sum(), x0)[0]                              # grad log R = -grad E
+        with torch.no_grad():
+            e0, e1 = -lr0.detach(), -t.log_r(x1[j], cj)
+            slope = -(g * u[j]).sum(1)                                             # b = grad E . u
+            kap = 2.0 * (e1 - e0 - slope * r1[j]) / r1[j] ** 2
+            r2 = torch.sqrt(2.0 * eps[j] / kap.clamp_min(1e-300)).clamp(max=CURV_CAP * t.sigma * hi)
+            pt = torch.where((kap > 0)[:, None], x[j] + r2[:, None] * u[j], x[j] - r1[j, None] * u[j])
+            out[j] = t.fold(pt)
+    return out
 
 
 def _swapped(params, ema, fn):
@@ -958,6 +1027,74 @@ class Arm:
         return self._mirror(self.X, ctr), idx
 
     @torch.no_grad()
+    def _forget_init(self):
+        """forget_probes (readout only): fix each judged anchor's probes and their log q at TB start. Anchors: the
+        centres_kicked store's unique (condition, minimum) rows, at most FORGET_ANCHORS (a fixed-seed subset). Probes
+        per anchor: the anchor itself and forget_probes - 1 kicks by the store's law ('curv': its 'loguni' trial, which
+        needs no energy), on their own generator; never stored, so never trained on. No energy calls."""
+        c = self.cfg
+        k, rm = int(c['forget_probes']), float(c['tb_reach_mult'])
+        ctr, cid, mode = self._tb_centres, self.cidtb, self._tb_modes
+        n = ctr.shape[0]
+        _, inv = torch.unique(torch.cat([cid[:, None].double(), ctr.double()], 1), dim=0, return_inverse=True)
+        first = torch.full((int(inv.max()) + 1,), n, dtype=torch.long, device=self.dev).scatter_reduce(
+            0, inv, torch.arange(n, device=self.dev), reduce='amin')                # each anchor's first store row
+        g = torch.Generator(device=self.dev).manual_seed(60_000 + max(c['tb_seed'], 0))
+        if first.numel() > FORGET_ANCHORS:
+            first = first[torch.randperm(first.numel(), generator=g, device=self.dev)[:FORGET_ANCHORS]]
+        a = first.numel()
+        x0, ca, ma = ctr[first].double(), cid[first], mode[first]
+        law = 'loguni' if c['tb_kick_law'] == 'curv' else c['tb_kick_law']
+        kicked = self.kick_rows(x0.repeat_interleave(k - 1, 0), law, c['tb_noise'] * rm, c['tb_kick_lo'] * rm,
+                                c['tb_kick_hi'] * rm, g, modes=ma.repeat_interleave(k - 1, 0),
+                                conds=self.C[ca.repeat_interleave(k - 1, 0)])
+        x = torch.cat([x0[:, None], kicked.view(a, k - 1, -1)], 1).reshape(a * k, -1).float()
+        self._fg = {'x': x, 'cid': ca, 'a': a, 'k': k}
+        self._fg['lq0'] = self._log_q(x, self.C[ca.repeat_interleave(k, 0)].float()).double().view(a, k)
+
+    @torch.no_grad()
+    def _forget_stats(self):
+        """forget_probes (readout only; nothing acts on it): has the flow dropped density at particular anchors, relative
+        to the others of their condition? Per anchor a: m_a = mean over its probes of log q(now) - log q(TB start) (log
+        R and log Z cancel in the change), se_a = their standard deviation / sqrt(k); per condition, med = median m_a.
+        rel_a = m_a - med; z_a = rel_a / max(se_a, the condition's median se, the condition's robust spread of rel,
+        1.4826 x median |rel|): an anchor is flagged only as an outlier against the other anchors of its condition, not
+        for an ordinary difference (probes about one anchor move together, so se_a alone is far below the spread
+        between anchors: a 2026-12-13 H5 smoke flagged 40% of anchors with se alone). forget_n: anchors with z_a < -3;
+        forget_frac: their share; forget_rel_p05 / forget_rel_min: the 5% quantile / minimum of rel (nats);
+        forget_drift: the mean over conditions of med (the whole-store change, nats); forget_anchors: anchors judged
+        (all probes finite, in conditions with at least FORGET_MIN judged anchors; none: every value None)."""
+        fg = getattr(self, '_fg', None)
+        if fg is None or self.phase != 'tb':
+            return {}
+        a, k = fg['a'], fg['k']
+        lq = self._log_q(fg['x'], self.C[fg['cid'].repeat_interleave(k, 0)].float()).double().view(a, k)
+        d = lq - fg['lq0']
+        ok = torch.isfinite(d).all(1)
+        if int(ok.sum()) < 2:
+            return {'forget_n': None, 'forget_frac': None, 'forget_rel_p05': None, 'forget_rel_min': None,
+                    'forget_drift': None, 'forget_anchors': int(ok.sum())}
+        d, cid = d[ok], fg['cid'][ok]
+        cnt = torch.bincount(cid)
+        keep = cnt[cid] >= FORGET_MIN   # conditions with too few anchors for a spread are not judged
+        if not bool(keep.any()):
+            return {'forget_n': None, 'forget_frac': None, 'forget_rel_p05': None, 'forget_rel_min': None,
+                    'forget_drift': None, 'forget_anchors': 0}
+        d, cid = d[keep], cid[keep]
+        m, se = d.mean(1), d.std(1) / math.sqrt(k)
+        rel, z, drift = torch.zeros_like(m), torch.zeros_like(m), []
+        for cc in torch.unique(cid):
+            s = cid == cc
+            med = m[s].median()
+            rel[s] = m[s] - med
+            spread = 1.4826 * rel[s].abs().median()   # the anchors' own spread about the median (robust sd, MAD)
+            z[s] = rel[s] / torch.maximum(torch.maximum(se[s], se[s].median()), spread).clamp_min(1e-12)
+            drift.append(float(med))
+        flag = z < -3.0
+        return {'forget_n': int(flag.sum()), 'forget_frac': float(flag.double().mean()),
+                'forget_rel_p05': float(torch.quantile(rel.float(), 0.05)), 'forget_rel_min': float(rel.min()),
+                'forget_drift': sum(drift) / len(drift), 'forget_anchors': int(m.numel())}
+
     @torch.no_grad()
     def overfit_stats(self):
         """Overfit sensors: residual u = log q - log p on each row of a store minus u on the row's mirror through its
@@ -979,7 +1116,9 @@ class Arm:
                 continue
             se = int(self.cfg['ovf_sensor_every'])
             if key == 'ovf_tb_ho' and se > 1:   # the sensor slots: every se-th store slot (rows keep their slot when
-                sub = torch.arange(0, xs.shape[0], se, device=self.dev)[:4096]   # replaced, so their twins stay valid)
+                k_ = torch.arange(0, -(-xs.shape[0] // se), device=self.dev)   # replaced, so their twins stay valid)
+                sub = k_ * se + ((k_ % 2) if self.cfg['tb_kick_law'] == 'curv' else 0)   # sensor_slot
+                sub = sub[sub < xs.shape[0]][:4096]
             else:
                 sub = torch.randperm(xs.shape[0], device=self.dev,   # a fixed random subset (the store is grouped
                                      generator=torch.Generator(device=self.dev).manual_seed(50_000))[:4096]   # by condition)
@@ -1484,6 +1623,19 @@ class Arm:
         if c['tb_rows'] == 'anchors' and float(c['tb_noise']) > 0 and c['tb_kick_law'] != 'gauss':
             bad.append(f"tb_rows anchors kicks its stored rows 'gauss' at tb_noise; tb_kick_law {c['tb_kick_law']!r} "
                        f"acts only with tb_rows centres_kicked")
+        if c['tb_kick_law'] not in ('gauss', 'hess', 'loguni', 'curv'):
+            bad.append(f"tb_kick_law {c['tb_kick_law']!r}: gauss, hess, loguni or curv")
+        if c['kick_law'] == 'curv':
+            bad.append("kick_law 'curv' (the two-point kick) is a stored-row law: set it as tb_kick_law")
+        if c['tb_kick_law'] == 'curv' and (c['tb_rows'] != 'centres_kicked' or c['tb_live'] == 'kicks'
+                                           or int(c['tb_reuse_cap']) > 0):
+            bad.append("tb_kick_law curv kicks the centres_kicked store in pairs: needs tb_rows centres_kicked, and no "
+                       "rule that re-kicks rows one at a time (tb_live kicks, tb_reuse_cap)")
+        fp = int(c.get('forget_probes', 0))
+        if fp < 0 or fp == 1:
+            bad.append(f'forget_probes {fp}: 0 (off) or >= 2 (the readout needs a spread over each anchor\'s probes)')
+        if fp and c['tb_rows'] != 'centres_kicked':
+            bad.append('forget_probes reads the centres_kicked store\'s anchors: needs tb_rows centres_kicked')
         if int(c['replay']) and (int(c['replay_iw']) or int(c['replay_stale'])) and not (
                 c['loss'] == 'pooled' and c['center'] in OWN_CENTERS and float(c['tail_drop']) <= 0):
             bad.append('replay weights (replay_iw / replay_stale) act only in the own-level pooled loss without tail_drop')
@@ -1597,8 +1749,9 @@ class Arm:
 
     def kick_rows(self, x, law, noise, lo, hi, gen, modes=None, conds=None):
         """Rows x [n, N] (float64) kicked by `law`: 'gauss' N(0, noise^2) per row (none at noise 0); 'loguni' a uniform
-        direction at radius sigma x 10^U(log10 lo, log10 hi). conds [n]: each row's condition ('hess' reads the basin's
-        frame and widths there; required when they depend on the condition)."""
+        direction at radius sigma x 10^U(log10 lo, log10 hi); 'curv' the two-point kick (curv_kick: rows in pairs on one
+        ray, the second placed from the curvature the first reads). conds [n]: each row's condition ('hess' reads the
+        basin's frame and widths there, required when they depend on the condition; 'curv' reads the energy there)."""
         if law == 'gauss':
             return self.t.kick(x, noise, gen=gen) if noise > 0 else x
         if law == 'hess':   # Gaussian kicks shaped by each basin's own widths (the crystal's Hessian at the minimum):
@@ -1616,7 +1769,11 @@ class Arm:
             a, b = math.log10(lo), math.log10(hi)
             u = torch.rand(x.shape[0], dtype=torch.float64, generator=gen, device=self.dev)
             return self.t.kick_radius(x, self.t.sigma * 10.0 ** (a + (b - a) * u), gen=gen)
-        raise ValueError(f'kick law {law!r}: gauss or loguni')
+        if law == 'curv':   # the two-point kick (curv_kick): consecutive rows sharing a centre come in pairs on one ray
+            if conds is None:
+                raise ValueError("kick law 'curv' needs each row's condition (it reads the energy there)")
+            return curv_kick(self.t, x, lo, hi, gen, conds)
+        raise ValueError(f'kick law {law!r}: gauss, hess, loguni or curv')
 
     # ---------------------------------------------------------------- continuous stored-row refresh (tb_refresh_n)
     def _store_alloc(self, cap):
@@ -1652,19 +1809,34 @@ class Arm:
         2026-12-10). Below the cap they are appended, each from the minimum of a row drawn uniformly from the store (so
         each basin keeps its share; no row's use count changes); at the cap each replaces one of the most-used rows
         (ties: lowest row index), kicked from that row's own minimum. Each new row gets uses 0, no last use, a held-out
-        twin (an independent kick of the same minimum, on its own generator) and its mirror. Returns (new rows, rows
-        appended)."""
+        twin (an independent kick of the same minimum, on its own generator) and its mirror. Kick law 'curv' (curv_kick):
+        store slots (2j, 2j + 1) are a pair on one ray from one minimum, built so and kept so: m and the appended count
+        are whole pairs, an appended pair is kicked from one parent row's minimum, and at the cap the most-used PAIRS
+        (summed uses; ties: lowest pair index) are replaced, each from its own minimum, so no slot changes its minimum,
+        basin or condition. Returns (new rows, rows appended)."""
         st = self._st
         n = st['n']
         m = min(int(m), n)
         if m <= 0:
             return 0, 0
-        k_app = min(m, st['cap'] - n)
-        par = torch.randint(0, n, (k_app,), device=self.dev, generator=self.gen)   # parents of the appended rows
-        key = st['uses'][:n] * n + (n - 1 - torch.arange(n, device=self.dev))   # most uses first, then lowest index
-        rep = torch.topk(key, m - k_app).indices                                 # rows replaced (at the cap)
-        e = torch.cat([par, rep])
         law, noise, lo, hi = self._st_law
+        k_app = min(m, st['cap'] - n)
+        if law == 'curv':   # whole pairs (slots 2j, 2j + 1 share a minimum; curv_kick reads consecutive equal centres)
+            m -= m % 2
+            k_app -= k_app % 2
+            if m <= 0:
+                return 0, 0
+            par = torch.randint(0, n, (k_app // 2,), device=self.dev, generator=self.gen).repeat_interleave(2)
+            npr = n // 2
+            pu = st['uses'][:2 * npr].view(npr, 2).sum(1)
+            key = pu * (2 * n + 1) + (npr - 1 - torch.arange(npr, device=self.dev))   # most-used pairs first
+            rp = torch.topk(key, (m - k_app) // 2).indices
+            rep = torch.stack([2 * rp, 2 * rp + 1], 1).flatten()                         # pairs replaced (at the cap)
+        else:
+            par = torch.randint(0, n, (k_app,), device=self.dev, generator=self.gen)   # parents of the appended rows
+            key = st['uses'][:n] * n + (n - 1 - torch.arange(n, device=self.dev))   # most uses first, then lowest index
+            rep = torch.topk(key, m - k_app).indices                                 # rows replaced (at the cap)
+        e = torch.cat([par, rep])
         ctr, mode, cid = st['ctr'][e], st['mode'][e], st['cid'][e]
         new = self.kick_rows(ctr.double(), law, noise, lo, hi, self.gen, modes=mode, conds=self.C[cid]).float()
         twin = self.kick_rows(ctr.double(), law, noise, lo, hi, self._twin_gen, modes=mode, conds=self.C[cid]).float()
@@ -1673,7 +1845,12 @@ class Arm:
         st['ho'][dst] = self._mirror(new, ctr)
         st['ho2'][dst] = twin
         se = int(self.cfg['ovf_sensor_every'])   # twins the overfit sensor reads (one energy call each): sensor slots only
-        self._twin_calls = getattr(self, '_twin_calls', 0) + (int((dst % se == 0).sum()) if se > 1 else m)
+        if se > 1:   # 'curv': a sensor slot's twin that is a pair's second also needs its partner's twin trial (a call)
+            sen = sensor_slot(dst, se, law == 'curv')
+            tc = int(sen.sum()) + (int((sen & (dst % 2 == 1)).sum()) if law == 'curv' else 0)
+        else:
+            tc = m
+        self._twin_calls = getattr(self, '_twin_calls', 0) + tc
         st['ctr'][dst], st['mode'][dst], st['cid'][dst] = ctr, mode, cid
         st['uses'][dst] = 0
         st['last'][dst] = -1
@@ -1875,8 +2052,8 @@ class Arm:
         else:
             law, s, hi = c['kick_law'], c['noise'], c['kick_hi']
         chi = Nd * (1 - 2 / (9 * Nd) + 1.6449 * math.sqrt(2 / (9 * Nd))) ** 3   # chi2_N 95% (Wilson-Hilferty)
-        if law == 'loguni':
-            r = self.t.sigma * float(hi)
+        if law in ('loguni', 'curv'):   # 'curv': the second point reaches up to CURV_CAP x the trial's top radius
+            r = self.t.sigma * float(hi) * (CURV_CAP if law == 'curv' else 1.0)
         else:
             r = (float(s) if float(s) > 0 else self.t.sigma) * math.sqrt(chi)
         return float(c['anchor_r_mult']) * r
@@ -2368,6 +2545,7 @@ class Arm:
         if getattr(self, 'Xtb', None) is not None:
             rec['train'].update(self.stored_stats())
         rec['train'].update(self.overfit_stats())
+        rec['train'].update(self._forget_stats())   # forget_probes: readout only
         if getattr(self, '_eval_hook', None) is not None:   # ovf_target: the refresh controller reads this eval's ovf_tb_ho
             rec.update(self._eval_hook(rec['train']))
         rec['train']['score_err'] = self.score_err()
@@ -2867,6 +3045,8 @@ class Arm:
                 reps = torch.full_like(cond, max(1, int(round(c['tb_copies'] * float(c['tb_copies_mult'])))))
             else:
                 raise ValueError(f"tb_copies_by {c['tb_copies_by']!r}: equal or mass")
+            if c['tb_kick_law'] == 'curv':   # whole pairs per minimum: copies rounded up to even (curv_kick, _store_refresh)
+                reps = (reps + 1) // 2 * 2
             Xc = xc.repeat_interleave(reps, 0)
             rm = float(c['tb_reach_mult'])
             self._tb_centres, self._tb_modes = Xc, mode.repeat_interleave(reps, 0)   # for tb_live 'kicks'
@@ -2921,6 +3101,10 @@ class Arm:
                 return {'ovf_ctl_n': round(self._refresh_n, 4), 'ovf_ctl_act': act,
                         **({'ovf_tau': round(tau, 4)} if rel > 0 else {})}
             self._eval_hook = _ctl_hook
+        if int(c['forget_probes']):   # the forgetting readout's probes and their log q at TB start (readout only)
+            self.flow.eval()
+            self._forget_init()
+            self.flow.train()
         own = c['center'] in OWN_CENTERS
         if own and (c['loss'] != 'pooled' or c['tail_drop'] > 0):
             raise SystemExit(f"center {c['center']!r} (computed here) needs loss pooled and no tail_drop")
@@ -3084,6 +3268,8 @@ class Arm:
                 if st_on and live:   # tb_refresh_n: re-kick floor(carry + n) rows at every live step, keep the fraction
                     refresh_acc += self._refresh_n
                     m_ = int(refresh_acc)
+                    if c['tb_kick_law'] == 'curv':   # whole pairs only (curv_kick); the odd row carries to the next step
+                        m_ -= m_ % 2
                     refresh_acc -= m_
                     made_, grown_ = self._store_refresh(m_)
                     refresh_calls += made_
