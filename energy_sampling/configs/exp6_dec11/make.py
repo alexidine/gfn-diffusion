@@ -18,7 +18,7 @@ The base is the committed mk_dev (git show HEAD) through unified_nov23/make.py, 
 
 usage: python configs/exp6_dec11/make.py                (mle.yaml, submit_exp6_dec11.sbatch: cluster)
        python configs/exp6_dec11/make.py --tb-ctl-from CK [--out DIR]
-                                         (the overfit-controller arms TB_CTL_ARMS at peak TB_CTL_PEAK: cluster)
+                                         (the overfit-reading arms TB_CTL_ARMS at peak TB_CTL_PEAK: cluster)
        python configs/exp6_dec11/make.py --local DIR --ckdir CK --molecules N --batch B --mle-steps M
                                          [--ram-gb G] [--eval-period P] [--smoke]
                                          (a local run on N molecules of the pulled store)"""
@@ -158,34 +158,57 @@ def tb(store, smiles, name, peak, source, batch=uni.BATCH, tb_steps=TB_STEPS, ra
     return cfg
 
 
-#: the overfit-controller battery (--tb-ctl-from): the TB arm at one peak LR, each arm's stage.replay_tether and
-#: stage.store_refresh blocks (protocol.Stage). Every arm reads both sensors (the control's tether at floor 0 and its
-#: refresh with sensor_rows only, so its cadence stays fwd_rollout_every and nothing is re-kicked).
-TB_CTL_PEAK = 2e-5
-TB_CTL_SENSOR_ROWS = 4096
+#: the overfit-reading battery (--tb-ctl-from): the TB arm at one peak LR, every arm with the held-out-twin readout
+#: (stage.twin_readout) and growth decoupled from the cadence (buffers.store.growth_per_step = tb_growth_per_step); each
+#: arm's stage.replay_tether block and stage.fwd_rollout_every. ctl and k5 read the tether at floor 0 (sensor only) at
+#: periods 20 and 5; f10 and f30 run the tether controller.
+TB_CTL_PEAK = 8e-5
+TB_CTL_TWIN_ROWS = 4096
 TB_CTL_ARMS = {
-    'tbctl_ctl': ({'floor': 0.0, 'floor_rel': 0.0}, {'sensor_rows': TB_CTL_SENSOR_ROWS}),
-    'tbctl_t03': ({'floor': -0.1, 'floor_rel': 0.03}, {'sensor_rows': TB_CTL_SENSOR_ROWS}),
-    'tbctl_t10': ({'floor': -0.1, 'floor_rel': 0.10}, {'sensor_rows': TB_CTL_SENSOR_ROWS}),
-    'tbctl_t30': ({'floor': -0.1, 'floor_rel': 0.30}, {'sensor_rows': TB_CTL_SENSOR_ROWS}),
-    'tbctl_t10_o': ({'floor': -0.1, 'floor_rel': 0.10},
-                    {'sensor_rows': TB_CTL_SENSOR_ROWS, 'n': 32.0, 'target': 1.0, 'target_rel': 1.0}),
+    'tbctl_ctl': ({'floor': 0.0, 'floor_rel': 0.0}, 20),
+    'tbctl_k5': ({'floor': 0.0, 'floor_rel': 0.0}, 5),
+    'tbctl_f10': ({'floor': -0.1, 'floor_rel': 0.10}, 20),
+    'tbctl_f30': ({'floor': -0.1, 'floor_rel': 0.30}, 20),
 }
 
 
-def controllers(cfg, tether, refresh):
-    """Set the TB stage's replay_tether and store_refresh blocks (None = off) on a tb() config."""
+def tb_stage(cfg):
     t = cfg['protocols'][cfg['protocol']]['stages'][1]
     assert t['name'] == 'tb', t['name']
+    return t
+
+
+def tb_growth_per_step(cfg):
+    """Growth kicks per training step at the tb() config's own rate: the rollout rows of one rollout (batch_size x the
+    TB stage's forward repeats) per fwd_rollout_every steps."""
+    t = tb_stage(cfg)
+    reps = t['loss_coeffs'].get('fwd', {}).get('repeats', cfg['fwd_loss_coeffs']['repeats'])
+    return float(cfg['batch_size']) * float(reps) / float(t['fwd_rollout_every'])
+
+
+def controllers(cfg, tether, every, twin_rows=TB_CTL_TWIN_ROWS):
+    """On a tb() config: the TB stage's replay_tether (None = off), fwd_rollout_every and twin_readout {rows}, and
+    buffers.store.growth_per_step at the config's rate before the period changes (tb_growth_per_step)."""
+    r = tb_growth_per_step(cfg)
+    t = tb_stage(cfg)
     t['replay_tether'] = None if tether is None else dict(tether)
-    t['store_refresh'] = None if refresh is None else dict(refresh)
+    t['fwd_rollout_every'] = int(every)
+    t['twin_readout'] = {'rows': int(twin_rows)}
+    cfg['buffers']['store']['growth_per_step'] = r
     return cfg
 
 
 def tb_ctl(store, smiles, name, source, batch=uni.BATCH, tb_steps=TB_STEPS, ram_gb=RAM_GB):
-    """An overfit-controller arm: tb() at TB_CTL_PEAK with the blocks TB_CTL_ARMS[name]."""
+    """An overfit-reading arm: tb() at TB_CTL_PEAK with the settings TB_CTL_ARMS[name]."""
     return controllers(tb(store, smiles, name, TB_CTL_PEAK, source, batch=batch, tb_steps=tb_steps, ram_gb=ram_gb),
                        *TB_CTL_ARMS[name])
+
+
+#: the tbctl sbatch's extra preflight: the code its arms' keys need, in the style of the template's own checks
+TBCTL_PREFLIGHT = """if [ ! -s ${WORKDIR}/overfit_control.py ] || ! grep -q twin_readout ${WORKDIR}/train.py || ! grep -q growth_per_step ${WORKDIR}/train.py; then
+    echo "FATAL: ${WORKDIR} lacks overfit_control.py / stage.twin_readout / buffers.store.growth_per_step -- git pull gfn-diffusion" >&2; exit 1
+fi
+"""
 
 
 def localize(cfg, ckdir, molecules, eval_period, smoke):
@@ -200,8 +223,12 @@ def write(cfg, out=HERE, name=ARM):
     (out / f'{name}.yaml').write_text(yaml.safe_dump(cfg, sort_keys=False), encoding='utf-8', newline='\n')
 
 
-def sbatch(arms=(ARM,)):
+def sbatch(arms=(ARM,), preflight=''):
+    """The array job from unified_nov23's submit_template.sbatch; `preflight` is inserted before the per-arm checks."""
     text = (uni.HERE / 'submit_template.sbatch').read_text(encoding='utf-8')
+    if preflight:
+        at = text.index('for ARM in ${GROUP}; do')
+        text = text[:at] + preflight + text[at:]
     return (text.replace('@TAG@', TAG).replace('@ARMS@', ' '.join(arms)).replace('@NARMS@', str(len(arms) - 1))
             .replace('@RAM_GB@', str(RAM_GB)))
 
@@ -219,7 +246,7 @@ if __name__ == '__main__':
     p.add_argument('--smoke', action='store_true', help='local: smoke true (wandb tag smoke)')
     p.add_argument('--tb-from', default=None, help='cluster: write the TB LR-sweep arms (tb_<peak>.yaml, '
                                                     'submit_exp6_dec11_tb.sbatch) loading this MLE checkpoint name')
-    p.add_argument('--tb-ctl-from', default=None, help='cluster: write the overfit-controller arms (tbctl_*.yaml, '
+    p.add_argument('--tb-ctl-from', default=None, help='cluster: write the overfit-reading arms (tbctl_*.yaml, '
                                                         'submit_exp6_dec11_tbctl.sbatch) loading this MLE checkpoint '
                                                         'name')
     p.add_argument('--out', default=None, help='--tb-ctl-from: write into this directory (default: beside make.py)')
@@ -232,7 +259,8 @@ if __name__ == '__main__':
         arms = list(TB_CTL_ARMS)
         for name in arms:
             write(tb_ctl(STORE, SMILES, name, a.tb_ctl_from), out=out, name=name)
-        (out / f'submit_{TAG}_tbctl.sbatch').write_text(sbatch(arms), encoding='utf-8', newline='\n')
+        (out / f'submit_{TAG}_tbctl.sbatch').write_text(sbatch(arms, TBCTL_PREFLIGHT), encoding='utf-8',
+                                                         newline='\n')
         print(f'{", ".join(arms)} and submit_{TAG}_tbctl.sbatch in {out}, from {a.tb_ctl_from}')
     elif a.mle_lr_from:
         arms = list(MLE_LR_ARMS)

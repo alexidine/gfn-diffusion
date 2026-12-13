@@ -990,8 +990,34 @@ class CrystalStore:
             raise CrystalStoreError(f'draw size must be >= 1, got {B}')
         if weight_fn is uniform:
             return self.draw(kind, B)
+        return self._accept(kind, self._conditions(kind, B), weight_fn, step)
+
+    def draw_in_accepted(self, kind, cids, B, M, weight_fn, step):
+        """(rows [B] or None, missing): draw_in's conditions (the unique-d `cids` with a drawable row of `kind`, in a
+        random order, cycled in blocks of M until B rows), each row then drawn within its condition by draw_accepted's
+        per-slot rule (uniform within the condition under `uniform`). Within a condition the law is draw_accepted's.
+        Writes no column. None when no cid has a drawable row of `kind`."""
+        kind, B, M = self._check_kind(kind), int(B), max(1, int(M))
+        if weight_fn is uniform:
+            return self.draw_in(kind, cids, B, M)
+        if B < 1:
+            raise CrystalStoreError(f'draw size must be >= 1, got {B}')
+        cids = np.unique(np.asarray(cids, dtype=np.int64).reshape(-1))
+        n_asked = int(cids.size)
+        cids = cids[(cids >= 0) & (cids < self.n_cond)]
+        cids = cids[self.active[kind].pos[cids] >= 0]
+        missing = 1.0 - cids.size / n_asked if n_asked else 1.0
+        if not cids.size:
+            return None, missing
+        order = cids[self.rng.permutation(cids.size)]
+        conds = np.repeat(np.resize(order, -(-B // M)), M)[:B]
+        return self._accept(kind, conds, weight_fn, step), missing
+
+    def _accept(self, kind, conds, weight_fn, step):
+        """One row per entry of `conds` (conditions holding a drawable row of `kind`): the accept-reject rounds of
+        draw_accepted, then the scan for slots still open. Termination: at most ACCEPT_ROUNDS rounds, then one scan."""
+        B = len(conds)
         rule = getattr(weight_fn, '__name__', repr(weight_fn))
-        conds = self._conditions(kind, B)
         pools = conds * N_KINDS + kind
         rows = np.empty(B, dtype=np.int64)
         pending = np.arange(B)
@@ -1107,63 +1133,6 @@ class CrystalStore:
             written = len(uq)
         self.generation += 1
         return written
-
-    def replace_children(self, rows, x, log_r, energy, step, undrawn, terms=None):
-        """Rewrite kicked children in place (the store refresh, train.py::Modeller._store_refresh): each row keeps its
-        slot, condition, parent and origin, and takes a new x, log_r, energy, terms (on a store with them) and UNDRAWN
-        bit; draws 0, log_q and resid NaN, q_step -1, birth_step `step`. A row whose drawable status flips joins or
-        leaves its pool. best_energy takes the new energies (I6). epoch and generation are bumped, so a draw made before
-        the rewrite never writes onto the new row; seed_intact is untouched, since no seed row is written. Raises on a
-        row given twice, outside the live slots, or that is not a CHILD of origin ORIGIN_KICK, and on a non-finite x,
-        log_r or energy (the caller keeps such a row as it was). Returns the number of rows rewritten."""
-        rows = self._rows(rows)
-        n = rows.numel()
-        if n == 0:
-            return 0
-        if torch.unique(rows).numel() != n:
-            raise CrystalStoreError('replace_children: a row is given twice')
-        if int(rows.min()) < 0 or int(rows.max()) >= self.high_water:
-            raise CrystalStoreError('replace_children: a row is not a slot of this store')
-        if not bool(((self.kind[rows] == CHILD) & (self.origin[rows] == ORIGIN_KICK)).all()):
-            raise CrystalStoreError('replace_children: only kicked children (kind CHILD, origin ORIGIN_KICK) are '
-                                    'rewritten')
-        x = self._states(x)
-        if x.shape[0] != n:
-            raise CrystalStoreError(f'replace_children: x has {x.shape[0]} rows, expected {n}')
-        log_r = self._vec(log_r, n, torch.float32, 'log_r')
-        energy = self._vec(energy, n, torch.float32, 'energy')
-        und = self._vec(undrawn, n, torch.bool, 'undrawn')
-        finite = torch.isfinite(x).all(1) & torch.isfinite(log_r) & torch.isfinite(energy)
-        if not bool(finite.all()):
-            raise CrystalStoreError(f'replace_children: {int((~finite).sum())} rows with a non-finite x, log_r or '
-                                    f'energy')
-        terms = self._terms_arg(terms, n, finite, 'replace_children')
-        cid = self.cid[rows].long()
-        self.best_energy.scatter_reduce_(0, cid, energy, reduce='amin', include_self=True)
-        was_und = (self.flags[rows] & UNDRAWN) != 0
-        leave = rows[~was_und & und].numpy().astype(np.int64)
-        if len(leave):
-            emptied = self.index.remove(leave.astype(np.int32), self._pools_of(leave))
-            self.active[CHILD].remove((emptied[emptied % N_KINDS == CHILD] // N_KINDS).astype(np.int32))
-            self._n_drawable[CHILD] -= len(leave)
-        join = rows[was_und & ~und].numpy().astype(np.int64)
-        self._n_undrawn += len(leave) - len(join)
-        self.x[rows] = x
-        self.log_r[rows] = log_r
-        self.energy[rows] = energy
-        if terms is not None:
-            for j, name in enumerate(TERM_COLUMNS):
-                getattr(self, name)[rows] = terms[:, j]
-        self.flags[rows] = (self.flags[rows] & ~torch.tensor(UNDRAWN, dtype=torch.uint8)) | und.to(torch.uint8) * UNDRAWN
-        self.log_q[rows] = math.nan
-        self.resid[rows] = math.nan
-        self.q_step[rows] = -1
-        self.draws[rows] = 0
-        self.birth_step[rows] = int(step)
-        self._index_add(join)
-        self.epoch += 1
-        self.generation += 1
-        return n
 
     def invalidate_q_after(self, step):
         """Undo log q writes after `step` on live rows. resid becomes NaN. A row with a finite log_q_birth returns to it

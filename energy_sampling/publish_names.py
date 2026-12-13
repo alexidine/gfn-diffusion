@@ -94,7 +94,7 @@ RULES = (
     # so publish's rollout/ gate (keys published once rollout/rate exists) does not drop them on an off-grid eval
     (r'tether/k_eff', RENAME, 'cost/rollout/k_eff'),
     (r'tether/act', RENAME, 'cost/rollout/tether_act'),
-    (r'replay/gap_readings', DETAIL, 'replay/gap_readings'),
+    (r'replay/gap_(readings|stored_drawn_share|stored_age_steps)', DETAIL, r'replay/gap_\1'),
     (r'(fwd|replay)/resid_signed_med_nats', DETAIL, r'\1/resid_signed_med_nats'),
     # ---- level 3: sample quality of the forward draws (sample/)
     (r'Excess Energy Nats P(50|90)', RENAME, r'sample/excess_kT_p\1'),
@@ -133,7 +133,7 @@ RULES = (
     # ---- level 3: the store (store/) and the data it is drawn from
     (r'store/(rows|conditions|onpolicy|kicks_drawn|kicks_scored|kick_in_window_frac|onpolicy_cond_frac'
      r'|conditions_improved|replay_draw_age_mean|replay_draw_reuse_mean'
-     r'|overfit_nats|overfit_target_nats|refresh_n|refresh_act|refresh_rows|twin_rows)', RENAME, r'store/\1'),
+     r'|overfit_nats|overfit_drawn_share|twin_rows)', RENAME, r'store/\1'),
     (r'store/(anchor|child|onpolicy)/(n|excess_kT_p10|excess_kT_p50|excess_kT_p90|excess_kT_mean)', RENAME,
      r'store/\1/\2'),
     (r'data/mle_passes', RENAME, 'store/mle_passes'),

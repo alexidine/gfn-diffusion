@@ -1,26 +1,25 @@
-"""stage.replay_tether and stage.store_refresh (overfit_control.py): the values protocol.Stage refuses, and the
-pairings config_invariants.overfit_controller_problems refuses (which train.py::Modeller.init_row_store raises on). Each
+"""stage.replay_tether, stage.twin_readout and buffers.store.growth_per_step: the values protocol.Stage refuses, the
+retired stage.store_refresh, and the pairings config_invariants.overfit_controller_problems and
+config_invariants.growth_per_step_is_well_formed refuse (which train.py::Modeller.init_row_store raises on). Each
 refusal is a mutation of one clean store-route TB stage, which must stay clean.
 
     python -m pytest -q tests/config/test_overfit_controllers.py
 """
-import copy
-
 import pytest
 
 from energy_sampling import config_invariants as ci
-from energy_sampling.protocol import STORE_REFRESH_DEFAULTS, REPLAY_TETHER_DEFAULTS, Stage
+from energy_sampling.protocol import REPLAY_TETHER_DEFAULTS, TWIN_READOUT_DEFAULTS, Stage
 
 pytestmark = pytest.mark.fast
 
 TETHER = {'floor': -0.1, 'floor_rel': 0.1}
-REFRESH = {'sensor_rows': 4096, 'n': 32.0, 'target': 1.0, 'target_rel': 1.0}
+TWIN = {'rows': 4096}
 
 
 def _stage(**over):
     st = {'name': 'tb', 'train_mode': 'fused', 'bwd_sampling_mode': 'prior',
           'fracs': {'fwd': 0.0, 'bwd': 0.2, 'replay': 0.8}, 'fwd_rollout_every': 20, 'max_steps': 1000,
-          'replay_tether': dict(TETHER), 'store_refresh': dict(REFRESH)}
+          'replay_tether': dict(TETHER), 'twin_readout': dict(TWIN)}
     st.update(over)
     return st
 
@@ -35,19 +34,27 @@ def _cfg(stage=None, **top):
 def test_the_clean_stage_parses_and_passes():
     st = Stage(_stage(), 0)
     assert st.replay_tether == {**REPLAY_TETHER_DEFAULTS, **TETHER}
-    assert st.store_refresh == {**STORE_REFRESH_DEFAULTS, **REFRESH}
+    assert st.twin_readout == {**TWIN_READOUT_DEFAULTS, **TWIN}
     assert ci.overfit_controller_problems(_cfg()) == []
     assert not [v for v in ci.check(_cfg()) if v.rule == 'overfit_controllers_are_well_formed']
 
 
 def test_absent_or_null_blocks_are_off():
-    st = Stage(_stage(replay_tether=None, store_refresh=None), 0)
-    assert st.replay_tether is None and st.store_refresh is None
+    st = Stage(_stage(replay_tether=None, twin_readout=None), 0)
+    assert st.replay_tether is None and st.twin_readout is None
     spec = _stage()
-    del spec['replay_tether'], spec['store_refresh']
+    del spec['replay_tether'], spec['twin_readout']
     st = Stage(spec, 0)
-    assert st.replay_tether is None and st.store_refresh is None
+    assert st.replay_tether is None and st.twin_readout is None
     assert ci.overfit_controller_problems(_cfg(spec, buffers={}, policy={'kind': 'sde'}, eval_period=0)) == []
+
+
+@pytest.mark.parametrize('value', [None, {'sensor_rows': 4096}, {}])
+def test_the_retired_store_refresh_fails_loudly_set_or_null(value):
+    with pytest.raises(ValueError, match='store_refresh is RETIRED.*twin_readout'):
+        Stage(_stage(store_refresh=value), 0)
+    msgs = ci.overfit_controller_problems(_cfg(_stage(replay_tether=None, twin_readout=None, store_refresh=value)))
+    assert any('RETIRED' in m for m in msgs), msgs
 
 
 @pytest.mark.parametrize('over, match', [
@@ -60,13 +67,13 @@ def test_absent_or_null_blocks_are_off():
     ({'replay_tether': TETHER, 'fwd_rollout_every': 1}, 'pinned at 1'),
     ({'fwd_rollout_every': 0}, 'fwd_rollout_every > 0'),
     ({'temperatures': [2.5, 5.0]}, 'temperatures'),
-    ({'store_refresh': {'n': -1.0}}, '>= 0'),
-    ({'store_refresh': {'sensor_rows': 32, 'target': 1.0}}, 'sensor_rows >= 64'),
-    ({'store_refresh': {'sensor_rows': 32}}, 'never arrive'),
-    ({'store_refresh': {'sensor_rows': 64, 'target_rel': 1.0}}, 'needs target > 0'),
-    ({'store_refresh': {'n': 4.0, 'n_max': 10}}, 'n_max bounds'),
-    ({'store_refresh': {'sensor_rows': 64.5}}, 'integer'),
-    ({'store_refresh': {}}, 'does nothing'),
+    ({'replay_tether': None, 'temperatures': [2.5, 5.0]}, 'twin_readout with temperatures'),
+    ({'twin_readout': {'rows': 32}}, 'never arrive'),
+    ({'twin_readout': {'rows': 63}}, 'never arrive'),
+    ({'twin_readout': {'rows': 0}}, 'set it null'),
+    ({'twin_readout': {}}, 'set it null'),
+    ({'twin_readout': {'rows': 64.5}}, 'integer'),
+    ({'twin_readout': {'rows': 64, 'n': 3}}, 'unknown keys'),
 ])
 def test_stage_refuses(over, match):
     with pytest.raises(ValueError, match=match):
@@ -74,14 +81,20 @@ def test_stage_refuses(over, match):
     assert any(match in m for m in ci.overfit_controller_problems(_cfg(_stage(**over))))
 
 
+def test_twin_readout_needs_no_cadence():
+    st = Stage(_stage(replay_tether=None, fwd_rollout_every=0, twin_readout={'rows': 64}), 0)
+    assert st.twin_readout == {'rows': 64}
+
+
 @pytest.mark.parametrize('stage_over, top, match', [
     ({}, {'buffers': {'store': {'enabled': False}}}, 'act on the row store'),
     ({}, {'policy': {'kind': 'sde'}}, 'act on the row store'),
-    ({}, {'eval_period': 1000}, 'move only at evaluations'),
-    ({}, {'eval_period': 0}, 'move only at evaluations'),
-    ({'max_steps': None}, {'epochs': 100}, 'move only at evaluations'),
+    ({}, {'eval_period': 1000}, 'only at evaluations'),
+    ({}, {'eval_period': 0}, 'only at evaluations'),
+    ({'max_steps': None}, {'epochs': 100}, 'only at evaluations'),
+    ({'replay_tether': None, 'twin_readout': {'rows': 64}}, {'eval_period': 0}, 'only at evaluations'),
     ({'train_mode': 'bwd'}, {}, 'train_mode fused'),
-    ({'fracs': {'fwd': 0.0, 'bwd': 1.0, 'replay': 0.0}, 'store_refresh': None}, {}, 'needs fracs.replay > 0'),
+    ({'fracs': {'fwd': 0.0, 'bwd': 1.0, 'replay': 0.0}, 'twin_readout': None}, {}, 'needs fracs.replay > 0'),
     ({'fracs': {'fwd': 0.0, 'bwd': 0.0, 'replay': 1.0}, 'replay_tether': None}, {}, 'fracs.bwd > 0'),
     ({'bwd_sampling_mode': 'dataset', 'replay_tether': None}, {}, 'bwd_sampling_mode prior'),
 ])
@@ -90,10 +103,14 @@ def test_config_refuses(stage_over, top, match):
     assert any(match in m for m in msgs), msgs
 
 
-def test_sensor_only_blocks_are_accepted():
-    sensor = _stage(replay_tether={'floor': 0.0}, store_refresh={'sensor_rows': 4096})
+def test_the_twin_readout_alone_runs_outside_the_fused_step():
+    assert ci.overfit_controller_problems(_cfg(_stage(replay_tether=None, train_mode='bwd'))) == []
+
+
+def test_sensor_only_tether_is_accepted():
+    sensor = _stage(replay_tether={'floor': 0.0}, twin_readout={'rows': 64})
     st = Stage(sensor, 0)
-    assert st.replay_tether['floor'] == 0.0 and st.store_refresh['target'] == 0.0
+    assert st.replay_tether['floor'] == 0.0
     assert ci.overfit_controller_problems(_cfg(sensor)) == []
 
 
@@ -106,7 +123,7 @@ def test_a_stage_without_max_steps_runs_until_the_epochs_and_is_accepted():
 
 def test_fracs_carried_from_an_earlier_stage_count():
     """protocol.Stage carries fracs across a stage that omits them: the pairing rules read the carried ones."""
-    first = _stage(name='mle', replay_tether=None, store_refresh=None, fracs={'fwd': 0.0, 'bwd': 0.2, 'replay': 0.8})
+    first = _stage(name='mle', replay_tether=None, twin_readout=None, fracs={'fwd': 0.0, 'bwd': 0.2, 'replay': 0.8})
     second = _stage(name='tb')
     del second['fracs']
     cfg = _cfg()
@@ -114,3 +131,39 @@ def test_fracs_carried_from_an_earlier_stage_count():
     assert ci.overfit_controller_problems(cfg) == []
     first['fracs'] = {'fwd': 0.0, 'bwd': 0.0, 'replay': 1.0}
     assert any('fracs.bwd > 0' in m for m in ci.overfit_controller_problems(cfg))
+
+
+# ---- buffers.store.growth_per_step --------------------------------------------------------------------------------
+
+def _growth(value, **store):
+    cfg = _cfg()
+    cfg['buffers']['store'].update(store)
+    if value is not ...:
+        cfg['buffers']['store']['growth_per_step'] = value
+    return ci.growth_per_step_is_well_formed(cfg)
+
+
+@pytest.mark.parametrize('value', [..., None, 0, 0.0, 100.0, 2])
+def test_growth_per_step_absent_null_or_nonnegative_passes(value):
+    assert _growth(value) == []
+    assert ci.row_store_settings(_cfg())['growth_per_step'] is None
+
+
+@pytest.mark.parametrize('value, store, match', [
+    (-1.0, {}, 'finite number >= 0'),
+    (float('nan'), {}, 'finite number >= 0'),
+    (True, {}, 'finite number >= 0'),
+    ('100', {}, 'finite number >= 0'),
+    (100.0, {'enabled': False}, 'needs buffers.store.enabled true'),
+    (100.0, {'growth_every': 2}, 'growth_every'),
+])
+def test_growth_per_step_refusals(value, store, match):
+    v = _growth(value, **store)
+    assert len(v) == 1 and v[0].severity == ci.ERROR and match in v[0].detail, v
+
+
+def test_growth_per_step_off_the_nf_policy_is_refused():
+    cfg = _cfg(policy={'kind': 'sde'})
+    cfg['buffers']['store']['growth_per_step'] = 10.0
+    assert any('model.kind nf' in v.detail for v in ci.growth_per_step_is_well_formed(cfg))
+    assert any(v.rule == 'growth_per_step_is_well_formed' for v in ci.check(cfg))

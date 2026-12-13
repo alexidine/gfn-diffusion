@@ -99,7 +99,7 @@ In the equilibration stage of the canonical config the forward block is `fwd: { 
 
 ## Owner choices
 
-*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
+- **Priority (owner decision, 2026-12-13): the forward/stored (fwd:bwd) loss-share ratio is a knob to test in production.** Owner's words: "a major knob worth testing for us in production". Recorded only; no code follows from it.
 
 ## Config keys
 

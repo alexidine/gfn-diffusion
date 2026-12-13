@@ -1544,7 +1544,7 @@ def nf_aux_terms_are_well_formed(cfg: dict) -> list[Violation]:
 ROW_STORE_DEFAULTS = dict(enabled=False, bar=1.0, admit_reward_min=-200, cap_per_condition=50000, max_rows=200000,
                           eps=0.1, records_kept=8, kappa=1.0, floor_frac=0.25, uniform_frac=0.1, is_exponent=1.0,
                           refresh_chunk=8192, ram_gb=None, ram_frac=0.5, mle_draw='anchor', replay_weight='uniform',
-                          keep_rollouts=True, growth_every=1)
+                          keep_rollouts=True, growth_every=1, growth_per_step=None)
 #: the off-cadence rollout bars whose reading is a replay_buffer statistic the store never writes
 ROW_STORE_REFUSED_TRIGGERS = ('drift_std_max', 'ess_min', 'val_gap_max')
 #: keys of the previous row store: inert on a disabled block, refused on an enabled one
@@ -1944,6 +1944,30 @@ def train_molecules_is_well_formed(cfg: dict) -> list[Violation]:
     return []
 
 
+def growth_per_step_is_well_formed(cfg: dict) -> list[Violation]:
+    """buffers.store.growth_per_step is null or a finite number >= 0 (growth kicks owed per training step,
+    train.py::Modeller._owe_growth_per_step), and a set value needs the row store (buffers.store enabled, policy.kind
+    nf), whose growth it sets, and buffers.store.growth_every 1, which gates only the rollout-owed kicks it replaces.
+    Absence is judged: an unset key is null."""
+    v = _get(cfg, 'buffers.store.growth_per_step', None)
+    if v is None:
+        return []
+    rule = 'growth_per_step_is_well_formed'
+    if not _real(v) or v < 0:
+        return [Violation(ERROR, rule, f"buffers.store.growth_per_step {v!r} is not a finite number >= 0 or null")]
+    try:
+        s = row_store_settings(cfg)
+    except ValueError:
+        return []            # row_store_is_well_formed reports the block itself
+    if s is None or _get(cfg, 'policy.kind', 'sde') != 'nf':
+        return [Violation(ERROR, rule, f"buffers.store.growth_per_step {v} sets the row store's growth: needs "
+                                       f"buffers.store.enabled true and model.kind nf")]
+    if s['growth_every'] != 1:
+        return [Violation(ERROR, rule, f"buffers.store.growth_per_step {v} with growth_every {s['growth_every']!r}: "
+                                       f"growth_every gates the rollout-owed kicks growth_per_step replaces; set it 1")]
+    return []
+
+
 def live_temperature_range_is_well_formed(cfg: dict) -> list[Violation]:
     """noised_prior.live_temperature_range is null or [T_lo, T_hi] with 0 < T_lo <= T_hi (noised_prior.settings raises
     on any other value), and a set value needs buffers.store enabled: only the store route's MLE draw reads it
@@ -1967,23 +1991,25 @@ def live_temperature_range_is_well_formed(cfg: dict) -> list[Violation]:
 
 
 def overfit_controller_problems(cfg: dict) -> list[str]:
-    """Why an active stage's `replay_tether` or `store_refresh` block (protocol.Stage, overfit_control.py) cannot run in
-    this config, one message each; [] when no active stage sets either. `cfg` is a raw config dict in the resolved
-    model form (canonical_model_section). Refused: a stage that does not parse; either block off the row store
-    (buffers.store enabled, policy.kind nf); either block on a stage with no evaluation inside it (0 < eval_period <
-    max_steps, or 0 < eval_period < epochs for a stage with max_steps null, which runs until the epochs are spent), since
-    both controllers move only at evaluations; either block on a stage that is not train_mode fused (the gap sensor
-    and the re-kick hook run in fused_train_step); replay_tether on a stage whose effective replay fraction is not
-    above 0 (no stored on-policy row is trained on, so there is no gap to read); store_refresh on a stage whose
-    backward branch does not draw stored children (bwd_sampling_mode dataset, or an effective backward fraction not
-    above 0). The effective fractions are the stage's own `fracs`, or those of the last earlier active stage that sets
-    them (protocol.Stage carries fracs across a stage that omits them). Stage.__init__ refuses malformed values and the
+    """Why an active stage's `replay_tether` or `twin_readout` block (protocol.Stage, overfit_control.py) cannot run in
+    this config, or why it still sets the retired `store_refresh`, one message each; [] when no active stage sets any of
+    them. `cfg` is a raw config dict in the resolved model form (canonical_model_section). Refused: a stage that does
+    not parse (the retired key included); either block off the row store (buffers.store enabled, policy.kind nf);
+    either block on a stage with no evaluation inside it (0 < eval_period < max_steps, or 0 < eval_period < epochs for a
+    stage with max_steps null, which runs until the epochs are spent), since the tether moves and the readout reads only
+    at evaluations; replay_tether on a stage that is not train_mode fused (its sensor runs in fused_train_step) or whose
+    effective replay fraction is not above 0 (no stored on-policy row is trained on, so there is no gap to read);
+    twin_readout on a stage whose backward branch does not draw stored children (bwd_sampling_mode dataset, or an
+    effective backward fraction not above 0), since its stored twins are trained on only through that draw. The
+    effective fractions are the stage's own `fracs`, or those of the last earlier active stage that sets them
+    (protocol.Stage carries fracs across a stage that omits them). Stage.__init__ refuses malformed values and the
     cadence and temperature pairings; train.py::Modeller.init_row_store raises on every message here."""
     from protocol import Stage           # local: protocol imports this module back
     out = []
     stages = active_stages(cfg)
     for i, spec in enumerate(stages):
-        if not isinstance(spec, dict) or (spec.get('replay_tether') is None and spec.get('store_refresh') is None):
+        if not isinstance(spec, dict) or (spec.get('replay_tether') is None and spec.get('twin_readout') is None
+                                          and 'store_refresh' not in spec):
             continue
         name = spec.get('name')
         try:
@@ -1991,7 +2017,7 @@ def overfit_controller_problems(cfg: dict) -> list[str]:
         except Exception as e:
             out.append(f"stage {name!r}: {type(e).__name__}: {e}")
             continue
-        blocks = [k for k in ('replay_tether', 'store_refresh') if getattr(st, k) is not None]
+        blocks = [k for k in ('replay_tether', 'twin_readout') if getattr(st, k) is not None]
         try:
             store_on = row_store_settings(cfg) is not None
         except ValueError:
@@ -2005,12 +2031,12 @@ def overfit_controller_problems(cfg: dict) -> list[str]:
         else:
             bound = 'max_steps'
         if ep is None or not ep > 0 or (ms is not None and not ep < ms):
-            out.append(f"stage {name!r}: {' and '.join(blocks)} move only at evaluations: need 0 < eval_period < "
-                       f"{bound} (eval_period {_get(cfg, 'eval_period')}, max_steps {spec.get('max_steps')}, epochs "
+            out.append(f"stage {name!r}: {' and '.join(blocks)} move or read only at evaluations: need 0 < eval_period "
+                       f"< {bound} (eval_period {_get(cfg, 'eval_period')}, max_steps {spec.get('max_steps')}, epochs "
                        f"{_get(cfg, 'epochs')})")
-        if st.train_mode != 'fused':
-            out.append(f"stage {name!r}: {' and '.join(blocks)} run in the fused training step: need train_mode "
-                       f"fused, got {st.train_mode!r}")
+        if st.replay_tether is not None and st.train_mode != 'fused':
+            out.append(f"stage {name!r}: replay_tether runs in the fused training step: need train_mode fused, got "
+                       f"{st.train_mode!r}")
         fracs = {}
         for prev in reversed(stages[:i + 1]):
             if isinstance(prev, dict) and prev.get('fracs'):
@@ -2019,9 +2045,9 @@ def overfit_controller_problems(cfg: dict) -> list[str]:
         if st.replay_tether is not None and not (_num(fracs.get('replay')) or 0) > 0:
             out.append(f"stage {name!r}: replay_tether reads the gap on stored on-policy rows the replay branch trains "
                        f"on: needs fracs.replay > 0")
-        if st.store_refresh is not None and (st.bwd_sampling_mode == 'dataset'
-                                             or not (_num(fracs.get('bwd')) or 0) > 0):
-            out.append(f"stage {name!r}: store_refresh re-kicks the stored children the backward branch draws: needs "
+        if st.twin_readout is not None and (st.bwd_sampling_mode == 'dataset'
+                                            or not (_num(fracs.get('bwd')) or 0) > 0):
+            out.append(f"stage {name!r}: twin_readout stores children the backward branch trains on: needs "
                        f"bwd_sampling_mode prior and fracs.bwd > 0")
     return out
 
@@ -3534,6 +3560,8 @@ RULES = (
     overfit_controllers_are_well_formed,
     # every route; returns [] when noised_prior.train_molecules is null or absent
     train_molecules_is_well_formed,
+    # every route; returns [] when buffers.store.growth_per_step is null or absent
+    growth_per_step_is_well_formed,
     z_level_alpha_is_read,
     live_temperature_range_is_well_formed,
     # every route; returns [] when no active stage sets temperatures

@@ -430,6 +430,43 @@ def test_weighted_draw_follows_the_rule_within_a_uniform_condition():
         assert v == pytest.approx(expect[r], rel=1e-6)
 
 
+def test_draw_in_accepted_takes_draw_in_conditions_and_draw_accepted_rows():
+    """CrystalStore.draw_in_accepted: the target conditions in blocks of M as draw_in takes them, and within each the
+    rows at draw_accepted's law (chi-square against w / sum w, and a two-sample test against draw_accepted restricted to
+    the condition); no column written; the uniform rule is draw_in itself, on the same generator stream."""
+    from scipy.stats import chi2_contingency
+    st = _unequal_onpolicy()                                           # on-policy rows: 2, 7, 41 in conditions 0, 1, 2
+    hw = st.high_water
+
+    def rule(store, rows, step):
+        return ((rows % 4) + 1).double() / 4.0
+    before = {name: getattr(st, name)[:hw].clone() for name in ('draws', 'log_q', 'resid', 'q_step')}
+    B, M = 60000, 3
+    rows, missing = st.draw_in_accepted(ONPOLICY, [1, 2, 99], B, M, rule, 3)
+    assert rows.numel() == B and missing == pytest.approx(1 / 3)
+    c = st.cid[rows].long()
+    assert bool((c.reshape(-1, M) == c.reshape(-1, M)[:, :1]).all())     # one condition per block
+    assert torch.bincount(c, minlength=3).tolist() == [0, B // 2, B // 2]
+    assert bool((st.kind[rows] == ONPOLICY).all())
+    ref = st.draw_accepted(ONPOLICY, 3 * B, rule, 3)
+    for cond in (1, 2):
+        pool = torch.nonzero((st.kind[:hw] == ONPOLICY) & (st.cid[:hw] == cond)).flatten()
+        got = torch.bincount(rows[c == cond], minlength=hw)[pool].numpy()
+        assert chi_p(got, ((pool % 4) + 1).numpy()) > P_MIN
+        ref_got = torch.bincount(ref[st.cid[ref] == cond], minlength=hw)[pool].numpy()
+        assert chi2_contingency(np.stack([got, ref_got]))[1] > P_MIN
+    for name, v in before.items():
+        assert torch.equal(torch.nan_to_num(getattr(st, name)[:hw].float(), nan=-7.0),
+                           torch.nan_to_num(v.float(), nan=-7.0)), name
+    none, miss = st.draw_in_accepted(ONPOLICY, [99], 5, 1, rule, 3)
+    assert none is None and miss == 1.0
+    a, b = _unequal_onpolicy(), _unequal_onpolicy()
+    ra, ma = a.draw_in(ONPOLICY, [1, 2], 30, 3)
+    rb, mb = b.draw_in_accepted(ONPOLICY, [1, 2], 30, 3, uniform, 0)
+    assert torch.equal(ra, rb) and ma == mb
+    assert a.rng.bit_generator.state == b.rng.bit_generator.state
+
+
 def test_correction_restores_the_uniform_within_condition_mean():
     st = _unequal_onpolicy()
     def rule(store, rows, step):

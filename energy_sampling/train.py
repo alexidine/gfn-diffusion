@@ -5830,6 +5830,8 @@ class Modeller:
                     self.set_energy_coeffs()
 
                 step_type = self.train_logic(self.step_ind)
+                # the held-out-twin panel (stage.twin_readout), at the first step of a stage that sets it
+                self._twin_panel()
                 # captured BEFORE the step: an OOM slashes self.batch_size in
                 # handle_train_epoch_error, and the throughput denominator wants
                 # the size that was actually attempted at that cost
@@ -5868,7 +5870,6 @@ class Modeller:
                     self.z_level_fill()
                     self.z_calibration_tick(step_type)
                     self._store_grow()
-                    self._store_refresh()
                 self.times['train_step_end'] = time()
                 step_dt = self.times['train_step_end'] - self.times['train_step_start']
                 if not hasattr(self, '_recent_step_times'):
@@ -6871,8 +6872,8 @@ class Modeller:
 
         fwd_ran, fwd_active, fwd_z_pin = self._fwd_gates(deactivate_threshold,
                                                          force_refresh)
-        # the store refresh (stage.store_refresh) re-kicks after a training rollout step only (_store_refresh)
-        self._refresh_due = bool(fwd_ran and not fwd_z_pin)
+        # buffers.store.growth_per_step: kicks owed on this step, paid after it when it rolled out (_store_grow)
+        self._owe_growth_per_step(bool(fwd_ran))
         # FORWARD Z SIDECAR (stage.fwd_z_sidecar): on a rollout that is not a
         # z-pin, the forward loss joins the fused loss at weight 1, OUTSIDE the
         # frac mix (added beside the pooled term below). fwd has no frac on
@@ -7101,9 +7102,9 @@ class Modeller:
                                for k in sub_losses if weights[k] > 0}
 
         if fwd_ran and not fwd_z_pin:
-            # the overfit controllers' readings on a training rollout step (stage.replay_tether, stage.store_refresh;
-            # _replay_gap_sensor): before this rollout's rows are admitted, at the weights this step's losses read.
-            # Returns at once on a stage without either block.
+            # the replay-gap tether's readings on a training rollout step (stage.replay_tether; _replay_gap_sensor):
+            # before this rollout's rows are admitted, at the weights this step's losses read. Returns at once on a
+            # stage without the block.
             self._replay_gap_sensor(fwd_loss_dict, crystal_batch, discretizer)
 
         if fwd_ran:
@@ -10003,13 +10004,18 @@ class Modeller:
         file batch. With the store off, a parked sidecar entry of this run raises, because the run's next sidecar would
         drop its grown rows; another run's entry is cleared with a printed line."""
         stages = getattr(getattr(self, 'protocol', None), 'stages', None) or ()
-        if any(getattr(st, 'replay_tether', None) is not None or getattr(st, 'store_refresh', None) is not None
-               for st in stages):   # the row store's overfit controllers (config_invariants.overfit_controller_problems)
+        if any(getattr(st, 'replay_tether', None) is not None or getattr(st, 'twin_readout', None) is not None
+               for st in stages):   # the row store's overfit readings (config_invariants.overfit_controller_problems)
             from config_invariants import overfit_controller_problems
             from utils import _namespace_to_dict
             bad = overfit_controller_problems(_namespace_to_dict(self.args))
             if bad:
-                raise ValueError('stage replay_tether / store_refresh: ' + '; '.join(bad))
+                raise ValueError('stage replay_tether / twin_readout: ' + '; '.join(bad))
+        from config_invariants import growth_per_step_is_well_formed
+        from utils import _namespace_to_dict
+        bad = growth_per_step_is_well_formed(_namespace_to_dict(self.args))
+        if bad:
+            raise ValueError('; '.join(v.detail for v in bad))
         s = self.store_settings()
         if s is None:
             state = getattr(self, '_row_store_state', None)
@@ -10072,6 +10078,8 @@ class Modeller:
         self._store_draw_tally = None
         self._store_cfg = s
         self._growth_owed = 0
+        self._growth_dropped = 0.0
+        self._growth_pay = False
         self._store_growth = dict(kicks=0, unchanged=0, scored=0, in_window=0, out_of_box=0)
         self._eval_pool = crystal_store.RolloutPool(int(self.args.eval_num_samples))
         self._physical['gen'] = torch.Generator().manual_seed(int(self.args.seed) + int(getattr(self, 'step_ind', 0)))
@@ -10360,7 +10368,8 @@ class Modeller:
     def _store_admit(self, fwd_stats, sample_batch, origin, eval_row=False, drawable=True, durable=True):
         """Write every row of a scored rollout as an on-policy row; CrystalStore.add drops and counts non-finite rows.
         A training rollout (ORIGIN_ROLLOUT) owes one kick per row it wrote (_growth_kicks_due), on every
-        buffers.store.growth_every-th training rollout (_owe_growth).
+        buffers.store.growth_every-th training rollout (_owe_growth); under buffers.store.growth_per_step it owes none
+        (_owe_growth_per_step owes them by the step).
 
         Under buffers.store.keep_rollouts false a training rollout writes no row: it feeds the eval's trailing pool,
         lowers best_energy (invariant I6 counts every row given), owes kicks for its finite rows on the same cadence, and
@@ -10421,10 +10430,18 @@ class Modeller:
             self._eval_pool_add(fwd_stats, sample_batch)
         return written
 
+    def _growth_per_step(self):
+        """buffers.store.growth_per_step as a float, or None (absent or null: kicks are owed by rollout rows)."""
+        r = (getattr(self, '_store_cfg', None) or {}).get('growth_per_step')
+        return None if r is None else float(r)
+
     def _owe_growth(self, n):
         """Owe `n` growth kicks for this training rollout when it is the first of every buffers.store.growth_every
         training rollouts (1 = every one). The count is not checkpointed: a resume owes on its first rollout, so the
-        kick rate holds and only the phase of the cadence moves."""
+        kick rate holds and only the phase of the cadence moves. Under buffers.store.growth_per_step nothing is owed
+        here (_owe_growth_per_step)."""
+        if self._growth_per_step() is not None:
+            return
         every = int(self._store_cfg.get('growth_every', 1) or 1)
         k = self._growth_rollouts = int(getattr(self, '_growth_rollouts', 0)) + 1
         if (k - 1) % every == 0:
@@ -10559,20 +10576,70 @@ class Modeller:
         return self._heldout_panel
 
     def _growth_kicks_due(self):
-        """Kicks owed now: one per on-policy row each training rollout wrote, all paid after that rollout."""
+        """Kicks owed now: one per on-policy row each training rollout wrote, all paid after that rollout; under
+        buffers.store.growth_per_step the whole kicks of the per-step owed count (_owe_growth_per_step)."""
         return int(getattr(self, '_growth_owed', 0))
+
+    def _owe_growth_per_step(self, rolled):
+        """buffers.store.growth_per_step r (None: return at once; the rollout rows owe the kicks, _owe_growth). On a
+        fused training step of the row store: owe r kicks (the fraction carried in the owed count), capped at
+        r x (2 max(K, 1) - 1) + 1, K = the stage's fwd_rollout_every; the excess is dropped and counted
+        (store/growth_dropped). `rolled`: this step rolled out, so _store_grow pays the whole owed count after it.
+        Called from fused_train_step only: a bwd-mode step owes nothing.
+
+        Termination: nothing waits. The owed count stays in [0, r (2 max(K, 1) - 1) + 1] whether or not a rollout ever
+        comes, and a payment leaves only its fraction (< 1). A payment after a gap of g steps finds g r plus a fraction
+        owed. Under a cadence the period p is in [1, K] (the tether keeps round(k_eff) there) and moves only at an
+        evaluation (_overfit_controller_updates); the cadence is (step - anchor) % p == 0 (_fwd_gates). A gap that spans
+        no period change is at most p <= K; one that spans one change from p1 to p2 is at most (p1 - 1) + p2 <= 2K - 1.
+        So when evaluations are at least K steps apart the cap drops no kick; a gap spanning two or more changes (pulled-
+        forward evaluations closer than K), or the first step of a stage with a smaller K than the last, can drop, and
+        the drop is counted."""
+        r = self._growth_per_step()
+        if r is None or getattr(self, 'row_store', None) is None:
+            return
+        K = int(getattr(self.protocol.stage, 'fwd_rollout_every', 0) or 0)
+        cap = r * (2 * max(K, 1) - 1) + 1.0
+        owed = float(getattr(self, '_growth_owed', 0)) + r
+        if owed > cap * (1.0 + 1e-9):
+            self._growth_dropped = float(getattr(self, '_growth_dropped', 0.0)) + (owed - cap)
+        self._growth_owed = min(owed, cap)
+        self._growth_pay = bool(rolled)
 
     @torch.no_grad()
     def _store_grow(self):
         """Dataset growth: for each kick owed, a uniform condition, a uniform anchor of it, one physical kick and one
-        energy call, stored as a child with its parent link. A kick outside the load's packing or fixed energy window
-        (the frozen window_floor, not the falling best_energy) is stored undrawn. A row whose kick kept the anchor
-        spends no energy call and stores nothing. Both condition_log_z minima take the scored rows."""
+        energy call, stored as a child with its parent link (_grow_kicks). Without buffers.store.growth_per_step it pays
+        at most the store headroom per call, after every training step (the rollout rows owe the kicks); with it, it
+        pays only after a step _owe_growth_per_step marked as a rollout, the whole owed count in chunks of the
+        headroom.
+
+        Termination: headroom >= 1 (CrystalStore.__init__ refuses less), so each pass of the payment loop pays at least
+        one kick; the loop ends after ceil(owed / headroom) passes."""
         st = self.row_store
-        n = min(self._growth_kicks_due(), st.headroom) if st is not None else 0
-        if n <= 0:
+        if st is None:
             return
-        T = float(self.args.energy_config.temperature)
+        if self._growth_per_step() is None:
+            n = min(self._growth_kicks_due(), st.headroom)
+            if n > 0:
+                self._grow_kicks(n)
+            return
+        pay = bool(getattr(self, '_growth_pay', False))
+        self._growth_pay = False
+        if not pay:
+            return
+        n = self._growth_kicks_due()
+        while n > 0:
+            c = min(n, int(st.headroom))
+            self._grow_kicks(c)
+            n -= c
+
+    def _grow_kicks(self, n):
+        """n growth kicks: n anchors drawn condition-first (CrystalStore.draw), each kicked once (_kick_anchors) and the
+        kicks that left their anchor stored (_write_kicks). A kick outside the load's packing or fixed energy window
+        (the frozen window_floor, not the falling best_energy) is stored undrawn. A row whose kick kept the anchor
+        spends no energy call and stores nothing."""
+        st = self.row_store
         rows = st.draw(crystal_store.ANCHOR, n)
         x, kept = self._kick_anchors(rows)
         self._growth_owed -= n
@@ -10582,25 +10649,35 @@ class Modeller:
         rows, x = rows[~kept], x[~kept]
         if not rows.numel():
             return
+        written, in_window, finite = self._write_kicks(rows, x, 'growth')
+        tally['scored'] += int(written.numel())
+        tally['in_window'] += int((in_window & finite).sum())
+
+    def _write_kicks(self, rows, x, where):
+        """Score kicks x [n, d] of the anchor slots `rows` (_score_kicks, labelled `where`) and store them as children
+        (CHILD, ORIGIN_KICK, parent = the anchor, undrawn outside the windows). Both condition_log_z minima take the
+        finite rows. Returns (written [k] slots in input order of the finite rows, in_window [n], finite [n]); finite is
+        CrystalStore.add's test, so written[j] is the slot of the j-th finite row. At most the store headroom rows."""
+        st = self.row_store
+        T = float(self.args.energy_config.temperature)
         cid = st.cid[rows].long()
-        log_r, mol_energy, in_window, terms, scored = self._score_kicks(x, cid, 'growth')
+        log_r, mol_energy, in_window, terms, scored = self._score_kicks(x, cid, where)
         written = st.add(x, cid, crystal_store.CHILD, crystal_store.ORIGIN_KICK, log_r, mol_energy, int(self.step_ind),
                          parent=rows, undrawn=~in_window, **({'terms': terms} if terms is not None else {}))
         finite = torch.isfinite(log_r) & torch.isfinite(mol_energy) & torch.isfinite(x).all(1)
-        tally['scored'] += int(written.numel())
-        tally['in_window'] += int((in_window & finite).sum())
         energy = -log_r * T
         _, energy_phys = self._anchor_energy(scored, energy)
         self.condition_log_z.update_best_energy(cid[finite], energy[finite],
                                                 energy_phys=None if energy_phys is None else energy_phys[finite])
+        return written, in_window, finite
 
     def _score_kicks(self, x, cid, where):
         """One energy call on kicked chart rows x [n, d] of conditions cid [n], each on its condition's template at the
         run's temperature: (log_r [n], mol_energy [n], in_window [n] bool, terms [n, 4] or None, the scored batch).
         in_window: inside the load's packing window and, with noised_prior.window_kT, within window_kT x T of the
         condition's frozen window_floor (not the falling best_energy). terms on a store with the term columns, checked
-        against log R (_check_store_terms, labelled `where`). The scoring of _store_grow, _store_refresh and the
-        held-out twins of _overfit_panel."""
+        against log R (_check_store_terms, labelled `where`). The scoring of growth kicks (_write_kicks) and the
+        held-out twins of _twin_panel."""
         st, ef, T, dev = self.row_store, self.energy_function, float(self.args.energy_config.temperature), self.device
         np_cfg = self._noised_prior_settings
         mol = st.mol_batch(cid).to(dev)
@@ -10625,17 +10702,18 @@ class Modeller:
             self._check_store_terms(log_r, mol_energy, terms, log_T.detach().flatten().cpu(), where)
         return log_r, mol_energy, in_window, terms, scored
 
-    # ---- the overfit controllers of a store-route TB stage (stage.replay_tether, stage.store_refresh) -----------------
-    # Rules and their termination proofs: overfit_control.py. Both act only on the row store, on training rollout steps,
-    # and move only at evaluations (_overfit_controller_updates); absent blocks leave every path as it was.
+    # ---- the overfit readings of a store-route TB stage (stage.replay_tether, stage.twin_readout) -----------------
+    # Rules and their termination proofs: overfit_control.py. The tether acts only on the rollout cadence and moves
+    # only at evaluations (_overfit_controller_updates); the twin readout has no actuator. Absent blocks leave every
+    # path as it was.
 
     def _overfit_blocks(self):
-        """(replay_tether, store_refresh) of the current stage on the row store: each the stage's parsed block
+        """(replay_tether, twin_readout) of the current stage on the row store: each the stage's parsed block
         (protocol.Stage) or None; both None off the store."""
         stage = getattr(getattr(self, 'protocol', None), 'stage', None)
         if getattr(self, 'row_store', None) is None or stage is None:
             return None, None
-        return getattr(stage, 'replay_tether', None), getattr(stage, 'store_refresh', None)
+        return getattr(stage, 'replay_tether', None), getattr(stage, 'twin_readout', None)
 
     def _tether_state(self, K):
         """The tether's state {'stage', 'k_eff'} for the current stage (checkpointing.MODELLER_STATE_DEFAULTS
@@ -10655,27 +10733,6 @@ class Modeller:
         if tether is None or not tether['floor'] < 0:
             return K
         return OC.k_live(self._tether_state(K)['k_eff'])
-
-    def _refresh_n_max(self, r):
-        """store_refresh's bound on n: its n_max, or with n_max 0 the backward rows of fwd_rollout_every steps (batch
-        size x backward repeats x fwd_rollout_every)."""
-        if int(r['n_max']) > 0:
-            return int(r['n_max'])
-        return (int(self.batch_size) * max(1, int(self.mode_repeats('bwd')))
-                * int(self.protocol.stage.fwd_rollout_every))
-
-    def _refresh_state(self, r):
-        """The store refresh's state {'stage', 'n', 'carry', 'prev'} for the current stage
-        (checkpointing.MODELLER_STATE_DEFAULTS '_store_refresh_ctl'), started at the block's n (at most n_max under the
-        controller) with no carry and no previous reading when absent or another stage's."""
-        name = self.protocol.stage.name
-        st = getattr(self, '_store_refresh_ctl', None)
-        if not isinstance(st, dict) or st.get('stage') != name:
-            n0 = float(r['n'])
-            if r['target'] > 0:
-                n0 = min(n0, float(self._refresh_n_max(r)))
-            st = self._store_refresh_ctl = {'stage': name, 'n': n0, 'carry': 0.0, 'prev': None}
-        return st
 
     @torch.no_grad()
     def _store_rows_resid(self, x, cid, log_r, discretizer):
@@ -10704,24 +10761,41 @@ class Modeller:
             res.append(d['resid'].detach().float().flatten().cpu())
         return torch.cat(lpf), torch.cat(res)
 
+    def _replay_rule_rows_in(self, cids, R):
+        """(rows or None) of the gap sensor's stored side: R on-policy rows in each condition of `cids`, the conditions
+        in a random order (CrystalStore.draw_in_accepted), each row drawn within its condition by the replay branch's
+        row rule (buffers.store.replay_weight: uniform within the condition, or draw_accepted's accept rule for a rule of
+        crystal_store.UNCORRECTED_RULES). The store's generator advances; no column is written. Raises on a rule the
+        replay branch draws with a correction weight (CrystalStore.draw_weighted), which this draw does not apply."""
+        st = self.row_store
+        name = self._store_cfg.get('replay_weight', 'uniform')
+        rule = crystal_store.REPLAY_WEIGHTS[name]
+        if rule is not crystal_store.uniform and name not in crystal_store.UNCORRECTED_RULES:
+            raise RuntimeError(f"replay_tether: buffers.store.replay_weight {name!r} draws with a correction weight; "
+                               f"the gap sensor draws uniform or crystal_store.UNCORRECTED_RULES rules only")
+        rows, _ = st.draw_in_accepted(crystal_store.ONPOLICY, cids, int(np.asarray(cids).size) * R, R, rule,
+                                      int(getattr(self, 'step_ind', 0)))
+        return rows
+
     @torch.no_grad()
     def _replay_gap_sensor(self, fwd_stats, sample_batch, discretizer):
-        """A training rollout step's readings, appended to the interval the next evaluation drains
-        (_overfit_controller_updates). With either block on: the fresh misfit m, the median |resid| of this rollout's
-        finite rows at the level they were scored against (as Modeller._store_admit writes it). With replay_tether also:
-        the gap reading. Its fresh side is this rollout's finite rows whose condition holds a drawable on-policy row;
-        its stored side is repeats-fwd uniform on-policy rows of each of those conditions (CrystalStore.draw_in, the
-        store's own generator). Both sides are scored together by _store_rows_resid (one function, these weights, the
-        level the replay loss reads); the reading is (median |resid| stored) - (median |resid| fresh), skipped when a
-        side has fewer than overfit_control.GAP_MIN_ROWS finite rows. Each side's signed median resid is kept beside it
-        (a centre shift against the learned level moves the |resid| medians as a spread change does). No energy call;
-        the stored rows' draws columns are untouched."""
-        tether, refresh = self._overfit_blocks()
-        if tether is None and refresh is None:
+        """A training rollout step's readings under stage.replay_tether, appended to the interval the next evaluation
+        drains (_overfit_controller_updates): the fresh misfit m, the median |resid| of this rollout's finite rows at
+        the level they were scored against (as Modeller._store_admit writes it), and the gap reading. Its fresh side is
+        this rollout's finite rows whose condition holds a drawable on-policy row; its stored side is repeats-fwd
+        on-policy rows of each of those conditions drawn by the replay branch's row rule (_replay_rule_rows_in). Both
+        sides are scored together by _store_rows_resid (one function, these weights, the level the replay loss reads);
+        the reading is (median |resid| stored) - (median |resid| fresh), skipped when a side has fewer than
+        overfit_control.GAP_MIN_ROWS finite rows. Each side's signed median resid is kept beside it (a centre shift
+        against the learned level moves the |resid| medians as a spread change does), and the stored side's share of
+        rows with draws >= 1 and mean age (step - birth_step). No energy call; the stored rows' draws columns are
+        untouched."""
+        tether, _ = self._overfit_blocks()
+        if tether is None:
             return
         acc = getattr(self, '_ovf_acc', None)
         if acc is None:
-            acc = self._ovf_acc = {'m': [], 'gap': [], 'ef': [], 'er': [], 'cf': [], 'cr': []}
+            acc = self._ovf_acc = {'m': [], 'gap': [], 'ef': [], 'er': [], 'cf': [], 'cr': [], 'sd': [], 'sa': []}
         log_r = fwd_stats['log_r'].detach().float().flatten().cpu()
         log_pf = fwd_stats['log_pf'].detach().float().flatten().cpu()
         log_pb = fwd_stats['log_pb'].detach().float().flatten().cpu()
@@ -10730,8 +10804,6 @@ class Modeller:
         m = OC.median_abs((log_pf - log_pb) - (log_r - log_z))
         if m is not None:
             acc['m'].append(m)
-        if tether is None:
-            return
         st = self.row_store
         cid = fwd_stats.get('condition_id')
         if cid is None:
@@ -10745,7 +10817,7 @@ class Modeller:
             return
         ucid = torch.unique(cid[keep])
         R = max(1, int(self.mode_repeats('fwd')))
-        rows, _ = st.draw_in(crystal_store.ONPOLICY, ucid.numpy(), int(ucid.numel()) * R, R)
+        rows = self._replay_rule_rows_in(ucid.numpy(), R)
         if rows is None:
             return
         xs = torch.cat([x[keep], st.x[rows]])
@@ -10762,181 +10834,137 @@ class Modeller:
         if cf is not None and cr is not None:
             acc['cf'].append(cf)
             acc['cr'].append(cr)
-
-    def _refresh_rows(self, m):
-        """The m kicked children (kind CHILD, origin ORIGIN_KICK, drawable or not) with the most draws, ties broken by a
-        uniform key from the store's generator; fewer when fewer exist. The scan starts above the seed rows while the
-        seed is intact (no seed slot has been freed, so no kicked child sits below n_seed_kept)."""
-        st = self.row_store
-        first = int(st.n_seed_kept) if st.seed_intact else 0
-        hw = int(st.high_water)
-        if hw <= first:
-            return torch.zeros(0, dtype=torch.long)
-        elig = torch.nonzero((st.kind[first:hw] == crystal_store.CHILD)
-                             & (st.origin[first:hw] == crystal_store.ORIGIN_KICK)).flatten() + first
-        if not elig.numel():
-            return elig
-        key = st.draws[elig].double() + torch.from_numpy(st.rng.random(int(elig.numel())))
-        return elig[torch.topk(key, min(int(m), int(elig.numel()))).indices]
+        acc['sd'].append(float((st.draws[rows] >= 1).float().mean()))
+        acc['sa'].append(float((int(self.step_ind) - st.birth_step[rows].double()).mean()))
 
     @torch.no_grad()
-    def _store_refresh(self):
-        """The store refresh (stage.store_refresh), after a training rollout step (fused_train_step sets
-        _refresh_due): n re-kicks are owed per such step, the fraction carried; the owed count of the most-drawn kicked
-        children (_refresh_rows) are each kicked afresh from their own anchor by the store's growth law
-        (_kick_anchors), scored (_score_kicks, in chunks of the store headroom) and rewritten in place
-        (CrystalStore.replace_children), keeping slot, condition and parent. A kick that kept its anchor spends no
-        energy call and leaves the row as it was; a non-finite score leaves it too. Both condition_log_z minima take
-        the finite scored rows. One pass, no retry: at most the owed count of energy rows."""
-        due = bool(getattr(self, '_refresh_due', False))
-        self._refresh_due = False
-        _, r = self._overfit_blocks()
-        if not due or r is None:
-            return
-        ctl = self._refresh_state(r)
-        ctl['carry'] += float(ctl['n'])
-        m = int(math.floor(ctl['carry']))
-        ctl['carry'] -= m
-        if m <= 0:
-            return
-        st = self.row_store
-        T = float(self.args.energy_config.temperature)
-        tally = getattr(self, '_refresh_tally', None)
-        if tally is None:
-            tally = self._refresh_tally = dict(picked=0, kept=0, rows=0, rewritten=0, nonfinite=0, in_window=0)
-        rows = self._refresh_rows(m)
-        if not rows.numel():
-            return
-        x, kept = self._kick_anchors(st.parent[rows].long())
-        tally['picked'] += int(rows.numel())
-        tally['kept'] += int(kept.sum())
-        rows, x = rows[~kept], x[~kept]
-        step = int(self.step_ind)
-        for lo in range(0, int(rows.numel()), int(st.headroom)):
-            r_, x_ = rows[lo:lo + int(st.headroom)], x[lo:lo + int(st.headroom)]
-            cid = st.cid[r_].long()
-            log_r, mol_energy, in_window, terms, scored = self._score_kicks(x_, cid, 'refresh')
-            tally['rows'] += int(r_.numel())
-            ok = torch.isfinite(log_r) & torch.isfinite(mol_energy) & torch.isfinite(x_).all(1)
-            tally['nonfinite'] += int((~ok).sum())
-            if bool(ok.any()):
-                tally['rewritten'] += st.replace_children(r_[ok], x_[ok], log_r[ok], mol_energy[ok], step, ~in_window[ok],
-                                                          terms=None if terms is None else terms[ok])
-                tally['in_window'] += int((in_window & ok).sum())
-            energy = -log_r * T
-            _, energy_phys = self._anchor_energy(scored, energy)
-            self.condition_log_z.update_best_energy(cid[ok], energy[ok],
-                                                    energy_phys=None if energy_phys is None else energy_phys[ok])
+    def _twin_panel(self):
+        """The held-out-twin panel of the current stage's twin_readout ({slots, parent, birth, twin_x, twin_log_r,
+        twin_ok, step, stage}), or None without the block. Built once, at the start of the first step of a stage that
+        sets it (the training loop calls this before each step; a later call returns the panel), and kept in the buffer
+        sidecar (checkpointing.Checkpointer.buffer_state), so the run's own resume reads the same pairs. A panel of
+        another stage, or one without `birth` and `stage`, is replaced.
 
-    def _overfit_panel(self, S):
-        """The held-out-twin panel ({slots, parent, twin_x, twin_log_r, twin_ok, step}), built once at the first
-        evaluation that finds overfit_control.PANEL_MIN_ROWS drawable kicked children, then kept (and saved in the
-        buffer sidecar, checkpointing.Checkpointer.buffer_state): min(S, eligible) slots drawn uniformly without
-        replacement by the store's generator; each slot's twin is one independent kick of its parent anchor
-        (_kick_anchors), scored once (_score_kicks; S energy rows at most, counted in store/twin_rows). twin_ok: the
-        twin left its anchor, scored finite and is inside the store's windows. A re-kicked slot keeps its parent, so
-        its twin stays a held-out draw of the same law. None (printed) while too few rows are eligible."""
+        rows N: N anchors drawn condition-first by the store's generator (CrystalStore.draw, the growth law's draw),
+        each kicked twice by the growth kick law (_kick_anchors, the run's kick generator). The first kick is stored as
+        an ordinary kicked child (_write_kicks, CHILD / ORIGIN_KICK, undrawn outside the windows, in chunks of the
+        store headroom); the second is the held-out twin, scored (_score_kicks) and kept only here. A kick that kept its
+        anchor spends no energy call: its child has no slot (-1) or its twin is not ok. twin_ok: the twin left its
+        anchor, scored finite and is inside the windows. A slot written twice within the build (a thin inside a later
+        chunk's add freed and reused it) keeps only its last entry. The energy rows scored are added to _twin_rows
+        (store/twin_rows). Nothing ever re-kicks a panel row. One pass, no retry: at most 2N energy rows."""
+        _, tw = self._overfit_blocks()
+        if tw is None:
+            return None
+        name = self.protocol.stage.name
         panel = getattr(self, '_ovf_panel', None)
-        if isinstance(panel, dict):
+        if isinstance(panel, dict) and panel.get('stage') == name and 'birth' in panel:
             return panel
         st = self.row_store
-        first = int(st.n_seed_kept) if st.seed_intact else 0
-        hw = int(st.high_water)
-        elig = torch.nonzero((st.kind[first:hw] == crystal_store.CHILD)
-                             & (st.origin[first:hw] == crystal_store.ORIGIN_KICK)
-                             & ((st.flags[first:hw] & crystal_store.UNDRAWN) == 0)).flatten() + first
-        if elig.numel() < OC.PANEL_MIN_ROWS:
-            print(f"overfit panel: {int(elig.numel())} of {OC.PANEL_MIN_ROWS} drawable kicked children needed; no "
-                  f"reading at step {int(self.step_ind)}", flush=True)
-            return None
-        k = min(int(S), int(elig.numel()))
-        slots = elig[torch.from_numpy(st.rng.choice(int(elig.numel()), k, replace=False).astype(np.int64))]
-        parent = st.parent[slots].long()
-        twin_x, kept = self._kick_anchors(parent)
-        ok = ~kept
-        twin_log_r = torch.full((k,), float('nan'))
+        N, H = int(tw['rows']), int(st.headroom)
+        parent = st.draw(crystal_store.ANCHOR, N)
+        child_x, kept_c = self._kick_anchors(parent)
+        twin_x, kept_t = self._kick_anchors(parent)
+        slots = torch.full((N,), -1, dtype=torch.long)
+        scored = 0
+        at = torch.nonzero(~kept_c).flatten()
+        for lo in range(0, int(at.numel()), H):
+            a = at[lo:lo + H]
+            written, _, finite = self._write_kicks(parent[a], child_x[a], 'twin child')
+            slots[a[finite]] = written.long()
+            scored += int(a.numel())
+        s = slots.numpy()
+        idx = np.flatnonzero(s >= 0)
+        if idx.size:
+            _, last_rev = np.unique(s[idx][::-1], return_index=True)
+            keep = np.zeros(N, dtype=bool)
+            keep[idx[idx.size - 1 - last_rev]] = True
+            slots[torch.from_numpy(~keep & (s >= 0))] = -1
+        twin_log_r = torch.full((N,), float('nan'))
+        ok = ~kept_t
         at = torch.nonzero(ok).flatten()
-        for lo in range(0, int(at.numel()), int(st.headroom)):
-            a = at[lo:lo + int(st.headroom)]
-            log_r, mol_energy, in_window, _, _ = self._score_kicks(twin_x[a], st.cid[slots[a]].long(), 'twin')
+        for lo in range(0, int(at.numel()), H):
+            a = at[lo:lo + H]
+            log_r, mol_energy, in_window, _, _ = self._score_kicks(twin_x[a], st.cid[parent[a]].long(), 'twin')
             twin_log_r[a] = log_r
             ok[a] &= in_window & torch.isfinite(log_r) & torch.isfinite(mol_energy)
-        self._twin_rows = int(getattr(self, '_twin_rows', 0)) + int(at.numel())
-        panel = self._ovf_panel = dict(slots=slots, parent=parent, twin_x=twin_x, twin_log_r=twin_log_r, twin_ok=ok,
-                                       step=int(self.step_ind))
-        print(f"overfit panel built at step {int(self.step_ind)}: {k} of {int(elig.numel())} drawable kicked children, "
-              f"{int(at.numel())} twins scored, {int(ok.sum())} in window", flush=True)
+            scored += int(a.numel())
+        birth = torch.full((N,), -1, dtype=torch.long)
+        has = slots >= 0
+        birth[has] = st.birth_step[slots[has]].long()
+        self._twin_rows = int(getattr(self, '_twin_rows', 0)) + scored
+        panel = self._ovf_panel = dict(slots=slots, parent=parent, birth=birth, twin_x=twin_x, twin_log_r=twin_log_r,
+                                       twin_ok=ok, step=int(self.step_ind), stage=name)
+        print(f"twin readout panel built at step {int(self.step_ind)} (stage {name}): {N} anchors, {int(has.sum())} "
+              f"children stored, {int(ok.sum())} twins in window, {scored} energy rows", flush=True)
         return panel
 
     @torch.no_grad()
     def _overfit_readouts(self, discretizer):
-        """At an evaluation of a stage with store_refresh.sensor_rows > 0, on the weights the readouts read (the weight
-        average when there is one): the held-out-twin reading o. A pair is valid when its slot still holds a drawable
-        kicked child of the recorded parent and its twin is ok; d = [log q(x) - log R(x)] - [log q(x~) - log R(x~)]
-        (log Z(c) cancels within a pair; _store_rows_resid's log_pf). o = median d over the valid pairs whose stored
-        row has been trained on (draws >= 1 since it was written; a re-kick resets draws, so a re-kicked slot drops out
-        until it is drawn again), none below PANEL_MIN_ROWS of them (overfit_control.twin_reading): a pair whose row
-        was never drawn reads zero-centred noise, and on a store whose backward branch reaches each kicked child well
-        under once per run those pairs would hold o at 0 whatever the drawn rows do. The median over every valid pair
-        is published beside it as detail. No energy call after the panel is built. store/overfit_nats (o, when it
-        exists), store/overfit_all_nats, store/overfit_pairs (drawn valid pairs), store/overfit_pairs_all,
-        store/twin_rows."""
-        self._ovf_reading = None
-        _, r = self._overfit_blocks()
-        if r is None or int(r['sensor_rows']) <= 0:
+        """At an evaluation of a stage with twin_readout, on the weights the readouts read (the weight average when
+        there is one): the held-out-twin reading. A pair is valid when its slot is live (below high_water) and still
+        holds a drawable kicked child of the recorded parent with the recorded birth step, and its twin is ok;
+        d = [log q(x) - log R(x)] - [log q(x~) - log R(x~)] (log Z(c) cancels within a pair; _store_rows_resid's
+        log_pf). store/overfit_nats = median d over every valid pair (overfit_control.twin_reading: none below
+        PANEL_MIN_ROWS pairs); store/overfit_drawn_share = share of valid pairs whose child has draws >= 1; detail:
+        store/overfit_drawn_nats = median d over those drawn pairs (none below PANEL_MIN_ROWS of them),
+        store/overfit_pairs = valid pairs, store/twin_rows = the panel's energy rows over the run. No energy call. One
+        line is printed."""
+        _, tw = self._overfit_blocks()
+        if tw is None:
             return {}
-        panel = self._overfit_panel(int(r['sensor_rows']))
-        out = {}
-        n_all = n_drawn = 0
-        if panel is not None:
-            st, s = self.row_store, panel['slots']
-            valid = (panel['twin_ok'] & (st.kind[s] == crystal_store.CHILD)
-                     & (st.origin[s] == crystal_store.ORIGIN_KICK) & (st.parent[s].long() == panel['parent'])
-                     & ((st.flags[s] & crystal_store.UNDRAWN) == 0))
-            v = torch.nonzero(valid).flatten()
-            n_all = int(v.numel())
-            if n_all >= OC.PANEL_MIN_ROWS:
-                sv = s[v]
-                cid = st.cid[sv].long()
-                ls = torch.cat([st.log_r[sv], panel['twin_log_r'][v]])
-                lpf, _ = self._store_rows_resid(torch.cat([st.x[sv], panel['twin_x'][v]]), torch.cat([cid, cid]), ls,
-                                                discretizer)
-                d = (lpf[:n_all] - ls[:n_all]) - (lpf[n_all:] - ls[n_all:])
-                o_all, _ = OC.twin_reading(d)
-                if o_all is not None:
-                    out['store/overfit_all_nats'] = o_all
-                drawn = st.draws[sv] >= 1
-                o, n_drawn = OC.twin_reading(d[drawn])
-                if o is not None:
-                    out['store/overfit_nats'] = o
-                    self._ovf_reading = o
-            else:
-                n_drawn = int((st.draws[s[v]] >= 1).sum()) if n_all else 0
-            print(f"overfit panel at step {int(self.step_ind)}: {n_all} of {int(s.numel())} pairs valid, {n_drawn} "
-                  f"of them trained on; reading "
-                  + (f"{self._ovf_reading:.4g} nats" if self._ovf_reading is not None
-                     else f"none (needs {OC.PANEL_MIN_ROWS} trained-on pairs)")
-                  + (f", all valid pairs {out['store/overfit_all_nats']:.4g} nats"
-                     if 'store/overfit_all_nats' in out else ''), flush=True)
-        out['store/overfit_pairs'] = float(n_drawn)
-        out['store/overfit_pairs_all'] = float(n_all)
-        out['store/twin_rows'] = float(getattr(self, '_twin_rows', 0))
+        out = {'store/twin_rows': float(getattr(self, '_twin_rows', 0))}
+        panel = getattr(self, '_ovf_panel', None)
+        step = int(self.step_ind)
+        if not (isinstance(panel, dict) and panel.get('stage') == self.protocol.stage.name and 'birth' in panel):
+            print(f"twin readout at step {step}: no panel for this stage yet", flush=True)
+            out['store/overfit_pairs'] = 0.0
+            return out
+        st, s = self.row_store, panel['slots']
+        live = (s >= 0) & (s < int(st.high_water))
+        sc = torch.where(live, s, torch.zeros_like(s))
+        valid = (live & panel['twin_ok'] & (st.kind[sc] == crystal_store.CHILD)
+                 & (st.origin[sc] == crystal_store.ORIGIN_KICK) & (st.parent[sc].long() == panel['parent'])
+                 & (st.birth_step[sc].long() == panel['birth']) & ((st.flags[sc] & crystal_store.UNDRAWN) == 0))
+        v = torch.nonzero(valid).flatten()
+        n = int(v.numel())
+        out['store/overfit_pairs'] = float(n)
+        o = o_drawn = share = None
+        n_drawn = 0
+        if n:
+            sv = s[v]
+            drawn = st.draws[sv] >= 1
+            n_drawn = int(drawn.sum())
+            share = n_drawn / n
+            out['store/overfit_drawn_share'] = share
+        if n >= OC.PANEL_MIN_ROWS:
+            cid = st.cid[sv].long()
+            ls = torch.cat([st.log_r[sv], panel['twin_log_r'][v]])
+            lpf, _ = self._store_rows_resid(torch.cat([st.x[sv], panel['twin_x'][v]]), torch.cat([cid, cid]), ls,
+                                            discretizer)
+            d = (lpf[:n] - ls[:n]) - (lpf[n:] - ls[n:])
+            o, _ = OC.twin_reading(d)
+            if o is not None:
+                out['store/overfit_nats'] = o
+            o_drawn, _ = OC.twin_reading(d[drawn])
+            if o_drawn is not None:
+                out['store/overfit_drawn_nats'] = o_drawn
+        fmt = lambda x: 'none' if x is None else f'{x:.4g}'
+        print(f"twin readout at step {step}: {n} of {int(s.numel())} pairs valid, {n_drawn} drawn (share "
+              f"{fmt(share)}); median d {fmt(o)} nats over all valid pairs, {fmt(o_drawn)} over drawn pairs "
+              f"(each needs {OC.PANEL_MIN_ROWS})", flush=True)
         return out
 
     def _overfit_controller_updates(self):
         """Once per evaluation, before the stage transition (_eval_wrapup): drains the interval's rollout-step readings
-        (_replay_gap_sensor) and moves the current stage's controllers. m = the interval mean fresh misfit, g = the
-        interval mean gap (None without a reading). replay_tether with floor < 0: k_eff by overfit_control.tether_update
-        against floor_t = overfit_control.tether_floor. store_refresh with target > 0: n by
-        overfit_control.refresh_update on this evaluation's held-out-twin reading (_overfit_readouts) against
-        tau = overfit_control.refresh_target, bounded by _refresh_n_max. A missing reading holds. The readouts are
-        returned and one line per controller is printed."""
-        tether, r = self._overfit_blocks()
+        (_replay_gap_sensor) and moves the current stage's replay_tether. m = the interval mean fresh misfit, g = the
+        interval mean gap (None without a reading). With floor < 0: k_eff by overfit_control.tether_update against
+        floor_t = overfit_control.tether_floor. A missing reading holds. The readouts are returned and one line is
+        printed."""
+        tether, _ = self._overfit_blocks()
         acc = getattr(self, '_ovf_acc', None) or {}
         self._ovf_acc = None
-        o = getattr(self, '_ovf_reading', None)
-        self._ovf_reading = None
-        if tether is None and r is None:
+        if tether is None:
             return {}
         out = {}
         m = OC.interval_mean(acc.get('m', []))
@@ -10945,42 +10973,26 @@ class Modeller:
             out['fwd/misfit_med_nats'] = m
         K = int(self.protocol.stage.fwd_rollout_every)
         fmt = lambda v: 'none' if v is None else f'{v:.4g}'
-        if tether is not None:
-            out['replay/gap_readings'] = float(len(acc.get('gap', [])))
-            if g is not None:
-                out['replay/gap_nats'] = g
-                out['replay/misfit_med_nats'] = OC.interval_mean(acc['er'])
-            if acc.get('cf'):
-                out['fwd/resid_signed_med_nats'] = OC.interval_mean(acc['cf'])
-                out['replay/resid_signed_med_nats'] = OC.interval_mean(acc['cr'])
-            ts = self._tether_state(K)
-            line = (f"replay tether at step {int(self.step_ind)}: gap {fmt(g)} nats over "
-                    f"{len(acc.get('gap', []))} rollout steps, fresh misfit {fmt(m)} nats")
-            if tether['floor'] < 0:
-                ft = OC.tether_floor(tether['floor'], tether['floor_rel'], m)
-                ts['k_eff'], act = OC.tether_update(ts['k_eff'], g, ft, K)
-                out['replay/gap_floor_nats'] = ft
-                out['tether/act'] = float(act)
-                line += f", floor {ft:.4g}: {('hold', 'tighten', 'release')[act]}"
-            out['tether/k_eff'] = ts['k_eff']
-            print(line + f"; k_eff {ts['k_eff']:.4g} (rollout every {OC.k_live(ts['k_eff'])} of max {K})", flush=True)
-        if r is not None:
-            rs = self._refresh_state(r)
-            line = f"store refresh at step {int(self.step_ind)}: reading {fmt(o)} nats"
-            if r['target'] > 0:
-                tau = OC.refresh_target(r['target'], r['target_rel'], m)
-                rs['n'], act = OC.refresh_update(rs['n'], o, rs['prev'], tau, self._refresh_n_max(r))
-                if o is not None and math.isfinite(o):
-                    rs['prev'] = o
-                out['store/overfit_target_nats'] = tau
-                out['store/refresh_act'] = float(act)
-                line += f", target {tau:.4g}: {('hold', 'attack', 'release')[act]}"
-            out['store/refresh_n'] = rs['n']
-            t = getattr(self, '_refresh_tally', None) or {}
-            for key in ('rows', 'picked', 'kept', 'rewritten', 'nonfinite', 'in_window'):
-                out[f'store/refresh_{key}'] = float(t.get(key, 0))
-            print(line + f"; n {rs['n']:.4g} re-kicks per rollout step, {t.get('rows', 0)} energy rows so far",
-                  flush=True)
+        out['replay/gap_readings'] = float(len(acc.get('gap', [])))
+        if g is not None:
+            out['replay/gap_nats'] = g
+            out['replay/misfit_med_nats'] = OC.interval_mean(acc['er'])
+            out['replay/gap_stored_drawn_share'] = OC.interval_mean(acc.get('sd', []))
+            out['replay/gap_stored_age_steps'] = OC.interval_mean(acc.get('sa', []))
+        if acc.get('cf'):
+            out['fwd/resid_signed_med_nats'] = OC.interval_mean(acc['cf'])
+            out['replay/resid_signed_med_nats'] = OC.interval_mean(acc['cr'])
+        ts = self._tether_state(K)
+        line = (f"replay tether at step {int(self.step_ind)}: gap {fmt(g)} nats over "
+                f"{len(acc.get('gap', []))} rollout steps, fresh misfit {fmt(m)} nats")
+        if tether['floor'] < 0:
+            ft = OC.tether_floor(tether['floor'], tether['floor_rel'], m)
+            ts['k_eff'], act = OC.tether_update(ts['k_eff'], g, ft, K)
+            out['replay/gap_floor_nats'] = ft
+            out['tether/act'] = float(act)
+            line += f", floor {ft:.4g}: {('hold', 'tighten', 'release')[act]}"
+        out['tether/k_eff'] = ts['k_eff']
+        print(line + f"; k_eff {ts['k_eff']:.4g} (rollout every {OC.k_live(ts['k_eff'])} of max {K})", flush=True)
         return out
 
     @torch.no_grad()
@@ -11236,6 +11248,8 @@ class Modeller:
         out.update({'store/kicks_owed': self._growth_kicks_due(), 'store/kicks_drawn': g['kicks'],
                     'store/kicks_scored': g['scored'], 'store/kicks_unchanged': g['unchanged'],
                     'store/rows_out_of_box': g['out_of_box']})
+        if self._growth_per_step() is not None:
+            out['store/growth_dropped'] = float(getattr(self, '_growth_dropped', 0.0))
         if g['scored']:
             out['store/kick_in_window_frac'] = g['in_window'] / g['scored']
         out.update(self._store_draw_readouts())
@@ -13691,7 +13705,7 @@ class Modeller:
             metrics.update(fig_dict)
 
         metrics.update(self.density_readouts())
-        # the held-out-twin overfit reading (stage.store_refresh), on the weights this readout reads
+        # the held-out-twin overfit reading (stage.twin_readout), on the weights this readout reads
         metrics.update(self._overfit_readouts(eval_discretizer))
         return metrics, fwd_stats, sample_batch, fresh_rows
 
@@ -13752,8 +13766,8 @@ class Modeller:
             elif torch.is_tensor(metrics[key]):
                 metrics[key] = loggable_array(metrics[key].detach().cpu().numpy())
 
-        # the overfit controllers' updates (stage.replay_tether, stage.store_refresh), BEFORE maybe_advance: they act
-        # on the stage whose interval produced the readings
+        # the replay-gap tether's update (stage.replay_tether), BEFORE maybe_advance: it acts on the stage whose
+        # interval produced the readings
         metrics.update(self._overfit_controller_updates())
 
         # the eval rollout as a Z measurement -- BEFORE maybe_advance, so it

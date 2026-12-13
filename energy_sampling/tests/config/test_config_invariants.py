@@ -1443,6 +1443,22 @@ def test_train_molecules_is_refused_malformed_or_off_the_store_route(canonical):
         assert _fires(cfg, rule, severity=ERROR), bad
 
 
+def test_growth_per_step_is_refused_malformed_or_off_the_store_route(canonical):
+    """buffers.store.growth_per_step: null or a finite number >= 0, and a set value only on the row store (enabled,
+    model.kind nf). Full coverage: tests/config/test_overfit_controllers.py."""
+    rule = 'growth_per_step_is_well_formed'
+    cfg = copy.deepcopy(canonical)
+    assert cfg['buffers']['store'].get('growth_per_step') is None and not _fires(cfg, rule)
+    cfg['buffers']['store']['growth_per_step'] = 100.0
+    assert ci.row_store_settings(cfg) is None and _fires(cfg, rule, severity=ERROR)   # store off
+    cfg['buffers']['store'] = {'enabled': True, 'ram_gb': 16, 'growth_per_step': 100.0}
+    cfg['policy']['kind'] = 'nf'
+    assert not _fires(cfg, rule)
+    for bad in (-1.0, float('inf'), True, '100'):
+        cfg['buffers']['store']['growth_per_step'] = bad
+        assert _fires(cfg, rule, severity=ERROR), bad
+
+
 def test_live_temperature_range_is_refused_malformed_or_off_the_store_route(canonical):
     """noised_prior.live_temperature_range: null or [T_lo, T_hi] with 0 < T_lo <= T_hi, and a set value only with
     buffers.store enabled. Full coverage: tests/crystal/test_kick_temperature_first.py."""

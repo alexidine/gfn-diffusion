@@ -35,17 +35,14 @@ MODELLER_STATE_DEFAULTS = {
     # rows the dataset-mode MLE draw has taken from prior_dataset (data/mle_passes = this / its rows); rides in the
     # checkpoint so a resumed MLE stage keeps counting its passes over the fixed set
     '_mle_rows_drawn': 0,
-    # the row store's overfit controllers (train.py::Modeller._tether_state, ._refresh_state): {'stage', 'k_eff'} and
-    # {'stage', 'n', 'carry', 'prev'}, None until a stage with replay_tether / store_refresh first reads them. A
-    # resume keeps the rollout period and re-kick count the run had reached; a state of another stage, or a block
-    # the resumed config no longer sets, restarts the controller at its configured start. A divergence rewind
-    # restores the values the checkpoint carried.
+    # the replay-gap tether (train.py::Modeller._tether_state): {'stage', 'k_eff'}, None until a stage with
+    # replay_tether first reads it. A resume keeps the rollout period the run had reached; a state of another stage, or
+    # a block the resumed config no longer sets, restarts it at fwd_rollout_every. A divergence rewind restores the
+    # value the checkpoint carried.
     '_rp_tether': None,
-    '_store_refresh_ctl': None,
-    # their cumulative energy-row counters (store/twin_rows; store/refresh_rows and the rest of the re-kick tally), so
-    # a resumed or requeued arm reports its whole cost, not the cost since its last launch
+    # the twin readout's cumulative energy-row count (store/twin_rows), so a resumed or requeued arm reports its whole
+    # cost, not the cost since its last launch
     '_twin_rows': 0,
-    '_refresh_tally': None,
     # z_level_fill's absorber (z_calibration.fill_mode: absorb): the running
     # uncertainty of log Z and the step of the last applied measurement. They
     # ride in the checkpoint so a resume or a rewind does not re-snap to the
@@ -517,8 +514,8 @@ class Checkpointer:
             # same rows; None until it is built
             'boltzmann_panel': (getattr(m, '_boltzmann_panel', None)
                                 if isinstance(getattr(m, '_boltzmann_panel', None), dict) else None),
-            # the held-out-twin panel of the store refresh's overfit reading (Modeller._overfit_panel), so the run's own
-            # resume reads the same pairs; None until it is built
+            # the held-out-twin panel of the twin readout (Modeller._twin_panel), so the run's own resume reads the same
+            # pairs; None until it is built
             'overfit_panel': (getattr(m, '_ovf_panel', None)
                               if isinstance(getattr(m, '_ovf_panel', None), dict) else None),
         }
