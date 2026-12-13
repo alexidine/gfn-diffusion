@@ -163,7 +163,8 @@ class CheckResult:
 def series(run, key: str) -> Optional[tuple]:
     """`(steps, values)` for a key, or None.
 
-    History first, then the SUMMARY as a single-point series. The summary
+    History first, then the SUMMARY, then the CONFIG, as a single-point series
+    (the crystal trainer writes its settings to the config from 2026-12-13). The
     fallback is load-bearing rather than a convenience: `loss_coeffs/*` is a
     change-only channel -- the trainer emits a setting only when a stage
     transition moved it -- so those series carry one or two points and the local
@@ -174,9 +175,9 @@ def series(run, key: str) -> Optional[tuple]:
         s, v = run.history[key]
         if len(s):
             return np.asarray(s, float), np.asarray(v, float)
-    v = run.summary.get(key)
-    if isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(v):
-        return np.asarray([run.last_step], float), np.asarray([float(v)], float)
+    for v in (run.summary.get(key), (run.config or {}).get(key)):   # the config: the crystal trainer's settings
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(v):
+            return np.asarray([run.last_step], float), np.asarray([float(v)], float)
     return None
 
 

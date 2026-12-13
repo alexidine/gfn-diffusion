@@ -58,7 +58,7 @@ def test_tb_sets_publish_under_the_five_eval_set_names():
     assert P.published_name('eval_bwd/mle_heldout_rows_p90') == 'eval_bwd_heldout/mle_p90'
     assert P.published_name('eval_bwd/mle_heldout_gap') == 'eval_bwd_heldout/mle_gap'
     assert P.published_name('eval_bwd_test/tb_resid') == 'eval_bwd_test/tb_resid'
-    assert P.published_name('sg14/eval_fwd/jensen_z') == 'sg14/eval_fwd_train/logz_meanlog'
+    assert P.published_name('sg14/eval_fwd/jensen_z') == 'sg/eval_fwd_train/logz_meanlog_sg14'
 
 
 def test_tb_statistics_one_list_estimator_in_the_log_z_name():
@@ -80,7 +80,7 @@ def test_logw_std_gives_way_to_the_within_condition_spread():
 
 def test_level3_sample_match_store_xcond_names():
     assert P.published_name('Excess Energy Nats P50') == 'sample/excess_kT_p50'
-    assert P.published_name('sg14/Reasonable Sample Fraction') == 'sg14/sample/reasonable_frac'
+    assert P.published_name('sg14/Reasonable Sample Fraction') == 'sg/sample/reasonable_frac_sg14'
     assert P.published_name('Cond Reasonable Worst') == 'sample/reasonable_worst_cond'
     assert P.published_name('eval_test/Cond Reasonable Worst') == 'eval_fwd_test/reasonable_worst_cond'
     assert P.published_name('eval_test/Reasonable Sample Fraction') == 'eval_fwd_test/reasonable_frac'
@@ -126,3 +126,32 @@ def test_unbuilt_figures_are_all_unpublished():
         assert P.published_name(name) is None, name
     for name in ('Cond Reasonable Frac', 'Cond Nonthermal (equipartition) Frac'):
         assert P.published_name(name) is None, name
+
+
+def test_overfit_controller_keys():
+    """The row store's overfit controllers (overfit_control.py): tether keys under cost/rollout/ without the rollout/
+    gate, the readings under replay/, fwd/ and store/, counts in detail."""
+    out = P.publish({'tether/k_eff': 15.4, 'tether/act': 1.0, 'replay/gap_nats': -2.0, 'replay/misfit_med_nats': 9.0,
+                     'fwd/misfit_med_nats': 11.0, 'replay/gap_floor_nats': -1.1, 'replay/gap_readings': 25.0,
+                     'store/overfit_nats': 0.3, 'store/overfit_target_nats': 11.0, 'store/refresh_n': 41.6,
+                     'store/refresh_act': 1.0, 'store/refresh_rows': 900.0, 'store/twin_rows': 4096.0,
+                     'store/overfit_pairs': 4000.0, 'store/refresh_kept': 3.0, 'energy/rows': 2200.0})
+    assert out == {'cost/rollout/k_eff': 15.4, 'cost/rollout/tether_act': 1.0, 'replay/gap_nats': -2.0,
+                   'replay/misfit_med_nats': 9.0, 'fwd/misfit_med_nats': 11.0, 'replay/gap_floor_nats': -1.1,
+                   'store/overfit_nats': 0.3, 'store/overfit_target_nats': 11.0, 'store/refresh_n': 41.6,
+                   'store/refresh_act': 1.0, 'store/refresh_rows': 900.0, 'store/twin_rows': 4096.0,
+                   'cost/energy/rows': 2200.0}
+    assert P.published_name('replay/gap_readings') == 'replay/gap_readings'          # detail
+    assert P.published_name('store/overfit_pairs') == 'store/overfit_pairs'          # detail
+    for k in ('store/overfit_all_nats', 'store/overfit_pairs_all', 'fwd/resid_signed_med_nats',
+              'replay/resid_signed_med_nats'):
+        assert P.published_name(k) == k                                              # detail
+        assert k not in P.publish({k: 1.0})
+        assert P.publish({k: 1.0}, detail=True) == {k: 1.0}
+
+
+def test_space_group_splits_share_one_section():
+    assert P.published_name('sg2/eval_bwd/tb_resid') == 'sg/eval_bwd_train/tb_resid_sg2'
+    assert P.published_name('sg61/store_share') == 'sg/store_share_sg61'
+    assert P.published_name('sg14/fwd/tb_err') == 'sg/fwd/tb_err_sg14'
+    assert P.publish({'sg2/bwd/mle': 1.0}) == {'sg/bwd/mle_sg2': 1.0}

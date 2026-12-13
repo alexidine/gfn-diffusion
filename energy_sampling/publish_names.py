@@ -71,7 +71,7 @@ RULES = (
     # ---- energy calls
     (r'energy/seconds_in_step', DROP, None),
     (r'energy/lambda_mix', RENAME, 'stage/lambda_mix'),
-    (r'energy/(calls|seconds|ms_per_sample|frac_of_step|frac_outside_step)', RENAME, r'cost/energy/\1'),
+    (r'energy/(calls|rows|seconds|ms_per_sample|frac_of_step|frac_outside_step)', RENAME, r'cost/energy/\1'),
     (r'energy/(implausible_rows|mlip_guarded_rows|mlip_contact_rows)', MERGE, 'cost/energy/screened_rows'),
     (r'energy/(?:mace|uma)_crash_(rows|calls)', MERGE, r'cost/energy/crash_\1'),
     (r'energy/(.+)', DETAIL, r'cost/energy/\1'),
@@ -90,6 +90,12 @@ RULES = (
     (r'protocol/max_steps_frac', DROP, None),
     (r'gates/progress_done|progress/.+|heldout_gate/.+', DROP, None),
     (r'rollout/(.+)', RENAME, r'cost/rollout/\1'),
+    # the replay-gap tether (stage.replay_tether): its rollout period and action, written at evaluations under tether/
+    # so publish's rollout/ gate (keys published once rollout/rate exists) does not drop them on an off-grid eval
+    (r'tether/k_eff', RENAME, 'cost/rollout/k_eff'),
+    (r'tether/act', RENAME, 'cost/rollout/tether_act'),
+    (r'replay/gap_readings', DETAIL, 'replay/gap_readings'),
+    (r'(fwd|replay)/resid_signed_med_nats', DETAIL, r'\1/resid_signed_med_nats'),
     # ---- level 3: sample quality of the forward draws (sample/)
     (r'Excess Energy Nats P(50|90)', RENAME, r'sample/excess_kT_p\1'),
     (r'sg(\d+)/Excess Energy Nats P50', RENAME, r'sg\1/sample/excess_kT_p50'),
@@ -126,7 +132,8 @@ RULES = (
     (r'E/.+', DROP, None),
     # ---- level 3: the store (store/) and the data it is drawn from
     (r'store/(rows|conditions|onpolicy|kicks_drawn|kicks_scored|kick_in_window_frac|onpolicy_cond_frac'
-     r'|conditions_improved|replay_draw_age_mean|replay_draw_reuse_mean)', RENAME, r'store/\1'),
+     r'|conditions_improved|replay_draw_age_mean|replay_draw_reuse_mean'
+     r'|overfit_nats|overfit_target_nats|refresh_n|refresh_act|refresh_rows|twin_rows)', RENAME, r'store/\1'),
     (r'store/(anchor|child|onpolicy)/(n|excess_kT_p10|excess_kT_p50|excess_kT_p90|excess_kT_mean)', RENAME,
      r'store/\1/\2'),
     (r'data/mle_passes', RENAME, 'store/mle_passes'),
@@ -233,12 +240,30 @@ def _tb_rule(key: str):
 _STEP_SPLIT = ('train_step_time_rollout', 'train_step_time_replay')
 
 
+_SG_SPLIT = re.compile(r'sg(\d+)/(.+)\Z')
+
+
+def _sg_grouped(name: str) -> str:
+    """A space-group split sg<g>/<rest> published as sg/<rest>_sg<g>: one wandb section for every group, each
+    quantity's groups side by side (owner, 2026-12-13)."""
+    m = _SG_SPLIT.match(name)
+    return f'sg/{m.group(2)}_sg{m.group(1)}' if m else name
+
+
 def _rule(key: str):
-    for rx, action, target in _COMPILED:
+    action, target = None, key
+    for rx, act, tgt in _COMPILED:
         m = rx.match(key)
         if m:
-            return action, (m.expand(target) if target else None)
-    return _tb_rule(key) or (None, key)
+            action, target = act, (m.expand(tgt) if tgt else None)
+            break
+    else:
+        action, target = _tb_rule(key) or (None, key)
+    if target is not None:
+        grouped = _sg_grouped(target)
+        if grouped != key:
+            action, target = (action if action in (RENAME, DETAIL, MERGE) else RENAME), grouped
+    return action, target
 
 
 def published_name(key: str) -> Optional[str]:
