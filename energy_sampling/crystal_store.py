@@ -1108,6 +1108,63 @@ class CrystalStore:
         self.generation += 1
         return written
 
+    def replace_children(self, rows, x, log_r, energy, step, undrawn, terms=None):
+        """Rewrite kicked children in place (the store refresh, train.py::Modeller._store_refresh): each row keeps its
+        slot, condition, parent and origin, and takes a new x, log_r, energy, terms (on a store with them) and UNDRAWN
+        bit; draws 0, log_q and resid NaN, q_step -1, birth_step `step`. A row whose drawable status flips joins or
+        leaves its pool. best_energy takes the new energies (I6). epoch and generation are bumped, so a draw made before
+        the rewrite never writes onto the new row; seed_intact is untouched, since no seed row is written. Raises on a
+        row given twice, outside the live slots, or that is not a CHILD of origin ORIGIN_KICK, and on a non-finite x,
+        log_r or energy (the caller keeps such a row as it was). Returns the number of rows rewritten."""
+        rows = self._rows(rows)
+        n = rows.numel()
+        if n == 0:
+            return 0
+        if torch.unique(rows).numel() != n:
+            raise CrystalStoreError('replace_children: a row is given twice')
+        if int(rows.min()) < 0 or int(rows.max()) >= self.high_water:
+            raise CrystalStoreError('replace_children: a row is not a slot of this store')
+        if not bool(((self.kind[rows] == CHILD) & (self.origin[rows] == ORIGIN_KICK)).all()):
+            raise CrystalStoreError('replace_children: only kicked children (kind CHILD, origin ORIGIN_KICK) are '
+                                    'rewritten')
+        x = self._states(x)
+        if x.shape[0] != n:
+            raise CrystalStoreError(f'replace_children: x has {x.shape[0]} rows, expected {n}')
+        log_r = self._vec(log_r, n, torch.float32, 'log_r')
+        energy = self._vec(energy, n, torch.float32, 'energy')
+        und = self._vec(undrawn, n, torch.bool, 'undrawn')
+        finite = torch.isfinite(x).all(1) & torch.isfinite(log_r) & torch.isfinite(energy)
+        if not bool(finite.all()):
+            raise CrystalStoreError(f'replace_children: {int((~finite).sum())} rows with a non-finite x, log_r or '
+                                    f'energy')
+        terms = self._terms_arg(terms, n, finite, 'replace_children')
+        cid = self.cid[rows].long()
+        self.best_energy.scatter_reduce_(0, cid, energy, reduce='amin', include_self=True)
+        was_und = (self.flags[rows] & UNDRAWN) != 0
+        leave = rows[~was_und & und].numpy().astype(np.int64)
+        if len(leave):
+            emptied = self.index.remove(leave.astype(np.int32), self._pools_of(leave))
+            self.active[CHILD].remove((emptied[emptied % N_KINDS == CHILD] // N_KINDS).astype(np.int32))
+            self._n_drawable[CHILD] -= len(leave)
+        join = rows[was_und & ~und].numpy().astype(np.int64)
+        self._n_undrawn += len(leave) - len(join)
+        self.x[rows] = x
+        self.log_r[rows] = log_r
+        self.energy[rows] = energy
+        if terms is not None:
+            for j, name in enumerate(TERM_COLUMNS):
+                getattr(self, name)[rows] = terms[:, j]
+        self.flags[rows] = (self.flags[rows] & ~torch.tensor(UNDRAWN, dtype=torch.uint8)) | und.to(torch.uint8) * UNDRAWN
+        self.log_q[rows] = math.nan
+        self.resid[rows] = math.nan
+        self.q_step[rows] = -1
+        self.draws[rows] = 0
+        self.birth_step[rows] = int(step)
+        self._index_add(join)
+        self.epoch += 1
+        self.generation += 1
+        return n
+
     def invalidate_q_after(self, step):
         """Undo log q writes after `step` on live rows. resid becomes NaN. A row with a finite log_q_birth returns to it
         with q_step = birth_step; any other row gets NaN and -1. Returns how many rows changed."""

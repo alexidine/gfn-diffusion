@@ -1405,6 +1405,18 @@ def test_a_row_store_off_the_nf_route_is_an_error(canonical):
     assert not _fires(cfg, 'row_store_is_well_formed')
 
 
+def test_an_overfit_controller_off_the_store_route_is_an_error(canonical):
+    """stage.replay_tether on a canonical stage: refused while the store is off. Full coverage:
+    tests/config/test_overfit_controllers.py."""
+    rule = 'overfit_controllers_are_well_formed'
+    cfg = copy.deepcopy(canonical)
+    assert not _fires(cfg, rule)
+    st = cfg['protocols'][cfg['protocol']]['stages'][-1]
+    st['replay_tether'] = {'floor': 0.0}
+    st['fwd_rollout_every'] = st.get('fwd_rollout_every') or 20
+    assert ci.row_store_settings(cfg) is None and _fires(cfg, rule, severity=ERROR)
+
+
 def test_a_stage_temperatures_key_off_the_store_route_is_a_dead_key(canonical):
     """`temperatures` on a stage of a run without temperature_conditioning and buffers.store is refused. Full coverage:
     tests/config/test_stage_temperatures.py."""

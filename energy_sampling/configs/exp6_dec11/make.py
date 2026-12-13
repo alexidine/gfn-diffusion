@@ -17,6 +17,8 @@
 The base is the committed mk_dev (git show HEAD) through unified_nov23/make.py, whatever the working tree holds.
 
 usage: python configs/exp6_dec11/make.py                (mle.yaml, submit_exp6_dec11.sbatch: cluster)
+       python configs/exp6_dec11/make.py --tb-ctl-from CK [--out DIR]
+                                         (the overfit-controller arms TB_CTL_ARMS at peak TB_CTL_PEAK: cluster)
        python configs/exp6_dec11/make.py --local DIR --ckdir CK --molecules N --batch B --mle-steps M
                                          [--ram-gb G] [--eval-period P] [--smoke]
                                          (a local run on N molecules of the pulled store)"""
@@ -156,6 +158,36 @@ def tb(store, smiles, name, peak, source, batch=uni.BATCH, tb_steps=TB_STEPS, ra
     return cfg
 
 
+#: the overfit-controller battery (--tb-ctl-from): the TB arm at one peak LR, each arm's stage.replay_tether and
+#: stage.store_refresh blocks (protocol.Stage). Every arm reads both sensors (the control's tether at floor 0 and its
+#: refresh with sensor_rows only, so its cadence stays fwd_rollout_every and nothing is re-kicked).
+TB_CTL_PEAK = 2e-5
+TB_CTL_SENSOR_ROWS = 4096
+TB_CTL_ARMS = {
+    'tbctl_ctl': ({'floor': 0.0, 'floor_rel': 0.0}, {'sensor_rows': TB_CTL_SENSOR_ROWS}),
+    'tbctl_t03': ({'floor': -0.1, 'floor_rel': 0.03}, {'sensor_rows': TB_CTL_SENSOR_ROWS}),
+    'tbctl_t10': ({'floor': -0.1, 'floor_rel': 0.10}, {'sensor_rows': TB_CTL_SENSOR_ROWS}),
+    'tbctl_t30': ({'floor': -0.1, 'floor_rel': 0.30}, {'sensor_rows': TB_CTL_SENSOR_ROWS}),
+    'tbctl_t10_o': ({'floor': -0.1, 'floor_rel': 0.10},
+                    {'sensor_rows': TB_CTL_SENSOR_ROWS, 'n': 32.0, 'target': 1.0, 'target_rel': 1.0}),
+}
+
+
+def controllers(cfg, tether, refresh):
+    """Set the TB stage's replay_tether and store_refresh blocks (None = off) on a tb() config."""
+    t = cfg['protocols'][cfg['protocol']]['stages'][1]
+    assert t['name'] == 'tb', t['name']
+    t['replay_tether'] = None if tether is None else dict(tether)
+    t['store_refresh'] = None if refresh is None else dict(refresh)
+    return cfg
+
+
+def tb_ctl(store, smiles, name, source, batch=uni.BATCH, tb_steps=TB_STEPS, ram_gb=RAM_GB):
+    """An overfit-controller arm: tb() at TB_CTL_PEAK with the blocks TB_CTL_ARMS[name]."""
+    return controllers(tb(store, smiles, name, TB_CTL_PEAK, source, batch=batch, tb_steps=tb_steps, ram_gb=ram_gb),
+                       *TB_CTL_ARMS[name])
+
+
 def localize(cfg, ckdir, molecules, eval_period, smoke):
     cfg = uni.localize(cfg, ckdir, eval_samples=10 * cfg['batch_size'], eval_period=eval_period)
     cfg['tag'] = f'{TAG}_local'
@@ -187,10 +219,22 @@ if __name__ == '__main__':
     p.add_argument('--smoke', action='store_true', help='local: smoke true (wandb tag smoke)')
     p.add_argument('--tb-from', default=None, help='cluster: write the TB LR-sweep arms (tb_<peak>.yaml, '
                                                     'submit_exp6_dec11_tb.sbatch) loading this MLE checkpoint name')
+    p.add_argument('--tb-ctl-from', default=None, help='cluster: write the overfit-controller arms (tbctl_*.yaml, '
+                                                        'submit_exp6_dec11_tbctl.sbatch) loading this MLE checkpoint '
+                                                        'name')
+    p.add_argument('--out', default=None, help='--tb-ctl-from: write into this directory (default: beside make.py)')
     p.add_argument('--mle-lr-from', default=None, help='cluster: write the MLE LR continuation arms (mle_lr*.yaml, '
                                                         'submit_exp6_dec11_mlelr.sbatch) loading this MLE checkpoint name')
     a = p.parse_args()
-    if a.mle_lr_from:
+    if a.tb_ctl_from:
+        out = Path(a.out) if a.out else HERE
+        out.mkdir(parents=True, exist_ok=True)
+        arms = list(TB_CTL_ARMS)
+        for name in arms:
+            write(tb_ctl(STORE, SMILES, name, a.tb_ctl_from), out=out, name=name)
+        (out / f'submit_{TAG}_tbctl.sbatch').write_text(sbatch(arms), encoding='utf-8', newline='\n')
+        print(f'{", ".join(arms)} and submit_{TAG}_tbctl.sbatch in {out}, from {a.tb_ctl_from}')
+    elif a.mle_lr_from:
         arms = list(MLE_LR_ARMS)
         for name in arms:
             write(mle_lr(STORE, SMILES, name, MLE_LR_ARMS[name], a.mle_lr_from), name=name)

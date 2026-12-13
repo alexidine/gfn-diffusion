@@ -192,6 +192,18 @@ ROLLOUT_GROUP_UNIFORM_FRAC = 0.1
 #: default) = what the grad_clip_guard block says; 'static' = the whole model at gradient_norm_clip; 'none' = no clip.
 #: Under 'static' and 'none' the guard is not fed. Not 'off': YAML reads a bare off as false.
 STAGE_GRAD_CLIPS = ('guard', 'static', 'none')
+#: stage `replay_tether` (null = off): the replay-gap tether of the row store (overfit_control.py,
+#: train.py::Modeller._rollout_period). floor 0 = readings only; floor < 0 (nats) = the controller moves the rollout
+#: period in [1, fwd_rollout_every]; floor_rel >= 0 widens the floor to -max(|floor|, floor_rel x fresh misfit)
+REPLAY_TETHER_DEFAULTS = {'floor': 0.0, 'floor_rel': 0.0}
+#: stage `store_refresh` (null = off): in-place re-kicks of the row store's kicked children and the held-out-twin
+#: overfit reading (overfit_control.py, train.py::Modeller._store_refresh). sensor_rows: panel slots (0 = no reading);
+#: n: re-kicks per rollout step at the start; target > 0 (nats): the controller moves n toward a reading of
+#: max(target, target_rel x fresh misfit); n_max: n's upper bound (0 = bwd rows per step x bwd repeats x
+#: fwd_rollout_every)
+STORE_REFRESH_DEFAULTS = {'sensor_rows': 0, 'n': 0.0, 'target': 0.0, 'target_rel': 0.0, 'n_max': 0}
+#: the fewest held-out-twin panel slots a store_refresh controller may read (overfit_control.PANEL_MIN_ROWS)
+STORE_REFRESH_MIN_SENSOR_ROWS = 64
 STAGE_FLAGS =('update_log_z', 'scramble_conditions', 'weighted_condition_sampling',
                'buffers_active', 'weighted_bwd_sampling', 'z_calibration')
 
@@ -380,6 +392,7 @@ class Stage:
                                'fwd_rollout_triggers', 'z_pin_rollout_every',
                                'fwd_z_sidecar', 'replay_warmup_rows',
                                'condition_draw', 'temperatures', 'grad_clip',
+                               'replay_tether', 'store_refresh',
                                # accepted here ONLY so Stage.__init__'s own check
                                # reports the rename; the generic unknown-key error
                                # would otherwise fire first and say nothing useful
@@ -582,8 +595,79 @@ class Stage:
         self._parse_replay_seat(spec)
         self._parse_condition_draw(spec)
         self.temperatures = self._parse_temperatures(spec.get('temperatures'))
+        self.replay_tether, self.store_refresh = self._parse_overfit_controllers(spec)
 
     # ------------------------------------------------------------ sub-parsers
+
+    def _overfit_block(self, spec, key, defaults, whole):
+        """A `replay_tether` / `store_refresh` block merged over its defaults, or None (absent or null). Refuses a
+        non-mapping, an unknown sub-key, a value that is not a finite number, and a non-integer in `whole`."""
+        node = spec.get(key)
+        if node is None:
+            return None
+        if not isinstance(node, dict):
+            raise ValueError(f"stage '{self.name}': {key} must be a mapping or null, got {node!r}")
+        unknown = set(node) - set(defaults)
+        if unknown:
+            raise ValueError(f"stage '{self.name}': {key} has unknown keys {sorted(unknown)} "
+                             f"(known: {sorted(defaults)})")
+        out = dict(defaults)
+        for k, v in node.items():
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                raise ValueError(f"stage '{self.name}': {key}.{k}={v!r} must be a finite number")
+            if k in whole and int(v) != v:
+                raise ValueError(f"stage '{self.name}': {key}.{k}={v!r} must be an integer")
+            out[k] = int(v) if k in whole else float(v)
+        return out
+
+    def _parse_overfit_controllers(self, spec):
+        """(replay_tether, store_refresh), each a dict over REPLAY_TETHER_DEFAULTS / STORE_REFRESH_DEFAULTS or None.
+        The rules each block's values must satisfy on their own and against this stage's cadence and temperatures;
+        config_invariants.overfit_controller_problems judges them against the rest of the config."""
+        tether = self._overfit_block(spec, 'replay_tether', REPLAY_TETHER_DEFAULTS, ())
+        refresh = self._overfit_block(spec, 'store_refresh', STORE_REFRESH_DEFAULTS, ('sensor_rows', 'n_max'))
+        for key, block in (('replay_tether', tether), ('store_refresh', refresh)):
+            if block is None:
+                continue
+            if self.fwd_rollout_every <= 0:
+                raise ValueError(f"stage '{self.name}': {key} acts on the rollout cadence: needs fwd_rollout_every > 0")
+            if self.temperatures is not None:
+                raise ValueError(f"stage '{self.name}': {key} with temperatures: the store's log R is at the run's "
+                                 f"temperature only")
+        if tether is not None:
+            floor, rel = tether['floor'], tether['floor_rel']
+            if floor > 0:
+                raise ValueError(f"stage '{self.name}': replay_tether.floor={floor:g} must be <= 0 (a tolerated "
+                                 f"replay gap in nats; 0 = readings only)")
+            if rel < 0 or (rel > 0 and not floor < 0):
+                raise ValueError(f"stage '{self.name}': replay_tether.floor_rel={rel:g} scales the floor: needs "
+                                 f"floor_rel >= 0 and, when > 0, floor < 0 (its smallest size)")
+            if floor < 0 and self.fwd_rollout_every < 2:
+                raise ValueError(f"stage '{self.name}': replay_tether.floor < 0 with fwd_rollout_every "
+                                 f"{self.fwd_rollout_every}: the rollout period would be pinned at 1")
+        if refresh is not None:
+            r = refresh
+            bad = [k for k in STORE_REFRESH_DEFAULTS if r[k] < 0]
+            if bad:
+                raise ValueError(f"stage '{self.name}': store_refresh {bad} must be >= 0")
+            if r['target'] > 0 and r['sensor_rows'] < STORE_REFRESH_MIN_SENSOR_ROWS:
+                raise ValueError(f"stage '{self.name}': store_refresh.target > 0 reads the held-out-twin panel: needs "
+                                 f"sensor_rows >= {STORE_REFRESH_MIN_SENSOR_ROWS} (below it the reading never "
+                                 f"arrives), got {r['sensor_rows']}")
+            if 0 < r['sensor_rows'] < STORE_REFRESH_MIN_SENSOR_ROWS:
+                raise ValueError(f"stage '{self.name}': store_refresh.sensor_rows {r['sensor_rows']} is below "
+                                 f"{STORE_REFRESH_MIN_SENSOR_ROWS}, the fewest pairs a reading takes: the reading would "
+                                 f"never arrive (0 = no reading)")
+            if r['target_rel'] > 0 and not r['target'] > 0:
+                raise ValueError(f"stage '{self.name}': store_refresh.target_rel scales the target: needs target > 0 "
+                                 f"(its floor)")
+            if r['n_max'] > 0 and not r['target'] > 0:
+                raise ValueError(f"stage '{self.name}': store_refresh.n_max bounds the controller: acts only with "
+                                 f"target > 0")
+            if r['sensor_rows'] == 0 and r['n'] == 0 and r['target'] == 0:
+                raise ValueError(f"stage '{self.name}': store_refresh with sensor_rows 0, n 0 and target 0 does "
+                                 f"nothing; set it null")
+        return tether, refresh
 
     def _parse_temperatures(self, node):
         """`temperatures`: the kT values (energy units, as energy_config.temperature) a store-route TB stage draws its
