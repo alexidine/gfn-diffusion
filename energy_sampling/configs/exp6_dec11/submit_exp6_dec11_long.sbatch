@@ -8,11 +8,11 @@
 #SBATCH --mail-type=END,FAIL
 #SBATCH --account=torch_pr_226_chemistry
 #SBATCH --job-name=exp6_dec11
-#SBATCH --array=0-2
+#SBATCH --array=0-3
 #SBATCH --output=/scratch/mk8347/projects/gfn_cond/gfn-diffusion/energy_sampling/configs/exp6_dec11/joblogs/%x_%A_%a.out
 
-# exp6_dec11 (make.py, from submit_template.sbatch): one arm per array index: long_ctl long_bwd50 long_f30 (settings in each arm yaml).
-# Submit: sbatch --array=0-2. Each arm's prior, conditions and test file are read from
+# exp6_dec11 (make.py, from submit_template.sbatch): one arm per array index: long_ctl long_bwd50 long_f30 long_ctl_T5 (settings in each arm yaml).
+# Submit: sbatch --array=0-3. Each arm's prior, conditions and test file are read from
 # its own yaml and checked here; an arm naming a source checkpoint stops here if the file is missing.
 module purge
 
@@ -25,7 +25,7 @@ GROUP_SH=${WORKDIR}/configs/cap_size_nov01/run_group.sh
 LOGS=${ARMS}/joblogs
 mkdir -p ${LOGS}
 
-ARM_LIST=(long_ctl long_bwd50 long_f30)
+ARM_LIST=(long_ctl long_bwd50 long_f30 long_ctl_T5)
 GROUP="${ARM_LIST[${SLURM_ARRAY_TASK_ID:?array task id}]}"
 CKDIR=${WORKDIR}/checkpoints
 

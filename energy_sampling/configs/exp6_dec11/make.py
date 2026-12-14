@@ -266,15 +266,20 @@ LONG_PEAK = 2e-5
 LONG_KICK = {'growth_kick_law': 'curv', 'curv_log_range': [-1.0, -0.39794000867203766], 'growth_per_step': 100.0}
 LONG_RAM_GB = 144
 LONG_WALL = '7-00:00:00'
+#: long_ctl_T5 (owner 2026-12-14): long_ctl at energy_config.temperature 5.0 (the store's rows were cut within
+#: 5 kT of the search's kT 2.494, so 2.5 kT at T 5.0; its growth kicks fill to window_kT x 5.0 above the floor)
 LONG_ARMS = {
-    'long_ctl': ('tbctl_k5', None, 300000),
-    'long_bwd50': ('tbctl_k5', {'fwd': 0.0, 'bwd': 0.5, 'replay': 0.5}, 300000),
-    'long_f30': ('tbctl_f30', None, 320000),
+    'long_ctl': ('tbctl_k5', None, 300000, None),
+    'long_bwd50': ('tbctl_k5', {'fwd': 0.0, 'bwd': 0.5, 'replay': 0.5}, 300000, None),
+    'long_f30': ('tbctl_f30', None, 320000, None),
+    'long_ctl_T5': ('tbctl_k5', None, 300000, 5.0),
 }
 
 
-def long_arm(store, smiles, name, source, settings, fracs, steps):
+def long_arm(store, smiles, name, source, settings, fracs, steps, temperature=None):
     cfg = tb_ctl(store, smiles, name, source, tb_steps=steps, ram_gb=LONG_RAM_GB, peak=LONG_PEAK, settings=settings)
+    if temperature is not None:
+        cfg['energy_config']['temperature'] = float(temperature)
     if fracs is not None:
         t = tb_stage(cfg)
         assert t['fracs'] == TB_FRACS and set(fracs) == set(TB_FRACS) and abs(sum(fracs.values()) - 1) < 1e-9, fracs
@@ -362,8 +367,8 @@ if __name__ == '__main__':
     if a.long_from:
         arms = list(LONG_ARMS)
         for name in arms:
-            settings, fracs, steps = LONG_ARMS[name]
-            cfg = long_arm(STORE, SMILES, name, a.long_from, settings, fracs, steps)
+            settings, fracs, steps, temperature = LONG_ARMS[name]
+            cfg = long_arm(STORE, SMILES, name, a.long_from, settings, fracs, steps, temperature)
             write(cfg, name=name)
             write(resume_of(cfg), name=f'{name}_resume')
         for suffix, names in (('long', arms), ('long_resume', [f'{n}_resume' for n in arms])):
