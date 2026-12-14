@@ -33,6 +33,9 @@ Level 4 (owner, 2026-12-13): auxiliary observables. Of the Z bookkeeping only th
 space-group head's shares and entropy (zsg/, zsg_test/); the tracker's minima
 discovery under store/; the forward-backward trajectory diagnostics under traj/,
 one copy each; gradient norms and clipping under opt/ (per-module norms in detail).
+Level 5 (owner, 2026-12-14): constant keys out (worst-condition shares, backward
+over_coverage, traj/ on a one-step policy); the store's draws under draw/; xcond
+keys named by meaning; gap/ (held-out minus training) and top/ (the one screen).
 """
 
 from __future__ import annotations
@@ -106,10 +109,7 @@ RULES = (
     (r'Nonthermal Fraction \(equipartition\)', RENAME, 'sample/nonthermal_frac'),
     (r'Nonthermal Threshold \(equipartition\) Mean', DETAIL, 'sample/nonthermal_bar_mean'),
     (r'Nonthermal Fraction|Nonthermal Threshold', DROP, None),
-    (r'Cond Nonthermal \(equipartition\) Worst', RENAME, 'sample/nonthermal_worst_cond'),
-    (r'Cond Reasonable Worst', RENAME, 'sample/reasonable_worst_cond'),
-    (r'eval_test/Cond Reasonable Worst', RENAME, 'eval_fwd_test/reasonable_worst_cond'),
-    (r'(eval_test/)?Cond .+', DROP, None),
+    (r'(eval_test/)?Cond .+', DROP, None),   # worst-condition shares saturate at 0 / 1 with 0-2 draws a condition
     (r'Reasonable Sample Fraction', RENAME, 'sample/reasonable_frac'),
     (r'sg(\d+)/Reasonable Sample Fraction', RENAME, r'sg\1/sample/reasonable_frac'),
     (r'eval_test/Reasonable Sample Fraction', RENAME, 'eval_fwd_test/reasonable_frac'),
@@ -131,18 +131,30 @@ RULES = (
     (r'E/emarg_(w1_kT|overlap)', RENAME, r'match/emarg_\1'),
     (r'E/.+', DROP, None),
     # ---- level 3: the store (store/) and the data it is drawn from
-    (r'store/(rows|conditions|onpolicy|kicks_drawn|kicks_scored|kick_in_window_frac|onpolicy_cond_frac'
-     r'|conditions_improved|replay_draw_age_mean|replay_draw_reuse_mean'
+    # what training draws from the store (draw/), apart from what the store holds (store/; owner, 2026-12-14)
+    (r'store/replay_draw_(age|reuse)_mean', RENAME, r'draw/replay_\1_mean'),
+    (r'data/mle_passes', RENAME, 'draw/mle_passes'),
+    (r'store/bwd_draw_kicked_frac', DETAIL, 'draw/bwd_kicked_frac'),
+    (r'store/(bwd_aligned_frac|bwd_target_missing_frac)', DETAIL, r'draw/\1'),
+    (r'store/onpolicy_(drawn_frac|draws_mean|per_cond_median)', DETAIL, r'draw/policy_\1'),
+    (r'store/replay_w_(.+)', DETAIL, r'draw/replay_w_\1'),
+    # on-policy rows: the policy's own rollouts written to the store, the rows replay draws
+    (r'store/onpolicy', RENAME, 'store/policy_rows'),
+    (r'store/onpolicy_cond_frac', RENAME, 'store/policy_cond_frac'),
+    (r'store/onpolicy/(n|excess_kT_p10|excess_kT_p50|excess_kT_p90|excess_kT_mean)', RENAME, r'store/policy/\1'),
+    (r'store/(rows|conditions|kicks_drawn|kicks_scored|kick_in_window_frac|conditions_improved'
      r'|overfit_nats|overfit_drawn_share|twin_rows|overfit_target_nats|refresh_n|refresh_act|refresh_rows)', RENAME,
      r'store/\1'),
-    (r'store/(anchor|child|onpolicy)/(n|excess_kT_p10|excess_kT_p50|excess_kT_p90|excess_kT_mean)', RENAME,
-     r'store/\1/\2'),
-    (r'data/mle_passes', RENAME, 'store/mle_passes'),
+    (r'store/(anchor|child)/(n|excess_kT_p10|excess_kT_p50|excess_kT_p90|excess_kT_mean)', RENAME, r'store/\1/\2'),
+    (r'store/epoch', DROP, None),
     (r'store/(.+)', DETAIL, r'store/\1'),
     (r'eval/pool_(.+)', DETAIL, r'store/eval_pool_\1'),
     (r'live_kernel/(.+)', DETAIL, r'store/live_kernel_\1'),
     # ---- level 3: cross-condition scoring (xcond/)
-    (r'xcond/(accuracy|diag_lift_nats|diag_lift_se|diag_lift_worst|interaction_frac)', RENAME, r'xcond/\1'),
+    (r'xcond/accuracy', RENAME, 'xcond/own_cond_top1'),
+    (r'xcond/diag_lift_nats', RENAME, 'xcond/own_cond_lift'),
+    (r'xcond/diag_lift_(se|worst)', RENAME, r'xcond/own_cond_lift_\1'),
+    (r'xcond/interaction_frac', RENAME, 'xcond/cond_dependence_frac'),
     (r'xcond/(.+)', DETAIL, r'xcond/\1'),
     # ---- level 3: figures that repeat another or are not read
     (r'(Forward|Backward) TB Residual vs R|(Forward|Backward) VG Error|Sample Scatter|Crystal Log Temperature'
@@ -189,6 +201,18 @@ RULES = (
 
 _COMPILED = tuple((re.compile(p + r'\Z'), action, target) for p, action, target in RULES)
 
+#: the topline section (owner, 2026-12-14): top/<name> is a copy of the first of its writer keys the report holds (each
+#: also published in its own section); train.py::eval_gaps writes top/fwd_z_gap and top/J_b_minus_J_f itself
+TOP = (
+    ('top/J_f', ('eval_fwd/jensen_z',)),
+    ('top/log_Z_learned', ('bwd/log_Z_learned', 'fwd/log_Z_learned')),
+    ('top/tb_err_fwd', ('fwd/tb_err',)),
+    ('top/tb_err_bwd', ('bwd/tb_err',)),
+    ('top/tb_err_replay', ('replay/tb_err',)),
+    ('top/gap_heldout_mle', ('gap/heldout_mle',)),
+    ('top/gap_test_mle', ('gap/test_random_mle', 'gap/test_mle')),
+)
+
 #: figures and histogram arrays the crystal trainer does not build (Modeller passes them to eval_figs as `skip` and
 #: gates its own writers on them): every one is dropped above, and building it cost evaluation time
 UNBUILT_FIGURES = frozenset({
@@ -226,6 +250,8 @@ def _tb_rule(key: str):
     sg, writer, stat = m.group(1) or '', m.group(2), m.group(3)
     if _TB_DROP.match(stat):
         return DROP, None
+    if stat == 'over_coverage' and writer.startswith(('bwd', 'eval_bwd')):   # 0 on stored rows: no over-sampling
+        return DROP, None
     out_set = _TB_SETS[writer]
     if writer == 'eval_test' and stat.startswith('mle'):        # the held-out molecules' stored crystals
         out_set = 'eval_bwd_test'
@@ -234,6 +260,8 @@ def _tb_rule(key: str):
             'mle_heldout_rows') else 'mle_gap'
     stat = _TB_STAT.get(stat, stat)
     target = f'{sg}{out_set}/{stat}'
+    if stat.endswith('nonfinite_frac'):
+        return DETAIL, target
     return (RENAME, target) if target != key else (None, key)
 
 #: Published only while every source key of the pair is present: one alone means
@@ -277,8 +305,9 @@ def published_name(key: str) -> Optional[str]:
     return target if action in (RENAME, DETAIL) else key
 
 
-def publish(metrics: dict, *, detail: bool = False) -> dict:
-    """The dict to send to wandb for one report. `detail` = config `log_detail`."""
+def publish(metrics: dict, *, detail: bool = False, traj: bool = True) -> dict:
+    """The dict to send to wandb for one report. `detail` = config `log_detail`. `traj` = the policy draws a trajectory
+    (an SDE); without one (the one-step NF) the traj/ diagnostics are 0 and not published."""
     out = {}
     split_on = all(k in metrics for k in _STEP_SPLIT)
     rollouts_on = 'rollout/rate' in metrics   # present from the stage's first rollout on
@@ -292,8 +321,14 @@ def publish(metrics: dict, *, detail: bool = False) -> dict:
         action, target = _rule(key)
         if action == DROP or (action == DETAIL and not detail):
             continue
+        if not traj and (target or '').startswith('traj/'):
+            continue
         if action == MERGE:
             out[target] = out.get(target, 0.0) + float(value)
             continue
         out[target if action in (RENAME, DETAIL) else key] = value
+    for name, sources in TOP:
+        src = next((k for k in sources if k in metrics), None)
+        if src is not None:
+            out[name] = metrics[src]
     return out

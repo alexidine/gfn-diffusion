@@ -232,6 +232,45 @@ def generalisation_gaps(out, trained=None) -> dict:
     return {gap: out[a] - out[b] for gap, (a, b) in gaps.items() if a in out and b in out}
 
 
+#: eval_gaps' sets: the writer key of each statistic on each held-out set
+GAP_STATS = {
+    'heldout': {'tb_err': 'eval_bwd_heldout/tb_err', 'mle': 'eval_bwd/mle_heldout_rows', 'r2': 'eval_bwd_heldout/r2'},
+    'test': {'tb_err': 'eval_bwd_test/tb_err', 'mle': 'eval_test/mle', 'r2': 'eval_bwd_test/r2'},
+    'test_random': {'tb_err': 'eval_bwd_test_random/tb_err', 'mle': 'eval_bwd_test_random/mle',
+                    'r2': 'eval_bwd_test_random/r2'},
+    'test_scaffold': {'tb_err': 'eval_bwd_test_scaffold/tb_err', 'mle': 'eval_bwd_test_scaffold/mle',
+                      'r2': 'eval_bwd_test_scaffold/r2'},
+    'fwd_test': {'tb_err': 'eval_test/tb_err', 'r2': 'eval_test/r2', 'excess_kT_p50': 'eval_test/excess_stored_kT_p50'},
+}
+#: their training references: the stored training list for the backward sets, the forward draws on training molecules
+#: for fwd_test
+GAP_REFS = {'tb_err': 'eval_bwd/tb_err', 'mle': 'eval_bwd/mle', 'r2': 'eval_bwd/r2'}
+GAP_FWD_REFS = {'tb_err': 'eval_fwd/tb_err', 'r2': 'eval_fwd/r2', 'excess_kT_p50': 'eval_fwd/excess_stored_kT_p50'}
+
+
+def eval_gaps(m) -> dict:
+    """The at-a-glance gaps of one evaluation's readouts `m` (writer names), each where both sides are present:
+      gap/<set>_<stat>   the held-out set minus its training reference: heldout (held-out crystals of training
+                         molecules), test, test_random, test_scaffold (stored crystals of held-out molecules) against the
+                         stored training list (eval_bwd/); fwd_test (forward draws on held-out molecules) against the
+                         forward draws on training molecules (eval_fwd/); stat tb_err, mle, r2, excess_kT_p50
+                         (> 0 = the held-out set worse, but for r2, where < 0 is worse)
+      top/fwd_z_gap      forward log-mean-exp minus mean-log of log w (eval_fwd emp_z - jensen_z), >= 0
+      top/J_b_minus_J_f  the backward minus the forward mean log w on the training molecules, the width of the bracket
+                         J_f <= log Z <= J_b"""
+    out = {}
+    for name, stats in GAP_STATS.items():
+        refs = GAP_FWD_REFS if name == 'fwd_test' else GAP_REFS
+        for stat, key in stats.items():
+            if key in m and refs.get(stat) in m:
+                out[f'gap/{name}_{stat}'] = float(m[key]) - float(m[refs[stat]])
+    if 'eval_fwd/emp_z' in m and 'eval_fwd/jensen_z' in m:
+        out['top/fwd_z_gap'] = float(m['eval_fwd/emp_z']) - float(m['eval_fwd/jensen_z'])
+    if 'eval_bwd/jensen_z' in m and 'eval_fwd/jensen_z' in m:
+        out['top/J_b_minus_J_f'] = float(m['eval_bwd/jensen_z']) - float(m['eval_fwd/jensen_z'])
+    return out
+
+
 def eval_cadence_fires(step_ind, every_n_evals, eval_period) -> bool:
     """An eval-relative cadence: True when `step_ind` is a multiple of
     `every_n_evals * eval_period`. Read on the step grid rather than by counting
@@ -617,7 +656,8 @@ class Modeller:
             # the crystal trainer's published names (publish_names.RULES); the INN and
             # conformer trainers share this method and keep their writers' names
             metrics = publish_names.publish(
-                metrics, detail=bool(getattr(self.args, 'log_detail', False)))
+                metrics, detail=bool(getattr(self.args, 'log_detail', False)),
+                traj=not hasattr(self.gfn_model, 'log_density'))   # a one-step policy (the NF) has no trajectory
         try:
             wandb.log(metrics, step=self.step_ind, commit=True)
         except Exception as e:  # noqa: BLE001 - telemetry only
@@ -9824,6 +9864,11 @@ class Modeller:
         labels = sorted(self.TEST_CRYSTAL_SPLITS)
         code = torch.tensor([labels.index(str(v)) if str(v) in labels else -1 for v in data['split']], dtype=torch.long)
         cap, seed = 4 * int(self.args.eval_num_samples), int(self.args.seed) + self.STORE_PANEL_SEED
+        ceil = torch.full((keys.numel(),), -math.inf, dtype=torch.float64).scatter_reduce(
+            0, r['groups'][r['in_load']], r['log_r'][r['in_load']].double(), reduce='amax')
+        self._test_crystal_ceiling = {(str(data['keys'][int(k)][0]), int(data['keys'][int(k)][1]),
+                                       int(data['keys'][int(k)][2])): float(c)
+                                      for k, c in zip(keys.tolist(), ceil.tolist()) if math.isfinite(c)}
         for i, label in enumerate(labels):
             sel = torch.nonzero(r['in_load'] & (code[mol] == i)).flatten()
             pick, info = eval_panels.panel_rows(r['seed_e'][sel], r['sg'][sel], cap, seed, molecule=mol[sel])
@@ -11480,9 +11525,9 @@ class Modeller:
     def _store_energy_readouts(self):
         """The store's energy distribution by row kind: store/<kind>/excess_kT_{p10,p50,p90,mean} and store/<kind>/n,
         kind anchor, child or onpolicy, over the live rows of the kind (a seeded uniform draw of STORE_ENERGY_ROWS
-        when there are more). A row's excess is (E - E_floor(c)) / T, nats, with E = -T log R in the run's currency
-        and E_floor(c) its condition's best-known energy (_condition_energy_floor), as the forward draws'
-        sample/excess_kT reads it, not clamped. Rows of a condition with no floor or a non-finite log R are left out;
+        when there are more; n counts every live row of the kind). A row's excess is (E - E_floor(c)) / T, nats, with
+        E = -T log R in the run's currency and E_floor(c) its condition's best-known energy (_condition_energy_floor),
+        as the forward draws' sample/excess_kT reads it, not clamped. Rows of a condition with no floor or a non-finite log R are left out;
         {} before any floor exists."""
         st, out = self.row_store, {}
         hw = st.high_water
@@ -11496,6 +11541,7 @@ class Modeller:
             at = torch.nonzero(kinds == k).flatten()
             if not at.numel():
                 continue
+            n_kind = int(at.numel())   # the kind's live rows, before the quantiles' draw
             if at.numel() > self.STORE_ENERGY_ROWS:
                 at = at[torch.randperm(at.numel(), generator=g)[:self.STORE_ENERGY_ROWS]]
             floor = self._condition_energy_floor(st.cid[at].long())
@@ -11503,7 +11549,7 @@ class Modeller:
                 return {}
             u = -st.log_r[at].double() - floor.double().cpu().flatten() / T
             u = u[torch.isfinite(u)]
-            out[f'store/{name}/n'] = int(at.numel())
+            out[f'store/{name}/n'] = n_kind
             if u.numel():
                 q = torch.quantile(u, torch.tensor([0.1, 0.5, 0.9], dtype=u.dtype))
                 out.update({f'store/{name}/excess_kT_p10': float(q[0]), f'store/{name}/excess_kT_p50': float(q[1]),
@@ -11999,6 +12045,68 @@ class Modeller:
         trainer, which does not publish them; none on the INN and conformer trainers, which publish their own."""
         return publish_names.UNBUILT_FIGURES if type(self) is Modeller else frozenset()
 
+    @staticmethod
+    def _stored_excess_p50(log_r, ceiling):
+        """Median over draws of ceiling - log R (nats = kT): a draw's energy above the best stored crystal of its
+        condition, with E = -T log R; draws whose condition has no stored crystal (ceiling NaN) left out; None with
+        none left."""
+        lr = torch.as_tensor(log_r).detach().double().reshape(-1).cpu()
+        c = torch.as_tensor(ceiling).double().reshape(-1)
+        ok = torch.isfinite(lr) & torch.isfinite(c)
+        return float(torch.quantile(c[ok] - lr[ok], 0.5)) if bool(ok.any()) else None
+
+    def _train_stored_ceiling(self, condition_id):
+        """[n] the highest stored log R of each condition id (the best stored crystal; the store's anchors, which never
+        change, read once), NaN for a condition with none; all NaN off the store route."""
+        cid = torch.as_tensor(condition_id).long().reshape(-1).cpu()
+        st = getattr(self, 'row_store', None)
+        if st is None:
+            return torch.full(cid.shape, float('nan'), dtype=torch.float64)
+        c = getattr(self, '_stored_ceiling_train', None)
+        if c is None:
+            hw = st.high_water
+            anc = st.kind[:hw] == crystal_store.ANCHOR
+            c = torch.full((int(st.n_cond),), -math.inf, dtype=torch.float64).scatter_reduce(
+                0, st.cid[:hw][anc].long(), st.log_r[:hw][anc].double(), reduce='amax')
+            self._stored_ceiling_train = c
+        out = torch.full(cid.shape, float('nan'), dtype=torch.float64)
+        inr = (cid >= 0) & (cid < c.numel())
+        out[inr] = c[cid[inr]]
+        return torch.where(torch.isfinite(out), out, torch.full_like(out, float('nan')))
+
+    def _test_stored_ceiling(self, batch):
+        """[n] the highest stored log R of each row's condition (identifier, space group, Z') among the held-out
+        molecules' stored crystals: every in-window row of cfg:test_crystals_path (_load_test_crystals), else the
+        cfg:test_molecules_path rows (read once, on a copy with the FD chart reference where the file has none); NaN
+        for a condition with none."""
+        table = getattr(self, '_stored_ceiling_test', None)
+        if table is None:
+            table = getattr(self, '_test_crystal_ceiling', None)
+            if table is None:
+                src = self.test_mol_dataset.batch
+                scored = src
+                if (getattr(self.energy_function, 'crystal_coordinates', 'latent') == 'fd'
+                        and not hasattr(src, 'fd_state')):
+                    scored = src.subsample_new_batch(torch.arange(int(src.num_graphs), device=src.ptr.device))
+                    self._attach_fd_reference(scored)
+                _, lr = self._stored_reward_terms(scored)
+                table = {}
+                for key, v in zip(self._row_keys(src), lr.tolist()):
+                    if math.isfinite(v):
+                        table[key] = max(table.get(key, -math.inf), v)
+            self._stored_ceiling_test = table
+        return torch.tensor([table.get(k, float('nan')) for k in self._row_keys(batch)], dtype=torch.float64)
+
+    def _row_keys(self, batch):
+        """[(identifier, space group, Z')] of each row of a crystal batch; the identifier read through mol_id and the
+        run's identifier_registry where the batch carries no identifier strings (a sampled batch drops them)."""
+        ids = getattr(batch, 'identifier', None)
+        if ids is None:
+            name_of = {v: k for k, v in self.identifier_registry.items()}
+            ids = [name_of.get(int(m)) for m in torch.as_tensor(batch.mol_id).reshape(-1).tolist()]
+        return list(zip((str(i) for i in ids), torch.as_tensor(batch.sg_ind).reshape(-1).tolist(),
+                        torch.as_tensor(batch.z_prime).reshape(-1).tolist()))
+
     def _frozen_eval_panels(self) -> bool:
         """The backward eval sets read frozen lists cut by the one selection rule (_eval_panels): the crystal trainer
         only. The conformer and INN trainers and the toy routes keep their own eval draws."""
@@ -12111,6 +12219,7 @@ class Modeller:
         drawn afresh each eval (so the curves carry rollout noise on fixed rows), plus sg<g>/<set>/tb_resid on a run
         over several space groups. log Z is the one the eval centres on (_eval_conditional_stats): a held-out molecule
         is a condition the tracker never saw, so it takes the untrusted fallback or the policy's Z(c) head."""
+        self._bwd_panel_pooled = {}   # this eval's held-out lists, for the backward parity plot (eval_figs bwd_sets)
         if not self._frozen_eval_panels():
             return {}
         panels = self._eval_panels()
@@ -12122,6 +12231,8 @@ class Modeller:
             pooled = self._panel_draws(*panels[name], discretizer, name, drop_on_floor=True)
             if not pooled:
                 continue
+            self._bwd_panel_pooled[name] = {k: pooled[k] for k in ('log_r', 'log_pfs', 'log_pbs', 'log_Z_learned',
+                                                                   'condition_id', 'sg_ind') if k in pooled}
             out.update({f'{prefix}{k}': v for k, v in
                         self._eval_conditional_stats(pooled, self.args.bwd_loss_coeffs).items()})
             out.update(group_split_means(f'{prefix}tb_resid', self._panel_deltas(pooled), pooled['sg_ind'], None,
@@ -12458,6 +12569,10 @@ class Modeller:
         test_m = self._eval_conditional_stats(test_stats, self.args.fwd_loss_coeffs)
 
         metrics = {f'eval_test/{k}': v for k, v in test_m.items()}
+        if type(self) is Modeller and test_batch is not None:   # gap/fwd_test_excess_kT_p50's held-out side
+            p50 = self._stored_excess_p50(test_stats['log_r'], self._test_stored_ceiling(test_batch))
+            if p50 is not None:
+                metrics['eval_test/excess_stored_kT_p50'] = p50
         # THIS METHOD WRITES NOTHING UNDER 'eval_fwd/'. It used to re-run the
         # train-condition stats and republish four of them, because log_metrics
         # computed those keys at quick_tb_stats' default quantile rather than
@@ -12623,6 +12738,10 @@ class Modeller:
         log_T_tensor = fwd_stats['log_T_tensor']
         metrics.update({f'eval_fwd/{k}': v for k, v in
                         self._eval_conditional_stats(fwd_stats, self.args.fwd_loss_coeffs).items()})
+        if type(self) is Modeller and fwd_stats.get('condition_id') is not None:   # gap/fwd_test_excess_kT_p50's reference
+            p50 = self._stored_excess_p50(fwd_stats['log_r'], self._train_stored_ceiling(fwd_stats['condition_id']))
+            if p50 is not None:
+                metrics['eval_fwd/excess_stored_kT_p50'] = p50
 
         self.log_thermo_properties(arr, fwd_stats, log_T_tensor, log_Z_learned, log_r, metrics, sample_batch, val)
 
@@ -13957,7 +14076,8 @@ class Modeller:
                                               domain_figs=self._domain_figs,
                                               chart=('fd' if getattr(self.energy_function, 'crystal_coordinates',
                                                                      'latent') == 'fd' else 'latent'),
-                                              fd_groups=fd_groups, skip=self._unbuilt_figures())
+                                              fd_groups=fd_groups, skip=self._unbuilt_figures(),
+                                              bwd_sets=getattr(self, '_bwd_panel_pooled', None))
             if hasattr(self, 'condition_log_z') and 'Condition Tracker Histograms' not in self._unbuilt_figures():
                 # cross-sections of the per-condition tracker state -- built
                 # purely from its running stats, no sampling / energy calls
@@ -13977,6 +14097,8 @@ class Modeller:
         metrics.update(self.density_readouts())
         # the held-out-twin overfit reading (stage.twin_readout), on the weights this readout reads
         metrics.update(self._overfit_readouts(eval_discretizer))
+        if type(self) is Modeller:   # the held-out gaps and the topline's derived keys (publish_names.TOP)
+            metrics.update(eval_gaps(metrics))
         return metrics, fwd_stats, sample_batch, fresh_rows
 
     def _eval_wrapup(self, metrics, fwd_stats, sample_batch, fresh_rows):

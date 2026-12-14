@@ -81,16 +81,14 @@ def test_logw_std_gives_way_to_the_within_condition_spread():
 def test_level3_sample_match_store_xcond_names():
     assert P.published_name('Excess Energy Nats P50') == 'sample/excess_kT_p50'
     assert P.published_name('sg14/Reasonable Sample Fraction') == 'sg/sample/reasonable_frac_sg14'
-    assert P.published_name('Cond Reasonable Worst') == 'sample/reasonable_worst_cond'
-    assert P.published_name('eval_test/Cond Reasonable Worst') == 'eval_fwd_test/reasonable_worst_cond'
     assert P.published_name('eval_test/Reasonable Sample Fraction') == 'eval_fwd_test/reasonable_frac'
     assert P.published_name('Total Var') == 'sample/latent_var'
     assert P.published_name('Effective Dimension') == 'sample/effective_dim'
     assert P.published_name('wass_debiased') == 'match/wass'
     assert P.published_name('w1r/worst') == 'match/w1r_worst'
     assert P.published_name('store/child/excess_kT_p90') == 'store/child/excess_kT_p90'
-    assert P.published_name('data/mle_passes') == 'store/mle_passes'
-    assert P.published_name('xcond/accuracy') == 'xcond/accuracy'
+    assert P.published_name('data/mle_passes') == 'draw/mle_passes'
+    assert P.published_name('xcond/accuracy') == 'xcond/own_cond_top1'
     for dropped in ('wass', 'wass_null', 'w1r/n_live', 'w1e/median', 'E/ref_median', 'Nonthermal Fraction',
                     'Cond Reasonable Bar', 'Forward TB Residual vs R', 'Backward VG Error', 'Reduction Energy'):
         assert P.published_name(dropped) is None, dropped
@@ -159,3 +157,28 @@ def test_space_group_splits_share_one_section():
     assert P.published_name('sg61/store_share') == 'sg/store_share_sg61'
     assert P.published_name('sg14/fwd/tb_err') == 'sg/fwd/tb_err_sg14'
     assert P.publish({'sg2/bwd/mle': 1.0}) == {'sg/bwd/mle_sg2': 1.0}
+
+
+def test_level5_constant_keys_out_draw_section_xcond_names():
+    for dropped in ('Cond Reasonable Worst', 'eval_test/Cond Reasonable Worst', 'Cond Nonthermal (equipartition) Worst',
+                    'eval_bwd/over_coverage', 'bwd/over_coverage', 'eval_bwd_heldout/over_coverage', 'store/epoch'):
+        assert P.published_name(dropped) is None, dropped
+    assert P.published_name('eval_fwd/over_coverage') == 'eval_fwd_train/over_coverage'
+    assert P.publish({'eval_bwd/mle_nonfinite_frac': 0.0}) == {}
+    assert P.published_name('store/replay_draw_age_mean') == 'draw/replay_age_mean'
+    assert P.published_name('data/mle_passes') == 'draw/mle_passes'
+    assert P.published_name('store/onpolicy') == 'store/policy_rows'
+    assert P.published_name('store/onpolicy/excess_kT_p50') == 'store/policy/excess_kT_p50'
+    assert P.published_name('xcond/accuracy') == 'xcond/own_cond_top1'
+    assert P.published_name('xcond/diag_lift_nats') == 'xcond/own_cond_lift'
+    assert P.published_name('xcond/interaction_frac') == 'xcond/cond_dependence_frac'
+    assert P.publish({'nn_sep_final': 0.3}, traj=False) == {}
+
+
+def test_topline_copies_the_first_present_source():
+    out = P.publish({'eval_fwd/jensen_z': -3.0, 'gap/test_mle': 0.2, 'gap/heldout_mle': 0.1, 'fwd/tb_err': 1.5,
+                     'top/J_b_minus_J_f': 0.7})
+    assert out['top/J_f'] == -3.0 and out['top/gap_test_mle'] == 0.2 and out['top/gap_heldout_mle'] == 0.1
+    assert out['top/tb_err_fwd'] == 1.5 and out['top/J_b_minus_J_f'] == 0.7
+    assert out['eval_fwd_train/logz_meanlog'] == -3.0                         # the source is still published too
+    assert 'top/tb_err_replay' not in out

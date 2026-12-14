@@ -290,10 +290,35 @@ def conditional_eval_step(energy_function,
     return metrics
 
 
+def _parity_sets(train, others):
+    """_tb_direction_figs' parity_sets over the training list's pooled backward stats and the held-out lists' ({name:
+    pooled}), or None without held-out lists. log Z is spread to one value a row (an unconditional run pools it to one
+    number)."""
+    if not others:
+        return None
+    named = [('train', train)] + [(k, v) for k, v in others.items() if v]
+    rows = lambda p: int(p['log_r'].reshape(-1).shape[0])
+    flow = lambda p: torch.as_tensor(p['log_Z_learned']).reshape(-1).expand(rows(p)) if torch.as_tensor(
+        p['log_Z_learned']).numel() == 1 else torch.as_tensor(p['log_Z_learned']).reshape(-1)
+    opt = lambda k: (torch.cat([torch.as_tensor(p[k]).reshape(-1) for _, p in named])
+                     if all(k in p for _, p in named) else None)
+    return (torch.cat([p['log_r'].reshape(-1) for _, p in named]), torch.cat([p['log_pfs'] for _, p in named]),
+            torch.cat([p['log_pbs'] for _, p in named]), torch.cat([flow(p) for _, p in named]),
+            opt('condition_id'), opt('sg_ind'),
+            torch.cat([torch.full((rows(p),), i) for i, (_, p) in enumerate(named)]), [k for k, _ in named])
+
+
 def _tb_direction_figs(fig_dict, prefix, log_r, log_pfs, log_pbs, log_flow,
-                       flow_states, cond_inds=None, sg_inds=None, skip=()):
-    fig_dict[f'{prefix} TB Parity Plot'], _ = flow_parity_plot(
-        log_r, log_flow, log_pbs, log_pfs, cond_inds=cond_inds, sg_inds=sg_inds)
+                       flow_states, cond_inds=None, sg_inds=None, skip=(), parity_sets=None):
+    """parity_sets: (log_r, log_pfs, log_pbs, log_flow, cond_inds, sg_inds, set_inds, set_names) over several eval
+    sets for the parity plot alone (the other figures read the arguments above)."""
+    if parity_sets is None:
+        fig_dict[f'{prefix} TB Parity Plot'], _ = flow_parity_plot(
+            log_r, log_flow, log_pbs, log_pfs, cond_inds=cond_inds, sg_inds=sg_inds)
+    else:
+        lr, lpf, lpb, lf, ci, sgi, si, names = parity_sets
+        fig_dict[f'{prefix} TB Parity Plot'], _ = flow_parity_plot(
+            lr, lf, lpb, lpf, cond_inds=ci, sg_inds=sgi, set_inds=si, set_names=names)
     # _, fig_dict[f'{prefix} Pf Parity R Value'] = pf_parity_plot(
     #     log_pfs, log_pbs, log_r, log_flow)
 
@@ -322,6 +347,7 @@ def eval_figs(fwd_stats,
               chart='latent',
               fd_groups=None,
               skip=(),
+              bwd_sets=None,
               ):
     """chart: the coordinates of prior_latent_params and anchor_latents (energy_config.crystal_coordinates); the
     samples are read in the same chart for 'Lattice Latents Distribution' ('latent': latent_params; 'fd': the run's
@@ -332,7 +358,9 @@ def eval_figs(fwd_stats,
     ref=[N] space group of each prior_latent_params row, aux=[M] of each anchor_latents row or None): the figure is drawn
     once per group of the samples ('Lattice Latents Distribution sg<g>'), each group's rows in its own chart.
     skip: figure names not built (the crystal trainer passes publish_names.UNBUILT_FIGURES, the figures it does not
-    publish)."""
+    publish).
+    bwd_sets: {name: pooled backward stats} of the held-out backward eval lists; the backward parity plot then draws
+    bwd_stats (the training list) and every set together, coloured by set."""
     fig_dict = {}  # todo add tb GP fig & binned residuals
 
     log_r = fwd_stats['log_r']
@@ -363,6 +391,7 @@ def eval_figs(fwd_stats,
             cond_inds=bwd_stats.get('condition_id'),
             sg_inds=bwd_stats.get('sg_ind'),
             skip=skip,
+            parity_sets=_parity_sets(bwd_stats, bwd_sets),
         )
 
     with fig_guard('Fwd traj params'):
@@ -1517,13 +1546,17 @@ def _tb_axis_titles(log_pbs, log_pfs):
     return x, y
 
 
-def flow_parity_plot(log_r, log_Z_learned, log_pbs, log_pfs, cond_inds=None, sg_inds=None):
+def flow_parity_plot(log_r, log_Z_learned, log_pbs, log_pfs, cond_inds=None, sg_inds=None, set_inds=None,
+                     set_names=None):
     """sg_inds: [n] space group of each row; when the rows hold more than one group, 'Space group' joins the colour
-    switcher (a categorical scale, one colour per group)."""
+    switcher (a categorical scale, one colour per group). set_inds: [n] index into set_names of each row's eval set
+    (the backward eval lists, set 0 the training list); 'Eval set' joins the switcher, and the fit line and the MAE / R
+    in the legend are the training set's."""
     # Compute x and y
     x = (log_r + log_pbs.sum(-1)).cpu().detach().numpy()
     y = (log_Z_learned + log_pfs.sum(-1)).cpu().detach().numpy()
     x_title, y_title = _tb_axis_titles(log_pbs, log_pfs)
+    fit = np.ones(len(x), dtype=bool) if set_inds is None else (_np(set_inds, dtype=np.float64).reshape(-1) == 0)
 
     # Get symmetric limits
     min_val = min(x.min(), y.min())
@@ -1531,12 +1564,17 @@ def flow_parity_plot(log_r, log_Z_learned, log_pbs, log_pfs, cond_inds=None, sg_
     margin = 0.05 * (max_val - min_val)
     lim_low = min_val - margin
     lim_high = max_val + margin
-    mae = np.mean(np.abs(x - y))
-    r_value, _ = pearsonr(x, y)
-    slope, intercept = np.polyfit(x, y, deg=1)
+    mae = np.mean(np.abs(x[fit] - y[fit]))
+    r_value, _ = pearsonr(x[fit], y[fit])
+    slope, intercept = np.polyfit(x[fit], y[fit], deg=1)
 
     color_fields = {"Reward": log_r}
     colorscales, ranges, ticks = {}, {}, {}
+    if set_inds is not None and set_names and len(set_names) > 1:
+        color_fields["Eval set"] = _np(set_inds, dtype=np.float64).reshape(-1)
+        colorscales["Eval set"] = _discrete_scale(len(set_names))
+        ranges["Eval set"] = (0, len(set_names) - 1)
+        ticks["Eval set"] = (list(range(len(set_names))), list(set_names))
     if cond_inds is not None:
         color_fields["Condition"] = cond_inds
         colorscales["Condition"] = "Rainbow"
@@ -1589,7 +1627,8 @@ def flow_parity_plot(log_r, log_Z_learned, log_pbs, log_pfs, cond_inds=None, sg_
         marker=dict(size=6, opacity=0.7,
                     # color=log_r.cpu().detach(), colorscale='Jet'
                     ),
-        name=f'Samples<br>MAE = {mae:.3f}<br>R = {r_value:.3f}'
+        name=(f'Samples<br>MAE = {mae:.3f}<br>R = {r_value:.3f}'
+              + ('' if set_inds is None else '<br>(fit, MAE, R: training set)'))
     ))
 
     # Layout adjustments

@@ -242,3 +242,24 @@ def test_a_conditions_file_without_chart_points_is_scored_on_a_copy():
     batch, rows = m._eval_panels()['test']
     assert batch is test and not hasattr(test, 'fd_state')                       # the resident batch is untouched
     assert seen == [False, True] and 0 not in rows.tolist()                     # train as stored; test on a copy
+
+
+def test_eval_gaps_are_heldout_minus_training():
+    from energy_sampling.train import eval_gaps
+    m = {'eval_bwd/mle': 5.0, 'eval_bwd/mle_heldout_rows': 5.3, 'eval_bwd_test_random/mle': 5.6, 'eval_bwd/r2': 0.9,
+         'eval_bwd_heldout/r2': 0.8, 'eval_fwd/tb_err': 2.0, 'eval_test/tb_err': 2.5, 'eval_fwd/jensen_z': -4.0,
+         'eval_fwd/emp_z': -3.5, 'eval_bwd/jensen_z': -2.0, 'eval_fwd/excess_stored_kT_p50': 3.0,
+         'eval_test/excess_stored_kT_p50': 4.5}
+    g = eval_gaps(m)
+    assert g['gap/heldout_mle'] == pytest.approx(0.3) and g['gap/test_random_mle'] == pytest.approx(0.6)
+    assert g['gap/heldout_r2'] == pytest.approx(-0.1) and g['gap/fwd_test_tb_err'] == pytest.approx(0.5)
+    assert g['gap/fwd_test_excess_kT_p50'] == pytest.approx(1.5)
+    assert g['top/fwd_z_gap'] == pytest.approx(0.5) and g['top/J_b_minus_J_f'] == pytest.approx(2.0)
+    assert 'gap/test_scaffold_mle' not in g                                      # a side absent: no gap
+
+
+def test_stored_excess_is_the_draws_energy_above_the_best_stored_crystal():
+    lr = torch.tensor([-1.0, -3.0, -5.0, 0.0])
+    ceiling = torch.tensor([0.0, 0.0, 0.0, float('nan')])
+    assert Modeller._stored_excess_p50(lr, ceiling) == pytest.approx(3.0)       # median of 1, 3, 5; NaN row left out
+    assert Modeller._stored_excess_p50(lr, torch.full((4,), float('nan'))) is None
