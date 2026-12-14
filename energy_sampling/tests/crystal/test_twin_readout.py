@@ -1,5 +1,5 @@
 """The row store's overfit readings on the trainer side (train.py Modeller._twin_panel, _overfit_readouts,
-_replay_gap_sensor, _replay_rule_rows_in, _rollout_period, _overfit_controller_updates), on a Modeller built without
+_replay_gap_sensor, _rollout_period, _overfit_controller_updates), on a Modeller built without
 __init__ around a real CrystalStore (store_stub). The flow's density is replaced by a stub where a test needs one. CPU.
 
     python -m pytest -q tests/crystal/test_twin_readout.py
@@ -122,7 +122,7 @@ def test_absent_block_touches_nothing(monkeypatch):
     assert m._twin_panel() is None and m._overfit_readouts(None) == {}
     assert m._overfit_controller_updates() == {}
     fwd, batch = S.rollout(torch.arange(20) % 4)
-    m._replay_gap_sensor(fwd, batch, None)
+    m._replay_gap_sensor(fwd, {'resid': torch.zeros(20)})
     assert m._rollout_period(20) == 20
     after = snapshot(st)
     assert after[0] == before[0] and after[1:3] == before[1:3]
@@ -199,78 +199,56 @@ def test_a_panel_of_another_stage_gives_no_reading(monkeypatch):
 # ---- the gap sensor ------------------------------------------------------------------------------------------------
 
 def gap_setup(monkeypatch):
+    """Conditions 0..2 hold on-policy rows, condition 3 none; the store's own density pass must not run."""
     m = modeller(monkeypatch, n=8)                                           # on-policy rows on conditions 0..3
     st = m.row_store
     m.protocol.stage = stage(tether=dict(floor=0.0, floor_rel=0.0))
-    m.mode_repeats = lambda mode: 8 if mode == 'fwd' else 1
     on = torch.nonzero(st.kind[:st.high_water] == CS.ONPOLICY).flatten()
     st.remove(on[st.cid[on] == 3])                                           # condition 3 holds no on-policy row
-    seen = {}
 
-    def resid(x, cid, log_r, discretizer):
-        seen['cid'] = cid.clone()
-        r = torch.where(torch.arange(x.shape[0]) < 20, torch.tensor(3.0), torch.tensor(-1.0))
-        return log_r.clone(), r
-    m._store_rows_resid = resid
-    return m, st, seen
+    def no_pass(*a, **k):
+        raise AssertionError('the gap sensor ran a density pass of its own')
+    m._store_rows_resid = no_pass
+    return m, st
 
 
-def test_the_gap_sensor_reads_covered_conditions_only_and_writes_no_draw(monkeypatch):
-    m, st, seen = gap_setup(monkeypatch)
+def gap_rollout():
+    """20 rows on covered conditions 0, 1 at resid 3 and 10 on uncovered condition 3 at resid 13
+    (resid = log_pf - log_pb - log_r + log Z = log_pf + 4 in the stub)."""
+    cid = torch.tensor([0] * 10 + [1] * 10 + [3] * 10)
+    return S.rollout(cid, log_pf=torch.where(cid < 3, torch.tensor(-1.0), torch.tensor(9.0)))
+
+
+def test_the_gap_sensor_reads_the_steps_own_residuals_and_writes_nothing(monkeypatch):
+    m, st = gap_setup(monkeypatch)
     on = torch.nonzero(st.kind[:st.high_water] == CS.ONPOLICY).flatten()
     st.draws[on[:2]] = 3
     m.step_ind = 25                                                          # the rows were born at step 5
-    draws = st.draws[:st.high_water].clone()
-    fwd, batch = S.rollout(torch.tensor([0] * 10 + [1] * 10 + [3] * 10))
-    m._replay_gap_sensor(fwd, batch, None)
-    fresh, stored = seen['cid'][:20], seen['cid'][20:]
-    assert bool((fresh < 3).all()) and stored.numel() == 16 and set(stored.tolist()) == {0, 1}
-    assert m._ovf_acc['gap'] == [pytest.approx(1.0 - 3.0)] and m._ovf_acc['m'] == [pytest.approx(2.0)]
+    m._tally_store_draw('replay', on[:4])                                    # this step's replay draw
+    before = snapshot(st)
+    fwd, batch = gap_rollout()
+    m._replay_gap_sensor(fwd, {'resid': torch.full((16,), -1.0)})
+    assert m._ovf_acc['m'] == [pytest.approx(3.0)]                           # every finite fresh row
+    assert m._ovf_acc['gap'] == [pytest.approx(1.0 - 3.0)]                   # covered fresh rows only
     assert m._ovf_acc['cf'] == [pytest.approx(3.0)] and m._ovf_acc['cr'] == [pytest.approx(-1.0)]
-    assert m._ovf_acc['sa'] == [pytest.approx(20.0)] and 0.0 <= m._ovf_acc['sd'][0] <= 1.0
-    assert torch.equal(st.draws[:st.high_water], draws)
+    assert m._ovf_acc['sd'] == [pytest.approx(0.5)] and m._ovf_acc['sa'] == [pytest.approx(20.0)]
+    after = snapshot(st)
+    assert after[0] == before[0] and after[1:3] == before[1:3]
+    assert all(torch.equal(torch.nan_to_num(after[3][k].float(), nan=-7.0),
+                           torch.nan_to_num(before[3][k].float(), nan=-7.0)) for k in before[3])
 
 
-def test_the_stored_side_under_the_uniform_rule_is_draw_in(monkeypatch):
-    m, st, seen = gap_setup(monkeypatch)
-    state = st.rng.bit_generator.state
-    fwd, batch = S.rollout(torch.tensor([0] * 10 + [1] * 10))
-    m._replay_gap_sensor(fwd, batch, None)
-    got = seen['cid'][20:]
-    st.rng.bit_generator.state = state
-    rows, _ = st.draw_in(CS.ONPOLICY, [0, 1], 16, 8)
-    assert torch.equal(got, st.cid[rows].long())
-
-
-def test_the_stored_side_follows_the_replay_rule(monkeypatch):
-    """Under an accept rule the stored side is CrystalStore.draw_in_accepted with that rule; a rule drawn with a
-    correction weight is refused."""
-    m, st, seen = gap_setup(monkeypatch)
-    m._store_cfg = dict(m._store_cfg, replay_weight='visits')
-    on = torch.nonzero(st.kind[:st.high_water] == CS.ONPOLICY).flatten()
-    calls = []
-    real = st.draw_in_accepted
-
-    def spy(kind, cids, B, M, weight_fn, step):
-        calls.append(weight_fn)
-        return real(kind, cids, B, M, weight_fn, step)
-    st.draw_in_accepted = spy
-    xs = {}
-
-    def resid(x, cid, log_r, discretizer):
-        xs['x'] = x[20:].clone()
-        return log_r.clone(), torch.where(torch.arange(x.shape[0]) < 20, torch.tensor(3.0), torch.tensor(-1.0))
-    m._store_rows_resid = resid
-    fwd, batch = S.rollout(torch.tensor([0] * 10 + [1] * 10))
-    m._replay_gap_sensor(fwd, batch, None)
-    assert calls == [CS.visits] and xs['x'].shape[0] == 16
-    m._store_cfg = dict(m._store_cfg, replay_weight='nope_weighted')
-    CS.REPLAY_WEIGHTS['nope_weighted'] = lambda store, rows, step: torch.ones(len(rows))
-    try:
-        with pytest.raises(RuntimeError, match='correction weight'):
-            m._replay_gap_sensor(fwd, batch, None)
-    finally:
-        del CS.REPLAY_WEIGHTS['nope_weighted']
+def test_no_replay_branch_or_a_stale_draw_gives_no_stored_reading(monkeypatch):
+    m, st = gap_setup(monkeypatch)
+    fwd, batch = gap_rollout()
+    m.step_ind = 25
+    m._replay_gap_sensor(fwd, None)                                          # the step ran no replay branch
+    assert m._ovf_acc['m'] == [pytest.approx(3.0)] and m._ovf_acc['gap'] == []
+    m._replay_draw_last = (24, 0.5, 20.0)                                    # another step's draw
+    m._replay_gap_sensor(fwd, {'resid': torch.full((16,), -1.0)})
+    assert m._ovf_acc['gap'] == [pytest.approx(-2.0)] and m._ovf_acc['sd'] == [] and m._ovf_acc['sa'] == []
+    m._replay_gap_sensor(fwd, {'resid': torch.full((8,), -1.0)})            # below GAP_MIN_ROWS stored rows
+    assert len(m._ovf_acc['gap']) == 1
 
 
 # ---- the tether's update at an evaluation -------------------------------------------------------------------------

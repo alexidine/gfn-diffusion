@@ -100,7 +100,10 @@ def fused_modeller(monkeypatch, tether=None, hook=True, every=K, growth_per_step
         return 2.0 * m.w, {'rows': rows}
 
     def replay_train_step(discretizer, repeats, report_losses):
-        return 3.0 * m.w, {}
+        # the replay rows' residuals as the replay loss reports them, and the draw's tally (the gap sensor's stored side)
+        st = m.row_store
+        m._tally_store_draw('replay', torch.nonzero(st.kind[:st.high_water] == S.CS.ONPOLICY).flatten()[:16])
+        return 3.0 * m.w, {'resid': torch.linspace(-1, 1, 16)}
 
     def admit(d, b, origin):
         m.seen.append(('admit', int(m.step_ind), getattr(m, '_ovf_acc', None) is not None))
@@ -167,13 +170,10 @@ def test_absent_keys_leave_the_fused_step_and_the_growth_as_they_were(monkeypatc
 
 def test_the_tether_reads_on_rollout_steps_before_admission(monkeypatch):
     m = fused_modeller(monkeypatch, tether={'floor': 0.0})
-    m.mode_repeats = lambda mode: 8 if mode == 'fwd' else 1      # 8 stored rows per covered condition: 32 >= 16
-    gen = m.row_store.rng.bit_generator.state
     run(m, 2 * K + 1)
     assert [s for tag, s, *_ in m.seen if tag == 'fwd'] == [0, K, 2 * K]
     assert [e[2] for e in m.seen if e[0] == 'admit'] == [True, True, True]      # the reading came first
     assert len(m._ovf_acc['gap']) == 3 and len(m._ovf_acc['m']) == 3
-    assert m.row_store.rng.bit_generator.state != gen                          # the stored side drew from the store
     out = m._overfit_controller_updates()
     assert out['replay/gap_readings'] == 3 and 'replay/gap_nats' in out and 'fwd/misfit_med_nats' in out
     assert 'fwd/resid_signed_med_nats' in out and 'replay/resid_signed_med_nats' in out

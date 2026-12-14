@@ -7145,9 +7145,9 @@ class Modeller:
 
         if fwd_ran and not fwd_z_pin:
             # the replay-gap tether's readings on a training rollout step (stage.replay_tether; _replay_gap_sensor):
-            # before this rollout's rows are admitted, at the weights this step's losses read. Returns at once on a
-            # stage without the block.
-            self._replay_gap_sensor(fwd_loss_dict, crystal_batch, discretizer)
+            # this rollout's residuals against this step's replay batch's, both at the weights this step's losses
+            # read. Returns at once on a stage without the block.
+            self._replay_gap_sensor(fwd_loss_dict, (sub_losses.get('replay') or (None, None))[1])
 
         if fwd_ran:
             # A Z-PIN ROLLOUT IS NOT INTAKE. Admitting it would put the extra
@@ -10907,35 +10907,20 @@ class Modeller:
             res.append(d['resid'].detach().float().flatten().cpu())
         return torch.cat(lpf), torch.cat(res)
 
-    def _replay_rule_rows_in(self, cids, R):
-        """(rows or None) of the gap sensor's stored side: R on-policy rows in each condition of `cids`, the conditions
-        in a random order (CrystalStore.draw_in_accepted), each row drawn within its condition by the replay branch's
-        row rule (buffers.store.replay_weight: uniform within the condition, or draw_accepted's accept rule for a rule of
-        crystal_store.UNCORRECTED_RULES). The store's generator advances; no column is written. Raises on a rule the
-        replay branch draws with a correction weight (CrystalStore.draw_weighted), which this draw does not apply."""
-        st = self.row_store
-        name = self._store_cfg.get('replay_weight', 'uniform')
-        rule = crystal_store.REPLAY_WEIGHTS[name]
-        if rule is not crystal_store.uniform and name not in crystal_store.UNCORRECTED_RULES:
-            raise RuntimeError(f"replay_tether: buffers.store.replay_weight {name!r} draws with a correction weight; "
-                               f"the gap sensor draws uniform or crystal_store.UNCORRECTED_RULES rules only")
-        rows, _ = st.draw_in_accepted(crystal_store.ONPOLICY, cids, int(np.asarray(cids).size) * R, R, rule,
-                                      int(getattr(self, 'step_ind', 0)))
-        return rows
-
     @torch.no_grad()
-    def _replay_gap_sensor(self, fwd_stats, sample_batch, discretizer):
+    def _replay_gap_sensor(self, fwd_stats, replay_stats):
         """A training rollout step's readings under stage.replay_tether, appended to the interval the next evaluation
         drains (_overfit_controller_updates): the fresh misfit m, the median |resid| of this rollout's finite rows at
         the level they were scored against (as Modeller._store_admit writes it), and the gap reading. Its fresh side is
-        this rollout's finite rows whose condition holds a drawable on-policy row; its stored side is repeats-fwd
-        on-policy rows of each of those conditions drawn by the replay branch's row rule (_replay_rule_rows_in). Both
-        sides are scored together by _store_rows_resid (one function, these weights, the level the replay loss reads);
-        the reading is (median |resid| stored) - (median |resid| fresh), skipped when a side has fewer than
-        overfit_control.GAP_MIN_ROWS finite rows. Each side's signed median resid is kept beside it (a centre shift
-        against the learned level moves the |resid| medians as a spread change does), and the stored side's share of
-        rows with draws >= 1 and mean age (step - birth_step). No energy call; the stored rows' draws columns are
-        untouched."""
+        this rollout's finite rows whose condition holds a drawable on-policy row, at the residuals the rollout's own
+        loss computed; its stored side is this step's replay batch (`replay_stats`, the replay branch's loss dict: the
+        replay rule's rows, uniform over the conditions holding an on-policy row), at the residuals the replay loss
+        computed. Both are at this step's weights, before its optimizer step, against the learned level; no density
+        pass and no draw of their own. The reading is (median |resid| stored) - (median |resid| fresh), skipped when a
+        side has fewer than overfit_control.GAP_MIN_ROWS finite rows or the step ran no replay branch. Each side's
+        signed median resid is kept beside it (a centre shift against the learned level moves the |resid| medians as a
+        spread change does), and the replay draw's share of rows with draws >= 1 before the draw and mean age (step -
+        birth_step), from _tally_store_draw. No energy call; no store column is written."""
         tether, _ = self._overfit_blocks()
         if tether is None:
             return
@@ -10947,41 +10932,32 @@ class Modeller:
         log_pb = fwd_stats['log_pb'].detach().float().flatten().cpu()
         log_z = fwd_stats['log_Z_learned'] if 'log_Z_learned' in fwd_stats else fwd_stats['log_Z']
         log_z = torch.as_tensor(log_z).detach().float().flatten().cpu()
-        m = OC.median_abs((log_pf - log_pb) - (log_r - log_z))
+        res_f = (log_pf - log_pb) - (log_r - log_z)
+        m = OC.median_abs(res_f)
         if m is not None:
             acc['m'].append(m)
+        if replay_stats is None or replay_stats.get('resid') is None:
+            return
         st = self.row_store
-        cid = fwd_stats.get('condition_id')
-        if cid is None:
-            cid = getattr(sample_batch, 'condition_id', None)
-        cid = torch.as_tensor(cid).detach().long().flatten().cpu()
+        cid = torch.as_tensor(fwd_stats['condition_id']).detach().long().flatten().cpu()
         x = fwd_stats['flow_states'][:, -1].detach().float().cpu()
         covered = torch.from_numpy(st.active[crystal_store.ONPOLICY].pos[cid.numpy()] >= 0)
-        keep = covered & torch.isfinite(log_r) & torch.isfinite(x).all(1)
-        nf = int(keep.sum())
-        if nf < OC.GAP_MIN_ROWS:
-            return
-        ucid = torch.unique(cid[keep])
-        R = max(1, int(self.mode_repeats('fwd')))
-        rows = self._replay_rule_rows_in(ucid.numpy(), R)
-        if rows is None:
-            return
-        xs = torch.cat([x[keep], st.x[rows]])
-        cs = torch.cat([cid[keep], st.cid[rows].long()])
-        ls = torch.cat([log_r[keep], st.log_r[rows]])
-        _, res = self._store_rows_resid(xs, cs, ls, discretizer)
-        ef, er = OC.median_abs(res[:nf]), OC.median_abs(res[nf:])
+        res_f = res_f[covered & torch.isfinite(log_r) & torch.isfinite(x).all(1)]
+        res_r = replay_stats['resid'].detach().float().flatten().cpu()
+        ef, er = OC.median_abs(res_f), OC.median_abs(res_r)
         if ef is None or er is None:
             return
         acc['gap'].append(er - ef)
         acc['ef'].append(ef)
         acc['er'].append(er)
-        cf, cr = OC.median_signed(res[:nf]), OC.median_signed(res[nf:])
+        cf, cr = OC.median_signed(res_f), OC.median_signed(res_r)
         if cf is not None and cr is not None:
             acc['cf'].append(cf)
             acc['cr'].append(cr)
-        acc['sd'].append(float((st.draws[rows] >= 1).float().mean()))
-        acc['sa'].append(float((int(self.step_ind) - st.birth_step[rows].double()).mean()))
+        drawn = getattr(self, '_replay_draw_last', None)
+        if drawn is not None and drawn[0] == int(self.step_ind) and drawn[1] is not None:
+            acc['sd'].append(drawn[1])
+            acc['sa'].append(drawn[2])
 
     @torch.no_grad()
     def _twin_panel(self):
@@ -11497,9 +11473,13 @@ class Modeller:
             t['bwd_kicked'] += int((st.origin[rows] == crystal_store.ORIGIN_KICK).sum())
         else:
             step = int(getattr(self, 'step_ind', 0))
+            age = (step - st.birth_step[rows].double()).clamp_min(0.0)
             t['replay_n'] += int(rows.numel())
-            t['replay_age'] += float((step - st.birth_step[rows].double()).clamp_min(0.0).sum())
+            t['replay_age'] += float(age.sum())
             t['replay_reuse'] += float(st.draws[rows].double().sum())
+            # this draw's share of rows drawn before and mean age, for the gap sensor (_replay_gap_sensor)
+            self._replay_draw_last = (step, float((st.draws[rows] >= 1).double().mean()) if rows.numel() else None,
+                                      float(age.mean()) if rows.numel() else None)
 
     def _store_draw_readouts(self):
         """The training draws since the last read, then cleared: store/bwd_draw_kicked_frac (share of bwd rows that are

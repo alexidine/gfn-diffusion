@@ -992,27 +992,6 @@ class CrystalStore:
             return self.draw(kind, B)
         return self._accept(kind, self._conditions(kind, B), weight_fn, step)
 
-    def draw_in_accepted(self, kind, cids, B, M, weight_fn, step):
-        """(rows [B] or None, missing): draw_in's conditions (the unique-d `cids` with a drawable row of `kind`, in a
-        random order, cycled in blocks of M until B rows), each row then drawn within its condition by draw_accepted's
-        per-slot rule (uniform within the condition under `uniform`). Within a condition the law is draw_accepted's.
-        Writes no column. None when no cid has a drawable row of `kind`."""
-        kind, B, M = self._check_kind(kind), int(B), max(1, int(M))
-        if weight_fn is uniform:
-            return self.draw_in(kind, cids, B, M)
-        if B < 1:
-            raise CrystalStoreError(f'draw size must be >= 1, got {B}')
-        cids = np.unique(np.asarray(cids, dtype=np.int64).reshape(-1))
-        n_asked = int(cids.size)
-        cids = cids[(cids >= 0) & (cids < self.n_cond)]
-        cids = cids[self.active[kind].pos[cids] >= 0]
-        missing = 1.0 - cids.size / n_asked if n_asked else 1.0
-        if not cids.size:
-            return None, missing
-        order = cids[self.rng.permutation(cids.size)]
-        conds = np.repeat(np.resize(order, -(-B // M)), M)[:B]
-        return self._accept(kind, conds, weight_fn, step), missing
-
     def _accept(self, kind, conds, weight_fn, step):
         """One row per entry of `conds` (conditions holding a drawable row of `kind`): the accept-reject rounds of
         draw_accepted, then the scan for slots still open. Termination: at most ACCEPT_ROUNDS rounds, then one scan."""
