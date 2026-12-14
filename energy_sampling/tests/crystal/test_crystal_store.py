@@ -1062,10 +1062,11 @@ def test_a_store_without_terms_keeps_the_layout_it_had_before_them():
     assert not st.with_terms and tuple(n for n, _ in st._columns) == HEAD_COLUMNS == tuple(n for n, _ in CS._COLUMNS)
     assert not any(hasattr(st, name) for name in CS.TERM_COLUMNS)
     full, compact = st.state_dict(stamp={'k': 1}), st.state_dict(stamp={'k': 1}, compact=True)
-    assert set(full) == HEAD_STATE_KEYS and set(compact) == HEAD_STATE_KEYS | {'seed_columns'}
+    assert set(full) == HEAD_STATE_KEYS
+    assert set(compact) == HEAD_STATE_KEYS | {'seed_columns', 'seed_lost', 'seed_lost_columns'}
     assert tuple(full['columns']) == HEAD_COLUMNS and tuple(compact['columns']) == HEAD_COLUMNS
     assert compact['seed_digest']['close'].shape == (2, DIM + 2 + 3)
-    assert CS.FORMAT_VERSION == 3
+    assert CS.FORMAT_VERSION == 4 and CS.READABLE_FORMATS == (3, 4)
     with pytest.raises(CrystalStoreError, match='built without the term columns'):
         st.terms([0])
 

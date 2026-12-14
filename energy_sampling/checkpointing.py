@@ -564,6 +564,11 @@ class Checkpointer:
         undone = store.invalidate_q_after(step)
         print(f"row store restored from the buffer sidecar (step {src_step}): {store.n_rows} rows, generation "
               f"{store.generation}, log q undone on {undone} rows written after step {step}", flush=True)
+        if src_step is not None and int(src_step) > step:
+            # a store run writes no frozen sidecar (save): a snapshot taken before the run trained on reads the rolling one
+            print(f"row store: the sidecar is {int(src_step) - step} steps ahead of the weights (step {src_step} "
+                  f"against {step}); the rows it admitted and thinned in between stand, only their log q is undone",
+                  flush=True)
         return True
 
     #: the stores whose rows a launch's own seed rebuilds (train.py::Modeller.settle_seeded_store)
@@ -778,14 +783,27 @@ class Checkpointer:
                     f'{name} ({len(buf)} rows) is not in this run\'s energy currency '
                     f'(lj_coeff={float(ef.lj_coeff)!r}) at {context}: {e}') from e
 
-    def load_buffers_for(self, checkpoint_path: str) -> bool:
+    def load_buffers_for(self, checkpoint_path: str, checkpoint: Optional[dict] = None) -> bool:
         """
         Restore buffers for a checkpoint that carries none inline. Returns
         False when no sidecar is on disk -- not an error: the caller's normal
         init path then seeds/grows the buffers from scratch, exactly as it
         does for a fresh run.
+
+        `checkpoint`, the loaded dict: one a store run saved with_buffers
+        (`buffers` 'rolling', see save) pairs with its run's rolling sidecar,
+        found by stripping the tag it stores from the filename, since a
+        snapshot tag (snapshot:<tag>) is open-ended and need not be in
+        CHECKPOINT_TAGS.
         """
-        for candidate in self.sidecar_candidates(checkpoint_path):
+        candidates = self.sidecar_candidates(checkpoint_path)
+        tag = (checkpoint or {}).get('tag') if (checkpoint or {}).get('buffers') == 'rolling' else None
+        stem = checkpoint_path[:-3] if checkpoint_path.endswith('.pt') else checkpoint_path
+        if tag and stem.endswith(f'_{tag}'):
+            rolling = stem[:-(len(tag) + 1)] + BUFFER_SUFFIX
+            if rolling not in candidates:
+                candidates.append(rolling)
+        for candidate in candidates:
             if not os.path.exists(candidate):
                 continue
             state = torch.load(candidate, map_location='cpu', weights_only=False)
@@ -806,6 +824,13 @@ class Checkpointer:
         alongside this snapshot, for durable reload points that must keep the
         buffer state they were taken with; only pass it from call sites that
         run during evaluation.
+
+        WITH A ROW STORE, with_buffers refreshes the ROLLING sidecar instead
+        (skipped when no store changed since its last write): a run keeps one
+        disk copy of its store, which can run to tens of GB (owner,
+        2026-12-14). A full load of this snapshot then pairs it with the run's
+        rolling sidecar (sidecar_candidates), which is the snapshot's own state
+        until the run trains on past it, and later than it after.
         """
         if self.read_only:
             return
@@ -836,6 +861,9 @@ class Checkpointer:
             'energy_reference': (m.energy_function.energy_reference_state()
                                  if hasattr(getattr(m, 'energy_function', None), 'energy_reference_state')
                                  else None),
+            # 'rolling': saved with_buffers by a store run, so its buffers are the run's rolling sidecar
+            # (load_buffers_for); None otherwise
+            'buffers': 'rolling' if with_buffers and getattr(m, 'row_store', None) is not None else None,
         }
         if keeps_ema_copy(m):
             # the conformer route's EMA copy (ema_model, aliased to gfn_model under a null ema_decay)
@@ -852,7 +880,7 @@ class Checkpointer:
         os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
         atomic_save(checkpoint, path)
         if with_buffers:
-            self.save_buffers(tag)
+            self.save_buffers(None if getattr(m, 'row_store', None) is not None else tag)
 
     def archive(self, step: int):
         """
@@ -912,7 +940,9 @@ class Checkpointer:
                       f'({", ".join(os.path.basename(p) for p in kept)}) -- kept, not overwritten')
                 return tag
         self.link('running', tag)
-        if getattr(m.args, 'archive_buffers', True):
+        # with a row store an archive never pins a sidecar: one disk copy of the store per run, the rolling one
+        # (config_invariants.py::row_store_problems refuses archive_buffers beside it)
+        if getattr(m.args, 'archive_buffers', True) and getattr(m, 'row_store', None) is None:
             # HARDLINK the rolling sidecar too, for the same reason: it is
             # written by atomic_save, so a later save swaps the directory entry
             # and leaves this archive on the old inode. Same disk footprint as a
@@ -1310,7 +1340,7 @@ class Checkpointer:
                  for k in ('prior_buffer', 'replay_buffer', 'anchor_buffer')):
             self.restore_buffers(checkpoint, path)
         else:
-            self.load_buffers_for(path)
+            self.load_buffers_for(path, checkpoint)
 
         if checkpoint.get('condition_log_z') is not None:
             m.condition_log_z = ConditionLogZTracker.from_state_dict(

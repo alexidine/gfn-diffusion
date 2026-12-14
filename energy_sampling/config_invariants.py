@@ -1663,6 +1663,10 @@ def row_store_problems(cfg: dict) -> list[tuple[str, str]]:
         err(f"buffers.store needs model.kind nf, got {_get(cfg, 'policy.kind', 'sde')!r}")
     if _get(cfg, 'energy_function') in _CONFORMER_ENERGY_FUNCTIONS:
         err('buffers.store is refused on the conformer route')
+    period = _num(_get(cfg, 'archive_period'))
+    if period is not None and period > 0 and _get(cfg, 'archive_buffers', True) is not False:
+        err('archive_buffers (absent = true) with buffers.store: a run keeps one disk copy of its store, the rolling '
+            'sidecar (checkpointing.py::Checkpointer.archive); set archive_buffers false')
     tcond = _get(cfg, 'temperature_conditioning', False) is True
     kappa = _get(cfg, 'noised_prior.kick_kappa_per_atom')
     if tcond:

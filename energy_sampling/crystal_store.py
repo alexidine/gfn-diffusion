@@ -47,6 +47,8 @@ Invariants, verified by check():
     I11 max_rows >= n_anchors + 2 * headroom. add raises on a single add above headroom.
     I12 log_q_birth is written once, at on-policy admission. A drawable on-policy row has a finite log_q and log_q_birth.
     I13 With terms: every live row has finite dens, pv, pen and logref (seed and add raise on a kept row without).
+    I14 While the freed-seed record exists (from seed() until add_conditions), every seed slot it does not mark freed
+        holds its seed row: live, origin ORIGIN_SEED. A compact state_dict relies on it.
 
 The store owns one numpy Generator. It never reads or advances the global torch or numpy generators.
 
@@ -68,7 +70,8 @@ N_KINDS = len(KIND_NAMES)
 UNDRAWN, EVAL = 1, 2
 ORIGIN_ROLLOUT, ORIGIN_EVAL, ORIGIN_BOOTSTRAP = 0, 1, 2     # the values of buffer.ORIGIN_*
 ORIGIN_SEED, ORIGIN_KICK = 3, 4
-FORMAT_VERSION = 3
+FORMAT_VERSION = 4                      # 4: a compact state records the seed slots freed since the seed (seed_lost)
+READABLE_FORMATS = (3, 4)               # a format-3 state is read as one whose seed slots were all in place
 THIN_BLOCK = 0.05                       # share of max_rows one thin frees, when that many rows are available
 MIN_POOL_CAP = 8
 MAX_ROWS_LIMIT = 2 ** 31 - 1
@@ -436,6 +439,7 @@ class CrystalStore:
         self.thinned_total = self.nonfinite_rows = 0
         self.seeded = self.seed_intact = False
         self._seed_digest = None
+        self._seed_lost = None
         self._n_kind = [0] * N_KINDS
         self._n_drawable = [0] * N_KINDS
         self._n_undrawn = 0
@@ -654,6 +658,7 @@ class CrystalStore:
         self._anchor_rows = None
         self.seeded = self.seed_intact = True
         self._seed_digest = None
+        self._seed_lost = torch.zeros(m, dtype=torch.bool)
         self.generation += 1
 
     # ---- growth ---------------------------------------------------------------------
@@ -791,6 +796,11 @@ class CrystalStore:
         self._n_undrawn -= int(undrawn.sum())
         if bool((kinds == ANCHOR).any()):
             self._anchor_rows = None
+        if self._seed_lost is not None:
+            lost = rows[rows < self.n_seed_kept]
+            if len(lost):
+                self.seed_digest()      # cached from the seed rows while they are all still in place
+                self._seed_lost[torch.from_numpy(lost)] = True
         self.kind[torch.from_numpy(rows)] = FREE
         self._free[self.n_free:self.n_free + len(rows)] = rows.astype(np.int32)
         self.n_free += len(rows)
@@ -873,6 +883,7 @@ class CrystalStore:
         self.n_cond += k
         self.generation += 1
         self.seed_intact = False
+        self._seed_lost = None          # the seed's digest no longer describes the tables: every later write is full
         return torch.arange(first, first + k, dtype=torch.long)
 
     @staticmethod
@@ -1211,7 +1222,7 @@ class CrystalStore:
         return {prefix + k: v for k, v in out.items()}
 
     def check(self):
-        """Verify I1, I2, I4-I8, I11, I12, I13 (with terms) and the counters over the whole store, O(n). Raises on the
+        """Verify I1, I2, I4-I8, I11-I14 (I13 with terms) and the counters over the whole store, O(n). Raises on the
         first failure."""
         def need(ok, what):
             if not ok:
@@ -1236,6 +1247,12 @@ class CrystalStore:
         need(bool((kinds[free] == FREE).all()), 'I1: a slot on the free stack is live')
         need(int((~live).sum()) == self.n_free, 'I5: a FREE slot is not on the free stack')
         need(self.n_rows == int(live.sum()), 'I5: n_rows')
+        if self._seed_lost is not None:
+            kept = ~self._seed_lost.numpy()
+            need(len(kept) == self.n_seed_kept <= hw, 'I14: the freed-seed record does not cover the seed slots')
+            n = self.n_seed_kept
+            need(bool((live[:n][kept] & (self.origin[:n].numpy()[kept] == ORIGIN_SEED)).all()),
+                 'I14: a seed slot not recorded as freed holds no seed row')
         for k in range(N_KINDS):
             need(self._n_kind[k] == int((kinds == k).sum()), f'count of {KIND_NAMES[k]} rows')
         undrawn = (flags & UNDRAWN) != 0
@@ -1294,8 +1311,8 @@ class CrystalStore:
         and the template atom types; 'close', [n_cond, dim + 2 + 3] float64, each condition's mean x, log_r and energy
         over its seed rows (NaN without one) and its _SEED_CLOSE_TABLES entries; with terms, [n_cond, dim + 2 + 4 + 3],
         the means of the TERM_COLUMNS after energy's. x, log_r, energy and the terms are recomputed at every launch on
-        that launch's device, so they are compared within SEED_CLOSE_RTOL and SEED_CLOSE_ATOL. Cached: none of this is
-        written while seed_intact holds."""
+        that launch's device, so they are compared within SEED_CLOSE_RTOL and SEED_CLOSE_ATOL. Cached, and computed by
+        _free_rows before the first seed slot is freed, so it describes the seed as built after seed rows leave."""
         if self._seed_digest is None:
             n = self.n_seed_kept
             h = hashlib.sha1(repr((self.dim, self.n_cond, n)).encode())
@@ -1336,11 +1353,13 @@ class CrystalStore:
     def state_dict(self, stamp=None, compact=False):
         """Clones of the occupied column prefix, the tables, the free stack, the index order and the generator.
 
-        compact=True on a store with seed_intact leaves out what a relaunch's seed() rebuilds: `columns` then holds only
-        the rows appended after the seed, `seed_columns` the seed rows' _SEED_MUTABLE columns, `seed_digest` identifies
-        the rest, and `templates` is None. On any other store it has no effect."""
+        compact=True on a seeded store leaves out what a relaunch's seed() rebuilds: `columns` then holds only the slots
+        above the seed, `seed_columns` the seed rows' _SEED_MUTABLE columns, `seed_lost` the seed slots freed since the
+        seed (by a thin or remove, and possibly reused), `seed_lost_columns` every column of those slots as they are now,
+        `seed_digest` identifies the rest, and `templates` is None. After add_conditions, or a full apply_state of a
+        store whose seed rows had already left, it has no effect."""
         hw = self.high_water
-        compact = bool(compact) and self.seed_intact
+        compact = bool(compact) and self.seeded and self._seed_lost is not None
         first = self.n_seed_kept if compact else 0
         pools = np.arange(len(self.index.count), dtype=np.int64)
         state = {'format_version': FORMAT_VERSION, 'stamp': stamp, 'dim': self.dim, 'max_rows': self.max_rows,
@@ -1361,13 +1380,16 @@ class CrystalStore:
                  'seed_digest': self.seed_digest() if compact else None}
         if compact:
             state['seed_columns'] = {name: getattr(self, name)[:first].clone() for name in _SEED_MUTABLE}
+            lost = torch.nonzero(self._seed_lost).flatten()
+            state['seed_lost'] = lost.to(torch.int32)
+            state['seed_lost_columns'] = {name: getattr(self, name)[lost].clone() for name, _ in self._columns}
         return state
 
     def _refusal(self, state):
         """Why state_dict() output `state` cannot be applied to this store, or None."""
         fv = state.get('format_version')
-        if fv != FORMAT_VERSION:
-            return f'crystal store format_version {fv}, this code reads {FORMAT_VERSION}'
+        if fv not in READABLE_FORMATS:
+            return f'crystal store format_version {fv}, this code reads {READABLE_FORMATS}'
         for name in ('dim', 'max_rows'):
             if state.get(name) != getattr(self, name):
                 return f'crystal store {name}: state {state.get(name)}, this store {getattr(self, name)}'
@@ -1393,6 +1415,9 @@ class CrystalStore:
             differs = self._digest_differs(digest)
             if differs is not None:
                 return f'crystal store {differs} (the prior file, its load window, the seed or the row limit changed)'
+            lost = state.get('seed_lost')
+            if lost is not None and lost.numel() and not (0 <= int(lost.min()) and int(lost.max()) < self.n_seed_kept):
+                return f'crystal store: a freed seed slot of the state lies outside the {self.n_seed_kept} seed slots'
         return None
 
     def state_mismatch(self, state, stamp):
@@ -1419,6 +1444,15 @@ class CrystalStore:
         if compact:
             for name in _SEED_MUTABLE:
                 getattr(self, name)[:first] = state['seed_columns'][name]
+            # seed slots freed since the seed: every column as saved, over the seed rows this launch rebuilt there.
+            # A state written before seed_lost existed is a store whose seed rows were all still in place.
+            lost = state.get('seed_lost')
+            lost = torch.zeros(0, dtype=torch.long) if lost is None else lost.long()
+            if lost.numel():
+                for name, _ in self._columns:
+                    getattr(self, name)[lost] = state['seed_lost_columns'][name]
+            self._seed_lost = torch.zeros(first, dtype=torch.bool)
+            self._seed_lost[lost] = True
         seed_best = self.best_energy
         for name in _TABLES:
             setattr(self, name, state['tables'][name].clone())
@@ -1441,5 +1475,9 @@ class CrystalStore:
         if not compact:
             self.templates = state['templates']
             self._seed_digest = None
+            # a full state of a store whose seed rows were all in place can write compact again; any other cannot,
+            # since which seed slots it lost is not recorded in a full state
+            self._seed_lost = (torch.zeros(self.n_seed_kept, dtype=torch.bool) if self.seeded and self.seed_intact
+                               else None)
         self.rng = np.random.Generator(np.random.PCG64())
         self.rng.bit_generator.state = state['rng_state']

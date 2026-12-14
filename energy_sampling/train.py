@@ -5997,7 +5997,8 @@ class Modeller:
                     # eval cadence rather than every 'running' save. Written
                     # BEFORE evaluation(), which is where stage transitions fire:
                     # this is the pre-transition buffer state, and a transition
-                    # freezes its own tagged copy on top (protocol._snapshot)
+                    # freezes its own tagged copy on top (protocol._snapshot),
+                    # or with a row store refreshes this one (Checkpointer.save)
                     self.checkpointer.save_buffers()
                     # the evaluation runs in training mode; every readout in it reads the noise-free condition
                     clean = getattr(self.gfn_model, 'clean_condition', None)

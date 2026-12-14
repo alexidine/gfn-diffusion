@@ -37,4 +37,4 @@ def test_a_checkpoint_without_a_run_name_counts_as_foreign():
 
 def test_load_full_consults_the_gate_before_the_sidecar_lookup():
     src = inspect.getsource(Checkpointer.load_full)
-    assert src.index('fresh_buffers_on_switch(') < src.index('self.load_buffers_for(path)')
+    assert src.index('fresh_buffers_on_switch(') < src.index('self.load_buffers_for(path, checkpoint)')

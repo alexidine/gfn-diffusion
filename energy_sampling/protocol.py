@@ -2752,7 +2752,10 @@ class StageProtocol:
         stage_ctrl -- re-fires through the normal eval -> maybe_advance path.
         with_buffers freezes this snapshot's own buffer sidecar: the rolling
         one is overwritten at the next eval, which would leave a replay from
-        here running against buffers from a stage this snapshot predates."""
+        here running against buffers from a stage this snapshot predates. A
+        run with a row store refreshes the rolling sidecar instead and keeps no
+        frozen copy (Checkpointer.save), so a replay from a snapshot the run
+        trained on past reads a later store."""
         prev = self.ctrl.get('request_eval', False)
         self.ctrl['request_eval'] = True
         self.m.checkpointer.save(tag, with_buffers=True)

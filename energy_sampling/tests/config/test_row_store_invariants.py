@@ -31,6 +31,7 @@ def _on(mk_dev):
     cfg['noised_prior'].update(live_kernel='physical', train_kinds=['anchor'])
     cfg['energy_config']['crystal_coordinates'] = 'fd'
     cfg['grow_batch_size'] = False
+    cfg['archive_buffers'] = False      # mk_dev archives its legacy buffers; a store run keeps one disk copy
     stages = cfg['protocols'][cfg['protocol']]['stages']
     for st in stages:
         st['max_steps'] = 100
@@ -340,3 +341,17 @@ def test_growth_kick_law_curv_is_refused_beside_the_twin_panel_and_the_refresh(m
     assert not any('growth_kick_law' in m for m in _msgs(cfg)), _msgs(cfg)
     cfg['buffers']['store']['growth_kick_law'] = 'curv'
     assert any(f"{block} with buffers.store.growth_kick_law 'curv'" in m for m in _msgs(cfg)), _msgs(cfg)
+
+
+@pytest.mark.parametrize('archive_buffers', [True, 'absent'])
+def test_archived_buffers_beside_the_store_are_refused(mk_dev, archive_buffers):
+    """A run keeps one disk copy of its store, the rolling sidecar; an archive's hardlink would pin another."""
+    cfg = _on(mk_dev)
+    assert cfg['archive_period'] > 0 and not any('archive_buffers' in m for m in _msgs(cfg))
+    if archive_buffers == 'absent':
+        del cfg['archive_buffers']          # the code default is true
+    else:
+        cfg['archive_buffers'] = True
+    assert any('archive_buffers' in m for m in _msgs(cfg))
+    cfg['archive_period'] = 0               # no archives: nothing to pin
+    assert not any('archive_buffers' in m for m in _msgs(cfg))

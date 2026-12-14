@@ -1,4 +1,4 @@
-"""CrystalStore format 3 through the buffer sidecar (crystal_store.py state_dict / apply_state,
+"""CrystalStore format 4 through the buffer sidecar (crystal_store.py state_dict / apply_state,
 checkpointing.Checkpointer.buffer_state / restore_buffers / restore_row_store), on real stores with real template
 batches. CPU, synthetic rows, no energy computed.
 
@@ -22,7 +22,7 @@ for p in (_here, os.path.dirname(_here)):
 from energy_sampling import crystal_store as CS  # noqa: E402
 from energy_sampling import noised_prior  # noqa: E402
 from energy_sampling.buffer import ConditionLogZTracker  # noqa: E402
-from energy_sampling.checkpointing import Checkpointer  # noqa: E402
+from energy_sampling.checkpointing import CHECKPOINT_TAGS, Checkpointer  # noqa: E402
 from energy_sampling.crystal_store import (  # noqa: E402
     ANCHOR, CHILD, ONPOLICY, ORIGIN_KICK, ORIGIN_ROLLOUT, CrystalStore, CrystalStoreError, stamp_diff)
 from energy_sampling.train import Modeller  # noqa: E402
@@ -216,16 +216,95 @@ def test_a_moved_seed_column_is_a_mismatch(column):
     assert 'seed' in other.state_mismatch(state, STAMP)
 
 
-@pytest.mark.parametrize('leave', ['thin', 'remove', 'add_conditions'])
-def test_leaving_the_seed_writes_every_column(leave):
+@pytest.mark.parametrize('leave', ['thin', 'remove'])
+def test_freeing_rows_keeps_the_state_compact_and_records_the_freed_seed_slots(leave):
+    """A thin or remove after the seed: the seed rows still in place stay out of the state, the freed seed slots are
+    saved with every column as they are now (FREE, or a row added into the slot later), and a relaunch's seed plus
+    the state is the store byte for byte."""
     st = seeded()
     grow(st)
+    n = st.n_seed_kept
     if leave == 'thin':
         st.thin(5)
-    elif leave == 'remove':
-        st.remove(torch.nonzero(st.kind[:st.high_water] == ONPOLICY).flatten()[:2])
-    else:
-        st.add_conditions(1, _templates(1, first=3))
+    else:   # a seed child and an on-policy row
+        kid = torch.nonzero(st.kind[:n] == CHILD).flatten()[:1]
+        st.remove(torch.cat([kid, torch.nonzero(st.kind[:st.high_water] == ONPOLICY).flatten()[:1]]))
+    lost = torch.nonzero(st._seed_lost).flatten()
+    assert lost.numel() > 0 and not st.seed_intact
+    grow(st, rounds=2, first_step=30)        # admissions reuse freed slots, seed slots among them
+    assert bool((st.kind[lost] != CS.FREE).any())
+    state = st.state_dict(STAMP, compact=True)
+    assert state['format_version'] == 4 and state['seed_digest'] is not None and state['templates'] is None
+    assert state['columns']['x'].shape[0] == st.high_water - n
+    assert torch.equal(state['seed_lost'].long(), lost)
+    other = seeded()
+    other.apply_state(roundtrip(state))
+    assert_identical(st, other)
+    assert not other.seed_intact and torch.equal(other._seed_lost, st._seed_lost)
+    assert_same_future(st, other)
+
+
+def test_a_restored_thinned_store_thins_again_and_writes_compact_again():
+    st = seeded()
+    grow(st)
+    st.thin(5)
+    other = seeded()
+    other.apply_state(roundtrip(st.state_dict(STAMP, compact=True)))
+    grow(other, rounds=3, first_step=20)
+    other.thin(5)
+    again = seeded()
+    again.apply_state(roundtrip(other.state_dict(STAMP, compact=True)))
+    assert_identical(other, again)
+    assert_same_future(other, again)
+
+
+def test_the_seed_digest_describes_the_seed_as_built_after_seed_rows_leave():
+    st = seeded()
+    grow(st)
+    assert st._seed_digest is None             # not computed until a seed slot is freed or a state is written
+    st.thin(5)
+    grow(st, rounds=3, first_step=20)
+    assert seeded()._digest_differs(st.seed_digest()) is None
+
+
+def test_a_compact_state_whose_freed_slot_is_outside_the_seed_is_refused():
+    st = seeded()
+    grow(st)
+    st.thin(5)
+    state = st.state_dict(STAMP, compact=True)
+    state['seed_lost'] = torch.tensor([st.n_seed_kept], dtype=torch.int32)
+    with pytest.raises(CrystalStoreError, match='freed seed slot'):
+        seeded().apply_state(state)
+
+
+def test_a_format_3_compact_state_reads_as_one_with_every_seed_slot_in_place():
+    st = seeded()
+    grow(st)
+    state = st.state_dict(STAMP, compact=True)
+    state['format_version'] = 3
+    del state['seed_lost'], state['seed_lost_columns']
+    other = seeded()
+    other.apply_state(roundtrip(state))
+    assert_identical(st, other)
+    assert not bool(other._seed_lost.any())
+
+
+def test_compact_after_a_thin_holds_only_the_rows_written_since_the_seed():
+    """The size a thin used to cost: every seed row's columns in the entry. Now the entry follows the rows written
+    after the seed plus the freed seed slots."""
+    st = seeded(spec=((5, 1000), (5, 1000), (5, 1000)), max_rows=4000, H=50)
+    grow(st)
+    st.thin(5)
+    lost = int(st._seed_lost.sum())
+    assert 0 < lost < 0.1 * st.n_seed_kept
+    compact, full = saved_bytes(st.state_dict(compact=True)), saved_bytes(st.state_dict())
+    assert compact < 0.5 * full
+
+
+def test_adding_conditions_writes_every_column():
+    st = seeded()
+    grow(st)
+    st.add_conditions(1, _templates(1, first=3))
     state = st.state_dict(STAMP, compact=True)
     assert not st.seed_intact and state['seed_digest'] is None and state['templates'] is not None
     assert state['columns']['x'].shape[0] == st.high_water
@@ -237,11 +316,12 @@ def test_leaving_the_seed_writes_every_column(leave):
 
 
 def test_a_full_state_keeps_compacting_off_after_a_restore():
+    """A full state of a store whose seed rows had left records no freed slots, so its restore writes full."""
     st = seeded()
     grow(st)
     st.thin(5)
     other = seeded()
-    other.apply_state(roundtrip(st.state_dict(STAMP, compact=True)))
+    other.apply_state(roundtrip(st.state_dict(STAMP)))
     assert other.state_dict(STAMP, compact=True)['seed_digest'] is None
 
 
@@ -425,6 +505,105 @@ def test_a_resume_at_the_sidecar_step_keeps_the_generator():
     fresh = seeded()
     ck.restore_row_store(fresh)
     assert fresh.rng.bit_generator.state == st.rng.bit_generator.state
+
+
+# ---- one disk copy of the store per run ---------------------------------------------------------------------
+
+
+class _OneWeight(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.w = torch.nn.Parameter(torch.zeros(1))
+
+    def pb_snapshot_state(self):
+        return None
+
+
+def _disk_modeller(ckdir, store, step, run='run_a', archive_buffers=False):
+    """_modeller plus what Checkpointer.save, save_buffers and archive read, writing under `ckdir`."""
+    import copy
+    from energy_sampling.checkpointing import MODELLER_STATE_DEFAULTS
+    m = _modeller(store, run=run, step=step)
+    m.args = SimpleNamespace(checkpoints_dir=str(ckdir), checkpoint_read_only=False, archive_period=5,
+                             archive_buffers=archive_buffers, model=SimpleNamespace(), buffers=SimpleNamespace())
+    m.problem_slug = 'p-abc'
+    for k, v in MODELLER_STATE_DEFAULTS.items():
+        if not hasattr(m, k):
+            setattr(m, k, copy.deepcopy(v))
+    m.step_ind = step
+    m.metric_tracker = SimpleNamespace(state_dict=dict)
+    m.grad_guard = SimpleNamespace(state_dict=lambda: None)
+    m.gfn_config, m.gfn_model, m.optimizers = {}, _OneWeight(), {}
+    m.checkpointer = Checkpointer(m)
+    return m
+
+
+def _sidecars(ckdir):
+    return sorted(f for f in os.listdir(ckdir) if f.endswith('_buffers.pt'))
+
+
+def test_a_store_runs_snapshot_and_final_refresh_the_rolling_sidecar_and_resume_from_it(tmp_path):
+    """snapshot:<tag> and 'final' (Checkpointer.save with_buffers) write no frozen copy of a store: they refresh the
+    rolling sidecar, and a full load of the snapshot reads that sidecar back into the seed byte for byte."""
+    st = seeded()
+    grow(st)
+    m = _disk_modeller(tmp_path, st, step=6)
+    ck = m.checkpointer
+    ck.save_buffers()                                   # the eval's rolling write
+    grow(st, rounds=2, first_step=7)                    # the store moves between the eval and the transition
+    m.step_ind = 8
+    ck.save('tb_exit', with_buffers=True)               # protocol.StageProtocol._snapshot
+    ck.save('final', with_buffers=True)                 # train.py after the loop
+    assert _sidecars(tmp_path) == [os.path.basename(ck.buffers_path())]
+    path = ck.path_for('tb_exit')
+    saved = torch.load(path, map_location='cpu', weights_only=False)
+    assert saved['buffers'] == 'rolling' and saved['tag'] == 'tb_exit'
+    assert 'tb_exit' not in CHECKPOINT_TAGS                 # an open-ended snapshot tag
+    dst = _modeller(step=8)
+    ck2 = Checkpointer(dst)
+    assert ck2.load_buffers_for(path, saved) is True        # as Checkpointer.load_full calls it
+    fresh = seeded()
+    assert ck2.restore_row_store(fresh) is True
+    assert_identical(st, fresh)
+
+
+def test_a_store_runs_unchanged_snapshot_skips_the_rolling_write(tmp_path):
+    st = seeded()
+    grow(st)
+    ck = _disk_modeller(tmp_path, st, step=6).checkpointer
+    ck.save_buffers()
+    before = os.stat(ck.buffers_path()).st_mtime_ns
+    ck.save('final', with_buffers=True)
+    assert os.stat(ck.buffers_path()).st_mtime_ns == before and len(_sidecars(tmp_path)) == 1
+
+
+def test_without_a_store_a_snapshot_still_freezes_its_own_sidecar(tmp_path):
+    ck = _disk_modeller(tmp_path, None, step=6).checkpointer
+    ck.save('phase1_exit', with_buffers=True)
+    assert _sidecars(tmp_path) == [os.path.basename(ck.buffers_path('phase1_exit'))]
+    assert torch.load(ck.path_for('phase1_exit'), map_location='cpu', weights_only=False)['buffers'] is None
+
+
+def test_an_archive_beside_a_store_pins_no_sidecar(tmp_path):
+    """archive_buffers is refused beside the store at config time (row_store_problems); the archive itself never
+    links the store's sidecar either."""
+    st = seeded()
+    ck = _disk_modeller(tmp_path, st, step=5, archive_buffers=True).checkpointer
+    ck.save_buffers()
+    ck.save('running')
+    assert ck.archive(5) == 'step5'
+    assert os.path.exists(ck.path_for('step5'))
+    assert _sidecars(tmp_path) == [os.path.basename(ck.buffers_path())]
+
+
+def test_a_snapshot_resumed_after_its_run_trained_on_says_the_store_is_ahead(capsys):
+    st = seeded()
+    grow(st, rounds=4, first_step=10)
+    dst = _modeller(step=11)
+    ck = Checkpointer(dst)
+    ck.restore_buffers(_sidecar(_modeller(st, step=13)), 'x_buffers.pt')
+    assert ck.restore_row_store(seeded()) is True
+    assert '2 steps ahead of the weights' in capsys.readouterr().out
 
 
 # ---- size ----------------------------------------------------------------------------------------------------
