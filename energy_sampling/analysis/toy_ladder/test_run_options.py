@@ -1923,29 +1923,29 @@ def test_forget_readout(tmp_path):
     tmp = str(tmp_path)
     a, _ = arm(tmp, 'band', tb_steps=10, eval_every=5, forget_probes=4, **{**CURV_KW, **BAND_KW})
     tb = [r for r in (json.loads(l) for l in open(os.path.join(tmp, 'band', 'metrics.jsonl'))) if r['phase'] == 'tb']
-    assert tb and all(r['train']['forget_anchors'] > 0 for r in tb)
+    assert tb and all(r['train']['forget_kick_anchors'] > 0 for r in tb)
     a.flow.eval()
     a._forget_init()
     z = a._forget_stats()
-    assert z['forget_n'] == 0 and abs(z['forget_drift']) < 1e-6 and abs(z['forget_rel_min']) < 1e-6
-    cnt = torch.bincount(a._fg['cid'])
+    assert z['forget_kick_n'] == 0 and abs(z['forget_kick_drift']) < 1e-6 and abs(z['forget_kick_rel_min']) < 1e-6
+    cnt = torch.bincount(a._fg['kick']['cid'])
     assert int(cnt.max()) >= run.FORGET_MIN
     g = torch.Generator().manual_seed(0)
-    jit = 2.0 * torch.rand(a._fg['a'], 1, generator=g, dtype=torch.float64) - 1.0
-    ref = a._fg['snaps'][0][1]   # TB start: the reference while no snapshot is forget_window steps old
+    jit = 2.0 * torch.rand(a._fg['kick']['a'], 1, generator=g, dtype=torch.float64) - 1.0
+    ref = a._fg['kick']['snaps'][0][1]   # TB start: the reference while no snapshot is forget_window steps old
     ref += jit.to(ref.device)
     z = a._forget_stats()
-    assert z['forget_n'] == 0, z
+    assert z['forget_kick_n'] == 0, z
     cc = int(cnt.argmax())
-    i = int((a._fg['cid'] == cc).nonzero()[0])
+    i = int((a._fg['kick']['cid'] == cc).nonzero()[0])
     ref[i] += 10.0
     z = a._forget_stats()
-    assert z['forget_n'] == 1 and z['forget_rel_min'] < -8.0, z
-    assert z['forget_modes'] == [[cc, int(a._fg['mode'][i]), 1, int(((a._fg['cid'] == cc)
-                                                                     & (a._fg['mode'] == a._fg['mode'][i])).sum())]], z
+    assert z['forget_kick_n'] == 1 and z['forget_kick_rel_min'] < -8.0, z
+    assert z['forget_kick_modes'] == [[cc, int(a._fg['kick']['mode'][i]), 1, int(((a._fg['kick']['cid'] == cc)
+                                                                     & (a._fg['kick']['mode'] == a._fg['kick']['mode'][i])).sum())]], z
     b, _ = arm(tmp, 'few', tb_steps=6, eval_every=3, forget_probes=4, **CURV_KW)
     tb = [r for r in (json.loads(l) for l in open(os.path.join(tmp, 'few', 'metrics.jsonl'))) if r['phase'] == 'tb']
-    assert tb and all(r['train']['forget_anchors'] == 0 and r['train']['forget_n'] is None for r in tb)
+    assert tb and all(r['train']['forget_kick_anchors'] == 0 and r['train']['forget_kick_n'] is None for r in tb)
 
 
 def test_forget_window_reference(tmp_path):
@@ -1959,7 +1959,7 @@ def test_forget_window_reference(tmp_path):
     a, _ = arm(tmp, 'band', tb_steps=10, eval_every=5, forget_probes=4, forget_window=100, **{**CURV_KW, **BAND_KW})
     a.flow.eval()
     a._forget_init()
-    s0, fg = a.step, a._fg
+    s0, fg = a.step, a._fg['kick']
     cc = int(torch.bincount(fg['cid']).argmax())
     i = int((fg['cid'] == cc).nonzero()[0])
     g = torch.Generator().manual_seed(1)
@@ -1969,26 +1969,81 @@ def test_forget_window_reference(tmp_path):
     ages = []
     for t in (50, 100, 150):
         a.step = s0 + t
-        ages.append(a._forget_stats()['forget_ref_age'])
+        ages.append(a._forget_stats()['forget_kick_ref_age'])
     assert ages == [50, 100, 100] and steps() == [50, 100, 150], (ages, steps())   # TB start, TB start, s0 + 50
     fg['snaps'][1][1][i] += 2.0               # anchor i lost 2 nats since step s0 + 100
     a.step = s0 + 200
     z = a._forget_stats()                     # reference s0 + 100 (100 old), not s0 + 150 (the previous eval)
-    assert z['forget_ref_age'] == 100 and z['forget_n'] == 1 and z['forget_modes'][0][:3] == [
+    assert z['forget_kick_ref_age'] == 100 and z['forget_kick_n'] == 1 and z['forget_kick_modes'][0][:3] == [
         cc, int(fg['mode'][i]), 1], z
     assert steps() == [100, 150, 200]
     z2 = a._forget_stats()                    # a repeat at the same step: same reference, same answer
-    assert z2['forget_ref_age'] == 100 and z2['forget_n'] == 1 and steps() == [100, 150, 200]
+    assert z2['forget_kick_ref_age'] == 100 and z2['forget_kick_n'] == 1 and steps() == [100, 150, 200]
     a.cfg['forget_window'] = 0                # TB start throughout: the 6-nat spread hides the loss
     a._forget_init()
-    s1, fg = a.step, a._fg
+    s1, fg = a.step, a._fg['kick']
     ref = fg['snaps'][0][1]
     ref += (12.0 * torch.rand(fg['a'], 1, generator=g, dtype=torch.float64) - 6.0).to(ref.device)
     ref[i] += 2.0
     for t in (100, 200):
         a.step = s1 + t
         z = a._forget_stats()
-        assert z['forget_ref_age'] == t and z['forget_n'] == 0 and len(fg['snaps']) == 1, z
+        assert z['forget_kick_ref_age'] == t and z['forget_kick_n'] == 0 and len(fg['snaps']) == 1, z
+
+
+def test_forget_probe_sets(tmp_path):
+    """forget_sets kick,exact,curv: three readouts on the same anchors, keys forget_<set>_*, every TB eval. 'exact'
+    probes are draws from the anchor's own basin (the target's responsibility for that basin is the largest at nearly
+    every probe) spread like the basin itself (their RMS distance from the basin centre matches fresh exact draws'),
+    not points at the anchor; 'curv' probes come in collinear pairs on rays from the anchor. Against a per-anchor
+    background of U(-0.5, 0.5) nats (robust sd ~0.37), a basin-wide 2-nat loss (~5 robust sd) written into the
+    'exact' reference flags exactly that basin's anchors (a small basin, at most a tenth of its condition's anchors: a
+    basin holding a large share of them widens the spread it is judged against, e.g. 20% of them flagged 24 of 26)."""
+    tmp = str(tmp_path)
+    a, _ = arm(tmp, 'sets', tb_steps=10, eval_every=5, forget_probes=4, forget_sets='kick,exact,curv',
+               **{**CURV_KW, **BAND_KW})
+    tb = [r for r in (json.loads(l) for l in open(os.path.join(tmp, 'sets', 'metrics.jsonl'))) if r['phase'] == 'tb']
+    for st in ('kick', 'exact', 'curv'):
+        assert tb and all(r['train'][f'forget_{st}_anchors'] > 0 for r in tb), st
+    fg = a._fg
+    assert list(fg) == ['kick', 'exact', 'curv'] and all(torch.equal(fg[s]['cid'], fg['kick']['cid']) for s in fg)
+    k, A = fg['exact']['k'], fg['exact']['a']
+    xe = fg['exact']['x'].double()
+    ce = a.C[fg['exact']['cid'].repeat_interleave(k, 0)]
+    own = a.t.resp(xe, ce).argmax(-1) == fg['exact']['mode'].repeat_interleave(k, 0)
+    assert float(own.double().mean()) > 0.95, float(own.double().mean())
+    assert not torch.allclose(xe, fg['kick']['x'].double())
+    me = fg['exact']['mode'].repeat_interleave(k, 0)
+    mu = a.t.mu(ce)[torch.arange(me.shape[0]), me].double()
+    fresh, _ = a.t.sample(ce, gen=torch.Generator(device=ce.device).manual_seed(5), modes=me)
+    def rms(x):
+        d = x.double() - mu
+        d = torch.where(a.t.circ, d - 2.0 * torch.round(d / 2.0), d)
+        return float(d.pow(2).sum(1).mean().sqrt())
+    assert 0.8 < rms(xe) / rms(fresh) < 1.25, (rms(xe), rms(fresh))
+    xc = fg['curv']['x'].double().view(A, k, -1)
+    x0 = fg['kick']['x'].double().view(A, k, -1)[:, 0]   # 'kick' keeps the anchor itself first
+    d = xc - x0[:, None]
+    d = torch.where(a.t.circ, d - 2.0 * torch.round(d / 2.0), d)
+    cos = (d[:, 0::2] * d[:, 1::2]).sum(-1) / (d[:, 0::2].norm(dim=-1) * d[:, 1::2].norm(dim=-1)).clamp_min(1e-300)
+    assert float((cos.abs() > 0.999).double().mean()) >= 0.9, cos
+    a.flow.eval()
+    a._forget_init()
+    fe = a._fg['exact']
+    cc = int(torch.bincount(fe['cid']).argmax())
+    sel = fe['cid'] == cc
+    cnt_b = torch.bincount(fe['mode'][sel])
+    cnt_b = torch.where(cnt_b >= 3, cnt_b, torch.full_like(cnt_b, 1 << 30))
+    b = int(cnt_b.argmin())                       # the condition's smallest basin with >= 3 anchors
+    hit = sel & (fe['mode'] == b)
+    assert 3 <= int(hit.sum()) <= int(sel.sum()) // 10, (int(hit.sum()), int(sel.sum()))
+    gj = torch.Generator().manual_seed(3)
+    ref = fe['snaps'][0][1]
+    ref += (torch.rand(fe['a'], 1, generator=gj, dtype=torch.float64) - 0.5).to(ref.device)   # per-anchor background
+    ref[hit] += 2.0                               # every anchor of basin b lost 2 nats
+    z = a._forget_stats()
+    assert z['forget_exact_n'] == int(hit.sum()) and z['forget_exact_modes'] == [[cc, b, int(hit.sum()), int(hit.sum())]], z
+    assert z['forget_kick_n'] == 0 and z['forget_curv_n'] == 0, z
 
 
 def test_curv_and_forget_refusals():
@@ -2002,5 +2057,11 @@ def test_curv_and_forget_refusals():
                      (dict(CURV_KW, forget_probes=1), 'forget_probes 1'),
                      (dict(CURV_KW, forget_probes=-2), 'forget_probes -2'),
                      (dict(CURV_KW, forget_probes=4, forget_window=-1), 'forget_window -1'),
+                     (dict(CURV_KW, forget_probes=4, forget_sets='kick,bogus'), 'forget_sets'),
+                     (dict(CURV_KW, forget_probes=4, forget_sets='kick,kick'), 'forget_sets'),
+                     (dict(CURV_KW, forget_probes=4, forget_sets=''), 'forget_sets'),
+                     (dict(CURV_KW, forget_probes=3, forget_sets='curv'), 'even forget_probes'),
+                     (dict(CURV_KW, forget_sets='exact'), 'forget_sets'),
+                     (dict(CURV_KW, forget_window=500), 'forget_window'),
                      (dict(forget_probes=4), 'forget_probes reads')):
         _refused(_cfg(cfg), msg)
