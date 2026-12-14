@@ -361,9 +361,12 @@ DEFAULTS = dict(
     #                    (_forget_stats). Per anchor (the store's unique minima, at most FORGET_ANCHORS), fixed probe
     #                    points chosen at TB start and never trained on: the anchor and forget_probes - 1 kicks by the
     #                    store's law ('curv': its 'loguni' trial). At each TB eval: each anchor's mean change in log q over
-    #                    its probes since TB start, minus its condition's median change (log Z cancels: a fixed constant
-    #                    per condition), over the larger of its standard error and the condition's robust spread of
-    #                    that difference (MAD); flagged below -3: an outlier against the condition's other anchors
+    #                    its probes since the reference (forget_window), minus its condition's median change (log Z
+    #                    cancels: a fixed constant per condition), over the larger of its standard error and the
+    #                    condition's robust spread of that difference (MAD); flagged below -3: an outlier against the
+    #                    condition's other anchors
+    forget_window=1000,  # forget_probes: the reference is log q at the latest TB eval at least this many steps back (TB
+    #                    start until one is); 0 = TB start throughout
     level_kappa=0.0,  # center 'exact': L(c) = exact log Z(c) + level_kappa (nats)
     head_nf=0,         # > 0: the level head's regression target uses only the first head_nf draws per condition
     knee_mad=0.0,      # > 0 (own-level pooled loss only): each side's knee = knee_mad x its residual scale this step,
@@ -1028,7 +1031,8 @@ class Arm:
 
     @torch.no_grad()
     def _forget_init(self):
-        """forget_probes (readout only): fix each judged anchor's probes and their log q at TB start. Anchors: the
+        """forget_probes (readout only): fix each judged anchor's probes and their log q at TB start (the first
+        reference snapshot; _forget_stats adds one per TB eval). Anchors: the
         centres_kicked store's unique (condition, minimum) rows, at most FORGET_ANCHORS (a fixed-seed subset). Probes
         per anchor: the anchor itself and forget_probes - 1 kicks by the store's law ('curv': its 'loguni' trial, which
         needs no energy), on their own generator; never stored, so never trained on. No energy calls."""
@@ -1049,38 +1053,57 @@ class Arm:
                                 c['tb_kick_hi'] * rm, g, modes=ma.repeat_interleave(k - 1, 0),
                                 conds=self.C[ca.repeat_interleave(k - 1, 0)])
         x = torch.cat([x0[:, None], kicked.view(a, k - 1, -1)], 1).reshape(a * k, -1).float()
-        self._fg = {'x': x, 'cid': ca, 'a': a, 'k': k}
-        self._fg['lq0'] = self._log_q(x, self.C[ca.repeat_interleave(k, 0)].float()).double().view(a, k)
+        self._fg = {'x': x, 'cid': ca, 'mode': ma, 'a': a, 'k': k}
+        self._fg['snaps'] = [(self.step, self._log_q(x, self.C[ca.repeat_interleave(k, 0)].float()).double().view(a, k))]
 
     @torch.no_grad()
     def _forget_stats(self):
         """forget_probes (readout only; nothing acts on it): has the flow dropped density at particular anchors, relative
-        to the others of their condition? Per anchor a: m_a = mean over its probes of log q(now) - log q(TB start) (log
-        R and log Z cancel in the change), se_a = their standard deviation / sqrt(k); per condition, med = median m_a.
+        to the others of their condition? Per anchor a: m_a = mean over its probes of log q(now) - log q(ref) (log R
+        and log Z cancel in the change); ref = the latest snapshot at least forget_window steps old (TB start until one
+        is; forget_window 0: TB start throughout). A recent reference, because from TB start the anchors' changes
+        differ by about 6 nats (robust sd) as MLE's uneven over-sharpness relaxes, which buries a basin's ~2-nat loss
+        (curv_dec13: 0 flags while the loguni arm lost 10 H3-24 basins in its last 1,000 steps); se_a = their standard
+        deviation / sqrt(k); per condition, med = median m_a.
         rel_a = m_a - med; z_a = rel_a / max(se_a, the condition's median se, the condition's robust spread of rel,
         1.4826 x median |rel|): an anchor is flagged only as an outlier against the other anchors of its condition, not
         for an ordinary difference (probes about one anchor move together, so se_a alone is far below the spread
         between anchors: a 2026-12-13 H5 smoke flagged 40% of anchors with se alone). forget_n: anchors with z_a < -3;
         forget_frac: their share; forget_rel_p05 / forget_rel_min: the 5% quantile / minimum of rel (nats);
         forget_drift: the mean over conditions of med (the whole-store change, nats); forget_anchors: anchors judged
-        (all probes finite, in conditions with at least FORGET_MIN judged anchors; none: every value None)."""
+        (all probes finite, in conditions with at least FORGET_MIN judged anchors; none: every value None);
+        forget_ref_age: steps since the reference; forget_modes: [condition, basin (the target's own mode of the
+        anchor, a toy-only label), flagged anchors, judged anchors] for each basin with a flag, most flags first, at
+        most 64."""
         fg = getattr(self, '_fg', None)
         if fg is None or self.phase != 'tb':
             return {}
-        a, k = fg['a'], fg['k']
+        a, k, w, snaps = fg['a'], fg['k'], int(self.cfg['forget_window']), fg['snaps']
         lq = self._log_q(fg['x'], self.C[fg['cid'].repeat_interleave(k, 0)].float()).double().view(a, k)
-        d = lq - fg['lq0']
+        r = 0
+        if w > 0:   # the latest snapshot at least w steps old (snaps[0], TB start, until one is)
+            for j, (sj, _) in enumerate(snaps):
+                if sj <= self.step - w:
+                    r = j
+        ref_step, ref = snaps[r]
+        if w > 0:   # older snapshots can never be the reference again; this eval's joins (replacing one at this step)
+            del snaps[:r]
+            if snaps[-1][0] == self.step and len(snaps) > 1:
+                snaps.pop()
+            if snaps[-1][0] != self.step:
+                snaps.append((self.step, lq))
+        d = lq - ref
+        none = {'forget_n': None, 'forget_frac': None, 'forget_rel_p05': None, 'forget_rel_min': None,
+                'forget_drift': None, 'forget_ref_age': self.step - ref_step, 'forget_modes': []}
         ok = torch.isfinite(d).all(1)
         if int(ok.sum()) < 2:
-            return {'forget_n': None, 'forget_frac': None, 'forget_rel_p05': None, 'forget_rel_min': None,
-                    'forget_drift': None, 'forget_anchors': int(ok.sum())}
-        d, cid = d[ok], fg['cid'][ok]
+            return {**none, 'forget_anchors': int(ok.sum())}
+        d, cid, mo = d[ok], fg['cid'][ok], fg['mode'][ok]
         cnt = torch.bincount(cid)
         keep = cnt[cid] >= FORGET_MIN   # conditions with too few anchors for a spread are not judged
         if not bool(keep.any()):
-            return {'forget_n': None, 'forget_frac': None, 'forget_rel_p05': None, 'forget_rel_min': None,
-                    'forget_drift': None, 'forget_anchors': 0}
-        d, cid = d[keep], cid[keep]
+            return {**none, 'forget_anchors': 0}
+        d, cid, mo = d[keep], cid[keep], mo[keep]
         m, se = d.mean(1), d.std(1) / math.sqrt(k)
         rel, z, drift = torch.zeros_like(m), torch.zeros_like(m), []
         for cc in torch.unique(cid):
@@ -1091,9 +1114,17 @@ class Arm:
             z[s] = rel[s] / torch.maximum(torch.maximum(se[s], se[s].median()), spread).clamp_min(1e-12)
             drift.append(float(med))
         flag = z < -3.0
+        key = cid.long() * (int(mo.max()) + 1) + mo.long()
+        judged = torch.bincount(key)
+        hit = torch.bincount(key[flag], minlength=judged.numel())
+        nz = hit.nonzero().flatten()
+        nz = nz[torch.argsort(hit[nz], descending=True, stable=True)][:64]
+        modes = [[int(i) // (int(mo.max()) + 1), int(i) % (int(mo.max()) + 1), int(hit[i]), int(judged[i])]
+                 for i in nz]
         return {'forget_n': int(flag.sum()), 'forget_frac': float(flag.double().mean()),
                 'forget_rel_p05': float(torch.quantile(rel.float(), 0.05)), 'forget_rel_min': float(rel.min()),
-                'forget_drift': sum(drift) / len(drift), 'forget_anchors': int(m.numel())}
+                'forget_drift': sum(drift) / len(drift), 'forget_anchors': int(m.numel()),
+                'forget_ref_age': self.step - ref_step, 'forget_modes': modes}
 
     @torch.no_grad()
     def overfit_stats(self):
@@ -1636,6 +1667,8 @@ class Arm:
             bad.append(f'forget_probes {fp}: 0 (off) or >= 2 (the readout needs a spread over each anchor\'s probes)')
         if fp and c['tb_rows'] != 'centres_kicked':
             bad.append('forget_probes reads the centres_kicked store\'s anchors: needs tb_rows centres_kicked')
+        if int(c.get('forget_window', 0)) < 0:
+            bad.append(f"forget_window {c['forget_window']}: >= 0 (steps back to the reference; 0 = TB start)")
         if int(c['replay']) and (int(c['replay_iw']) or int(c['replay_stale'])) and not (
                 c['loss'] == 'pooled' and c['center'] in OWN_CENTERS and float(c['tail_drop']) <= 0):
             bad.append('replay weights (replay_iw / replay_stale) act only in the own-level pooled loss without tail_drop')

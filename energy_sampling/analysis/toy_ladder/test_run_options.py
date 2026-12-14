@@ -1932,17 +1932,63 @@ def test_forget_readout(tmp_path):
     assert int(cnt.max()) >= run.FORGET_MIN
     g = torch.Generator().manual_seed(0)
     jit = 2.0 * torch.rand(a._fg['a'], 1, generator=g, dtype=torch.float64) - 1.0
-    a._fg['lq0'] += jit.to(a._fg['lq0'].device)
+    ref = a._fg['snaps'][0][1]   # TB start: the reference while no snapshot is forget_window steps old
+    ref += jit.to(ref.device)
     z = a._forget_stats()
     assert z['forget_n'] == 0, z
     cc = int(cnt.argmax())
     i = int((a._fg['cid'] == cc).nonzero()[0])
-    a._fg['lq0'][i] += 10.0
+    ref[i] += 10.0
     z = a._forget_stats()
     assert z['forget_n'] == 1 and z['forget_rel_min'] < -8.0, z
+    assert z['forget_modes'] == [[cc, int(a._fg['mode'][i]), 1, int(((a._fg['cid'] == cc)
+                                                                     & (a._fg['mode'] == a._fg['mode'][i])).sum())]], z
     b, _ = arm(tmp, 'few', tb_steps=6, eval_every=3, forget_probes=4, **CURV_KW)
     tb = [r for r in (json.loads(l) for l in open(os.path.join(tmp, 'few', 'metrics.jsonl'))) if r['phase'] == 'tb']
     assert tb and all(r['train']['forget_anchors'] == 0 and r['train']['forget_n'] is None for r in tb)
+
+
+def test_forget_window_reference(tmp_path):
+    """forget_window 100 with evals every 50 steps: the reference is the latest snapshot at least 100 steps old (not the
+    previous eval), TB start until one is; older snapshots are dropped, younger ones kept; a repeat eval at the same
+    step keeps the reference and replaces that step's snapshot. A +-6-nat change since TB start (the MLE relaxation)
+    stands in for the old spread. The 2-nat loss is noise-free here, so this checks which reference is used, not that
+    2 nats is detectable at a real window's spread (the run measures that). forget_window 0: TB start at every eval,
+    no snapshot added, and the old spread hides the same loss."""
+    tmp = str(tmp_path)
+    a, _ = arm(tmp, 'band', tb_steps=10, eval_every=5, forget_probes=4, forget_window=100, **{**CURV_KW, **BAND_KW})
+    a.flow.eval()
+    a._forget_init()
+    s0, fg = a.step, a._fg
+    cc = int(torch.bincount(fg['cid']).argmax())
+    i = int((fg['cid'] == cc).nonzero()[0])
+    g = torch.Generator().manual_seed(1)
+    old = fg['snaps'][0][1]
+    old += (12.0 * torch.rand(fg['a'], 1, generator=g, dtype=torch.float64) - 6.0).to(old.device)   # relaxation
+    steps = lambda: [t - s0 for t, _ in fg['snaps']]
+    ages = []
+    for t in (50, 100, 150):
+        a.step = s0 + t
+        ages.append(a._forget_stats()['forget_ref_age'])
+    assert ages == [50, 100, 100] and steps() == [50, 100, 150], (ages, steps())   # TB start, TB start, s0 + 50
+    fg['snaps'][1][1][i] += 2.0               # anchor i lost 2 nats since step s0 + 100
+    a.step = s0 + 200
+    z = a._forget_stats()                     # reference s0 + 100 (100 old), not s0 + 150 (the previous eval)
+    assert z['forget_ref_age'] == 100 and z['forget_n'] == 1 and z['forget_modes'][0][:3] == [
+        cc, int(fg['mode'][i]), 1], z
+    assert steps() == [100, 150, 200]
+    z2 = a._forget_stats()                    # a repeat at the same step: same reference, same answer
+    assert z2['forget_ref_age'] == 100 and z2['forget_n'] == 1 and steps() == [100, 150, 200]
+    a.cfg['forget_window'] = 0                # TB start throughout: the 6-nat spread hides the loss
+    a._forget_init()
+    s1, fg = a.step, a._fg
+    ref = fg['snaps'][0][1]
+    ref += (12.0 * torch.rand(fg['a'], 1, generator=g, dtype=torch.float64) - 6.0).to(ref.device)
+    ref[i] += 2.0
+    for t in (100, 200):
+        a.step = s1 + t
+        z = a._forget_stats()
+        assert z['forget_ref_age'] == t and z['forget_n'] == 0 and len(fg['snaps']) == 1, z
 
 
 def test_curv_and_forget_refusals():
@@ -1955,5 +2001,6 @@ def test_curv_and_forget_refusals():
                      (dict(tb_kick_law='bogus'), 'tb_kick_law'),
                      (dict(CURV_KW, forget_probes=1), 'forget_probes 1'),
                      (dict(CURV_KW, forget_probes=-2), 'forget_probes -2'),
+                     (dict(CURV_KW, forget_probes=4, forget_window=-1), 'forget_window -1'),
                      (dict(forget_probes=4), 'forget_probes reads')):
         _refused(_cfg(cfg), msg)
