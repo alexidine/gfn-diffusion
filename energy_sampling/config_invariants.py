@@ -1544,7 +1544,10 @@ def nf_aux_terms_are_well_formed(cfg: dict) -> list[Violation]:
 ROW_STORE_DEFAULTS = dict(enabled=False, bar=1.0, admit_reward_min=-200, cap_per_condition=50000, max_rows=200000,
                           eps=0.1, records_kept=8, kappa=1.0, floor_frac=0.25, uniform_frac=0.1, is_exponent=1.0,
                           refresh_chunk=8192, ram_gb=None, ram_frac=0.5, mle_draw='anchor', replay_weight='uniform',
-                          keep_rollouts=True, growth_every=1, growth_per_step=None)
+                          keep_rollouts=True, growth_every=1, growth_per_step=None, growth_kick_law='loguni')
+#: buffers.store.growth_kick_law: the growth kick (train.py::Modeller._grow_kicks), 'curv' the two-point kick
+#: (Modeller._grow_kick_pairs)
+GROWTH_KICK_LAWS = ('loguni', 'curv')
 #: the off-cadence rollout bars whose reading is a replay_buffer statistic the store never writes
 ROW_STORE_REFUSED_TRIGGERS = ('drift_std_max', 'ess_min', 'val_gap_max')
 #: keys of the previous row store: inert on a disabled block, refused on an enabled one
@@ -1729,6 +1732,14 @@ def row_store_problems(cfg: dict) -> list[tuple[str, str]]:
             if isinstance(st, dict) and (_num((st.get('fracs') or {}).get('replay')) or 0) > 0:
                 err(f"stage {st.get('name', '?')!r}: replay frac > 0 with buffers.store.keep_rollouts false (no "
                     f"training rollout row is written, so replay would draw only the eval's stored rows)")
+    if s['growth_kick_law'] not in GROWTH_KICK_LAWS:
+        err(f"buffers.store.growth_kick_law must be one of {list(GROWTH_KICK_LAWS)}, got {s['growth_kick_law']!r}")
+    elif s['growth_kick_law'] == 'curv':
+        for st in active_stages(cfg):
+            used = [k for k in ('twin_readout', 'store_refresh') if isinstance(st, dict) and st.get(k) is not None]
+            if used:
+                err(f"stage {st.get('name', '?')!r}: {used[0]} with buffers.store.growth_kick_law 'curv': the twin "
+                    f"panel and the store refresh kick single children by the log-uniform law, not in two-point pairs")
     if _get(cfg, 'condition_log_z.rollout_group_draw', 'uniform') != 'uniform':
         err("buffers.store draws rollout groups uniformly: set condition_log_z.rollout_group_draw 'uniform'")
     if _get(cfg, 'buffers.replay_buffer.admit_from_eval', True) is False:

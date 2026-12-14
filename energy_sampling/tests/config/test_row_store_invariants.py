@@ -321,3 +321,22 @@ def test_batch_growth_is_allowed_on_the_store(mk_dev):
     cfg = _on(mk_dev)
     cfg['grow_batch_size'] = True
     assert not [m for sev, m in ci.row_store_problems(cfg) if sev == ci.ERROR and 'grow_batch_size' in m]
+
+
+def test_growth_kick_law_curv_is_clean_and_an_unknown_law_is_refused(mk_dev):
+    cfg = _on(mk_dev)
+    cfg['buffers']['store']['growth_kick_law'] = 'curv'
+    assert not any('growth_kick_law' in m for m in _msgs(cfg)), _msgs(cfg)
+    cfg['buffers']['store']['growth_kick_law'] = 'hess'
+    assert any('growth_kick_law must be one of' in m for m in _msgs(cfg)), _msgs(cfg)
+
+
+@pytest.mark.parametrize('block', ['twin_readout', 'store_refresh'])
+def test_growth_kick_law_curv_is_refused_beside_the_twin_panel_and_the_refresh(mk_dev, block):
+    """The twin panel and the refresh kick single children by the log-uniform law, which would mix unpaired children
+    into a two-point store; the refusal names the stage and the block."""
+    cfg = _on(mk_dev)
+    _stage(cfg)[block] = {'rows': 64} if block == 'twin_readout' else {'n': 1, 'target': 0.5, 'n_max': 8}
+    assert not any('growth_kick_law' in m for m in _msgs(cfg)), _msgs(cfg)
+    cfg['buffers']['store']['growth_kick_law'] = 'curv'
+    assert any(f"{block} with buffers.store.growth_kick_law 'curv'" in m for m in _msgs(cfg)), _msgs(cfg)

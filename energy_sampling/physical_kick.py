@@ -437,12 +437,30 @@ def full_route(k: GroupKit, cell, t, R, radius):
 # the draw
 # ---------------------------------------------------------------------------
 
-def kick_group(k: GroupKit, s, radius, rg, log_lo, log_hi, tries, generator=None, rho_out=None, sigma=None):
+def _chart_of_step(k: GroupKit, st, cell, t, R, radius, rg, T):
+    """(u [n, d] unit chart rows, good [n] bool, full [n] bool) of the descriptions (cell, t, R) moved by the metric
+    steps st [n, 12] (apply_step): certified when it can be, else through full_route (full marks those rows). good: the
+    stepped crystal has a chart point."""
+    c2, t2, R2 = apply_step(st, cell, t, R, rg, T)
+    u, state = certified_chart(k, c2, t2, R2, radius)
+    full = state < 0
+    rest = torch.nonzero(full).flatten()
+    if len(rest):
+        uf, okf = full_route(k, c2[rest], t2[rest], R2[rest], radius[rest])
+        u[rest] = uf
+        state[rest] = okf.to(state.dtype)
+    return u, state == 1, full
+
+
+def kick_group(k: GroupKit, s, radius, rg, log_lo, log_hi, tries, generator=None, rho_out=None, sigma=None,
+               step_out=None):
     """([n, d] float64 chart rows, counts) of fresh kicks of one group's anchors s [n, d] in [-1, 1]. Each row takes at
     most `tries` draws, then keeps its anchor. counts: rows, full_route (rows that used the full route in some draw),
     redrawn (rows whose first draw had no chart point), kept (rows that kept their anchor). rho_out [n] (optional):
     filled with each row's accepted step length (Angstrom), 0 for a row that kept its anchor. sigma [n] (optional):
-    each row's Gaussian step scale (draw_step), kept through its redraws."""
+    each row's Gaussian step scale (draw_step), kept through its redraws. step_out [n, 12] (optional): filled with each
+    row's accepted metric step (draw_step's), 0 for a row that kept its anchor; place_group(step_out) returns the same
+    rows."""
     n = len(s)
     cell, t, R = decode(k, ((s + 1) / 2).clamp(0, 1), radius)
     T = t_fc(cell)
@@ -452,24 +470,30 @@ def kick_group(k: GroupKit, s, radius, rg, log_lo, log_hi, tries, generator=None
     redrawn = 0
     for attempt in range(int(tries)):
         st = draw_step(k, len(todo), log_lo, log_hi, generator, None if sigma is None else sigma[todo])
-        c2, t2, R2 = apply_step(st, cell[todo], t[todo], R[todo], rg[todo], T[todo])
-        u, state = certified_chart(k, c2, t2, R2, radius[todo])
-        rest = torch.nonzero(state < 0).flatten()
-        if len(rest):
-            uf, okf = full_route(k, c2[rest], t2[rest], R2[rest], radius[todo][rest])
-            u[rest] = uf
-            state[rest] = okf.to(state.dtype)
-            full[todo[rest]] = True
-        good = state == 1
+        u, good, used_full = _chart_of_step(k, st, cell[todo], t[todo], R[todo], radius[todo], rg[todo], T[todo])
+        full[todo[used_full]] = True
         out[todo[good]] = 2 * u[good].clamp(0, 1) - 1
         if rho_out is not None:
             rho_out[todo[good]] = st[good].norm(dim=1).to(rho_out.dtype)
+        if step_out is not None:
+            step_out[todo[good]] = st[good].to(step_out.dtype)
         todo = todo[~good]
         if attempt == 0:
             redrawn = len(todo)
         if not len(todo):
             break
     return out, dict(rows=n, full_route=int(full.sum()), redrawn=redrawn, kept=len(todo))
+
+
+def place_group(k: GroupKit, s, radius, rg, st):
+    """([n, d] float64 chart rows, ok [n] bool, full_route count) of one group's anchors s [n, d] in [-1, 1] moved by
+    the given metric steps st [n, 12] (draw_step's coordinates), with no redraw: a row whose step has no chart point
+    keeps its anchor's point and ok False."""
+    cell, t, R = decode(k, ((s + 1) / 2).clamp(0, 1), radius)
+    u, good, full = _chart_of_step(k, st.to(F64), cell, t, R, radius, rg, t_fc(cell))
+    out = s.clone()
+    out[good] = 2 * u[good].clamp(0, 1) - 1
+    return out, good, int(full.sum())
 
 
 @contextmanager
@@ -486,12 +510,14 @@ def single_thread():
 
 
 @torch.no_grad()
-def kick(kits, centres, sg, radius, rg, log_lo, log_hi, tries, generator=None, rho_out=None, sigma=None):
+def kick(kits, centres, sg, radius, rg, log_lo, log_hi, tries, generator=None, rho_out=None, sigma=None, step_out=None):
     """([n, dim] float32 CPU states in the run's slot layout, counts summed over the groups) of fresh kicks of the anchors
     `centres` [n, dim] (any device; only their chart slots are read) with space groups sg [n], molecule radii and radii
     of gyration [n]. Runs on the CPU on one thread; a row of a group outside `kits` raises. rho_out [n] float64 CPU
     (optional): filled with each row's step length (Angstrom; 0 where the row kept its anchor), kick_group's. sigma [n]
-    (Angstrom, optional): each row's Gaussian step scale (draw_step) in place of the log-uniform length."""
+    (Angstrom, optional): each row's Gaussian step scale (draw_step) in place of the log-uniform length. step_out
+    [n, 12] float64 CPU (optional): filled with each row's accepted metric step (0 where the row kept its anchor), which
+    place() takes back."""
     if sigma is not None:
         sigma = torch.as_tensor(sigma, dtype=F64).reshape(-1).cpu()
         if sigma.numel() != len(centres) or not bool((torch.isfinite(sigma) & (sigma > 0)).all()):
@@ -508,16 +534,75 @@ def kick(kits, centres, sg, radius, rg, log_lo, log_hi, tries, generator=None, r
                                  f"(built for {sorted(kits)})")
             k, at = kits[g], torch.nonzero(sg == g).flatten()
             rho_g = None if rho_out is None else torch.zeros(len(at), dtype=F64)
+            step_g = None if step_out is None else torch.zeros(len(at), 12, dtype=F64)
             out, counts = kick_group(k, centres[at][:, k.slots].to(F64), radius[at], rg[at], log_lo, log_hi, tries,
-                                     generator, rho_out=rho_g, sigma=None if sigma is None else sigma[at])
+                                     generator, rho_out=rho_g, sigma=None if sigma is None else sigma[at],
+                                     **({} if step_g is None else {'step_out': step_g}))
             if rho_out is not None:
                 rho_out[at] = rho_g
+            if step_out is not None:
+                step_out[at] = step_g
             row = torch.zeros(len(at), x.shape[1], dtype=torch.float32)
             row[:, k.slots] = out.to(torch.float32)
             x[at] = row
             for name, v in counts.items():
                 total[name] += v
     return x, total
+
+
+@torch.no_grad()
+def place(kits, centres, sg, radius, rg, steps):
+    """(x [n, dim] float32 CPU states in the run's slot layout, ok [n] bool, counts) of the anchors `centres` [n, dim]
+    (space groups sg [n], molecule radii and radii of gyration [n], as kick() reads them) moved by the given metric
+    steps [n, 12] (kick's step_out coordinates, Angstrom), with no redraw. A row whose step has no chart point keeps its
+    anchor's point and ok False. counts: rows, full_route. place(kick's step_out) returns kick's rows."""
+    steps = torch.as_tensor(steps, dtype=F64).reshape(len(centres), 12).cpu()
+    centres, sg = centres.cpu(), torch.as_tensor(sg).reshape(-1).long().cpu()
+    radius, rg = torch.as_tensor(radius).cpu().to(F64), torch.as_tensor(rg).cpu().to(F64)
+    radius = torch.round(radius * 1e6) / 1e6        # the production chart's radius, as kick() rounds it
+    x = torch.zeros_like(centres, dtype=torch.float32)
+    ok = torch.zeros(len(centres), dtype=torch.bool)
+    total = dict(rows=0, full_route=0)
+    with single_thread():
+        for g in torch.unique(sg).tolist():
+            if g not in kits:
+                raise ValueError(f"physical_kick.place: space group {g} has no table in this run (built for "
+                                 f"{sorted(kits)})")
+            k, at = kits[g], torch.nonzero(sg == g).flatten()
+            out, good, nfull = place_group(k, centres[at][:, k.slots].to(F64), radius[at], rg[at], steps[at])
+            row = torch.zeros(len(at), x.shape[1], dtype=torch.float32)
+            row[:, k.slots] = out.to(torch.float32)
+            x[at], ok[at] = row, good
+            total['rows'] += len(at)
+            total['full_route'] += nfull
+    return x, ok, total
+
+
+#: the two-point kick (buffers.store.growth_kick_law 'curv'): the second point's distance is at most CURV_CAP x the
+#: trial law's top radius (owner, 2026-12-13; the toy's analysis/toy_ladder/run.py::CURV_CAP)
+CURV_CAP = 3.0
+
+
+def curv_second(e0, e1, r1, eps, temperature, r_max, slope=None):
+    """The two-point kick's second point on the trial's ray (owner, 2026-12-13; the toy's run.py::curv_kick), per pair:
+    (r2 [n] float64 signed distance along the trial's direction u, kappa [n], mirrored [n] bool, capped [n] bool).
+
+    The trial x1 = x0 + r1 u read energy e1 (e0 at the anchor x0; energy units). The curvature along u with the anchor's
+    slope taken out is kappa = 2 (e1 - e0 - b r1) / r1^2, b = grad E(x0) . u = slope. The second sits at
+    r2 = sqrt(2 eps T / kappa), eps [n] in kT (chi2_d / 2 for a d-coordinate thermal draw), T = `temperature` (energy
+    units), capped at r_max (Angstrom). slope [n] (optional) per pair: NaN, or None for every pair, is no force at the
+    anchor, read as a minimum (b = 0), so kappa = 2 (e1 - e0) / r1^2. kappa <= 0 or not finite (E bends down along u,
+    or a non-finite e1): the mirror of the trial, r2 = -r1. On a quadratic E the second's energy above the anchor's
+    tangent line is eps T exactly, so r2^2 kappa / T is chi2_d: a d-dimensional thermal radius along u."""
+    e0, e1, r1, eps = (torch.as_tensor(v, dtype=F64).reshape(-1) for v in (e0, e1, r1, eps))
+    b = torch.zeros_like(r1) if slope is None else torch.as_tensor(slope, dtype=F64).reshape(-1)
+    b = torch.where(torch.isfinite(b), b, torch.zeros_like(b))
+    kappa = 2.0 * (e1 - e0 - b * r1) / r1 ** 2
+    bowl = torch.isfinite(kappa) & (kappa > 0)
+    r2 = torch.sqrt(2.0 * eps * float(temperature) / torch.where(bowl, kappa, torch.ones_like(kappa)))
+    capped = bowl & (r2 > float(r_max))
+    r2 = torch.where(bowl, r2.clamp(max=float(r_max)), -r1)
+    return r2, kappa, ~bowl, capped
 
 
 def radius_of_gyration_rows(batch, rows, chunk: int = 1 << 16):
