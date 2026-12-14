@@ -17,6 +17,9 @@ A store file is a torch-saved dict, format FORMAT:
     log_ref      float32 [n] the chart's log reference density at s (nats)
     group        int32 [n] the search minimum the row's descent ended at (-1: none)  /
     record       provenance (the converter's settings, source files, energy record, split file, counts)
+    force        optional, float32 [n, CHART_WIDTH]: dE/ds (kJ/mol per chart unit, chart order, 0 past the group's
+                 width; NaN over the width for a row without one), from the search's gradients
+                 (data_processing/store_forces.py attach). Not a ROW_COLUMN: the loader does not read it yet.
 
 The chart point is stored in chart order, not in a run's FD slot layout (which depends on the run's space groups):
 `pack` places it. The terms that rebuild log R with no energy call (MolecularCrystal.log_r_from_terms) follow from the

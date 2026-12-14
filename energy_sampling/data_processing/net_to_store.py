@@ -146,8 +146,9 @@ def chart_points(x, sg, radius):
     return s, ok, log_ref, params, moved
 
 
-def shard(net_path, split, radius=0.3, window_kT=10.0, split_path=None):
-    """{'train': part, 'heldout': part} store-file dicts of one net file, and its record (module docstring)."""
+def shard(net_path, split, radius=0.3, window_kT=10.0, split_path=None, net_rows=False):
+    """{'train': part, 'heldout': part} store-file dicts of one net file, and its record (module docstring). net_rows:
+    also {'train': [n] long, 'heldout': [n] long}, each part row's index into the net file's rows (store_forces.py)."""
     from mxtaltools.crystal_search.minima import molecule_rg
     t0 = time.time()
     net = torch.load(net_path, weights_only=False, map_location='cpu')
@@ -202,7 +203,7 @@ def shard(net_path, split, radius=0.3, window_kT=10.0, split_path=None):
                   rows_no_chart=n_no_chart, rows_recanonicalised=int(moved.sum()), rows_out=int(rows.numel()),
                   wall_s=dict(read_window=round(t1 - t0, 2), coarsen=round(t2 - t1, 2), chart=round(t3 - t2, 2)),
                   gfn_commit=git_commit())
-    parts = {}
+    parts, rows_of_part = {}, {}
     for name, labels in (('train', TRAIN_SPLITS), ('heldout', HELDOUT_SPLITS)):
         key_ok = torch.tensor([split[k[0]][0] in labels for k in keys], dtype=torch.bool)
         sel = key_ok[c]
@@ -220,6 +221,9 @@ def shard(net_path, split, radius=0.3, window_kT=10.0, split_path=None):
                         packing=packing[sel], log_ref=log_ref[sel], group=net['group'][rows][sel].to(torch.int32))
         part['record'] = dict(record, part=name, rows=int(part['E'].numel()))
         parts[name] = part
+        rows_of_part[name] = rows[sel]
+    if net_rows:
+        return parts, record, rows_of_part
     return parts, record
 
 
