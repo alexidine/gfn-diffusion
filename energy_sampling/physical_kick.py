@@ -607,6 +607,43 @@ def curv_second(e0, e1, r1, eps, temperature, r_max, slope=None):
     return r2, kappa, ~bowl, capped
 
 
+#: the curvature kick's least room (kT) under the energy window for a second point: a ray whose predicted room
+#: (curv_room) is below it gets no second; its mirror is already stored (owner, 2026-12-14)
+CURV_MIN_ROOM = 0.1
+
+
+def curv_room(kappa, slope_w, room, temperature):
+    """eps_max [n] float64 (kT) per ray: the largest eps whose second point (curv_second, r2 = sqrt(2 eps T / kappa))
+    stays under the energy window on the ray's quadratic in the window energy, W(r) = W0 + slope_w r + kappa r^2 / 2,
+    i.e. slope_w r + kappa r^2 / 2 <= room. kappa [n] > 0 (rays with a bowl); slope_w [n] the window energy's slope
+    along u; room [n] the window top minus W0 (energy units; +inf = no window). room <= 0: 0. The root is taken in
+    the form free of cancellation for either sign of slope_w."""
+    kappa, b, room = (torch.as_tensor(v, dtype=F64).reshape(-1) for v in (kappa, slope_w, room))
+    open_ = room > 0
+    finite_room = torch.where(open_ & torch.isfinite(room), room, torch.zeros_like(room))
+    s = torch.sqrt(b ** 2 + 2.0 * kappa * finite_room)
+    up = b + s
+    r_max = torch.where(b >= 0, 2.0 * finite_room / torch.where(up > 0, up, torch.ones_like(up)), (s - b) / kappa)
+    eps_max = kappa * r_max ** 2 / (2.0 * float(temperature))
+    eps_max = torch.where(open_, eps_max, torch.zeros_like(eps_max))
+    return torch.where(torch.isinf(room) & open_, torch.full_like(eps_max, math.inf), eps_max)
+
+
+def thermal_eps(d, eps_max, generator=None):
+    """eps [n] float64 (kT) ~ Gamma(d / 2, 1), the energy of a d-coordinate thermal draw on a quadratic (chi2_d / 2),
+    conditioned on eps <= eps_max [n] (+inf: unconditioned), by inverse CDF: u ~ U(0, P(eps <= eps_max)),
+    eps = P^-1(u) with P the regularized lower incomplete gamma (scipy.special.gammainc / gammaincinv). d [n] the
+    live coordinate count per row; u from `generator`. Also returns the mass P(eps <= eps_max) [n]: the share of the
+    unconditioned shell the window leaves."""
+    from scipy.special import gammainc, gammaincinv
+    d = torch.as_tensor(d, dtype=F64).reshape(-1)
+    eps_max = torch.as_tensor(eps_max, dtype=F64).reshape(-1)
+    a = (d / 2.0).numpy()
+    mass = torch.from_numpy(gammainc(a, eps_max.clamp(min=0.0).numpy()))
+    u = torch.rand(d.numel(), dtype=F64, generator=generator) * mass
+    return torch.from_numpy(gammaincinv(a, u.numpy())), mass
+
+
 def radius_of_gyration_rows(batch, rows, chunk: int = 1 << 16):
     """[len(rows)] float32 CPU: noised_prior.py::radius_of_gyration of the rows `rows` of `batch`, read in chunks through
     its atom pointers, so a store's atoms are never all converted to float64 at once."""

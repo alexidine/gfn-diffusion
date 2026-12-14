@@ -10,7 +10,9 @@ would catch:
   * a ray whose mirror or second is not on its trial's line, or that leaves its anchor, or that costs other than one
     call a point;
   * an anchor off its minimum read as a minimum: the slope from the trial and its mirror must come out of kappa;
-  * owed kicks short of a ray paid as lone rows instead of carried.
+  * owed kicks short of a ray paid as lone rows instead of carried;
+  * a second drawn from the whole thermal shell where the energy window leaves only part of it: the draw must be the
+    shell conditioned to stay under the window (curv_room, thermal_eps), read in the energy the window reads.
 
     python -m pytest -q tests/crystal/test_curv_kick.py
 """
@@ -98,6 +100,38 @@ def test_the_second_is_capped_at_the_given_radius():
     r2, _, mirrored, capped = PK.curv_second(torch.zeros(2, dtype=F64), e1, r1, torch.ones(2, dtype=F64), 1.0, r_max)
     assert capped.tolist() == [True, False] and not bool(mirrored.any())
     assert float(r2[0]) == pytest.approx(r_max) and float(r2[1]) == pytest.approx(math.sqrt(2 / 100.0))
+
+
+def test_the_room_is_where_the_window_energy_meets_the_window_top():
+    """On W(r) = b r + kappa r^2 / 2 the second at eps_max (r = sqrt(2 eps_max T / kappa)) meets the top exactly, for
+    either sign of the slope; no room (room <= 0) is 0; no window (+inf) is +inf."""
+    n, T = 2000, 1.7
+    g = torch.Generator().manual_seed(4)
+    kappa = 0.5 + 30 * torch.rand(n, generator=g, dtype=F64)
+    b = 15 * torch.randn(n, generator=g, dtype=F64)
+    room = 0.01 + 20 * torch.rand(n, generator=g, dtype=F64)
+    eps_max = PK.curv_room(kappa, b, room, T)
+    r = torch.sqrt(2 * eps_max * T / kappa)
+    assert torch.allclose(b * r + 0.5 * kappa * r ** 2, room, rtol=1e-9, atol=1e-9)
+    edge = PK.curv_room(torch.ones(3, dtype=F64), torch.tensor([1.0, -1.0, 0.0], dtype=F64),
+                        torch.tensor([0.0, -2.0, math.inf], dtype=F64), T)
+    assert edge.tolist() == [0.0, 0.0, math.inf]
+
+
+def test_the_thermal_draw_is_the_shell_conditioned_on_the_room():
+    """thermal_eps: eps <= eps_max always, and its CDF is P(a, x) / P(a, eps_max) (a = d / 2); with no room limit it is
+    chi2_d / 2 (mean d / 2), mass 1."""
+    from scipy.special import gammainc
+    n, d = 40000, 12
+    g = torch.Generator().manual_seed(5)
+    eps_max = torch.full((n,), 3.0, dtype=F64)
+    eps, mass = PK.thermal_eps(torch.full((n,), float(d)), eps_max, generator=g)
+    assert float(eps.max()) <= 3.0 and float(mass[0]) == pytest.approx(gammainc(d / 2, 3.0))
+    for q in (1.0, 2.0, 2.5):
+        want = gammainc(d / 2, q) / gammainc(d / 2, 3.0)
+        assert abs(float((eps <= q).double().mean()) - want) < 0.01
+    free, mass_free = PK.thermal_eps(torch.full((n,), float(d)), torch.full((n,), math.inf, dtype=F64), generator=g)
+    assert bool((mass_free == 1).all()) and abs(float(free.mean()) - d / 2) < 0.05
 
 
 # ---- the chart: place() takes a step back with no redraw -------------------------------------------------------------
@@ -307,3 +341,28 @@ def test_the_trial_length_follows_curv_log_range_and_the_cap_its_top(monkeypatch
     r1 = (st.x[trial] - st.x[st.parent[trial].long()]).double().norm(dim=1)
     assert float(r1.min()) >= 0.1 * (1 - 1e-4) and float(r1.max()) <= 0.4 * (1 + 1e-4)
     assert float(r1.max()) > 0.3 and float(r1.min()) < 0.15         # the whole range is drawn
+
+
+def test_seconds_stay_under_a_tight_window_and_anchors_with_no_room_get_none(monkeypatch):
+    """A window 2 energy units (1 kT) over each condition's lowest anchor, in the window's own energy (mol_energy plus a
+    pressure term of 0.5 the stub adds): on the stub's exact quadratic every second's window energy is under the top,
+    anchors above the top get no second (no_room), and the shell left to the others is under 1."""
+    m, _ = _curv_trainer(monkeypatch)
+    st = m.row_store
+    m.energy_function.extra = 0.5
+    m._noised_prior_settings = dict(m._noised_prior_settings, window_kT=1.0)
+    a = torch.nonzero(st.kind[:st.high_water] == CS.ANCHOR).flatten()
+    for c in range(st.n_cond):
+        mine = a[st.cid[a] == c]
+        st.window_floor[c] = float(st.energy[mine].double().min()) + 0.5
+    top = st.window_floor + 1.0 * S.T
+    m._growth_owed = 90
+    m._grow_kicks(90)
+    ct = m._curv_tally
+    kids = _kids(st)
+    n_sec = ct['seconds']
+    second = kids[-n_sec:]
+    w2 = st.energy[second].double() + 0.5
+    assert n_sec > 0 and bool((w2 <= top[st.cid[second].long()] + 1e-4).all())
+    assert ct['no_room'] > 0 and ct['seconds'] + ct['no_room'] == ct['read']
+    assert ct['shell_mass'] / ct['roomed'] < 1.0

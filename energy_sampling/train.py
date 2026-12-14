@@ -10720,10 +10720,12 @@ class Modeller:
 
     def _curv_counts(self):
         """The three-point kick's counters over the launch (rays drawn that left their anchor, rays read, seconds
-        stored, no_bowl, capped, unplaced, nonfinite); not checkpointed, as the growth tally is not."""
+        stored, no_bowl, no_room, capped, unplaced, nonfinite; roomed = rays given a second's draw and shell_mass the sum
+        of their physical_kick.thermal_eps mass); not checkpointed, as the growth tally is not."""
         ct = getattr(self, '_curv_tally', None)
         if ct is None:
-            ct = self._curv_tally = dict(rays=0, read=0, seconds=0, no_bowl=0, capped=0, unplaced=0, nonfinite=0)
+            ct = self._curv_tally = dict(rays=0, read=0, seconds=0, no_bowl=0, no_room=0, capped=0, unplaced=0,
+                                         nonfinite=0, roomed=0, shell_mass=0.0)
         return ct
 
     def _place_kicks(self, rows, steps):
@@ -10749,10 +10751,14 @@ class Modeller:
           second  x2 = x0 + r2 u on the same ray, r2 from physical_kick.curv_second on the physical energy (`energy`
                   column, mol_energy per molecule) with the anchor's slope along u read by the central difference
                   b = (E+ - E-) / (2 r1), so kappa = (E+ + E- - 2 E0) / r1^2; eps ~ chi2_d / 2 for d the space group's
-                  live coordinates (_kick_dof) at the run's kT, r2 capped at CURV_CAP x 10^hi Angstrom (hi the trial
-                  range's top); scored and
-                  stored as a child: one call.
-        kappa not positive: no second (the mirror is already stored; counted no_bowl). A trial that kept its anchor
+                  live coordinates (_kick_dof) at the run's kT, conditioned to stay under the energy window
+                  (owner, 2026-12-14): eps <= eps_max, physical_kick.curv_room on the ray's quadratic in the window
+                  energy (_window_energy) from the anchor's window energy (its mol_energy plus the mean of the trial's
+                  and mirror's non-molecular window terms) to window_floor + window_kT x T, drawn by
+                  physical_kick.thermal_eps; r2 capped at CURV_CAP x 10^hi Angstrom (hi the trial range's top);
+                  scored and stored as a child: one call.
+        kappa not positive: no second (the mirror is already stored; counted no_bowl); eps_max below
+        physical_kick.CURV_MIN_ROOM: no second (counted no_room). A trial that kept its anchor
         spends no call and has no mirror; a mirror or second with no chart point spends no call (counted unplaced); a
         trial or mirror that scored non-finite leaves the ray without a second (counted nonfinite). The points of a ray
         are not kept adjacent in the store: no reader of the store reads a ray."""
@@ -10774,38 +10780,60 @@ class Modeller:
             return
         ct['rays'] += int(rows.numel())
 
-        def write(r, x, e_out=None):
-            written, in_window, finite = self._write_kicks(r, x, 'growth', energy_out=e_out)
+        def write(r, x, e_out=None, w_out=None):
+            written, in_window, finite = self._write_kicks(r, x, 'growth', energy_out=e_out, window_out=w_out)
             tally['scored'] += int(written.numel())
             tally['in_window'] += int((in_window & finite).sum())
 
-        e_plus = torch.full((rows.numel(),), float('nan'), dtype=torch.float64)
-        write(rows, x1, e_plus)
+        def nans(m):
+            return torch.full((m,), float('nan'), dtype=torch.float64)
+
+        e_plus, w_plus = nans(rows.numel()), nans(rows.numel())
+        write(rows, x1, e_plus, w_plus)
         xm, ok = self._place_kicks(rows, -step)
         ct['unplaced'] += int((~ok).sum())
-        rows, step, e_plus, xm = rows[ok], step[ok], e_plus[ok], xm[ok]
+        rows, step, e_plus, w_plus, xm = rows[ok], step[ok], e_plus[ok], w_plus[ok], xm[ok]
         if not rows.numel():
             return
-        e_minus = torch.full((rows.numel(),), float('nan'), dtype=torch.float64)
-        write(rows, xm, e_minus)
-        good = torch.isfinite(e_plus) & torch.isfinite(e_minus)
+        e_minus, w_minus = nans(rows.numel()), nans(rows.numel())
+        write(rows, xm, e_minus, w_minus)
+        good = (torch.isfinite(e_plus) & torch.isfinite(e_minus) & torch.isfinite(w_plus)
+                & torch.isfinite(w_minus))
         ct['nonfinite'] += int((~good).sum())
-        rows, step, e_plus, e_minus = rows[good], step[good], e_plus[good], e_minus[good]
+        rows, step, r1 = rows[good], step[good], step[good].norm(dim=1)
+        e_plus, e_minus, w_plus, w_minus = e_plus[good], e_minus[good], w_plus[good], w_minus[good]
         if not rows.numel():
             return
         ct['read'] += int(rows.numel())
-        r1 = step.norm(dim=1)
-        d = self._kick_dof(rows)
-        z = torch.randn(rows.numel(), 12, dtype=torch.float64, generator=K['gen'])
-        eps = 0.5 * ((z ** 2) * (torch.arange(12, dtype=torch.float64)[None, :] < d[:, None])).sum(1)
-        r2, _, no_bowl, capped = physical_kick.curv_second(
-            st.energy[rows].double(), e_plus, r1, eps, float(self.args.energy_config.temperature),
-            physical_kick.CURV_CAP * 10.0 ** trial[1], slope=(e_plus - e_minus) / (2.0 * r1))
+        T = float(self.args.energy_config.temperature)
+        e0, slope = st.energy[rows].double(), (e_plus - e_minus) / (2.0 * r1)
+        r_cap = physical_kick.CURV_CAP * 10.0 ** trial[1]
+        _, kappa, no_bowl, _ = physical_kick.curv_second(e0, e_plus, r1, torch.ones_like(r1), T, r_cap, slope=slope)
         ct['no_bowl'] += int(no_bowl.sum())
-        ct['capped'] += int(capped.sum())
-        rows, step, r2, r1 = rows[~no_bowl], step[~no_bowl], r2[~no_bowl], r1[~no_bowl]
+        bowl = ~no_bowl
+        rows, step, r1, e0, slope, kappa = rows[bowl], step[bowl], r1[bowl], e0[bowl], slope[bowl], kappa[bowl]
+        e_plus, e_minus, w_plus, w_minus = e_plus[bowl], e_minus[bowl], w_plus[bowl], w_minus[bowl]
         if not rows.numel():
             return
+        # The room under the window: the anchor's window energy W0 is not stored, so it is read as its mol_energy plus
+        # the mean of the trial's and mirror's non-molecular window terms (exact to O(r1^2)); the window energy's
+        # slope along u by the same central difference. Its curvature is then kappa.
+        w_kT = self._noised_prior_settings['window_kT']
+        top = (torch.full_like(e0, math.inf) if w_kT is None
+               else st.window_floor[st.cid[rows].long()].double() + float(w_kT) * T)
+        w0 = e0 + 0.5 * ((w_plus - e_plus) + (w_minus - e_minus))
+        eps_max = physical_kick.curv_room(kappa, (w_plus - w_minus) / (2.0 * r1), top - w0, T)
+        room = eps_max >= physical_kick.CURV_MIN_ROOM
+        ct['no_room'] += int((~room).sum())
+        rows, step, r1, e0, slope, eps_max = rows[room], step[room], r1[room], e0[room], slope[room], eps_max[room]
+        e_plus = e_plus[room]
+        if not rows.numel():
+            return
+        eps, mass = physical_kick.thermal_eps(self._kick_dof(rows), eps_max, generator=K['gen'])
+        ct['shell_mass'] += float(mass.sum())
+        ct['roomed'] += int(rows.numel())
+        r2, _, _, capped = physical_kick.curv_second(e0, e_plus, r1, eps, T, r_cap, slope=slope)
+        ct['capped'] += int(capped.sum())
         x2, ok = self._place_kicks(rows, (r2 / r1)[:, None] * step)
         ct['unplaced'] += int((~ok).sum())
         rows, x2 = rows[ok], x2[ok]
@@ -10814,20 +10842,24 @@ class Modeller:
         ct['seconds'] += int(rows.numel())
         write(rows, x2)
 
-    def _write_kicks(self, rows, x, where, energy_out=None):
+    def _write_kicks(self, rows, x, where, energy_out=None, window_out=None):
         """Score kicks x [n, d] of the anchor slots `rows` (_score_kicks, labelled `where`) and store them as children
         (CHILD, ORIGIN_KICK, parent = the anchor, undrawn outside the windows). Both condition_log_z minima take the
         finite rows. Returns (written [k] slots in input order of the finite rows, in_window [n], finite [n]); finite is
         CrystalStore.add's test, so written[j] is the slot of the j-th finite row. At most the store headroom rows.
-        energy_out [n] (optional): filled with each row's scored mol_energy (NaN where CrystalStore.add drops the row)."""
+        energy_out [n] (optional): filled with each row's scored mol_energy (NaN where CrystalStore.add drops the row);
+        window_out [n] (optional): likewise with the energy the window reads (_window_energy)."""
         st = self.row_store
         T = float(self.args.energy_config.temperature)
         cid = st.cid[rows].long()
         log_r, mol_energy, in_window, terms, scored = self._score_kicks(x, cid, where)
+        ok = torch.isfinite(log_r) & torch.isfinite(mol_energy) & torch.isfinite(x).all(1)
         if energy_out is not None:
-            ok = torch.isfinite(log_r) & torch.isfinite(mol_energy) & torch.isfinite(x).all(1)
             energy_out.copy_(torch.where(ok, mol_energy.to(energy_out.dtype),
                                          torch.full_like(energy_out, float('nan'))))
+        if window_out is not None:
+            window_out.copy_(torch.where(ok, self._window_energy(scored).to(window_out.dtype),
+                                         torch.full_like(window_out, float('nan'))))
         written = st.add(x, cid, crystal_store.CHILD, crystal_store.ORIGIN_KICK, log_r, mol_energy, int(self.step_ind),
                          parent=rows, undrawn=~in_window, **({'terms': terms} if terms is not None else {}))
         finite = torch.isfinite(log_r) & torch.isfinite(mol_energy) & torch.isfinite(x).all(1)
@@ -10853,10 +10885,7 @@ class Modeller:
                                       internal_oom_recovery=OOM_RECOVERY_KEEP_CACHE)
         log_r = log_r.detach().float().flatten().cpu()
         mol_energy = torch.as_tensor(scored.mol_energy).detach().float().flatten().cpu()
-        e_win = ef.seed_energy_from(dict(mol_energy=torch.as_tensor(scored.mol_energy),
-                                         density_energy=torch.as_tensor(scored.density_energy),
-                                         pressure_energy=torch.as_tensor(scored.pressure_energy))
-                                    ).detach().double().flatten().cpu()
+        e_win = self._window_energy(scored)
         packing = torch.as_tensor(scored.packing_coeff).detach().double().flatten().cpu()
         lo, hi = np_cfg['packing_window']
         in_window = (packing >= lo) & (packing <= hi) & torch.isfinite(e_win)
@@ -10867,6 +10896,13 @@ class Modeller:
             terms = ef.store_terms_from(scored)
             self._check_store_terms(log_r, mol_energy, terms, log_T.detach().flatten().cpu(), where)
         return log_r, mol_energy, in_window, terms, scored
+
+    def _window_energy(self, scored):
+        """[n] float64 CPU: the energy the load's energy window reads of a scored kick batch (generator_energy's
+        seed_energy_from: mol_energy + density and pressure terms), as _score_kicks compares it to window_floor."""
+        return self.energy_function.seed_energy_from(dict(
+            mol_energy=torch.as_tensor(scored.mol_energy), density_energy=torch.as_tensor(scored.density_energy),
+            pressure_energy=torch.as_tensor(scored.pressure_energy))).detach().double().flatten().cpu()
 
     # ---- the overfit readings and controllers of a store-route TB stage (stage.replay_tether, stage.twin_readout,
     # stage.store_refresh) ------------------------------------------------------------------------------------------
@@ -11669,7 +11705,10 @@ class Modeller:
                         'store/curv_unplaced': ct['unplaced'], 'store/curv_nonfinite': ct['nonfinite']})
             if ct['read']:
                 out['store/curv_no_bowl_frac'] = ct['no_bowl'] / ct['read']
+                out['store/curv_no_room_frac'] = ct['no_room'] / ct['read']
                 out['store/curv_capped_frac'] = ct['capped'] / ct['read']
+            if ct['roomed']:
+                out['store/curv_shell_mass'] = ct['shell_mass'] / ct['roomed']
         out.update(self._store_draw_readouts())
         out.update(self._store_population_readouts())
         out.update(self._store_energy_readouts())
