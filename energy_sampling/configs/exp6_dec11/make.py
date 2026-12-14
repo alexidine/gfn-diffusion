@@ -19,8 +19,8 @@ The base is the committed mk_dev (git show HEAD) through unified_nov23/make.py, 
 usage: python configs/exp6_dec11/make.py                (mle.yaml, submit_exp6_dec11.sbatch: cluster)
        python configs/exp6_dec11/make.py --tb-ctl-from CK [--out DIR]
                                          (the overfit-reading arms TB_CTL_ARMS at peak TB_CTL_PEAK: cluster)
-       python configs/exp6_dec11/make.py --tb-ctl-lr-from CK [--out DIR]
-                                         (tbctl_ctl at the lower peaks TB_CTL_LR_ARMS: cluster)
+       python configs/exp6_dec11/make.py --tb-ctl-lr-from CK [--group G] [--out DIR]
+                                         (the lower-peak arms of TB_CTL_LR_GROUPS[G]: cluster)
        python configs/exp6_dec11/make.py --local DIR --ckdir CK --molecules N --batch B --mle-steps M
                                          [--ram-gb G] [--eval-period P] [--smoke]
                                          (a local run on N molecules of the pulled store)"""
@@ -217,8 +217,13 @@ def tb_ctl(store, smiles, name, source, batch=uni.BATCH, tb_steps=TB_STEPS, ram_
     return cfg
 
 
-#: the lower-peak arms (--tb-ctl-lr-from): tbctl_ctl's settings at these absolute peak TB learning rates
-TB_CTL_LR_ARMS = {'tbctl_lr4e-5': 4e-5, 'tbctl_lr2e-5': 2e-5}
+#: the lower-peak arm groups (--tb-ctl-lr-from CK --group G): per arm (absolute peak TB learning rate, the
+#: TB_CTL_ARMS entry whose settings it takes, TB steps); the group's sbatch is submit_exp6_dec11_<G>.sbatch.
+#: tbctl_night: sized to finish in ~7.5 h at the dec13 cluster rates (0.67 steps/s at period 20, 0.52 at period 5)
+TB_CTL_LR_GROUPS = {
+    'tbctl_lr': {'tbctl_lr4e-5': (4e-5, 'tbctl_ctl', TB_STEPS), 'tbctl_lr2e-5': (2e-5, 'tbctl_ctl', TB_STEPS)},
+    'tbctl_night': {'tbctl_lr1e-5': (1e-5, 'tbctl_ctl', 18000), 'tbctl_lr2e-5_k5': (2e-5, 'tbctl_k5', 14000)},
+}
 
 
 #: the tbctl sbatch's extra preflight: the code its arms' keys need, in the style of the template's own checks
@@ -266,9 +271,11 @@ if __name__ == '__main__':
     p.add_argument('--tb-ctl-from', default=None, help='cluster: write the overfit-reading arms (tbctl_*.yaml, '
                                                         'submit_exp6_dec11_tbctl.sbatch) loading this MLE checkpoint '
                                                         'name')
-    p.add_argument('--tb-ctl-lr-from', default=None, help='cluster: write the lower-peak arms (TB_CTL_LR_ARMS, '
-                                                           'submit_exp6_dec11_tbctl_lr.sbatch) loading this MLE '
-                                                           'checkpoint name')
+    p.add_argument('--tb-ctl-lr-from', default=None, help='cluster: write the lower-peak arms of --group '
+                                                           '(TB_CTL_LR_GROUPS, submit_exp6_dec11_<group>.sbatch) '
+                                                           'loading this MLE checkpoint name')
+    p.add_argument('--group', default='tbctl_lr', choices=list(TB_CTL_LR_GROUPS),
+                   help='--tb-ctl-lr-from: the arm group')
     p.add_argument('--out', default=None, help='--tb-ctl-from / --tb-ctl-lr-from: write into this directory '
                                                '(default: beside make.py)')
     p.add_argument('--mle-lr-from', default=None, help='cluster: write the MLE LR continuation arms (mle_lr*.yaml, '
@@ -286,13 +293,15 @@ if __name__ == '__main__':
     elif a.tb_ctl_lr_from:
         out = Path(a.out) if a.out else HERE
         out.mkdir(parents=True, exist_ok=True)
-        arms = list(TB_CTL_LR_ARMS)
+        group = TB_CTL_LR_GROUPS[a.group]
+        arms = list(group)
         for name in arms:
-            write(tb_ctl(STORE, SMILES, name, a.tb_ctl_lr_from, peak=TB_CTL_LR_ARMS[name], settings='tbctl_ctl'),
+            peak, settings, steps = group[name]
+            write(tb_ctl(STORE, SMILES, name, a.tb_ctl_lr_from, tb_steps=steps, peak=peak, settings=settings),
                   out=out, name=name)
-        (out / f'submit_{TAG}_tbctl_lr.sbatch').write_text(sbatch(arms, TBCTL_PREFLIGHT), encoding='utf-8',
-                                                            newline='\n')
-        print(f'{", ".join(arms)} and submit_{TAG}_tbctl_lr.sbatch in {out}, from {a.tb_ctl_lr_from}')
+        (out / f'submit_{TAG}_{a.group}.sbatch').write_text(sbatch(arms, TBCTL_PREFLIGHT), encoding='utf-8',
+                                                             newline='\n')
+        print(f'{", ".join(arms)} and submit_{TAG}_{a.group}.sbatch in {out}, from {a.tb_ctl_lr_from}')
     elif a.mle_lr_from:
         arms = list(MLE_LR_ARMS)
         for name in arms:
