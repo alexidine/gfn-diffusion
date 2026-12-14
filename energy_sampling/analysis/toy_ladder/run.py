@@ -111,6 +111,36 @@ def forget_sets(c):
     return v
 
 
+LINE_ANCHORS = 4096   # mle_watch / lineprobe: at most this many anchors read (a fixed-seed subset)
+DRAINED_QP = 0.1   # mle_watch / lineprobe scores: a basin with q/p below this counts as drained (toy-only label)
+
+
+def ray_kappa_force(s, e, e0, b):
+    """Along rays from anchors with energy e0 [P] and slope b [P] (= -force . u): the curvature kappa [P] of
+    E(s) = e0 + b s + kappa s^2 / 2 fitted by least squares to the energies e at signed distances s ([P, m], m >= 1;
+    exact for m = 1)."""
+    s2 = s * s
+    return 2.0 * (s2 * (e - e0[:, None] - b[:, None] * s)).sum(1) / (s2 * s2).sum(1).clamp_min(1e-300)
+
+
+def ray_fit_noforce(s1, e1, s2, e2, e0):
+    """Along rays, no force: slope b and curvature kappa of E(s) = e0 + b s + kappa s^2 / 2 through the energies e1, e2
+    at signed distances s1, s2 (exact; s1, s2 distinct and nonzero). s2 None: the anchor is taken as a minimum (b = 0),
+    kappa = 2 (e1 - e0) / s1^2."""
+    if s2 is None:
+        return torch.zeros_like(s1), 2.0 * (e1 - e0) / (s1 * s1).clamp_min(1e-300)
+    a1, a2 = e1 - e0, e2 - e0
+    det = s1 * s2 * (s2 - s1) / 2.0
+    det = torch.where(det.abs() > 1e-300, det, torch.full_like(det, 1e-300))
+    return (a1 * s2 * s2 - a2 * s1 * s1) / (2.0 * det), (s1 * a2 - s2 * a1) / det
+
+
+def lp_fractions(k, device=None):
+    """lineprobe's probe positions as fractions of each pair's stored span: (i - 1/4) / k, i = 1..k. None is 0, 1/2
+    or 1, so no probe sits on the span's ends (stored points) or, for a mirror pair's span [-r1, r1], on the anchor."""
+    return (torch.arange(1, k + 1, device=device, dtype=torch.float64) - 0.25) / k
+
+
 FORGET_MIN = 8   # forget_probes: a condition is judged only with at least this many anchors (a robust spread needs them)
 OVF_IDLE_EDGES = (64, 256, 1024)   # ovf_idle_a<j>: stored-row idle bins in TB steps since last use (<64, ..., >=1024)
 # keys removed from DEFAULTS, refused with their reason (a config naming one would otherwise be a different run)
@@ -384,6 +414,18 @@ DEFAULTS = dict(
     #                    (toy only: probes spread over the basin's mass); 'curv': forget_probes held-out two-point
     #                    children (forget_probes / 2 pairs by curv_kick; even forget_probes), what a crystal store's
     #                    held-out twins would be (the toy's energy reads for them are not counted in calls)
+    mle_watch=0,   # 1 (tb_rows centres_kicked; readout only, never acts): at every MLE eval, each anchor's residual
+    #                    log q - log R averaged over the children the TB store will hold (the same rows: _store_build on
+    #                    the store's own generator), minus its condition's median (log Z cancels). MLE never trains on
+    #                    them (live draws), as the crystal's pre-built children are unseen until TB. Keys mlew_*;
+    #                    per-anchor values in lineprobe.jsonl. Its mle_ prefix gives runs that set it their own MLE start
+    lineprobe=0,   # k >= 1 (tb_rows centres_kicked, tb_kick_law curv or loguni; readout only): at every TB eval, per
+    #                    stored pair (curv: anchor x0, trial x1, second x2 on one ray; loguni: x0 and one child) a 1-D
+    #                    quadratic of the energy along the ray from the stored energies (with the anchor's force: 'f';
+    #                    without: 'n', curv through the 3 energies, loguni taking the anchor as a minimum), and live
+    #                    log q at k unseen points spread inside the stored span: probe residual log q + E_fit, beside
+    #                    the stored rows' and the anchor's own residuals, per anchor minus its condition's median. Keys
+    #                    lp_*; per-anchor values in lineprobe.jsonl
     level_kappa=0.0,  # center 'exact': L(c) = exact log Z(c) + level_kappa (nats)
     head_nf=0,         # > 0: the level head's regression target uses only the first head_nf draws per condition
     knee_mad=0.0,      # > 0 (own-level pooled loss only): each side's knee = knee_mad x its residual scale this step,
@@ -1025,6 +1067,34 @@ class Arm:
                               'n_found_any': int(self.found_any.sum()), 'n_anch': int(anch.sum()),
                               'cc_sep_min': t.cc_sep_min, 'sys_basins': self.sys_basins}
 
+    def _store_build(self, cond, mode, xc):
+        """tb_rows centres_kicked: the store's initial rows from the found centres (cond, mode, xc). Copies per centre
+        by tb_copies_by (curv: rounded up to even, whole pairs), kicked by tb_kick_law on the store's own generator
+        (seed 30,000 + tb_seed), so every call gives the same rows (mle_watch reads them before MLE). Returns reps [k],
+        Xc (each row's centre, float64) and X (the rows, float32)."""
+        c = self.cfg
+        g = torch.Generator(device=self.dev).manual_seed(30_000 + max(c['tb_seed'], 0))
+        if c['tb_copies_by'] == 'mass':   # copies of each found centre in proportion to its basin's mass (what a
+            # harmonic estimate from the minimum's energy and Hessian gives on the crystal; exact here), the same
+            # total as 'equal', at least 1 per found basin
+            pm = self.t.mode_mass(self.C)[cond, mode]
+            tot = pm.new_zeros(self.C.shape[0]).index_add_(0, cond, pm)
+            nfound = torch.bincount(cond, minlength=self.C.shape[0]).double()
+            reps = (c['tb_copies'] * float(c['tb_copies_mult']) * nfound[cond] * pm / tot[cond]).round().clamp_min(
+                1).long()
+        elif c['tb_copies_by'] == 'equal':
+            reps = torch.full_like(cond, max(1, int(round(c['tb_copies'] * float(c['tb_copies_mult'])))))
+        else:
+            raise ValueError(f"tb_copies_by {c['tb_copies_by']!r}: equal or mass")
+        if c['tb_kick_law'] == 'curv':   # whole pairs per minimum: copies rounded up to even (curv_kick, _store_refresh)
+            reps = (reps + 1) // 2 * 2
+        Xc = xc.repeat_interleave(reps, 0)
+        rm = float(c['tb_reach_mult'])
+        X = self.kick_rows(Xc, c['tb_kick_law'], c['tb_noise'] * rm, c['tb_kick_lo'] * rm, c['tb_kick_hi'] * rm,
+                           g, modes=mode.repeat_interleave(reps, 0),
+                           conds=self.C[cond.repeat_interleave(reps, 0)]).float()
+        return {'reps': reps, 'Xc': Xc, 'X': X}
+
     def _mirror(self, x, centre):
         """Each row x reflected through its basin centre (wrapped offset on circular rows, folded back onto the chart):
         for a Gaussian basin the mirror has the same target density, so it is a held-out row matched to x."""
@@ -1164,6 +1234,226 @@ class Arm:
                 'rel_p05': float(torch.quantile(rel.float(), 0.05)), 'rel_min': float(rel.min()),
                 'drift': sum(drift) / len(drift), 'anchors': int(m.numel()),
                 'ref_age': self.step - ref_step, 'modes': modes}
+
+    def _anchor_subset(self, k, seed):
+        """Indices of at most LINE_ANCHORS of k anchors (a fixed-seed subset, sorted; all when k is no more)."""
+        if k <= LINE_ANCHORS:
+            return torch.arange(k, device=self.dev)
+        g = torch.Generator(device=self.dev).manual_seed(seed)
+        return torch.randperm(k, generator=g, device=self.dev)[:LINE_ANCHORS].sort().values
+
+    @staticmethod
+    def _rel_median(v, cid):
+        """v [a] minus the median of its condition's finite values (the midpoint median; non-finite stays NaN)."""
+        out = torch.full_like(v, float('nan'))
+        for cc in torch.unique(cid):
+            sel = cid == cc
+            fin = sel & torch.isfinite(v)
+            if bool(fin.any()):
+                out[sel] = v[sel] - torch.quantile(v[fin].double(), 0.5).to(v.dtype)
+        return out
+
+    def _anchor_scores(self, rel, cid, mode):
+        """Toy-only scores of a per-anchor readout rel [a] (low = the model short there): rho, the Spearman rank
+        correlation with the anchor basin's log(q/p) from this eval's mode masses (_modes), over anchors with a finite
+        value in evaluated conditions, both centred on their condition's median (the readout cannot see a shift shared
+        by a condition's found basins); drained_n, those anchors whose basin has q/p < DRAINED_QP; drained_pct, their
+        median percentile of rel (0 = the lowest; 50 = no signal). None without mode masses."""
+        mo = getattr(self, '_modes', None)
+        if mo is None:
+            return {'rho': None, 'drained_n': None, 'drained_pct': None}
+        q, p = mo['q'].double(), mo['p'].double()
+        ok = torch.isfinite(rel) & (cid < q.shape[0])
+        if int(ok.sum()) < 3:
+            return {'rho': None, 'drained_n': 0, 'drained_pct': None}
+        r, cc, mm = rel[ok].double(), cid[ok].long(), mode[ok].long()
+        qp = q[cc, mm].clamp_min(1e-5) / p[cc, mm].clamp_min(1e-12)
+
+        def rk(v):
+            return torch.argsort(torch.argsort(v)).double()
+        ra, rb = rk(r), rk(self._rel_median(qp.log(), cc))
+        ra, rb = ra - ra.mean(), rb - rb.mean()
+        den = (ra.pow(2).sum() * rb.pow(2).sum()).sqrt()
+        dr = qp < DRAINED_QP
+        pct = 100.0 * rk(r) / max(r.numel() - 1, 1)
+        return {'rho': float((ra * rb).sum() / den) if float(den) > 0 else None, 'drained_n': int(dr.sum()),
+                'drained_pct': float(pct[dr].median()) if bool(dr.any()) else None}
+
+    def _lp_write(self, line):
+        f = getattr(self, 'lp_file', None)
+        if f is not None:
+            f.write(json.dumps(line) + '\n')
+
+    @staticmethod
+    def _round_list(v):
+        return [None if not math.isfinite(x) else round(x, 3) for x in v.tolist()]
+
+    def _anchor_mean(self, aid, v, a):
+        """The mean of v over each anchor's entries (aid [m] in 0..a-1), NaN for an anchor with none finite."""
+        ok = torch.isfinite(v)
+        sm = torch.zeros(a, dtype=torch.float64, device=self.dev).index_add_(0, aid[ok], v[ok].double())
+        n = torch.zeros(a, dtype=torch.float64, device=self.dev).index_add_(0, aid[ok],
+                                                                             torch.ones_like(v[ok], dtype=torch.float64))
+        return torch.where(n > 0, sm / n.clamp_min(1), torch.full_like(sm, float('nan')))
+
+    @torch.no_grad()
+    def _mlew_init(self):
+        """mle_watch (readout only): the children the TB store will hold (_store_build: the same rows), grouped by
+        anchor, at most LINE_ANCHORS anchors (fixed seed 63,000 + seed), with their exact log R (free here; on the
+        crystal paid when the children are built). No training random stream is touched."""
+        c = self.cfg
+        cond, mode, xc = self._centres(self.C, self.cov)
+        sb = self._store_build(cond, mode, xc)
+        aid = torch.arange(cond.shape[0], device=self.dev).repeat_interleave(sb['reps'], 0)
+        keep = self._anchor_subset(cond.shape[0], 63_000 + max(c['seed'], 0))
+        m = torch.full((cond.shape[0],), -1, dtype=torch.long, device=self.dev)
+        m[keep] = torch.arange(keep.numel(), device=self.dev)
+        rows = m[aid] >= 0
+        x, ra = sb['X'][rows], m[aid][rows]
+        ca, ma = cond[keep], mode[keep]
+        self._mw = {'x': x, 'aid': ra, 'cid': ca, 'mode': ma, 'a': keep.numel(), 'crow': ca[ra],
+                    'lr': self.t.log_r(x.double(), self.C[ca[ra]]).double()}
+        self._lp_write({'kind': 'anchors', 'readout': 'mlew', 'cid': ca.tolist(), 'mode': ma.tolist(),
+                        'children': torch.bincount(ra, minlength=keep.numel()).tolist()})
+
+    @torch.no_grad()
+    def _mlew_stats(self):
+        """mle_watch (readout only; nothing acts on it): at an MLE eval, each anchor's mean residual log q - log R over
+        the future store children (unseen by MLE), minus its condition's median. Keys mlew_rho / mlew_drained_n /
+        mlew_drained_pct (_anchor_scores, toy only), mlew_rel_p05 (nats), mlew_anchors; per-anchor values in
+        lineprobe.jsonl."""
+        mw = getattr(self, '_mw', None)
+        if mw is None or self.phase != 'mle':
+            return {}
+        res = self._log_q(mw['x'], self.C[mw['crow']].float()).double() - mw['lr']
+        rel = self._rel_median(self._anchor_mean(mw['aid'], res, mw['a']), mw['cid'])
+        sc = self._anchor_scores(rel, mw['cid'], mw['mode'])
+        fin = rel[torch.isfinite(rel)]
+        self._lp_write({'phase': self.phase, 'step': self.step, 'readout': 'mlew', 'rel': self._round_list(rel)})
+        return {'mlew_rho': sc['rho'], 'mlew_drained_n': sc['drained_n'], 'mlew_drained_pct': sc['drained_pct'],
+                'mlew_rel_p05': float(torch.quantile(fin.float(), 0.05)) if fin.numel() else None,
+                'mlew_anchors': int(fin.numel())}
+
+    @torch.no_grad()
+    def _lp_init(self):
+        """lineprobe (readout only): the anchor table at TB start, the store's unique (condition, centre), at most
+        LINE_ANCHORS (fixed seed 64,000 + tb_seed). Rows are matched to it at each eval: refresh keeps each slot's
+        centre, and growth adds rows from existing centres."""
+        c = self.cfg
+        ctr, cid, mode = self._tb_centres, self.cidtb, self._tb_modes
+        n = ctr.shape[0]
+        _, inv = torch.unique(torch.cat([cid[:, None].double(), ctr.double()], 1), dim=0, return_inverse=True)
+        first = torch.full((int(inv.max()) + 1,), n, dtype=torch.long, device=self.dev).scatter_reduce(
+            0, inv, torch.arange(n, device=self.dev), reduce='amin')
+        first = first[self._anchor_subset(first.numel(), 64_000 + max(c['tb_seed'], 0))]
+        x0, C0 = ctr[first].double(), self.C[cid[first]]
+        with torch.enable_grad():   # each anchor's stored energy and force, once (anchors do not move)
+            xg = x0.clone().requires_grad_(True)
+            lr0 = self.t.log_r(xg, C0)
+            gr = torch.autograd.grad(lr0.sum(), xg)[0]
+        self._lp = {'key': torch.cat([cid[first][:, None].double(), x0], 1), 'x0': x0,
+                    'cid': cid[first], 'mode': mode[first], 'a': first.numel(),
+                    'lr0': lr0.detach().double(), 'grad': gr.double()}
+        self._lp_write({'kind': 'anchors', 'readout': 'lp', 'cid': cid[first].tolist(), 'mode': mode[first].tolist()})
+
+    def _lp_map(self, cid, ctr):
+        """Each row's index in the lineprobe anchor table (-1: not a judged anchor)."""
+        A = self._lp['key']
+        key = torch.cat([cid[:, None].double(), ctr.double()], 1)
+        _, inv = torch.unique(torch.cat([A, key]), dim=0, return_inverse=True)
+        tab = torch.full((int(inv.max()) + 1,), -1, dtype=torch.long, device=self.dev)
+        tab[inv[:A.shape[0]]] = torch.arange(A.shape[0], device=self.dev)
+        return tab[inv[A.shape[0]:]]
+
+    @torch.no_grad()
+    def _lp_stats(self):
+        """lineprobe (readout only; nothing acts on it; DEFAULTS lineprobe). Per stored pair, from its anchor x0 along
+        u = (x1 - x0) / r1 (minimum image on circular axes); curv adds the second point at signed distance s2, and a
+        pair is skipped when x2 is off that ray (a wall fold or wrap bent it). A loguni child folded at a wall is read
+        along the straight line to it. Energies E = -log R at x0, x1 (x2) and the anchor's slope b = -force . u are
+        the stored values (exact here; the anchor's taken once at TB start, _lp_init). Fits: 'f' (force) E0 + b s + kappa s^2 / 2, kappa by
+        least squares over the stored points; 'n' (no force) the exact quadratic through the 3 energies (loguni: the
+        anchor taken as a minimum, wrong for band anchors by design). Probes at fractions lp_fractions(k) of the
+        stored span [min(0, r1, s2), max(0, r1, s2)]. Residuals log q - log R (log Z cancels in each condition's median): probes against each fit ('f', 'n')
+        and against the exact log R ('x', toy only), the stored rows ('rows') and the anchor itself ('a'); each
+        anchor's mean, minus its condition's median. Keys lp_<kind>_rho / _drained_n / _drained_pct (_anchor_scores,
+        toy only), lp_fit_err_f / lp_fit_err_n (median |fitted - exact log R| at the probes, nats), lp_pairs (pairs
+        read), lp_valid (their share of the judged anchors' pairs); per-anchor values in lineprobe.jsonl."""
+        lp = getattr(self, '_lp', None)
+        if lp is None or self.phase != 'tb':
+            return {}
+        c, t = self.cfg, self.t
+        k = int(c['lineprobe'])
+        curv = c['tb_kick_law'] == 'curv'
+        X, ctr, cid = self.Xtb, self._tb_centres, self.cidtb
+        i1 = torch.arange(0, X.shape[0] - (1 if curv else 0), 2 if curv else 1, device=self.dev)
+        aid = self._lp_map(cid[i1], ctr[i1])
+        i1, aid = i1[aid >= 0], aid[aid >= 0]
+        x0, x1 = ctr[i1].double(), X[i1].double()
+
+        def wrap(d):
+            return torch.where(t.circ, d - 2.0 * torch.round(d / 2.0), d)
+        d1 = wrap(x1 - x0)
+        r1 = d1.norm(dim=1)
+        u = d1 / r1.clamp_min(1e-300)[:, None]
+
+        valid = r1 > 0
+        if curv:
+            x2 = X[i1 + 1].double()
+            d2 = wrap(x2 - x0)
+            s2 = (d2 * u).sum(1)
+            valid &= (d2 - s2[:, None] * u).norm(dim=1) <= 1e-3 * torch.maximum(r1, s2.abs())
+            valid &= (s2.abs() > 0) & ((s2 - r1).abs() > 1e-9 * (1.0 + r1))
+        P = int(valid.sum())
+        out = {'lp_pairs': P, 'lp_valid': float(valid.double().mean()) if valid.numel() else None}
+        if P < 3:
+            return out
+        x0, x1, u, r1, aid = x0[valid], x1[valid], u[valid], r1[valid], aid[valid]
+        C_ = self.C[cid[i1][valid]]
+        e0, b = -lp['lr0'][aid], -(lp['grad'][aid] * u).sum(1)
+        lr1 = t.log_r(x1, C_).double()
+        if curv:
+            s2, x2 = s2[valid], x2[valid]
+            lr2 = t.log_r(x2, C_).double()
+            S, E = torch.stack([r1, s2], 1), torch.stack([-lr1, -lr2], 1)
+            bn, kn = ray_fit_noforce(r1, -lr1, s2, -lr2, e0)
+            zero = torch.zeros_like(r1)
+            lo, hi = torch.minimum(zero, torch.minimum(r1, s2)), torch.maximum(zero, torch.maximum(r1, s2))
+        else:
+            S, E = r1[:, None], -lr1[:, None]
+            bn, kn = ray_fit_noforce(r1, -lr1, None, None, e0)
+            lo, hi = torch.zeros_like(r1), r1
+        kf = ray_kappa_force(S, E, e0, b)
+        fr = lp_fractions(k, self.dev)
+        sp = lo[:, None] + fr[None] * (hi - lo)[:, None]                                    # [P, k]
+        lp['last'] = {'lo': lo, 'hi': hi, 'r1': r1, 's2': s2 if curv else None,   # this eval's rays (tests)
+                      'frac': (sp - lo[:, None]) / (hi - lo).clamp_min(1e-300)[:, None]}
+        xp = t.fold(x0[:, None] + sp[..., None] * u[:, None]).reshape(P * k, -1)
+        Cp = C_.repeat_interleave(k, 0)
+        lqp = self._log_q(xp.float(), Cp.float()).double().view(P, k)
+        lrp = t.log_r(xp, Cp).double().view(P, k)
+        ef = e0[:, None] + b[:, None] * sp + 0.5 * kf[:, None] * sp * sp
+        en = e0[:, None] + bn[:, None] * sp + 0.5 * kn[:, None] * sp * sp
+        rows = self._log_q(x1.float(), C_.float()).double() - lr1
+        if curv:
+            rows = 0.5 * (rows + self._log_q(x2.float(), C_.float()).double() - lr2)
+        a = lp['a']
+        ida = torch.arange(a, device=self.dev)
+        per = {'f': ((lqp + ef).mean(1), aid), 'n': ((lqp + en).mean(1), aid), 'x': ((lqp - lrp).mean(1), aid),
+               'rows': (rows, aid),
+               'a': (self._log_q(lp['x0'].float(), self.C[lp['cid']].float()).double() - lp['lr0'], ida)}
+        line = {'phase': self.phase, 'step': self.step, 'readout': 'lp',
+                'pairs': torch.bincount(aid, minlength=a).tolist()}
+        for nm, (v, ix) in per.items():
+            rel = self._rel_median(self._anchor_mean(ix, v, a), lp['cid'])
+            sc = self._anchor_scores(rel, lp['cid'], lp['mode'])
+            out.update({f'lp_{nm}_rho': sc['rho'], f'lp_{nm}_drained_n': sc['drained_n'],
+                        f'lp_{nm}_drained_pct': sc['drained_pct']})
+            line[nm] = self._round_list(rel)
+        out['lp_fit_err_f'] = float((-ef - lrp).abs().median())
+        out['lp_fit_err_n'] = float((-en - lrp).abs().median())
+        self._lp_write(line)
+        return out
 
     @torch.no_grad()
     def overfit_stats(self):
@@ -1717,6 +2007,20 @@ class Arm:
                     bad.append(f'{kk} {c[kk]!r} sets the forgetting readout, which is off (forget_probes 0)')
         if fp and 'curv' in fs and fp % 2:
             bad.append(f'forget_sets curv places probes in two-point pairs: needs an even forget_probes, not {fp}')
+        if int(c.get('mle_watch', 0)) not in (0, 1):
+            bad.append(f"mle_watch {c['mle_watch']}: 0 or 1")
+        if int(c.get('mle_watch', 0)) and c['tb_rows'] != 'centres_kicked':
+            bad.append('mle_watch reads the children the centres_kicked store will hold: needs tb_rows centres_kicked')
+        if int(c.get('mle_watch', 0)) and c.get('init_from'):
+            bad.append('mle_watch reads MLE evaluations, and a run loading an MLE start (init_from) runs no MLE')
+        lpk = int(c.get('lineprobe', 0))
+        if lpk < 0:
+            bad.append(f'lineprobe {lpk}: 0 (off) or the number of probe points per stored pair')
+        if lpk and (c['tb_rows'] != 'centres_kicked' or c['tb_kick_law'] not in ('curv', 'loguni')):
+            bad.append('lineprobe reads rays from stored anchors: needs tb_rows centres_kicked and tb_kick_law curv '
+                       'or loguni (a direction from each anchor through its child)')
+        if lpk and int(c['tb_steps']) <= 0:
+            bad.append('lineprobe reads the TB store: needs tb_steps > 0')
         if int(c.get('forget_window', 0)) < 0:
             bad.append(f"forget_window {c['forget_window']}: >= 0 (steps back to the reference; 0 = TB start)")
         if int(c['replay']) and (int(c['replay_iw']) or int(c['replay_stale'])) and not (
@@ -2629,6 +2933,8 @@ class Arm:
             rec['train'].update(self.stored_stats())
         rec['train'].update(self.overfit_stats())
         rec['train'].update(self._forget_stats())   # forget_probes: readout only
+        rec['train'].update(self._mlew_stats())   # mle_watch: readout only
+        rec['train'].update(self._lp_stats())   # lineprobe: readout only
         if getattr(self, '_eval_hook', None) is not None:   # ovf_target: the refresh controller reads this eval's ovf_tb_ho
             rec.update(self._eval_hook(rec['train']))
         rec['train']['score_err'] = self.score_err()
@@ -3114,28 +3420,11 @@ class Arm:
             cond, _, xc = self._centres(self.C, self.cov)
             Xtb, cidtb = xc.float(), cond
         elif c['tb_rows'] == 'centres_kicked':   # tb_copies kicked copies of each found mode's centre
-            g = torch.Generator(device=self.dev).manual_seed(30_000 + max(c['tb_seed'], 0))
             cond, mode, xc = self._centres(self.C, self.cov)
-            if c['tb_copies_by'] == 'mass':   # copies of each found centre in proportion to its basin's mass (what a
-                # harmonic estimate from the minimum's energy and Hessian gives on the crystal; exact here), the same
-                # total as 'equal', at least 1 per found basin
-                pm = self.t.mode_mass(self.C)[cond, mode]
-                tot = pm.new_zeros(self.C.shape[0]).index_add_(0, cond, pm)
-                nfound = torch.bincount(cond, minlength=self.C.shape[0]).double()
-                reps = (c['tb_copies'] * float(c['tb_copies_mult']) * nfound[cond] * pm / tot[cond]).round().clamp_min(
-                    1).long()
-            elif c['tb_copies_by'] == 'equal':
-                reps = torch.full_like(cond, max(1, int(round(c['tb_copies'] * float(c['tb_copies_mult'])))))
-            else:
-                raise ValueError(f"tb_copies_by {c['tb_copies_by']!r}: equal or mass")
-            if c['tb_kick_law'] == 'curv':   # whole pairs per minimum: copies rounded up to even (curv_kick, _store_refresh)
-                reps = (reps + 1) // 2 * 2
-            Xc = xc.repeat_interleave(reps, 0)
+            sb = self._store_build(cond, mode, xc)
+            reps, Xc, Xtb = sb['reps'], sb['Xc'], sb['X']
             rm = float(c['tb_reach_mult'])
             self._tb_centres, self._tb_modes = Xc, mode.repeat_interleave(reps, 0)   # for tb_live 'kicks'
-            Xtb = self.kick_rows(Xc, c['tb_kick_law'], c['tb_noise'] * rm, c['tb_kick_lo'] * rm, c['tb_kick_hi'] * rm,
-                                 g, modes=mode.repeat_interleave(reps, 0),
-                                 conds=self.C[cond.repeat_interleave(reps, 0)]).float()
             cidtb = cond.repeat_interleave(reps, 0)
             self.Xho_tb = self._mirror(Xtb, Xc)   # overfit sensor: each stored row's mirror through its minimum
             self.cidho_tb = cidtb
@@ -3184,6 +3473,8 @@ class Arm:
                 return {'ovf_ctl_n': round(self._refresh_n, 4), 'ovf_ctl_act': act,
                         **({'ovf_tau': round(tau, 4)} if rel > 0 else {})}
             self._eval_hook = _ctl_hook
+        if int(c['lineprobe']):   # the line probe's anchor table (readout only)
+            self._lp_init()
         if int(c['forget_probes']):   # the forgetting readout's probes and their log q at TB start (readout only)
             self.flow.eval()
             self._forget_init()
@@ -3814,6 +4105,8 @@ class Arm:
         self.parity = open(os.path.join(out, 'parity.jsonl'), 'w', buffering=1)
         json.dump(self.cfg, open(os.path.join(out, 'config.json'), 'w'), indent=1)
         self.per_mode = open(os.path.join(out, 'per_mode.jsonl'), 'w', buffering=1)
+        self.lp_file = (open(os.path.join(out, 'lineprobe.jsonl'), 'w', buffering=1)   # mle_watch / lineprobe values
+                        if int(self.cfg['mle_watch']) or int(self.cfg['lineprobe']) else None)
         if self.cls is not None:   # the cell classes, once (cell_classes; no RNG)
             json.dump(self.cells, open(os.path.join(out, 'cells.json'), 'w'))
         if self.start is not None:   # a saved MLE start: its MLE records, then one fresh eval of the loaded state
@@ -3826,6 +4119,8 @@ class Arm:
             self.step = self.mle_steps
             self.record({'event': 'mle_end:loaded', 'from': self.cfg['init_from']})
         else:
+            if int(self.cfg['mle_watch']):   # the future store children, read at every MLE eval (readout only)
+                self._mlew_init()
             self.record({'event': 'init', **getattr(self, 'band_stats', {})})   # band_*: anchor_src band only
             self.run_mle()
             if self.cfg['save_mle']:   # with tb_from_ema the start saved is the averaged weights TB starts from (a run

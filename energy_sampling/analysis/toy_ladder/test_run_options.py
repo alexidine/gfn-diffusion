@@ -2046,6 +2046,154 @@ def test_forget_probe_sets(tmp_path):
     assert z['forget_kick_n'] == 0 and z['forget_curv_n'] == 0, z
 
 
+def test_ray_fits_exact_on_quadratics():
+    """On an exact quadratic E(s) = e0 + b s + kappa s^2 / 2 along a ray: the force fit (b given) recovers kappa from
+    one or two points; the no-force fit recovers b and kappa from two points; with one point and no force the anchor
+    is taken as a minimum (b = 0)."""
+    g = torch.Generator().manual_seed(0)
+    P = 50
+    e0, b, kap = torch.randn(P, generator=g, dtype=torch.float64), torch.randn(P, generator=g, dtype=torch.float64), \
+        torch.rand(P, generator=g, dtype=torch.float64) * 5 + 0.1
+    s1 = torch.rand(P, generator=g, dtype=torch.float64) + 0.1
+    s2 = -(torch.rand(P, generator=g, dtype=torch.float64) + 0.2)
+    E = lambda s: e0 + b * s + 0.5 * kap * s * s
+    assert torch.allclose(run.ray_kappa_force(s1[:, None], E(s1)[:, None], e0, b), kap)
+    assert torch.allclose(run.ray_kappa_force(torch.stack([s1, s2], 1), torch.stack([E(s1), E(s2)], 1), e0, b), kap)
+    bn, kn = run.ray_fit_noforce(s1, E(s1), s2, E(s2), e0)
+    assert torch.allclose(bn, b) and torch.allclose(kn, kap)
+    b0, k0 = run.ray_fit_noforce(s1, e0 + 0.5 * kap * s1 * s1, None, None, e0)
+    assert torch.allclose(b0, torch.zeros_like(b0)) and torch.allclose(k0, kap)
+
+
+LP_KW = dict(tb_steps=10, eval_every=5, **{**CURV_KW, **BAND_KW})
+
+
+def test_mle_watch_and_lineprobe_leave_training_unchanged(tmp_path):
+    """mle_watch 1 and lineprobe 3 are readouts: the same run with and without them has the same TB loss trace and the
+    same final weights. The watch reads exactly the rows the TB store starts from (same anchors, same kicks)."""
+    tmp = str(tmp_path)
+    a, _ = arm(tmp, 'off', **LP_KW)
+    b, _ = arm(tmp, 'on', mle_watch=1, lineprobe=3, **LP_KW)
+    assert trace(tmp, 'off') == trace(tmp, 'on') and len(trace(tmp, 'on')) > 0
+    for pa, pb in zip(a.flow_params, b.flow_params):
+        assert torch.equal(pa, pb)
+    cond, mode, xc = b._centres(b.C, b.cov)
+    sb = b._store_build(cond, mode, xc)
+    assert b._mw['a'] == cond.shape[0] and torch.equal(b._mw['x'], sb['X'])
+    assert torch.equal(b._mw['cid'], cond) and torch.equal(b._mw['mode'], mode)
+    assert torch.equal(sb['Xc'], b._tb_centres[:sb['Xc'].shape[0]])
+    assert torch.equal(b._mw['x'], b.Xtb)   # no refresh here: the store still holds the rows it started from
+    kw = dict(LP_KW, center='mest', mle_live=1, replay=1, tb_refresh_n=2.0, tb_ema=0.999, eval_iso=1)
+    c, _ = arm(tmp, 'off2', **kw)
+    d, _ = arm(tmp, 'on2', mle_watch=1, lineprobe=3, **kw)
+    assert trace(tmp, 'off2') == trace(tmp, 'on2') and len(trace(tmp, 'on2')) > 0
+    for pa, pb in zip(c.flow_params, d.flow_params):
+        assert torch.equal(pa, pb)
+
+
+def test_mle_watch_and_lineprobe_readouts(tmp_path):
+    """Every MLE eval carries mlew_* and every TB eval lp_* (curv store: valid collinear pairs, fits close to the
+    exact log R at the probes); lineprobe.jsonl holds an anchor table per readout and one per-anchor array per eval
+    (one value per anchor). A loguni store also reads (one child per ray, anchor slope from its force)."""
+    tmp = str(tmp_path)
+    lpa, _ = arm(tmp, 'lp', mle_watch=1, lineprobe=3, **LP_KW)
+    recs = [json.loads(l) for l in open(os.path.join(tmp, 'lp', 'metrics.jsonl'))]
+    mle = [r['train'] for r in recs if r['phase'] == 'mle']
+    tb = [r['train'] for r in recs if r['phase'] == 'tb']
+    assert mle and all(r['mlew_anchors'] > 0 and 'mlew_rho' in r for r in mle)
+    assert tb and all('mlew_rho' not in r for r in tb)
+    half = lpa.Xtb.shape[0] // 2   # curv: one ray per stored pair; a few bent by a wall fold are skipped
+    X0, X = lpa._tb_centres.double(), lpa.Xtb.double()   # the pairs a fold or wrap bent off their ray, counted here
+    wrap = lambda d: torch.where(lpa.t.circ, d - 2.0 * torch.round(d / 2.0), d)
+    d1, d2 = wrap(X[0::2] - X0[0::2]), wrap(X[1::2] - X0[0::2])
+    u = d1 / d1.norm(dim=1, keepdim=True)
+    s2 = (d2 * u).sum(1)
+    on = (d2 - s2[:, None] * u).norm(dim=1) <= 1e-3 * torch.maximum(d1.norm(dim=1), s2.abs())
+    assert 0 < int((~on).sum()) and tb[-1]['lp_pairs'] == int(on.sum())   # the filter is exercised and exact
+    last = lpa._lp['last']   # probes at lp_fractions of a span covering the anchor and both stored points
+    zero = torch.zeros_like(last['r1'])
+    assert torch.equal(last['lo'], torch.minimum(zero, torch.minimum(last['r1'], last['s2'])))
+    assert torch.equal(last['hi'], torch.maximum(zero, torch.maximum(last['r1'], last['s2'])))
+    assert torch.allclose(last['frac'], run.lp_fractions(3, last['frac'].device)[None].expand_as(last['frac']))
+    assert all(r['lp_valid'] > 0.9 and r['lp_pairs'] == round(r['lp_valid'] * half) for r in tb), \
+        [(r['lp_pairs'], r['lp_valid'], half) for r in tb]
+    assert all(r['lp_fit_err_f'] < 1e-2 and r['lp_fit_err_n'] < 1e-2 for r in tb), \
+        [(r['lp_fit_err_f'], r['lp_fit_err_n']) for r in tb]
+    for kind in ('f', 'n', 'x', 'rows', 'a'):
+        assert all(f'lp_{kind}_rho' in r for r in tb)
+    lines = [json.loads(l) for l in open(os.path.join(tmp, 'lp', 'lineprobe.jsonl'))]
+    heads = {l['readout']: l for l in lines if l.get('kind') == 'anchors'}
+    assert set(heads) == {'mlew', 'lp'}
+    na = {k: len(v['cid']) for k, v in heads.items()}
+    ev = [l for l in lines if 'step' in l]
+    assert sum(l['readout'] == 'mlew' for l in ev) == len(mle) and sum(l['readout'] == 'lp' for l in ev) == len(tb)
+    assert all(len(l['rel']) == na['mlew'] for l in ev if l['readout'] == 'mlew')
+    assert all(len(l[k]) == na['lp'] for l in ev if l['readout'] == 'lp' for k in ('f', 'n', 'x', 'rows', 'a'))
+    for l in ev:   # one condition here: each readout's values sit about a median of 0
+        for k in (('rel',) if l['readout'] == 'mlew' else ('f', 'n', 'x', 'rows', 'a')):
+            v = torch.tensor([x for x in l[k] if x is not None], dtype=torch.float64)
+            assert abs(float(torch.quantile(v, 0.5))) < 2e-3, (l['readout'], k)
+    lpu, _ = arm(tmp, 'lpu', lineprobe=2, **{**LP_KW, 'tb_kick_law': 'loguni'})
+    tbu = [json.loads(l)['train'] for l in open(os.path.join(tmp, 'lpu', 'metrics.jsonl')) if '"tb"' in l]
+    tbu = [r for r in tbu if 'lp_pairs' in r]
+    assert tbu and all(r['lp_pairs'] == round(r['lp_valid'] * lpu.Xtb.shape[0]) for r in tbu)   # one ray per row
+
+
+def test_lp_fractions_avoid_stored_points_and_anchor():
+    """Probe fractions sit strictly inside (0, 1) and never at 1/2: no probe on a stored point (the span's ends) nor,
+    for a mirror pair's symmetric span [-r1, r1], on the anchor itself."""
+    for k in (1, 2, 3, 4, 7):
+        fr = run.lp_fractions(k)
+        assert fr.numel() == k and bool(((fr > 0) & (fr < 1)).all()) and not bool(((fr - 0.5).abs() < 1e-9).any())
+
+
+def test_lineprobe_planted_deficit(tmp_path):
+    """A known answer: the flow's log q replaced by the exact log p plus a per-basin offset delta (basin 0 at -4 nats:
+    drained; the rest graded up to +0.5) and the mode masses set to match. Both readouts rank basins by it (rho > 0.8)
+    and put the drained basin's anchors at the bottom, for every line-probe kind; the watch rows are the rows the store
+    started from (their mirrors through the centres are the store's mirror twins, set once at TB start)."""
+    tmp = str(tmp_path)
+    a, _ = arm(tmp, 'p', mle_watch=1, lineprobe=3, **LP_KW)
+    t = a.t
+    delta = torch.linspace(-4.0, 0.5, int(a.cfg['M']), dtype=torch.float64)
+
+    def fake_log_q(x, c):
+        x, c = x.double(), c.double()
+        return (t.log_r(x, c) - t.log_z(c) + delta[t.resp(x, c).argmax(-1)]).float()
+    a._log_q = fake_log_q
+    p = t.mode_mass(a.C).double()
+    q = p * delta.exp()[None]
+    a._modes = {'q': q / q.sum(1, keepdim=True), 'p': p}
+    cond, mode, xc = a._centres(a.C, a.cov)
+    sb = a._store_build(cond, mode, xc)
+    assert torch.equal(a._mirror(a._mw['x'], sb['Xc']), a.Xho_tb[:sb['X'].shape[0]])
+    a.phase = 'mle'
+    mw = a._mlew_stats()
+    a.phase = 'tb'
+    lp = a._lp_stats()
+    assert mw['mlew_rho'] > 0.8 and mw['mlew_drained_pct'] < 100 * mw['mlew_drained_n'] / mw['mlew_anchors'], mw
+    for kd in ('f', 'n', 'x', 'rows', 'a'):
+        assert lp[f'lp_{kd}_rho'] > 0.8, (kd, lp)
+        assert lp[f'lp_{kd}_drained_pct'] < 100 * lp[f'lp_{kd}_drained_n'] / a._lp['a'], (kd, lp)
+
+
+def test_anchor_scores_rank_and_drained():
+    """_anchor_scores on a known layout: rel ordered like the basins' log(q/p) gives rho 1 and puts the drained
+    basin's anchors at the bottom percentile; reversed, rho -1 and the top."""
+    a = run.Arm.__new__(run.Arm)
+    p = torch.tensor([[0.05, 0.7, 0.1, 0.15]], dtype=torch.float64)
+    q = p * torch.tensor([[0.04, 0.5, 1.2, 1.6]], dtype=torch.float64)   # q/p ordered by basin; q alone is not
+    q = q / q.sum()
+    a._modes = {'q': q, 'p': p}
+    mode = torch.tensor([0, 0, 1, 2, 3, 3])
+    cid = torch.zeros(6, dtype=torch.long)
+    rel = torch.tensor([-3.0, -2.9, -1.0, 0.1, 0.5, 0.6], dtype=torch.float64)
+    sc = a._anchor_scores(rel, cid, mode)
+    assert sc['rho'] > 0.95 and sc['drained_n'] == 2 and sc['drained_pct'] < 15, sc
+    sc = a._anchor_scores(-rel, cid, mode)
+    assert sc['rho'] < -0.95 and sc['drained_pct'] >= 80, sc   # torch.median takes the lower middle
+
+
 def test_curv_and_forget_refusals():
     """Refused: kick_law curv (a stored-row law); tb_kick_law curv off centres_kicked, with tb_live kicks or with
     tb_reuse_cap; an unknown tb_kick_law; forget_probes 1 or negative, or without centres_kicked."""
@@ -2063,5 +2211,12 @@ def test_curv_and_forget_refusals():
                      (dict(CURV_KW, forget_probes=3, forget_sets='curv'), 'even forget_probes'),
                      (dict(CURV_KW, forget_sets='exact'), 'forget_sets'),
                      (dict(CURV_KW, forget_window=500), 'forget_window'),
+                     (dict(CURV_KW, mle_watch=2), 'mle_watch 2'),
+                     (dict(mle_watch=1), 'mle_watch reads'),
+                     (dict(CURV_KW, mle_watch=1, init_from='x.pt'), 'init_from'),
+                     (dict(CURV_KW, lineprobe=-1), 'lineprobe -1'),
+                     (dict(lineprobe=3), 'lineprobe reads'),
+                     (dict(CURV_KW, tb_kick_law='gauss', lineprobe=3), 'lineprobe reads'),
+                     (dict(CURV_KW, lineprobe=3, tb_steps=0), 'tb_steps'),
                      (dict(forget_probes=4), 'forget_probes reads')):
         _refused(_cfg(cfg), msg)
