@@ -249,6 +249,56 @@ def resume_probe(store, smiles, source=PROBE_SOURCE, steps=PROBE_STEPS):
     return cfg
 
 
+#: the week-long arms (--long-from CK): weights-only from a finished TB arm's snapshot CK, peak LR LONG_PEAK ramped as
+#: tb_schedule, wall LONG_WALL, --mem and buffers.store.ram_gb LONG_RAM_GB (383M store rows, so no thin before the end:
+#: the control adds ~520 rows per step to 173.4M seeded). Per arm: (the TB_CTL_ARMS entry whose settings it takes,
+#: the TB stage fracs or None = TB_FRACS, TB steps). Steps sized to end by 2026-12-20 22:00 ET from a 2026-12-14 15:00
+#: start (148 h of training after load and margin) at rates between the dec13 cluster figures (0.52 steps/s at period
+#: 5, 0.58 for tbctl_f30) and those projected with the cheaper tether sensor of 1de58281 (rollout step 4.3 -> ~3.1 s:
+#: ~0.63 and ~0.68): 0.56 and 0.60 steps/s.
+#: Each arm also gets <arm>_resume.yaml (continue_from_checkpoint, same run_name) for a requeue after a crash:
+#: resubmitting the arm yaml itself would restart from CK and overwrite the run.
+LONG_PEAK = 2e-5
+#: the long arms' store noising (owner 2026-12-14): the three-point curvature kick for every growth child, its trial
+#: log-uniform over 0.1-0.4 A, at a fixed 100 kicks per step on every arm (a quarter of the 400 fresh rollout rows a
+#: step at period 5: batch 1000 x 2 forward repeats / 5); no twin readout and no store refresh (both still kick by the
+#: log-uniform law, which curv refuses beside them)
+LONG_KICK = {'growth_kick_law': 'curv', 'curv_log_range': [-1.0, -0.39794000867203766], 'growth_per_step': 100.0}
+LONG_RAM_GB = 144
+LONG_WALL = '7-00:00:00'
+LONG_ARMS = {
+    'long_ctl': ('tbctl_k5', None, 300000),
+    'long_bwd50': ('tbctl_k5', {'fwd': 0.0, 'bwd': 0.5, 'replay': 0.5}, 300000),
+    'long_f30': ('tbctl_f30', None, 320000),
+}
+
+
+def long_arm(store, smiles, name, source, settings, fracs, steps):
+    cfg = tb_ctl(store, smiles, name, source, tb_steps=steps, ram_gb=LONG_RAM_GB, peak=LONG_PEAK, settings=settings)
+    if fracs is not None:
+        t = tb_stage(cfg)
+        assert t['fracs'] == TB_FRACS and set(fracs) == set(TB_FRACS) and abs(sum(fracs.values()) - 1) < 1e-9, fracs
+        t['fracs'] = dict(fracs)
+    t = tb_stage(cfg)
+    t['twin_readout'] = None
+    assert t['store_refresh'] is None, t['store_refresh']
+    cfg['buffers']['store'].update(LONG_KICK)
+    return cfg
+
+
+def resume_of(cfg):
+    """The requeue twin of an arm: this run's own running checkpoint, full load."""
+    cfg = dict(cfg)
+    cfg.update(continue_from_checkpoint=True, checkpoint_name=None, load_weights_only=False)
+    return cfg
+
+
+def walled(text, wall, ram_gb):
+    assert text.count('#SBATCH --time=2-00:00:00') == 1 and text.count(f'#SBATCH --mem={RAM_GB}G') == 1, 'template'
+    return text.replace('#SBATCH --time=2-00:00:00', f'#SBATCH --time={wall}').replace(
+        f'#SBATCH --mem={RAM_GB}G', f'#SBATCH --mem={ram_gb}G')
+
+
 #: the tbctl sbatch's extra preflight: the code its arms' keys need, in the style of the template's own checks
 TBCTL_PREFLIGHT = """if [ ! -s ${WORKDIR}/overfit_control.py ] || ! grep -q twin_readout ${WORKDIR}/train.py || ! grep -q growth_per_step ${WORKDIR}/train.py || ! grep -q store_refresh ${WORKDIR}/train.py; then
     echo "FATAL: ${WORKDIR} lacks overfit_control.py / stage.twin_readout / buffers.store.growth_per_step / stage.store_refresh -- git pull gfn-diffusion" >&2; exit 1
@@ -305,8 +355,22 @@ if __name__ == '__main__':
                                                         'submit_exp6_dec11_mlelr.sbatch) loading this MLE checkpoint name')
     p.add_argument('--resume-probe', action='store_true', help='cluster: write resume_probe.yaml and '
                                                                 'submit_exp6_dec11_probe.sbatch (wall PROBE_WALL)')
+    p.add_argument('--long-from', default=None, help='cluster: write the week-long arms LONG_ARMS (long_*.yaml, '
+                                                      'long_*_resume.yaml, submit_exp6_dec11_long.sbatch and '
+                                                      'submit_exp6_dec11_long_resume.sbatch) loading this TB snapshot')
     a = p.parse_args()
-    if a.resume_probe:
+    if a.long_from:
+        arms = list(LONG_ARMS)
+        for name in arms:
+            settings, fracs, steps = LONG_ARMS[name]
+            cfg = long_arm(STORE, SMILES, name, a.long_from, settings, fracs, steps)
+            write(cfg, name=name)
+            write(resume_of(cfg), name=f'{name}_resume')
+        for suffix, names in (('long', arms), ('long_resume', [f'{n}_resume' for n in arms])):
+            (HERE / f'submit_{TAG}_{suffix}.sbatch').write_text(
+                walled(sbatch(names, TBCTL_PREFLIGHT), LONG_WALL, LONG_RAM_GB), encoding='utf-8', newline='\n')
+        print(f'{", ".join(arms)} (+ _resume) and submit_{TAG}_long[_resume].sbatch in {HERE}, from {a.long_from}')
+    elif a.resume_probe:
         write(resume_probe(STORE, SMILES), name='resume_probe')
         text = sbatch(['resume_probe'], TBCTL_PREFLIGHT)
         assert text.count('#SBATCH --time=2-00:00:00') == 1, 'template wall line changed'
