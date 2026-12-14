@@ -291,3 +291,19 @@ def test_growth_paid_from_a_rollout_is_paid_in_rays(monkeypatch):
     out = m._store_metrics()
     assert out['store/curv_rays'] == 1 and out['store/curv_no_bowl_frac'] >= 0
     m.row_store.check()
+
+
+def test_the_trial_length_follows_curv_log_range_and_the_cap_its_top(monkeypatch):
+    """buffers.store.curv_log_range (owner 2026-12-14: 0.1 to 0.4 A) sets the trial's log-uniform length in place of the
+    live kernel's range, and the second's cap is CURV_CAP x its top."""
+    m, _ = _curv_trainer(monkeypatch)
+    st = m.row_store
+    m._store_cfg = dict(m._store_cfg, curv_log_range=[-1.0, math.log10(0.4)])
+    m._physical['lo'], m._physical['hi'] = -3.0, -2.5           # the live range, far below: must not be used
+    m._growth_owed = 180                                         # 60 rays: every add under the stub's headroom
+    m._grow_kicks(180)
+    kids = _kids(st)
+    trial = kids[:60]
+    r1 = (st.x[trial] - st.x[st.parent[trial].long()]).double().norm(dim=1)
+    assert float(r1.min()) >= 0.1 * (1 - 1e-4) and float(r1.max()) <= 0.4 * (1 + 1e-4)
+    assert float(r1.max()) > 0.3 and float(r1.min()) < 0.15         # the whole range is drawn

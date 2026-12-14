@@ -10188,15 +10188,17 @@ class Modeller:
             pool.clear()
         return self.row_store.invalidate_q_after(int(checkpoint_step))
 
-    def _kick_anchors(self, rows, rho_out=None, temperature=None, step_out=None):
+    def _kick_anchors(self, rows, rho_out=None, temperature=None, step_out=None, log_range=None):
         """(x [n, d] float32, kept [n] bool) for the anchor slots `rows`: a fresh physical kick of each, from this run's
         own generator (seeded with seed + the launch step), so the global generators are neither read nor advanced.
         kept: the kick ran out of tries and returned the anchor's own point. rho_out [n] float64 (optional): each row's
         step length in Angstrom (physical_kick.kick). temperature [n] (optional, kT in energy units): each row's step is
         Gaussian with variance T / kappa per live coordinate (kappa = _kick_kappa), in place of a log-uniform length.
         step_out [n, 12] float64 (optional): each row's accepted metric step (physical_kick.kick), which _place_kicks
-        takes back."""
+        takes back. log_range (optional): (lo, hi) log10 Angstrom of the log-uniform length in place of the live kernel's
+        noised_prior.live_log_range."""
         K, st = self._physical, self.row_store
+        lo, hi = (K['lo'], K['hi']) if log_range is None else (float(log_range[0]), float(log_range[1]))
         rows = torch.as_tensor(rows).long().flatten().cpu()
         cid = st.cid[rows].long()
         sigma = None
@@ -10204,7 +10206,7 @@ class Modeller:
             sigma = torch.sqrt(torch.as_tensor(temperature, dtype=torch.float64).reshape(-1).cpu()
                                / self._kick_kappa(rows))
         x, counts = physical_kick.kick(K['kits'], st.x[rows], st.cond_sg[cid].long(), st.cond_radius[cid],
-                                       st.cond_rg[cid], K['lo'], K['hi'],
+                                       st.cond_rg[cid], lo, hi,
                                        1 + int(self._noised_prior_settings['live_redraws']), generator=K['gen'],
                                        **({} if rho_out is None else {'rho_out': rho_out}),
                                        **({} if sigma is None else {'sigma': sigma}),
@@ -10741,12 +10743,14 @@ class Modeller:
         kicks are paid as n // 3 rays, the rest left owed. Per ray, an anchor x0 drawn as growth draws it
         (CrystalStore.draw):
           trial   x+ = x0 + r1 u, the growth kick (_kick_anchors: u uniform on the live metric coordinates, r1
-                  log-uniform over noised_prior.live_log_range), scored and stored as a child (_write_kicks): one call;
+                  log-uniform over buffers.store.curv_log_range, or noised_prior.live_log_range when that is null),
+                  scored and stored as a child (_write_kicks): one call;
           mirror  x- = x0 - r1 u (_place_kicks, no redraw), scored and stored as a child: one call;
           second  x2 = x0 + r2 u on the same ray, r2 from physical_kick.curv_second on the physical energy (`energy`
                   column, mol_energy per molecule) with the anchor's slope along u read by the central difference
                   b = (E+ - E-) / (2 r1), so kappa = (E+ + E- - 2 E0) / r1^2; eps ~ chi2_d / 2 for d the space group's
-                  live coordinates (_kick_dof) at the run's kT, r2 capped at CURV_CAP x 10^hi Angstrom; scored and
+                  live coordinates (_kick_dof) at the run's kT, r2 capped at CURV_CAP x 10^hi Angstrom (hi the trial
+                  range's top); scored and
                   stored as a child: one call.
         kappa not positive: no second (the mirror is already stored; counted no_bowl). A trial that kept its anchor
         spends no call and has no mirror; a mirror or second with no chart point spends no call (counted unplaced); a
@@ -10760,7 +10764,9 @@ class Modeller:
         tally, ct = self._store_growth, self._curv_counts()
         rows = st.draw(crystal_store.ANCHOR, rays)
         step = torch.zeros(rays, 12, dtype=torch.float64)
-        x1, kept = self._kick_anchors(rows, step_out=step)
+        trial = (getattr(self, '_store_cfg', None) or {}).get('curv_log_range')
+        trial = (K['lo'], K['hi']) if trial is None else (float(trial[0]), float(trial[1]))
+        x1, kept = self._kick_anchors(rows, step_out=step, log_range=trial)
         tally['kicks'] += 3 * rays
         tally['unchanged'] += 3 * int(kept.sum())
         rows, x1, step = rows[~kept], x1[~kept], step[~kept]
@@ -10794,7 +10800,7 @@ class Modeller:
         eps = 0.5 * ((z ** 2) * (torch.arange(12, dtype=torch.float64)[None, :] < d[:, None])).sum(1)
         r2, _, no_bowl, capped = physical_kick.curv_second(
             st.energy[rows].double(), e_plus, r1, eps, float(self.args.energy_config.temperature),
-            physical_kick.CURV_CAP * 10.0 ** float(K['hi']), slope=(e_plus - e_minus) / (2.0 * r1))
+            physical_kick.CURV_CAP * 10.0 ** trial[1], slope=(e_plus - e_minus) / (2.0 * r1))
         ct['no_bowl'] += int(no_bowl.sum())
         ct['capped'] += int(capped.sum())
         rows, step, r2, r1 = rows[~no_bowl], step[~no_bowl], r2[~no_bowl], r1[~no_bowl]

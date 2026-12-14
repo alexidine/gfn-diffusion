@@ -1238,6 +1238,7 @@ buffers:
     growth_every: 1           # growth kicks are owed on every Nth training rollout; 1 = every rollout
     growth_per_step: null     # null = growth kicks owed by rollout rows (growth_every). r >= 0 = r kicks owed per fused training step, paid on rollout steps; owed count capped at r(2 max(fwd_rollout_every, 1) - 1) + 1
     growth_kick_law: loguni   # loguni = one log-uniform kick per growth child; curv = the multi-point kick (config_invariants.GROWTH_KICK_LAWS)
+    curv_log_range: null      # [lo, hi] log10 Angstrom of the curv trial length; null = noised_prior.live_log_range
     replay_weight: uniform    # name in crystal_store.REPLAY_WEIGHTS, the replay row weight within a condition
   # todo my general thought on these buffers is we need a simple, few-point, global theory of dataset management. It should simplify all this organization I imagine
   # permanent archive of high-quality, mutually latent-distinct samples -- grows only

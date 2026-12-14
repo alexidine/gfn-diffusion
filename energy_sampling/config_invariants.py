@@ -1544,7 +1544,8 @@ def nf_aux_terms_are_well_formed(cfg: dict) -> list[Violation]:
 ROW_STORE_DEFAULTS = dict(enabled=False, bar=1.0, admit_reward_min=-200, cap_per_condition=50000, max_rows=200000,
                           eps=0.1, records_kept=8, kappa=1.0, floor_frac=0.25, uniform_frac=0.1, is_exponent=1.0,
                           refresh_chunk=8192, ram_gb=None, ram_frac=0.5, mle_draw='anchor', replay_weight='uniform',
-                          keep_rollouts=True, growth_every=1, growth_per_step=None, growth_kick_law='loguni')
+                          keep_rollouts=True, growth_every=1, growth_per_step=None, growth_kick_law='loguni',
+                          curv_log_range=None)
 #: buffers.store.growth_kick_law: the growth kick (train.py::Modeller._grow_kicks), 'curv' the three-point kick
 #: (Modeller._grow_kick_rays)
 GROWTH_KICK_LAWS = ('loguni', 'curv')
@@ -1736,6 +1737,11 @@ def row_store_problems(cfg: dict) -> list[tuple[str, str]]:
             if isinstance(st, dict) and (_num((st.get('fracs') or {}).get('replay')) or 0) > 0:
                 err(f"stage {st.get('name', '?')!r}: replay frac > 0 with buffers.store.keep_rollouts false (no "
                     f"training rollout row is written, so replay would draw only the eval's stored rows)")
+    lr = s['curv_log_range']
+    if lr is not None and not (isinstance(lr, (list, tuple)) and len(lr) == 2 and all(_num(v) is not None for v in lr)
+                               and math.isfinite(_num(lr[0])) and math.isfinite(_num(lr[1]))
+                               and _num(lr[0]) < _num(lr[1])):
+        err(f"buffers.store.curv_log_range must be null or [lo, hi] (log10 Angstrom, lo < hi), got {lr!r}")
     if s['growth_kick_law'] not in GROWTH_KICK_LAWS:
         err(f"buffers.store.growth_kick_law must be one of {list(GROWTH_KICK_LAWS)}, got {s['growth_kick_law']!r}")
     elif s['growth_kick_law'] == 'curv':
