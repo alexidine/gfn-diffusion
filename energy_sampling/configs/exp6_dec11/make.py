@@ -226,6 +226,29 @@ TB_CTL_LR_GROUPS = {
 }
 
 
+#: the resume probe (--resume-probe): a FULL load (load_weights_only false) of tbctl_ctl's tb_exit snapshot under a new
+#: run name, its TB stage extended by PROBE_STEPS with the LR held at the snapshot's last value (the cosine given its
+#: explicit length, then a hold at its end value: no jump). It exercises what a resumed leg of a long arm loads on the
+#: exp-6 store: weights, SOAP state, weight average, stage position, tether state and the row store's compact sidecar.
+PROBE_SOURCE = 'exp6_dec11_tbctl_ctl_exp6-store_train_framefix-T2.5-a858dc_tb_exit.pt'
+PROBE_STEPS = 500
+PROBE_WALL = '02:00:00'
+
+
+def resume_probe(store, smiles, source=PROBE_SOURCE, steps=PROBE_STEPS):
+    cfg = tb_ctl(store, smiles, 'resume_probe', source, settings='tbctl_ctl')
+    t = tb_stage(cfg)
+    sched = t['lr_schedule']
+    assert [s['kind'] for s in sched] == ['hold', 'geometric', 'hold', 'cosine'] and sched[3]['steps'] is None, sched
+    assert t['max_steps'] == TB_STEPS and 'stop' in t['on_exit'], t
+    sched[3]['steps'] = TB_STEPS - sum(s['steps'] for s in sched[:3])
+    sched.append({'to': sched[3]['to'], 'steps': None, 'kind': 'hold'})
+    t['max_steps'] = TB_STEPS + steps
+    # epochs keeps the tb() convention, every stage cap counted (row_store_is_well_formed); the stage's stop ends it
+    cfg.update(load_weights_only=False, smoke=True, epochs=MLE_STEPS + TB_STEPS + steps + uni.LOOP_MARGIN)
+    return cfg
+
+
 #: the tbctl sbatch's extra preflight: the code its arms' keys need, in the style of the template's own checks
 TBCTL_PREFLIGHT = """if [ ! -s ${WORKDIR}/overfit_control.py ] || ! grep -q twin_readout ${WORKDIR}/train.py || ! grep -q growth_per_step ${WORKDIR}/train.py || ! grep -q store_refresh ${WORKDIR}/train.py; then
     echo "FATAL: ${WORKDIR} lacks overfit_control.py / stage.twin_readout / buffers.store.growth_per_step / stage.store_refresh -- git pull gfn-diffusion" >&2; exit 1
@@ -280,8 +303,17 @@ if __name__ == '__main__':
                                                '(default: beside make.py)')
     p.add_argument('--mle-lr-from', default=None, help='cluster: write the MLE LR continuation arms (mle_lr*.yaml, '
                                                         'submit_exp6_dec11_mlelr.sbatch) loading this MLE checkpoint name')
+    p.add_argument('--resume-probe', action='store_true', help='cluster: write resume_probe.yaml and '
+                                                                'submit_exp6_dec11_probe.sbatch (wall PROBE_WALL)')
     a = p.parse_args()
-    if a.tb_ctl_from:
+    if a.resume_probe:
+        write(resume_probe(STORE, SMILES), name='resume_probe')
+        text = sbatch(['resume_probe'], TBCTL_PREFLIGHT)
+        assert text.count('#SBATCH --time=2-00:00:00') == 1, 'template wall line changed'
+        text = text.replace('#SBATCH --time=2-00:00:00', f'#SBATCH --time={PROBE_WALL}')
+        (HERE / f'submit_{TAG}_probe.sbatch').write_text(text, encoding='utf-8', newline='\n')
+        print(f'resume_probe.yaml and submit_{TAG}_probe.sbatch in {HERE}, from {PROBE_SOURCE}')
+    elif a.tb_ctl_from:
         out = Path(a.out) if a.out else HERE
         out.mkdir(parents=True, exist_ok=True)
         arms = list(TB_CTL_ARMS)
