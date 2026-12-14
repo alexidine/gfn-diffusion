@@ -1545,8 +1545,8 @@ ROW_STORE_DEFAULTS = dict(enabled=False, bar=1.0, admit_reward_min=-200, cap_per
                           eps=0.1, records_kept=8, kappa=1.0, floor_frac=0.25, uniform_frac=0.1, is_exponent=1.0,
                           refresh_chunk=8192, ram_gb=None, ram_frac=0.5, mle_draw='anchor', replay_weight='uniform',
                           keep_rollouts=True, growth_every=1, growth_per_step=None, growth_kick_law='loguni')
-#: buffers.store.growth_kick_law: the growth kick (train.py::Modeller._grow_kicks), 'curv' the two-point kick
-#: (Modeller._grow_kick_pairs)
+#: buffers.store.growth_kick_law: the growth kick (train.py::Modeller._grow_kicks), 'curv' the three-point kick
+#: (Modeller._grow_kick_rays)
 GROWTH_KICK_LAWS = ('loguni', 'curv')
 #: the off-cadence rollout bars whose reading is a replay_buffer statistic the store never writes
 ROW_STORE_REFUSED_TRIGGERS = ('drift_std_max', 'ess_min', 'val_gap_max')
@@ -1743,7 +1743,7 @@ def row_store_problems(cfg: dict) -> list[tuple[str, str]]:
             used = [k for k in ('twin_readout', 'store_refresh') if isinstance(st, dict) and st.get(k) is not None]
             if used:
                 err(f"stage {st.get('name', '?')!r}: {used[0]} with buffers.store.growth_kick_law 'curv': the twin "
-                    f"panel and the store refresh kick single children by the log-uniform law, not in two-point pairs")
+                    f"panel and the store refresh kick single children by the log-uniform law, not in three-point rays")
     if _get(cfg, 'condition_log_z.rollout_group_draw', 'uniform') != 'uniform':
         err("buffers.store draws rollout groups uniformly: set condition_log_z.rollout_group_draw 'uniform'")
     if _get(cfg, 'buffers.replay_buffer.admit_from_eval', True) is False:

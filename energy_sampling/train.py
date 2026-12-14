@@ -10694,9 +10694,9 @@ class Modeller:
         kicks that left their anchor stored (_write_kicks). A kick outside the load's packing or fixed energy window
         (the frozen window_floor, not the falling best_energy) is stored undrawn. A row whose kick kept the anchor
         spends no energy call and stores nothing. Under buffers.store.growth_kick_law 'curv' the kicks are paid in
-        two-point pairs (_grow_kick_pairs)."""
+        three-point rays (_grow_kick_rays)."""
         if self._growth_kick_law() == 'curv':
-            return self._grow_kick_pairs(n)
+            return self._grow_kick_rays(n)
         st = self.row_store
         rows = st.draw(crystal_store.ANCHOR, n)
         x, kept = self._kick_anchors(rows)
@@ -10713,16 +10713,15 @@ class Modeller:
 
     def _growth_kick_law(self):
         """buffers.store.growth_kick_law: 'loguni' (one kick per owed kick, length log-uniform over
-        noised_prior.live_log_range) or 'curv' (the two-point kick, _grow_kick_pairs)."""
+        noised_prior.live_log_range) or 'curv' (the three-point kick, _grow_kick_rays)."""
         return (getattr(self, '_store_cfg', None) or {}).get('growth_kick_law') or 'loguni'
 
     def _curv_counts(self):
-        """The two-point kick's counters over the launch (pairs drawn that left their anchor, trials read, seconds
-        stored, mirrored, capped, unplaced, trial_nonfinite); not checkpointed, as the growth tally is not."""
+        """The three-point kick's counters over the launch (rays drawn that left their anchor, rays read, seconds
+        stored, no_bowl, capped, unplaced, nonfinite); not checkpointed, as the growth tally is not."""
         ct = getattr(self, '_curv_tally', None)
         if ct is None:
-            ct = self._curv_tally = dict(pairs=0, read=0, seconds=0, mirrored=0, capped=0, unplaced=0,
-                                         trial_nonfinite=0)
+            ct = self._curv_tally = dict(rays=0, read=0, seconds=0, no_bowl=0, capped=0, unplaced=0, nonfinite=0)
         return ct
 
     def _place_kicks(self, rows, steps):
@@ -10736,42 +10735,56 @@ class Modeller:
         K['full_route'] += counts['full_route']
         return x, ok
 
-    def _grow_kick_pairs(self, n):
-        """buffers.store.growth_kick_law 'curv', the two-point kick (owner, 2026-12-13 and 2026-12-14; the toy's
-        analysis/toy_ladder/run.py::curv_kick): n owed kicks are paid as n // 2 pairs, the odd kick left owed. Per pair,
-        an anchor x0 drawn as growth draws it (CrystalStore.draw):
-          trial   x1 = x0 + r1 u, the growth kick (_kick_anchors: u uniform on the live metric coordinates, r1
+    def _grow_kick_rays(self, n):
+        """buffers.store.growth_kick_law 'curv', the three-point kick (owner, 2026-12-13 and 2026-12-14; the toy's
+        analysis/toy_ladder/run.py::curv_kick reads the anchor's force, which the crystal store does not hold): n owed
+        kicks are paid as n // 3 rays, the rest left owed. Per ray, an anchor x0 drawn as growth draws it
+        (CrystalStore.draw):
+          trial   x+ = x0 + r1 u, the growth kick (_kick_anchors: u uniform on the live metric coordinates, r1
                   log-uniform over noised_prior.live_log_range), scored and stored as a child (_write_kicks): one call;
-          second  x2 = x0 + r2 u on the same ray (_place_kicks, no redraw), r2 from physical_kick.curv_second on the
-                  physical energy (`energy` column, mol_energy per molecule) at x0 and x1, eps ~ chi2_d / 2 for d the
-                  space group's live coordinates (_kick_dof) at the run's kT, capped at CURV_CAP x 10^hi Angstrom, the
-                  trial's mirror x0 - r1 u where the curvature is not positive; scored and stored as a child: one call.
-        The force at the anchor is read per pair: the store holds no force column, so every anchor is read as a
-        minimum (b = 0) and kappa = 2 (E1 - E0) / r1^2. A trial that kept its anchor spends no call and has no second;
-        a trial that scored non-finite has no second (counted trial_nonfinite); a second with no chart point spends no
-        call (counted unplaced). Pairs are not kept adjacent in the store: no reader of the store reads a pair."""
+          mirror  x- = x0 - r1 u (_place_kicks, no redraw), scored and stored as a child: one call;
+          second  x2 = x0 + r2 u on the same ray, r2 from physical_kick.curv_second on the physical energy (`energy`
+                  column, mol_energy per molecule) with the anchor's slope along u read by the central difference
+                  b = (E+ - E-) / (2 r1), so kappa = (E+ + E- - 2 E0) / r1^2; eps ~ chi2_d / 2 for d the space group's
+                  live coordinates (_kick_dof) at the run's kT, r2 capped at CURV_CAP x 10^hi Angstrom; scored and
+                  stored as a child: one call.
+        kappa not positive: no second (the mirror is already stored; counted no_bowl). A trial that kept its anchor
+        spends no call and has no mirror; a mirror or second with no chart point spends no call (counted unplaced); a
+        trial or mirror that scored non-finite leaves the ray without a second (counted nonfinite). The points of a ray
+        are not kept adjacent in the store: no reader of the store reads a ray."""
         st, K = self.row_store, self._physical
-        pairs = int(n) // 2
-        if pairs <= 0:
+        rays = int(n) // 3
+        if rays <= 0:
             return
-        self._growth_owed -= 2 * pairs
+        self._growth_owed -= 3 * rays
         tally, ct = self._store_growth, self._curv_counts()
-        rows = st.draw(crystal_store.ANCHOR, pairs)
-        step = torch.zeros(pairs, 12, dtype=torch.float64)
+        rows = st.draw(crystal_store.ANCHOR, rays)
+        step = torch.zeros(rays, 12, dtype=torch.float64)
         x1, kept = self._kick_anchors(rows, step_out=step)
-        tally['kicks'] += 2 * pairs
-        tally['unchanged'] += 2 * int(kept.sum())
+        tally['kicks'] += 3 * rays
+        tally['unchanged'] += 3 * int(kept.sum())
         rows, x1, step = rows[~kept], x1[~kept], step[~kept]
         if not rows.numel():
             return
-        ct['pairs'] += int(rows.numel())
-        e1 = torch.full((rows.numel(),), float('nan'), dtype=torch.float64)
-        written, in_window, finite = self._write_kicks(rows, x1, 'growth', energy_out=e1)
-        tally['scored'] += int(written.numel())
-        tally['in_window'] += int((in_window & finite).sum())
-        good = torch.isfinite(e1)
-        ct['trial_nonfinite'] += int((~good).sum())
-        rows, step, e1 = rows[good], step[good], e1[good]
+        ct['rays'] += int(rows.numel())
+
+        def write(r, x, e_out=None):
+            written, in_window, finite = self._write_kicks(r, x, 'growth', energy_out=e_out)
+            tally['scored'] += int(written.numel())
+            tally['in_window'] += int((in_window & finite).sum())
+
+        e_plus = torch.full((rows.numel(),), float('nan'), dtype=torch.float64)
+        write(rows, x1, e_plus)
+        xm, ok = self._place_kicks(rows, -step)
+        ct['unplaced'] += int((~ok).sum())
+        rows, step, e_plus, xm = rows[ok], step[ok], e_plus[ok], xm[ok]
+        if not rows.numel():
+            return
+        e_minus = torch.full((rows.numel(),), float('nan'), dtype=torch.float64)
+        write(rows, xm, e_minus)
+        good = torch.isfinite(e_plus) & torch.isfinite(e_minus)
+        ct['nonfinite'] += int((~good).sum())
+        rows, step, e_plus, e_minus = rows[good], step[good], e_plus[good], e_minus[good]
         if not rows.numel():
             return
         ct['read'] += int(rows.numel())
@@ -10779,20 +10792,21 @@ class Modeller:
         d = self._kick_dof(rows)
         z = torch.randn(rows.numel(), 12, dtype=torch.float64, generator=K['gen'])
         eps = 0.5 * ((z ** 2) * (torch.arange(12, dtype=torch.float64)[None, :] < d[:, None])).sum(1)
-        r2, _, mirrored, capped = physical_kick.curv_second(
-            st.energy[rows].double(), e1, r1, eps, float(self.args.energy_config.temperature),
-            physical_kick.CURV_CAP * 10.0 ** float(K['hi']))
-        ct['mirrored'] += int(mirrored.sum())
+        r2, _, no_bowl, capped = physical_kick.curv_second(
+            st.energy[rows].double(), e_plus, r1, eps, float(self.args.energy_config.temperature),
+            physical_kick.CURV_CAP * 10.0 ** float(K['hi']), slope=(e_plus - e_minus) / (2.0 * r1))
+        ct['no_bowl'] += int(no_bowl.sum())
         ct['capped'] += int(capped.sum())
+        rows, step, r2, r1 = rows[~no_bowl], step[~no_bowl], r2[~no_bowl], r1[~no_bowl]
+        if not rows.numel():
+            return
         x2, ok = self._place_kicks(rows, (r2 / r1)[:, None] * step)
         ct['unplaced'] += int((~ok).sum())
         rows, x2 = rows[ok], x2[ok]
         if not rows.numel():
             return
         ct['seconds'] += int(rows.numel())
-        written, in_window, finite = self._write_kicks(rows, x2, 'growth')
-        tally['scored'] += int(written.numel())
-        tally['in_window'] += int((in_window & finite).sum())
+        write(rows, x2)
 
     def _write_kicks(self, rows, x, where, energy_out=None):
         """Score kicks x [n, d] of the anchor slots `rows` (_score_kicks, labelled `where`) and store them as children
@@ -11645,10 +11659,10 @@ class Modeller:
             out['store/kick_in_window_frac'] = g['in_window'] / g['scored']
         if self._growth_kick_law() == 'curv':
             ct = self._curv_counts()
-            out.update({'store/curv_pairs': ct['pairs'], 'store/curv_seconds': ct['seconds'],
-                        'store/curv_unplaced': ct['unplaced'], 'store/curv_trial_nonfinite': ct['trial_nonfinite']})
+            out.update({'store/curv_rays': ct['rays'], 'store/curv_seconds': ct['seconds'],
+                        'store/curv_unplaced': ct['unplaced'], 'store/curv_nonfinite': ct['nonfinite']})
             if ct['read']:
-                out['store/curv_mirrored_frac'] = ct['mirrored'] / ct['read']
+                out['store/curv_no_bowl_frac'] = ct['no_bowl'] / ct['read']
                 out['store/curv_capped_frac'] = ct['capped'] / ct['read']
         out.update(self._store_draw_readouts())
         out.update(self._store_population_readouts())

@@ -578,14 +578,16 @@ def place(kits, centres, sg, radius, rg, steps):
     return x, ok, total
 
 
-#: the two-point kick (buffers.store.growth_kick_law 'curv'): the second point's distance is at most CURV_CAP x the
+#: the curvature kick (buffers.store.growth_kick_law 'curv'): the second point's distance is at most CURV_CAP x the
 #: trial law's top radius (owner, 2026-12-13; the toy's analysis/toy_ladder/run.py::CURV_CAP)
 CURV_CAP = 3.0
 
 
 def curv_second(e0, e1, r1, eps, temperature, r_max, slope=None):
-    """The two-point kick's second point on the trial's ray (owner, 2026-12-13; the toy's run.py::curv_kick), per pair:
-    (r2 [n] float64 signed distance along the trial's direction u, kappa [n], mirrored [n] bool, capped [n] bool).
+    """The curvature kick's second point on the trial's ray (owner, 2026-12-13; the toy's run.py::curv_kick, with the
+    anchor's force; train.py::Modeller._grow_kick_rays, with the central-difference slope (E+ - E-) / (2 r1) of the
+    trial and its mirror, which makes kappa (E+ + E- - 2 E0) / r1^2), per ray: (r2 [n] float64 signed distance along
+    the trial's direction u, kappa [n], mirrored [n] bool, capped [n] bool).
 
     The trial x1 = x0 + r1 u read energy e1 (e0 at the anchor x0; energy units). The curvature along u with the anchor's
     slope taken out is kappa = 2 (e1 - e0 - b r1) / r1^2, b = grad E(x0) . u = slope. The second sits at

@@ -1,14 +1,16 @@
-"""buffers.store.growth_kick_law 'curv', the two-point growth kick: physical_kick.curv_second (the curvature rule),
+"""buffers.store.growth_kick_law 'curv', the three-point growth kick: physical_kick.curv_second (the curvature rule),
 physical_kick.place (a given metric step taken back through the chart, no redraw) and train.py
-Modeller._grow_kick_pairs on a Modeller built without __init__ around a real CrystalStore (store_stub). What each test
+Modeller._grow_kick_rays on a Modeller built without __init__ around a real CrystalStore (store_stub). What each test
 would catch:
 
   * a second point off thermal distance on a quadratic, with the anchor's force given or read as absent;
   * the force taken for the whole batch instead of per pair (a NaN slope must read as no force on that pair only);
   * the mirror or the cap not firing, or firing where they should not;
   * place() not reproducing kick()'s rows from kick()'s own step, or inventing a point for a step with none;
-  * a pair whose second is not on its trial's ray, or that leaves its anchor, or that costs other than one call a point;
-  * an odd owed kick paid as a lone row instead of carried.
+  * a ray whose mirror or second is not on its trial's line, or that leaves its anchor, or that costs other than one
+    call a point;
+  * an anchor off its minimum read as a minimum: the slope from the trial and its mirror must come out of kappa;
+  * owed kicks short of a ray paid as lone rows instead of carried.
 
     python -m pytest -q tests/crystal/test_curv_kick.py
 """
@@ -156,11 +158,11 @@ def test_place_moves_along_the_ray_and_refuses_a_step_with_no_chart_point(kits, 
     assert not bool(ok_far.any()) and torch.equal(far, centres)
 
 
-# ---- the trainer: _grow_kick_pairs -----------------------------------------------------------------------------------
+# ---- the trainer: _grow_kick_rays ------------------------------------------------------------------------------------
 
 def _ray_stubs(monkeypatch, lo_hi=None):
     """kick -> centre + r u on the first DIM slots (u uniform there, r log-uniform over [lo, hi]), its step written to
-    step_out; place -> centre + step. The chart is the metric, so a pair is collinear exactly when its steps are."""
+    step_out; place -> centre + step. The chart is the metric, so a ray is collinear exactly when its steps are."""
     calls = {'kick': 0, 'place': []}
 
     def kick(kits, centres, sg, radius, rg, lo, hi, tries, generator=None, step_out=None):
@@ -189,17 +191,14 @@ class Tracker:
         pass
 
 
-def _curv_trainer(monkeypatch, origin=False):
+def _curv_trainer(monkeypatch):
+    """The stub energy is |x|^2 + cid, a bowl of curvature 2 along every unit ray with its minimum at the origin; the
+    stub's anchors sit off the origin, so each is on a slope b = 2 x0 . u along its ray."""
     m = S.build()
     m.condition_log_z = Tracker()
     m._store_cfg = dict(m._store_cfg, growth_kick_law='curv')
     m._kick_dof = lambda rows: torch.full((len(rows),), float(S.DIM), dtype=F64)
     m._physical['hi'] = 0.5                     # cap 3 x 10^0.5 A, past the bowl's thermal radius sqrt(2 eps T / 2)
-    st = m.row_store
-    if origin:   # anchors at the origin: the stub energy |x|^2 + cid is then a bowl with its minimum at the anchor
-        a = torch.nonzero(st.kind[:st.high_water] == CS.ANCHOR).flatten()
-        st.x[a] = 0.0
-        st.energy[a] = st.cid[a].float()
     return m, _ray_stubs(monkeypatch)
 
 
@@ -207,57 +206,61 @@ def _kids(st):
     return torch.nonzero(st.origin[:st.high_water] == CS.ORIGIN_KICK).flatten()
 
 
-def test_pairs_are_two_children_of_one_anchor_on_one_ray_at_one_call_each(monkeypatch):
+def test_rays_are_three_children_of_one_anchor_on_one_line_at_one_call_each(monkeypatch):
     m, calls = _curv_trainer(monkeypatch)
     st = m.row_store
-    m._growth_owed = 7
-    m._grow_kicks(7)
-    assert m._growth_owed == 1                                      # the odd kick carried, not paid as a lone row
+    m._growth_owed = 8
+    m._grow_kicks(8)
+    assert m._growth_owed == 2                                      # the rest carried, not paid as lone rows
     kids = _kids(st)
-    assert kids.numel() == 6 and calls['kick'] == 3
+    assert kids.numel() == 6 and calls['kick'] == 2
     assert sum(len(x) for x in m.energy_function.calls) == 6        # one energy call per stored point
-    trial, second = kids[:3], kids[3:]                              # trials are written first, then the seconds
-    assert torch.equal(st.parent[trial], st.parent[second])
+    trial, mirror, second = kids[:2], kids[2:4], kids[4:]           # written in that order
+    assert torch.equal(st.parent[trial], st.parent[mirror]) and torch.equal(st.parent[trial], st.parent[second])
     p = st.parent[trial].long()
-    s1 = (st.x[trial] - st.x[p]).double()
-    s2 = (st.x[second] - st.x[p]).double()
+    s1, sm, s2 = ((st.x[k] - st.x[p]).double() for k in (trial, mirror, second))
+    assert torch.allclose(sm, -s1, atol=1e-6)                       # the mirror through the anchor
     cos = (s1 * s2).sum(1) / (s1.norm(dim=1) * s2.norm(dim=1))
-    assert torch.allclose(cos.abs(), torch.ones(3, dtype=F64), atol=1e-5)    # collinear with the anchor
-    assert m._curv_tally['pairs'] == 3 and m._curv_tally['seconds'] == 3
+    assert torch.allclose(cos, torch.ones(2, dtype=F64), atol=1e-5)  # the second on the trial's side of the line
+    assert m._curv_tally['rays'] == 2 and m._curv_tally['seconds'] == 2
     st.check()
 
 
-def test_the_trainer_reads_every_anchor_as_a_minimum_and_lands_thermal_in_a_bowl(monkeypatch):
-    """Anchors at the bowl's minimum (E = |x|^2 + cid, kappa = 2 along every ray): each second's energy above its
-    anchor is eps T, so 2 (E2 - E0) / T over many pairs is chi2_DIM (mean DIM)."""
-    m, _ = _curv_trainer(monkeypatch, origin=True)
+def test_an_anchor_on_a_slope_gets_its_slope_taken_out_and_lands_thermal(monkeypatch):
+    """Anchors off the bowl's minimum: the central difference of trial and mirror gives kappa = 2 exactly, so each
+    second's energy above its anchor's tangent line along u is eps T and kappa r2^2 / T over many rays is chi2_DIM
+    (mean DIM). Read as a minimum (b = 0) the same rays would put kappa off by 2 b / r1."""
+    m, _ = _curv_trainer(monkeypatch)
     st = m.row_store
-    m._growth_owed = 60
-    m._grow_kicks(60)
+    m._growth_owed = 90
+    m._grow_kicks(90)
     kids = _kids(st)
-    assert kids.numel() == 60
-    second = kids[30:]
-    excess = (st.energy[second] - st.energy[st.parent[second].long()]).double()
+    assert kids.numel() == 90 and not m._curv_tally['no_bowl'] and not m._curv_tally['capped']
+    trial, second = kids[:30], kids[60:]
+    p = st.parent[second].long()
+    x0 = st.x[p].double()
+    s1, s2 = (st.x[trial] - st.x[p]).double(), (st.x[second] - st.x[p]).double()
+    u = s1 / s1.norm(dim=1, keepdim=True)
+    b = 2 * (x0 * u).sum(1)                                         # the bowl's slope at the anchor along u
+    assert float(b.abs().median()) > 0.1                            # the anchors are on a slope
+    r2 = s2.norm(dim=1)
+    excess = st.energy[second].double() - st.energy[p].double() - b * r2
     chi = 2 * excess / S.T
-    assert not m._curv_tally['mirrored'] and not m._curv_tally['capped']
-    assert 0.5 * S.DIM < float(chi.mean()) < 1.5 * S.DIM          # 30 draws of chi2_3: mean 3, se ~0.45
-    r2 = (st.x[second] - st.x[st.parent[second].long()]).norm(dim=1).double()
-    assert torch.allclose(r2 ** 2 * 2 / S.T, chi, rtol=1e-4)        # kappa r2^2 / T: the radius is the thermal one
+    assert torch.allclose(chi, 2 * r2 ** 2 / S.T, rtol=1e-3, atol=1e-5)   # quadratic above the tangent line
+    assert 0.5 * S.DIM < float(chi.mean()) < 1.5 * S.DIM            # 30 draws of chi2_3: mean 3, se ~0.45
 
 
-def test_a_trial_whose_energy_falls_is_mirrored_through_its_anchor(monkeypatch):
-    """E falls along every ray (anchor energy above the bowl): kappa < 0, so the second is the trial's mirror."""
+def test_a_ray_that_bends_down_gets_no_second(monkeypatch):
+    """E falls both ways along every ray (anchor energy above the bowl): kappa < 0, so the ray keeps its trial and
+    mirror and adds no second."""
     m, calls = _curv_trainer(monkeypatch)
     st = m.row_store
     a = torch.nonzero(st.kind[:st.high_water] == CS.ANCHOR).flatten()
     st.energy[a] += 1e3
-    m._growth_owed = 4
-    m._grow_kicks(4)
-    kids = _kids(st)
-    trial, second = kids[:2], kids[2:]
-    p = st.parent[trial].long()
-    assert torch.allclose(st.x[second] - st.x[p], -(st.x[trial] - st.x[p]), atol=1e-6)
-    assert m._curv_tally['mirrored'] == 2
+    m._growth_owed = 6
+    m._grow_kicks(6)
+    assert _kids(st).numel() == 4 and m._curv_tally['no_bowl'] == 2 and m._curv_tally['seconds'] == 0
+    assert len(calls['place']) == 1                                 # the mirrors only
 
 
 def test_a_non_finite_trial_has_no_second(monkeypatch):
@@ -270,21 +273,21 @@ def test_a_non_finite_trial_has_no_second(monkeypatch):
         log_r[0] = float('nan')
         return log_r, scored
     m.energy_function.log_reward = nan_first
-    m._growth_owed = 4
-    m._grow_kicks(4)
-    assert m._curv_tally['trial_nonfinite'] == 1 and m._curv_tally['seconds'] == 1
-    assert len(calls['place']) == 1 and len(calls['place'][0]) == 1
+    m._growth_owed = 6
+    m._grow_kicks(6)
+    assert m._curv_tally['nonfinite'] == 1 and m._curv_tally['seconds'] == 1
+    assert [len(s) for s in calls['place']] == [2, 1]               # two mirrors, one second
 
 
-def test_growth_paid_from_a_rollout_is_paid_in_pairs(monkeypatch):
-    """The rollout-owed path (_store_grow) pays the owed kicks in pairs; the store check holds after it."""
+def test_growth_paid_from_a_rollout_is_paid_in_rays(monkeypatch):
+    """The rollout-owed path (_store_grow) pays the owed kicks in rays; the store check holds after it."""
     m, _ = _curv_trainer(monkeypatch)
     fwd, batch = S.rollout(torch.arange(5) % 4)
     m._store_admit(fwd, batch, ORIGIN_ROLLOUT)
     assert m._growth_kicks_due() == 5
     m._store_grow()
-    assert m._growth_kicks_due() == 1 and _kids(m.row_store).numel() == 4
+    assert m._growth_kicks_due() == 2 and _kids(m.row_store).numel() == 3
     m._store_energy_readouts = lambda: {}       # reads the tracker's minima, which the stub tracker does not keep
     out = m._store_metrics()
-    assert out['store/curv_pairs'] == 2 and out['store/curv_mirrored_frac'] >= 0
+    assert out['store/curv_rays'] == 1 and out['store/curv_no_bowl_frac'] >= 0
     m.row_store.check()
