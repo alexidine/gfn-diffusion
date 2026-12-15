@@ -258,3 +258,22 @@ def test_landscape_drops_corrections_with_broken_uncertainty(tmp_path):
     rows = landscape(str(d), str(corr), 'abc')
     assert rows['abc-1']['corrected_rel'] == 0.0
     assert rows['abc-2']['corrected'] is None and rows['abc-2']['corrected_rel'] is None
+
+
+def test_exp6_sanity_pieces():
+    from eval.day_bench.exp6_sanity import day_rank, fake_candidates, on_cell
+    # fake basins: deep AND far; deep-but-near and far-but-shallow are not
+    idx = fake_candidates(e=[-80.0, -80.0, -74.0, -70.0], dmin=[0.2, 0.05, 0.3, 0.3], e_ref_min=-75.0, tol=0.09,
+                          margin=3.0)
+    assert list(idx) == [0]
+    assert day_rank({'corrected_rel': '2.5', 'fitdma_rel': '0.0'}) == 2.5
+    assert day_rank({'corrected_rel': '', 'fitdma_rel': '1.0'}) == 1.0
+    # on_cell keeps each molecule rigid and its fractional centroid
+    a = Atoms('C2C2', positions=[[1.0, 1.0, 1.0], [1.5, 1.0, 1.0], [3.0, 3.0, 3.0], [3.5, 3.0, 3.0]],
+              cell=np.diag([5.0, 5.0, 5.0]), pbc=True)
+    a.arrays['bb_indices'] = np.array([0, 0, 1, 1])
+    b = on_cell(a, np.diag([6.0, 5.5, 5.0]))
+    assert np.allclose(b.positions[1] - b.positions[0], a.positions[1] - a.positions[0])
+    frac_a = np.linalg.solve(np.asarray(a.cell).T, a.positions[2:].mean(0))
+    frac_b = np.linalg.solve(np.asarray(b.cell).T, b.positions[2:].mean(0))
+    assert np.allclose(frac_a, frac_b)
