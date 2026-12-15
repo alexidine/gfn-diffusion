@@ -242,6 +242,10 @@ _TB_DROP = re.compile(
     r'|mle_anchors.*|mle_mol_crystals.*)\Z')
 #: level 2: statistic renames (the estimator in the name)
 _TB_STAT = {'emp_z': 'logz_lme', 'jensen_z': 'logz_meanlog'}
+#: the writers whose rows are the policy's own draws: the only sets on which the two pool log Z (mean-log below it,
+#: log-mean-exp approaching it from below with more draws). Backward and replay rows come from the store, a file or
+#: older policies, so their pooled log w depends on which rows the set holds; their level is tb_resid
+_TB_Z_SETS = ('fwd', 'eval_fwd', 'eval_test')
 _TB_KEY = re.compile(r'(sg\d+/)?(fwd|bwd|replay|eval_fwd|eval_test|eval_bwd|eval_bwd_heldout|eval_bwd_test'
                      r'|eval_bwd_test_random|eval_bwd_test_scaffold)/(.+)\Z')
 #: bare duplicates of eval_fwd_train/tb_resid and eval_fwd_train/logw_std
@@ -259,6 +263,8 @@ def _tb_rule(key: str):
     if _TB_DROP.match(stat):
         return DROP, None
     if stat == 'over_coverage' and writer.startswith(('bwd', 'eval_bwd')):   # 0 on stored rows: no over-sampling
+        return DROP, None
+    if stat in _TB_STAT and writer not in _TB_Z_SETS:   # pooled log w of rows not drawn from the policy
         return DROP, None
     out_set = _TB_SETS[writer]
     if writer == 'eval_test' and stat.startswith('mle'):        # the held-out molecules' stored crystals

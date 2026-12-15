@@ -65,7 +65,17 @@ def test_tb_sets_publish_under_the_five_eval_set_names():
 
 def test_tb_statistics_one_list_estimator_in_the_log_z_name():
     assert P.published_name('fwd/emp_z') == 'fwd/logz_lme'
-    assert P.published_name('eval_bwd_heldout/jensen_z') == 'eval_bwd_heldout/logz_meanlog'
+    assert P.published_name('eval_test/jensen_z') == 'eval_fwd_test/logz_meanlog'
+    # log Z estimates only on the policy's own draws; backward and replay sets keep tb_resid as their level
+    for writer in ('bwd', 'replay', 'eval_bwd', 'eval_bwd_heldout', 'eval_bwd_test', 'eval_bwd_test_random',
+                   'eval_bwd_test_scaffold', 'sg14/eval_bwd', 'sg14/replay'):
+        for stat in ('emp_z', 'jensen_z'):
+            assert P.published_name(f'{writer}/{stat}') is None, (writer, stat)
+        assert P.published_name(f'{writer}/tb_resid') is not None, writer
+    raw = {'eval_bwd/jensen_z': -1.0, 'eval_fwd/jensen_z': -3.0}
+    from train import eval_gaps
+    out = P.publish({**raw, **eval_gaps(raw)})
+    assert out['top/J_b_minus_J_f'] == 2.0 and 'eval_bwd_train/logz_meanlog' not in out
     for kept in ('scatter_err', 'slope_err', 'intercept_err', 'r2', 'relative_under', 'relative_under_wcen',
                  'relative_under_rise150', 'under_coverage_rise150', 'tb_err_worst', 'vg_lb', 'loss'):
         assert P.published_name(f'bwd/{kept}') == f'bwd/{kept}'
