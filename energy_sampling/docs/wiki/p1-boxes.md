@@ -79,6 +79,7 @@ Priorities:
 - The accounting is "very important for us to get right if we want to claim to get physical free energy differences" (owner decision, 2026-12-11).
 - Search before modelling: "we need experience searching before we try modelling" (owner decision, 2026-12-14).
 - The first system is one small rigid molecule that is its own mirror image and has at least two known crystal forms, searched and later modelled unconditionally through the existing crystal code; a toy of implicit ellipsoids was considered and set aside for this step. Order: P1 searches at 2 and then 4 molecules per box, with the molecule's known space-group minima expanded into boxes as a check set; reading the output; fixing the I/O as it is used; then an unconditional P1 model. The owner sets the search settings and budget before a search runs. Owner's rationale: "We search it out and find its real polymorphs, learn how to interpret the data, make our I/O more efficient - all the learning by doing stuff" (owner decision, 2026-12-14).
+- A search is judged by mode discovery per unit of search cost and need not sample the Boltzmann distribution: "for us what I want is something like maximum mode discovery per unit of search cost. Our searches don't themselves need to be boltzmann"; a temperature in a search is "a barrier crossing hack", not thermodynamically quantitative (owner decision, 2026-12-15).
 
 ## Config keys
 
