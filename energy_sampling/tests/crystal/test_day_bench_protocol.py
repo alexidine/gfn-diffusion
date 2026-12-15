@@ -277,3 +277,10 @@ def test_exp6_sanity_pieces():
     frac_a = np.linalg.solve(np.asarray(a.cell).T, a.positions[2:].mean(0))
     frac_b = np.linalg.solve(np.asarray(b.cell).T, b.positions[2:].mean(0))
     assert np.allclose(frac_a, frac_b)
+
+
+def test_report_colours_are_distinct_per_source():
+    from eval.day_bench.protocol_report import STYLE, colours
+    c = colours(['random', 'pv_r25_decay', 'mcf', 'MolCrystalFlow', 'long_ctl'])
+    assert c['random'] == STYLE['random'] and c['MolCrystalFlow'] == STYLE['MolCrystalFlow']
+    assert len(set(c.values())) == len(c)

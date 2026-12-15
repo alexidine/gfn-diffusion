@@ -42,6 +42,19 @@ from scipy.spatial.distance import squareform
 
 KT = 0.0083144626 * 300  # kJ/mol
 STYLE = {'Clari-M': '#eb6834', 'Clari-H': '#b5431b', 'MolCrystalFlow': '#008300', 'random': '#6b6b6b'}
+#: categorical colours, in a fixed order, for sources STYLE does not name (validated palette, light surface)
+PALETTE = ('#2a78d6', '#1baf7a', '#eda100', '#e87ba4', '#6250d6', '#e34948', '#eb6834', '#008300')
+
+
+def colours(labels):
+    """{label: colour}: STYLE's where it names the source, else the next PALETTE colour not already in use, in the
+    order the sources were given, so every source of one report has its own colour."""
+    out = {lab: STYLE[lab] for lab in labels if lab in STYLE}
+    free = [c for c in PALETTE if c not in out.values()]
+    for lab in labels:
+        if lab not in out:
+            out[lab] = free.pop(0) if free else INK
+    return out
 INK, GRID = '#1f2328', '#c8ccd1'
 N_GRID = (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000)
 
@@ -196,6 +209,7 @@ def main():
     for f in found_deep.values():
         union |= f
     top, ledger = [], []
+    e_ref = float(np.min(z['ref_e']))  # the lowest reference minimum under the benchmark energy, per molecule
     for lab, r in res.items():
         rows, n = info[lab]['rows'], r['n']
         ok = [x for x in rows if x['legit'] == 'True' and x['rebuilt'] == 'True']
@@ -224,6 +238,12 @@ def main():
             f'dropped (window modes others found, this source never)': int((union & win & ~cov_deep).sum()),
             'effective modes among hits': 1.0 / (share ** 2).sum() if share.sum() > 0 else 0.0,
             'reference effective modes (Boltzmann)': neff_ref,
+            'median raw energy (above lowest reference minimum)': float(np.median([float(x['e_0']) for x in ok]) - e_ref)
+            if ok else np.nan,
+            'raw within 10 of lowest reference minimum (%)': 100 * np.mean([float(x['e_0']) - e_ref <= 10 for x in ok])
+            if ok else np.nan,
+            f'median energy at {deep} steps (above lowest reference minimum)':
+            float(np.median([float(x[f'e_{deep}']) for x in ok]) - e_ref) if ok else np.nan,
             'raw mass (% Boltzmann)': 100 * np.median(r['runs'][0][1][:, -1]),
             f'mass at {deep} steps (% Boltzmann)': 100 * np.median(r['runs'][deep][1][:, -1])})
         ledger.append({'source': lab, 'draws': n, 'legit': sum(x['legit'] == 'True' for x in rows),
@@ -265,6 +285,7 @@ def envelope(r, depths, grid, q):
 
 
 def draw_surface(path, res, depths, title, orders):
+    COLOURS = colours(list(res))
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -282,7 +303,7 @@ def draw_surface(path, res, depths, title, orders):
         ax.set_xlabel('N: draws', fontsize=8)
         if c == 0:
             ax.set_ylabel('E: optimisation steps per draw (0 = raw)', fontsize=8)
-        ax.set_title(lab, fontsize=10, loc='left', color=STYLE.get(lab, INK))
+        ax.set_title(lab, fontsize=10, loc='left', color=COLOURS[lab])
     fig.colorbar(im, ax=axes[0, :].tolist(), fraction=0.02, label='window modes found (share)')
     fig.suptitle(f'coverage surface C(E, N); medians over {orders} random orders of the draws\n{title}', fontsize=7.5,
                  x=0.01, y=1.1, ha='left')
@@ -292,6 +313,7 @@ def draw_surface(path, res, depths, title, orders):
 
 
 def draw_draws(path, res, depths, title, orders):
+    COLOURS = colours(list(res))
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -314,7 +336,7 @@ def draw_draws(path, res, depths, title, orders):
             if c == 0:
                 ax.set_ylabel(name, fontsize=8.5)
             if q == 0:
-                ax.set_title(lab, fontsize=10, loc='left', color=STYLE.get(lab, INK))
+                ax.set_title(lab, fontsize=10, loc='left', color=COLOURS[lab])
             if q == 0 and c == 0:
                 ax.legend(title='optimisation depth', fontsize=7, title_fontsize=7.5, loc='upper left')
     fig.suptitle(f'coverage against draws at each optimisation depth; medians over {orders} random orders of the draws, '
@@ -326,6 +348,7 @@ def draw_draws(path, res, depths, title, orders):
 
 
 def draw_effort(path, res, depths, title, orders):
+    COLOURS = colours(list(res))
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -334,7 +357,7 @@ def draw_effort(path, res, depths, title, orders):
     grid = np.unique(np.geomspace(1, max(1, total), 300).round())
     for q, (ax, name) in enumerate(zip(axes, ('window modes found (share)', 'Boltzmann mass found (share)'))):
         for lab, r in res.items():
-            col = STYLE.get(lab, INK)
+            col = COLOURS[lab]
             for k in depths[1:]:
                 ax.plot(grid, np.median(at_calls(r['runs'][k][q], r['cost'][k], r['perms'], grid), 0), color=col,
                         lw=0.7, alpha=0.3)
