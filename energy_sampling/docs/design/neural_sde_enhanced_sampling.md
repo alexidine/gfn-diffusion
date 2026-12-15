@@ -77,7 +77,7 @@ Where a verifier corrected a deriver, this note uses the corrected statement and
    - The only intractable quantity is the scalar $\log p_T(x_T\mid A)$, and no fixed tractable backward supplies it. The combined reverse KL, minimised jointly over the drift and a learned helper backward pinned at $A$, has the minimum-bias object as its $c\to\infty$ optimum [PROVED on OU]. That holds only when the helper is trained by maximum likelihood on the forward's own paths (ASBS corrector matching). Under a squared TB residual with a free $\log Z$, every helper has a zero-residual partner, so zero residual does not identify the optimum [REFUTED as a training statement, OU]. A fixed backward plus a KL term does not reach the optimum either. What pins the helper is the KL to physics, which weakens as $c$ grows. Train by alternation with the helper frozen while the forward converges, since joint gradient training slows by a factor of order $c$. Give the helper a Brownian-bridge variance schedule near the pin (Table 5c, PROVED on OU).
    - There is a certificate that needs no helper: at the optimum, the Girsanov log-weight is a function of the endpoint only, and it flags the wrong zero-residual points above. Transition probabilities $P_{\rm phys}(X_T\in B\mid A)$ are unbiased by reweighting for any trained drift with full support.
    - The novelty search (92 papers, 8 read in full) found no one building the whole thing. Chen, Georgiou & Pavon 2015 pose the same variational problem (underdamped, from a given law to a colder Boltzmann target) and solve it only for linear systems. ASBS supplies the training machinery. TITO is the MD-trained, transferable competitor.
-   - Pending: D5 (fixed backward or learned helper). The proposed first step is a grid comparison that needs no training (ladder branch O0). Nothing has been run, and the owner has not given a go.
+   - Pending: D5 (fixed backward or learned helper); O0 (a grid comparison that needs no training) has not run. Status as of 2026-12-14: O1 and O2 have been trained with a learned helper (battery record `docs/results/nsde-half-bridge-toys-2026-12-03.md`, waves 1–14), and segment-memo Stage 0 ran without training (`docs/results/nsde-stage0-exact-2d-2026-12-05.md`).
 
 7. **First experiment** (§6, rung 1).
    - Toy: 1D asymmetric double well, $U=(x^2-1)^2+0.25x$, $\beta=5$, stopped at the two minima.
@@ -652,7 +652,7 @@ Verifiers or the reviewer named these. None was trained here. Each line gives it
 - PROVED on that chain: item 3 (the value identity), item 7 (the bridge mismatch), item 9 (the geometric-mixture identity, the fixed-$P_B$ optimum $M$ and the reviser's h-transform form of $M$ for the Brownian bridge, and the joint combined-KL optimum $\rho_c$ with its $\log Z^*$), items 11 and 12, and item 13's cooling cost.
 - REFUTED: identifiability of the optimum under a squared single residual with a free $\log Z$ (item 9).
 - DERIVED only: items 1, 2, 4–6, 8, 10, 13(b) and 14. CONJECTURE: item 13(a)'s claim that the barrier-relevant bias appears only at the physical $\beta$.
-- Lines marked "reviser" were added in v2; those not listed above are unchecked. The OU checks are not branch O0 and do not decide D5. Nothing has been trained, and the owner has not given a go.
+- Lines marked "reviser" were added in v2; those not listed above are unchecked. The OU checks are not branch O0 and do not decide D5. Status as of 2026-12-14: O1 and O2 have since been trained (battery record `docs/results/nsde-half-bridge-toys-2026-12-03.md`); the labels in this list are those of the derivations, not of the training results.
 
 **The proposal, in substance.**
 - Train a GFlowNet-style diffusion sampler conditioned on the initial state $A$, so that from any $A$ the endpoint at a finite $T$ is Boltzmann.
@@ -1179,7 +1179,7 @@ Multi-system conditioning, value claim (2), stays out of scope until O2 passes. 
     - An Exp($\gamma$) horizon (§3.18) would remove the time input.
   - (c) **Free energy / bias first.** Mean-force regression is quick and had the lowest error per force call on one toy from 6.4e4 calls on (Table 4b). It is ABF, so novelty is low, and its open test is the hidden barrier.
   - (d) **$\Delta F$ transport.** Covered by CMCD, NETS and FEAT; Jarzynski was cheaper on the toy.
-  - (e) **The owner's proposal** (Table 10). Its first step, O0, needs no training and does not compete with (a) for compute. Training (O1 onward) waits on D5 and on the owner's go.
+  - (e) **The owner's proposal** (Table 10). Its first step, O0, needs no training and does not compete with (a) for compute. O1 and O2 have since been trained with a learned helper (battery record `docs/results/nsde-half-bridge-toys-2026-12-03.md`); D5 is still open.
 - Default if unanswered: (a).
 
 **D2. What should "the CV" mean?**
