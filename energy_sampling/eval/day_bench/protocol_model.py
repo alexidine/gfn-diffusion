@@ -87,6 +87,14 @@ def load_policy(checkpoint, config, device):
             'embedding_conditioning_dim')
     energy_config = {k: cfg.get(k, False if k.endswith('conditioning') else None) for k in keys}
     energy_config.update(ec, device=device, internal_oom_recovery=False)
+    if energy_config.get('exp6_smiles') and not os.path.isfile(energy_config['exp6_smiles']):
+        # the run's charge table lives on the cluster; crystals are built here with no energy call, so no charge is
+        # read: an empty table stands in for it
+        import tempfile
+        empty = os.path.join(tempfile.mkdtemp(), 'no_smiles.tsv')
+        with open(empty, 'w') as fh:
+            fh.write('key\tsmiles\n')
+        energy_config['exp6_smiles'] = empty
     ef = MolecularCrystal(**energy_config)
     step = int(ck['modeller_state']['step_ind'])
     return gfn, ef, cfg, float(ec['temperature']), int(ck.get('train_T') or cfg.get('eval_T') or 1), step
