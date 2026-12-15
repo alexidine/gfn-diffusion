@@ -242,3 +242,19 @@ def test_placement_modes_and_agreement():
     s = agreement([0, 0, -1, 1], [0, 1, -1, -1], [0.05, 0.3, 0.2, 0.08], 0.1)
     assert (s['same_mode'], s['different'], s['both_none'], s['one_only']) == (0.25, 0.25, 0.25, 0.25)
     assert s['endpoints_within_tol'] == 0.5
+
+
+def test_landscape_drops_corrections_with_broken_uncertainty(tmp_path):
+    """A numerically broken correction (dunven's -2e29 kJ/mol at uncertainty 6e29) must not become the zero of the
+    corrected ranking; its structure keeps its FIT+DMA energy only."""
+    d = tmp_path / 'abc'
+    d.mkdir()
+    head = 'id,spacegroup,density,energy,minimization_step,trial_number,minimization_time,metadata\n'
+    (d / 'abc.csv').write_text(head + 'abc-1,14,1.2,-80.0,3,1,1.0,\nabc-2,14,1.2,-79.0,3,2,1.0,\n')
+    (d / 'abc.cif').write_text(_block('abc-1') + _block('abc-2'))
+    corr = tmp_path / 'corrected.csv'
+    corr.write_text('structure,zprime,energy,uncertainty,raw_energy,corrected_energy_kjmol,corrected_energy_eV\n'
+                    'abc-1,4,0,1.0,0,-90.0,0\nabc-2,5,0,6.3e29,0,-2.0e29,0\n')
+    rows = landscape(str(d), str(corr), 'abc')
+    assert rows['abc-1']['corrected_rel'] == 0.0
+    assert rows['abc-2']['corrected'] is None and rows['abc-2']['corrected_rel'] is None

@@ -128,6 +128,24 @@ def load_reference(refcode, conformer, reader):
     return day_reference(cif, structure_id, smiles)
 
 
+#: kJ/mol: a correction whose committee uncertainty is above this is dropped (the structure keeps its FIT+DMA energy
+#: only). Over the deposit's 3.9M corrections the median uncertainty is 1.1 and the 99.9th percentile 9.7, but some
+#: entries are numerically broken: dunven-QR-2-12063-3 carries -2.0e29 kJ/mol at uncertainty 6.3e29, and the largest
+#: uncertainty is 1.9e64. One such entry, taken as the landscape's lowest corrected energy, put every other structure
+#: outside the window (dunven and fowbau, 2026-12-15). 3,875 corrections (0.1%) are above 10.
+MAX_CORRECTION_UNCERTAINTY = 10.0
+
+
+def usable_correction(row):
+    """A corrected.csv row whose energy and committee uncertainty are finite and the uncertainty at most
+    ``MAX_CORRECTION_UNCERTAINTY``."""
+    try:
+        e, u = float(row['corrected_energy_kjmol']), float(row['uncertainty'])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return bool(np.isfinite(e) and np.isfinite(u) and u <= MAX_CORRECTION_UNCERTAINTY)
+
+
 def landscape(landscape_dir, corrected=None, refcode=None):
     """{id: row} over the union of every CSV in ``landscape_dir``: ``sg``, ``fitdma`` (kJ/mol), ``cif`` (the CIF holding
     its block) and, when ``corrected`` (a ``corrected.csv``, or the Delta-ML zip read at ``<refcode>/corrected.csv``)
@@ -153,7 +171,8 @@ def landscape(landscape_dir, corrected=None, refcode=None):
                 text = z.read(name[0]).decode() if name else ''
         else:
             text = open(corrected).read()
-        corr = {r['structure']: float(r['corrected_energy_kjmol']) for r in csv.DictReader(io.StringIO(text))}
+        corr = {r['structure']: float(r['corrected_energy_kjmol']) for r in csv.DictReader(io.StringIO(text))
+                if usable_correction(r)}
     f0 = min(r['fitdma'] for r in rows.values())
     c0 = min((corr[i] for i in rows if i in corr), default=None)
     for i, r in rows.items():

@@ -197,24 +197,41 @@ def main():
     for k in depths:
         os.makedirs(os.path.join(a.out_dir, f'depth_{k}'), exist_ok=True)
     t0 = time.time()
+    def refine_part(part, zp):
+        """FIRE on ``part`` and its snapshots written. If the optimiser raises (dihixl, 2026-12-15: one random start
+        sent MXtalTools' cluster build an index past the batch), the part is halved until the failing rows stand alone;
+        each is then recorded as not rebuilt, a failure of this pipeline and not of the sampler."""
+        try:
+            _, _, _, steps, snaps = fire(collate_data_list([c for _, c in part], max_z_prime=zp), a.device, a.energy,
+                                         exp6_kwargs, a.f_tol, max(depths), snapshots=depths, max_step=a.max_step)
+        except Exception as err:
+            if len(part) == 1:
+                part[0][0].update(rebuilt=False, note=f'optimiser: {type(err).__name__}: {err}'[:100])
+                return
+            half = len(part) // 2
+            refine_part(part[:half], zp)
+            refine_part(part[half:], zp)
+            return
+        for k, (cs, e, f) in snaps.items():
+            for j, ((row, _), c) in enumerate(zip(part, cs)):
+                cell = labelled(to_atoms(c), ref)
+                write(os.path.join(a.out_dir, f'depth_{k}', row['file']), cell, format='extxyz')
+                row[f'e_{k}'] = float(e[j])
+                row[f'f_{k}'] = float(f[j])
+                row[f'ov_{k}'] = overlap(cell)
+        for j, (row, _) in enumerate(part):
+            row['steps'] = int(steps[j])
+
     for zp, members in groups.items():
         chunk = a.chunk if zp <= 4 else a.chunk // 2
         for i in range(0, len(members), chunk):
             part = members[i:i + chunk]
-            _, _, _, steps, snaps = fire(collate_data_list([c for _, c in part], max_z_prime=zp), a.device, a.energy,
-                                         exp6_kwargs, a.f_tol, max(depths), snapshots=depths, max_step=a.max_step)
-            for k, (cs, e, f) in snaps.items():
-                for j, ((row, _), c) in enumerate(zip(part, cs)):
-                    cell = labelled(to_atoms(c), ref)
-                    write(os.path.join(a.out_dir, f'depth_{k}', row['file']), cell, format='extxyz')
-                    row[f'e_{k}'] = float(e[j])
-                    row[f'f_{k}'] = float(f[j])
-                    row[f'ov_{k}'] = overlap(cell)
-            for j, (row, _) in enumerate(part):
-                row['steps'] = int(steps[j])
-            print(f'  Z {zp}: {min(i + chunk, len(members))} of {len(members)} in {time.time() - t0:.0f} s; energy '
-                  f'median by depth ' + ', '.join(f'{k}: {np.median([r[f"e_{k}"] for r, _ in part]):.1f}'
-                                                  for k in depths), flush=True)
+            refine_part(part, zp)
+            ok = [r for r, _ in part if r['rebuilt']]
+            print(f'  Z {zp}: {min(i + chunk, len(members))} of {len(members)} in {time.time() - t0:.0f} s; '
+                  f'{len(part) - len(ok)} failed in the optimiser; energy median by depth '
+                  + ', '.join(f'{k}: {np.median([r[f"e_{k}"] for r in ok]) if ok else np.nan:.1f}' for k in depths),
+                  flush=True)
 
     keys = ['file', 'legit', 'rebuilt', 'note', 'fit_rmsd', 'rebuild_residual', 'z', 'steps'] + \
         [f'{q}_{k}' for k in depths for q in ('e', 'f', 'ov')]
