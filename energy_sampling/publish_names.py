@@ -151,6 +151,7 @@ RULES = (
     (r'eval/pool_(.+)', DETAIL, r'store/eval_pool_\1'),
     (r'live_kernel/(.+)', DETAIL, r'store/live_kernel_\1'),
     # ---- level 3: cross-condition scoring (xcond/)
+    (r'xcond/(accuracy_chance|logpost_chance|n_conditions|n_per_condition|skipped)', DROP, None),   # CONFIG_KEYS
     (r'xcond/accuracy', RENAME, 'xcond/own_cond_top1'),
     (r'xcond/diag_lift_nats', RENAME, 'xcond/own_cond_lift'),
     (r'xcond/diag_lift_(se|worst)', RENAME, r'xcond/own_cond_lift_\1'),
@@ -200,6 +201,11 @@ RULES = (
 )
 
 _COMPILED = tuple((re.compile(p + r'\Z'), action, target) for p, action, target in RULES)
+
+#: readout settings that cannot move within a run (owner, 2026-12-15): Modeller._log_metrics writes them to the run
+#: config when their value changes, and they are not published as series (RULES drops them)
+CONFIG_KEYS = frozenset({'xcond/accuracy_chance', 'xcond/logpost_chance', 'xcond/n_conditions',
+                         'xcond/n_per_condition', 'xcond/skipped'})
 
 #: the topline section (owner, 2026-12-14): top/<name> is a copy of the first of its writer keys the report holds (each
 #: also published in its own section); train.py::eval_gaps writes top/fwd_z_gap and top/J_b_minus_J_f itself
@@ -305,9 +311,10 @@ def published_name(key: str) -> Optional[str]:
     return target if action in (RENAME, DETAIL) else key
 
 
-def publish(metrics: dict, *, detail: bool = False, traj: bool = True) -> dict:
-    """The dict to send to wandb for one report. `detail` = config `log_detail`. `traj` = the policy draws a trajectory
-    (an SDE); without one (the one-step NF) the traj/ diagnostics are 0 and not published."""
+def publish(metrics: dict, *, detail: bool = False, exact_density: bool = False) -> dict:
+    """The dict to send to wandb for one report. `detail` = config `log_detail`. `exact_density` = the policy has an
+    exact density and no trajectory (the one-step NF): the traj/ diagnostics and xcond/noise_sd are 0 by construction
+    and not published."""
     out = {}
     split_on = all(k in metrics for k in _STEP_SPLIT)
     rollouts_on = 'rollout/rate' in metrics   # present from the stage's first rollout on
@@ -321,7 +328,7 @@ def publish(metrics: dict, *, detail: bool = False, traj: bool = True) -> dict:
         action, target = _rule(key)
         if action == DROP or (action == DETAIL and not detail):
             continue
-        if not traj and (target or '').startswith('traj/'):
+        if exact_density and ((target or '').startswith('traj/') or target == 'xcond/noise_sd'):
             continue
         if action == MERGE:
             out[target] = out.get(target, 0.0) + float(value)

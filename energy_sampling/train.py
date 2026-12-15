@@ -655,9 +655,16 @@ class Modeller:
         if type(self) is Modeller:
             # the crystal trainer's published names (publish_names.RULES); the INN and
             # conformer trainers share this method and keep their writers' names
+            # readout settings that cannot move within a run go to the run config, once each value changes
+            held = {k: metrics[k] for k in publish_names.CONFIG_KEYS if k in metrics}
+            seen = self.__dict__.setdefault('_config_keys_written', {})
+            new = {k: v for k, v in held.items() if seen.get(k) != v}
+            if new and getattr(wandb, 'run', None) is not None:
+                wandb.run.config.update(new, allow_val_change=True)
+                seen.update(new)
             metrics = publish_names.publish(
                 metrics, detail=bool(getattr(self.args, 'log_detail', False)),
-                traj=not hasattr(self.gfn_model, 'log_density'))   # a one-step policy (the NF) has no trajectory
+                exact_density=hasattr(self.gfn_model, 'log_density'))   # the one-step NF: no trajectory, no IS noise
         try:
             wandb.log(metrics, step=self.step_ind, commit=True)
         except Exception as e:  # noqa: BLE001 - telemetry only

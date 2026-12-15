@@ -172,7 +172,8 @@ def test_level5_constant_keys_out_draw_section_xcond_names():
     assert P.published_name('xcond/accuracy') == 'xcond/own_cond_top1'
     assert P.published_name('xcond/diag_lift_nats') == 'xcond/own_cond_lift'
     assert P.published_name('xcond/interaction_frac') == 'xcond/cond_dependence_frac'
-    assert P.publish({'nn_sep_final': 0.3}, traj=False) == {}
+    assert P.publish({'nn_sep_final': 0.3, 'xcond/noise_sd': 0.0}, exact_density=True) == {}
+    assert P.publish({'xcond/noise_sd': 0.2}, detail=True) == {'xcond/noise_sd': 0.2}
 
 
 def test_topline_copies_the_first_present_source():
@@ -182,3 +183,26 @@ def test_topline_copies_the_first_present_source():
     assert out['top/tb_err_fwd'] == 1.5 and out['top/J_b_minus_J_f'] == 0.7
     assert out['eval_fwd_train/logz_meanlog'] == -3.0                         # the source is still published too
     assert 'top/tb_err_replay' not in out
+
+
+def test_xcond_settings_go_to_the_config_not_the_stream():
+    for k in P.CONFIG_KEYS:
+        assert P.published_name(k) is None, k
+    assert P.publish({'xcond/n_conditions': 20, 'xcond/accuracy': 0.9}) == {'xcond/own_cond_top1': 0.9}
+
+
+def test_the_trainer_writes_the_settings_to_the_config_once_per_value(monkeypatch):
+    """Modeller._log_metrics: the CONFIG_KEYS go to the run config (again only when a value changes) and the rest to
+    wandb.log under their published names."""
+    from types import SimpleNamespace
+    import energy_sampling.train as T
+    logged, configs = [], []
+    run = SimpleNamespace(config=SimpleNamespace(update=lambda d, allow_val_change=False: configs.append(dict(d))))
+    monkeypatch.setattr(T, 'wandb', SimpleNamespace(run=run, log=lambda m, step=None, commit=True: logged.append(m)))
+    m = T.Modeller.__new__(T.Modeller)
+    m.args, m.step_ind, m.gfn_model = SimpleNamespace(log_detail=False), 10, SimpleNamespace(log_density=None)
+    m._log_metrics({'xcond/n_conditions': 20, 'xcond/accuracy': 0.5})
+    m._log_metrics({'xcond/n_conditions': 20, 'xcond/accuracy': 0.6})
+    m._log_metrics({'xcond/n_conditions': 30})
+    assert configs == [{'xcond/n_conditions': 20}, {'xcond/n_conditions': 30}]
+    assert all('xcond/n_conditions' not in x for x in logged) and logged[0]['xcond/own_cond_top1'] == 0.5
