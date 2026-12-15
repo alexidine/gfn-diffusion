@@ -172,6 +172,54 @@ def test_no_reference_temperature_is_todays_formula(ef, states):
     assert torch.equal(ef.prebuilt_sample_to_reward(batch, 2.5), today)
 
 
+def test_the_config_names_the_reference_temperature_and_the_live_wall_follows_it(ef, states):
+    """cfg:energy_config.density_reference_temperature reaches the constructor (mk_dev: 2.5), and on the LIVE score at
+    T 5.0 the wall's share of log R is -density_coeff x wall / 2.5, twice the untempered -density_coeff x wall / 5.0."""
+    args = utils.get_train_args(['--config', str(CANONICAL)])
+    assert vars(args.energy_config)['density_reference_temperature'] == 2.5
+    assert MolecularCrystal(**vars(_ef_kwargs())).density_reference_temperature == 2.5
+    T = 5.0
+    ef.density_reference_temperature = None
+    untempered, batch, _ = live(ef, states, T)
+    ef.density_reference_temperature = 2.5
+    tempered, _, _ = live(ef, states, T)
+    dens = torch.as_tensor(batch.density_energy).flatten()
+    loose = dens > 0
+    assert bool(loose.any()) and not bool(loose.all())
+    want = -ef.density_coeff * dens * (1 / 2.5 - 1 / T)                # the extra nats the tempered wall costs
+    torch.testing.assert_close((tempered - untempered)[loose].double(), want[loose].double(), rtol=1e-4, atol=1e-3)
+    assert torch.equal(tempered[~loose], untempered[~loose])           # inside the packing window: no wall either way
+
+
+def _ef_kwargs():
+    import types
+    args = utils.get_train_args(['--config', str(CANONICAL)])
+    cfg = {'device': 'cpu', 'energy_function': args.energy_function, 'mlip_path': args.mlip_path,
+           'space_groups': [2], 'z_primes': args.z_primes, 'sg_conditioning': args.sg_conditioning,
+           'temperature_conditioning': args.temperature_conditioning, 'zp_conditioning': args.zp_conditioning}
+    cfg.update(vars(args.energy_config))
+    cfg.update(crystal_coordinates='fd', space_groups=[2])
+    return types.SimpleNamespace(**cfg)
+
+
+@pytest.mark.parametrize('bad', [0, -2.5, float('nan'), float('inf'), True, '2.5'])
+def test_a_reference_temperature_that_is_not_a_positive_kt_is_refused(bad):
+    with pytest.raises(ValueError, match='density_reference_temperature'):
+        MolecularCrystal(**{**vars(_ef_kwargs()), 'density_reference_temperature': bad})
+
+
+def test_the_trainer_keeps_a_configured_reference_temperature():
+    """train.py sets density_reference_temperature to the run's temperature on the store route with stage temperatures
+    only when the config left it None: a configured one is never overwritten."""
+    import ast
+    tree = ast.parse((Path(__file__).resolve().parents[2] / 'train.py').read_text(encoding='utf-8'))
+    sets = [n for n in ast.walk(tree) if isinstance(n, ast.Assign)
+            and any(isinstance(t, ast.Attribute) and t.attr == 'density_reference_temperature' for t in n.targets)]
+    assert len(sets) == 1, len(sets)
+    guard = next(n for n in ast.walk(tree) if isinstance(n, ast.If) and sets[0] in n.body)
+    assert 'density_reference_temperature is None' in ast.unparse(guard.test), ast.unparse(guard.test)
+
+
 def test_rebuild_raises_where_the_terms_do_not_determine_log_r(ef):
     e, t = torch.zeros(2), torch.zeros(2, 4)
     with pytest.raises(ValueError, match='shape'):

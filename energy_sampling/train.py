@@ -5852,8 +5852,8 @@ class Modeller:
                     and self.store_settings() is not None):
                 self.energy_function.untagged_temperature = float(self.args.energy_config.temperature)
                 # a stage setting `temperatures`: the density wall costs the same nats at every T
-                # (MolecularCrystal.density_reference_temperature)
-                if self._store_terms_on():
+                # (MolecularCrystal.density_reference_temperature), at the run's temperature unless the config names one
+                if self._store_terms_on() and self.energy_function.density_reference_temperature is None:
                     self.energy_function.density_reference_temperature = float(self.args.energy_config.temperature)
             # grow_prior_buffer() must run after init_identifiers() so the freshly
             # sampled batch inherits mol_id (via mol_dataset's registry) and matches

@@ -320,6 +320,10 @@ LONG_ARMS = {
     'long_f30': ('tbctl_f30', None, 320000, None),
     'long_ctl_T5': ('tbctl_k5', None, 300000, 5.0),
 }
+#: cancelled by the owner 2026-12-15 (long_bwd50 0.77 nats behind long_ctl at ~30k; long_ctl_T5's packing tail, rerun
+#: as LONG_T5_WALL): left out of the resume array, so a requeue cannot revive them or rewrite long_ctl_T5's running
+#: checkpoint, which long_T5_wall loads
+LONG_CANCELLED = ('long_bwd50', 'long_ctl_T5')
 
 
 def long_arm(store, smiles, name, source, settings, fracs, steps, temperature=None):
@@ -337,6 +341,28 @@ def long_arm(store, smiles, name, source, settings, fracs, steps, temperature=No
     t['twin_readout'] = None
     assert t['store_refresh'] is None, t['store_refresh']
     cfg['buffers']['store'].update(LONG_KICK)
+    return cfg
+
+
+#: long_T5_wall (owner 2026-12-15): long_ctl_T5 continued weights-only from its own running checkpoint (cancelled at
+#: ~30k TB steps, its packing tail below 0.55 grown 1.2% -> 12%) with a temperature-matched, stiffer density wall:
+#: energy_config.density_reference_temperature 2.5 makes the wall cost density_coeff x wall / 2.5 nats at every T,
+#: and density_coeff LONG_T5_WALL_COEFF puts that at about 3.2 nats at packing 0.45 (0.73 at 0.50, 16 at 0.35), vs
+#: 0.08 / 0.02 / 0.41 for the cancelled arm. Same temperature as its source, so no warm-start exemption.
+LONG_T5_WALL = 'long_T5_wall'
+LONG_T5_WALL_COEFF = 200.0
+LONG_T5_WALL_REF = 2.5
+WALL_PREFLIGHT = """if ! grep -q 'density_reference_temperature: Optional' ${WORKDIR}/energies/molecular_crystal.py; then
+    echo "FATAL: ${WORKDIR} lacks energy_config.density_reference_temperature -- git pull gfn-diffusion" >&2; exit 1
+fi
+"""
+
+
+def long_t5_wall(store, smiles, source, steps=300000):
+    settings, fracs, _, temperature = LONG_ARMS['long_ctl_T5']
+    cfg = long_arm(store, smiles, LONG_T5_WALL, source, settings, fracs, steps, temperature)
+    cfg['warm_start_ignore_problem_keys'] = None   # its source is at T 5.0 too
+    cfg['energy_config'].update(density_coeff=LONG_T5_WALL_COEFF, density_reference_temperature=LONG_T5_WALL_REF)
     return cfg
 
 
@@ -451,15 +477,29 @@ if __name__ == '__main__':
     p.add_argument('--long-from', default=None, help='cluster: write the week-long arms LONG_ARMS (long_*.yaml, '
                                                       'long_*_resume.yaml, submit_exp6_dec11_long.sbatch and '
                                                       'submit_exp6_dec11_long_resume.sbatch) loading this TB snapshot')
+    p.add_argument('--t5-wall', action='store_true', help='cluster: write long_T5_wall.yaml (+ _resume) and '
+                   'submit_exp6_dec11_t5wall[_resume].sbatch, loading long_ctl_T5\'s running checkpoint')
     a = p.parse_args()
-    if a.long_from:
+    if a.t5_wall:
+        source = running_name(HERE / 'long_ctl_T5.yaml')
+        cfg = long_t5_wall(STORE, SMILES, source)
+        write(cfg, name=LONG_T5_WALL)
+        write(resume_of(cfg, running_name(HERE / f'{LONG_T5_WALL}.yaml')), name=f'{LONG_T5_WALL}_resume')
+        for suffix, names, requeue in (('t5wall', [LONG_T5_WALL], False),
+                                       ('t5wall_resume', [f'{LONG_T5_WALL}_resume'], True)):
+            (HERE / f'submit_{TAG}_{suffix}.sbatch').write_text(
+                long_sbatch(walled(sbatch(names, TBCTL_PREFLIGHT + WALL_PREFLIGHT), LONG_WALL, LONG_RAM_GB), requeue),
+                encoding='utf-8', newline='\n')
+        print(f'{LONG_T5_WALL} (+ _resume) and submit_{TAG}_t5wall[_resume].sbatch in {HERE}, from {source}')
+    elif a.long_from:
         arms = list(LONG_ARMS)
         for name in arms:
             settings, fracs, steps, temperature = LONG_ARMS[name]
             cfg = long_arm(STORE, SMILES, name, a.long_from, settings, fracs, steps, temperature)
             write(cfg, name=name)
             write(resume_of(cfg, running_name(HERE / f'{name}.yaml')), name=f'{name}_resume')
-        for suffix, names, requeue in (('long', arms, False), ('long_resume', [f'{n}_resume' for n in arms], True)):
+        live = [n for n in arms if n not in LONG_CANCELLED]
+        for suffix, names, requeue in (('long', arms, False), ('long_resume', [f'{n}_resume' for n in live], True)):
             (HERE / f'submit_{TAG}_{suffix}.sbatch').write_text(
                 long_sbatch(walled(sbatch(names, TBCTL_PREFLIGHT), LONG_WALL, LONG_RAM_GB), requeue),
                 encoding='utf-8', newline='\n')

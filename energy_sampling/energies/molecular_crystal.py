@@ -319,6 +319,7 @@ class MolecularCrystal(BaseSet):
                  max_temperature: float = 10,
                  min_temperature: float = 0.01,
                  density_coeff: float = 0,
+                 density_reference_temperature: Optional[float] = None,
                  temperature: float = 1.0,
                  temperature_conditioning: bool = False,
                  lj_coeff: float = 1.0,
@@ -472,9 +473,18 @@ class MolecularCrystal(BaseSet):
         # over log_temperature_range (log10 of kT). Set by the trainer (train.py), not the config
         self.untagged_temperature = None
         # the temperature T_ref at which the density wall costs density_coeff * density_energy; at any other T it costs
-        # that x T / T_ref, so its share of log R is the same at every T. None = the untempered wall. Set by the trainer
-        # (train.py, the store route with a stage that sets `temperatures`), not the config
-        self.density_reference_temperature = None
+        # that x T / T_ref, so its share of log R, -density_coeff * density_energy / T_ref, is the same at every T.
+        # cfg:energy_config.density_reference_temperature; when that is None the trainer sets it to the run's
+        # temperature on the store route with a stage that sets `temperatures` (train.py), and otherwise it stays None:
+        # the untempered wall, density_coeff * density_energy at every T
+        if density_reference_temperature is not None and not (
+                isinstance(density_reference_temperature, (int, float))
+                and not isinstance(density_reference_temperature, bool)
+                and np.isfinite(density_reference_temperature) and density_reference_temperature > 0):
+            raise ValueError(f'energy_config.density_reference_temperature must be a positive kT (kJ/mol) or null, '
+                             f'got {density_reference_temperature!r}')
+        self.density_reference_temperature = (None if density_reference_temperature is None
+                                              else float(density_reference_temperature))
         self.internal_oom_recovery = internal_oom_recovery
         self.analyze_kwargs = effective_analyze_kwargs(energy_function, analyze_kwargs)   # yaml nests dicts as Namespaces
         # the exp6 route: the typed exp-6 field's options reach analyze as its exp6_* keywords, and so every identity
