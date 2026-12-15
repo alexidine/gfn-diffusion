@@ -42,13 +42,17 @@ STARTS = (10, 30, 100, 300, 1000, 3000, 10000, 30000)
 # (2026-12-15): three jammed rows of interpenetrating molecules at 1.23-1.27 A ended 4,700-5,200 kJ/mol per molecule
 # above the lowest minimum; every other end and every space-group minimum had its closest pair at >= 2.03 A.
 MIN_CONTACT_A = 1.6
+# share of the card's memory a local search may hold: the allocator then raises out-of-memory (the stream search halves
+# its rows per call) instead of spilling into Windows shared GPU memory; owner, 2026-12-15: never 100% of the card,
+# never into shared memory (a 128-row local relax took the machine to 15.9 of 16.3 GB)
+GPU_FRACTION = 0.4
 
 
 def exp6_kwargs():
     return dict(EXP6, params=os.path.abspath(EXP6['params']))
 
 
-def config(name: str, n_molecules: int, n_starts: int, out_dir: str, mol_path: str, seeds=None, slots: int = 250,
+def config(name: str, n_molecules: int, n_starts: int, out_dir: str, mol_path: str, seeds=None, slots: int = 100,
            trajectories: bool = False, tag: str = '', device: str = 'cuda') -> tuple:
     """(run name, config dict) of a P1 search of ``n_molecules`` units of the molecule in ``mol_path`` (identifier
     ``name``); ``n_starts`` random starts (0 with ``seeds``: only the seeds, polished)."""
@@ -78,9 +82,22 @@ def write_molecule(row, out_dir: str, name: str) -> str:
     return os.path.join(out_dir, f'{name}_mol.pt')
 
 
-def run(config_path: str):
+def gpu_cap(fraction: float = GPU_FRACTION):
+    """Cap this process at ``fraction`` of the card's memory; refuse when less than that is free now (the cap does not
+    create memory: what other processes hold is not available)."""
+    free, total = torch.cuda.mem_get_info()
+    if free < fraction * total:
+        raise RuntimeError(f'GPU: {free / 2 ** 30:.1f} GB free of {total / 2 ** 30:.1f}; this job may take '
+                           f'{fraction * total / 2 ** 30:.1f} ({fraction:.0%}). Not started.')
+    torch.cuda.set_per_process_memory_fraction(fraction)
+    print(f'GPU: capped at {fraction:.0%} of {total / 2 ** 30:.1f} GB; {free / 2 ** 30:.1f} GB free at start', flush=True)
+
+
+def run(config_path: str, gpu_fraction: float = GPU_FRACTION):
     from mxtaltools.crystal_search import run_search
     c = yaml.safe_load(open(config_path))
+    if str(c.get('device', '')).startswith('cuda'):
+        gpu_cap(gpu_fraction)
     run_search.crystal_search(run_search.dict2namespace(c))
 
 
