@@ -1525,6 +1525,17 @@ def test_a_malformed_zsg_panel_is_an_error_and_an_inert_one_is_reported(canonica
     assert not _fires(cfg, 'zsg_panel_is_well_formed', severity=BASELINE)
 
 
+def test_a_malformed_grad_noise_probe_is_an_error(canonical):
+    """Full coverage of the probe: tests/crystal/test_grad_noise_probe.py."""
+    cfg = copy.deepcopy(canonical)
+    assert not _fires(cfg, 'grad_noise_probe_is_well_formed')             # null: off
+    cfg['grad_noise_probe'] = {'every': 100}
+    assert not _fires(cfg, 'grad_noise_probe_is_well_formed')
+    for bad in ({'every': 0}, {'every': True}, {'every': 100, 'rows': 4}, {}):
+        cfg['grad_noise_probe'] = bad
+        assert _fires(cfg, 'grad_noise_probe_is_well_formed', severity=ERROR)
+
+
 def test_malformed_or_unconsumable_nf_aux_terms_are_an_error(canonical):
     """Full coverage of the terms themselves: tests/models/test_nf_score_pathwise.py."""
     cfg = copy.deepcopy(canonical)

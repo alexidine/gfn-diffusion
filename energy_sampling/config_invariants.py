@@ -3518,6 +3518,34 @@ def parse_zsg_panel(node) -> dict:
     return spec
 
 
+def parse_grad_noise_probe(node):
+    """The `grad_noise_probe` block (train.py::Modeller._grad_noise_probe): None when absent or null (off), else
+    {'every': int >= 1}, the fused-step period of the probe. `node` is a raw dict or the trainer's Namespace. Raises on
+    unknown keys or a period that is not a whole number >= 1."""
+    if node is None:
+        return None
+    if hasattr(node, '__dict__') and not isinstance(node, dict):
+        node = dict(vars(node))
+    if not isinstance(node, dict):
+        raise TypeError(f'grad_noise_probe must be a mapping or null, got {type(node).__name__}')
+    bad = sorted(set(node) - {'every'})
+    if bad:
+        raise ValueError(f"grad_noise_probe has unknown key(s) {bad}; its one key is 'every'")
+    every = node.get('every')
+    if not _whole(every) or every < 1:
+        raise ValueError(f'grad_noise_probe.every must be an integer >= 1, got {every!r}')
+    return {'every': int(every)}
+
+
+def grad_noise_probe_is_well_formed(cfg: dict) -> list[Violation]:
+    """`grad_noise_probe` parses through parse_grad_noise_probe, the parser Modeller.__init__ runs."""
+    try:
+        parse_grad_noise_probe(_get(cfg, 'grad_noise_probe'))
+    except (TypeError, ValueError) as e:
+        return [Violation(ERROR, 'grad_noise_probe_is_well_formed', str(e))]
+    return []
+
+
 def zsg_panel_is_well_formed(cfg: dict) -> list[Violation]:
     """`zsg_panel` parses through parse_zsg_panel, the parser Modeller.__init__ runs. An enabled panel on a run over
     fewer than two space groups is reported (BASELINE): every readout it owns is inert there."""
@@ -3545,6 +3573,7 @@ RULES = (
     heldout_gate_is_well_formed,
     grad_clip_guard_is_well_formed,
     zsg_panel_is_well_formed,
+    grad_noise_probe_is_well_formed,
     auto_lr_requires_lr_control,
     lr_control_is_well_formed,
     # every route but the conformer one; returns [] on energy_function conformer_torsions

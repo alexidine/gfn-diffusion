@@ -366,6 +366,40 @@ def long_t5_wall(store, smiles, source, steps=300000):
     return cfg
 
 
+#: the capacity test (--cap, owner 2026-12-15): long_ctl's running checkpoint copied to CAP_SOURCE by CAP_PREFLIGHT when
+#: the first array task starts (an existing copy is reused, and the preflight prints its date and size), loaded
+#: weights-only so the TB stage starts from its weight average (start_from_ema), continued for CAP_STEPS TB steps at
+#: long_ctl's settings on
+#: noised_prior.train_molecules molecules (None = all; capall is the restart control for cap500), with the gradient
+#: noise probe every CAP_PROBE_EVERY steps. cap500's bound gap still falling well below its start says the network can
+#: represent 500 molecules (the full run is short of updates per condition); a stall near its start says capacity.
+CAP_ARMS = {'cap500': 500, 'capall': None}
+CAP_STEPS = 10000
+CAP_PROBE_EVERY = 100
+CAP_WALL = '12:00:00'
+CAP_SOURCE = f'{TAG}_long_ctl_cap_src.pt'
+CAP_PREFLIGHT = """if ! grep -q 'def _grad_noise_probe' ${WORKDIR}/train.py; then
+    echo "FATAL: ${WORKDIR} lacks grad_noise_probe -- git pull gfn-diffusion" >&2; exit 1
+fi
+if [ ! -s ${CKDIR}/@SRC@ ]; then
+    cp ${CKDIR}/@RUNNING@ ${CKDIR}/@SRC@.tmp.${SLURM_JOB_ID} && mv -n ${CKDIR}/@SRC@.tmp.${SLURM_JOB_ID} ${CKDIR}/@SRC@
+    rm -f ${CKDIR}/@SRC@.tmp.${SLURM_JOB_ID}
+fi
+if [ ! -s ${CKDIR}/@SRC@ ]; then
+    echo "FATAL: no ${CKDIR}/@SRC@ (copy of @RUNNING@)" >&2; exit 1
+fi
+echo "cap source: $(ls -l --time-style=+%Y-%m-%dT%H:%M ${CKDIR}/@SRC@)"
+"""
+
+
+def cap_arm(store, smiles, name, n_mol, steps=CAP_STEPS):
+    cfg = long_arm(store, smiles, name, CAP_SOURCE, 'tbctl_k5', None, steps)
+    cfg['noised_prior']['train_molecules'] = n_mol
+    cfg['grad_noise_probe'] = {'every': CAP_PROBE_EVERY}
+    cfg['archive_period'] = None   # 10k steps: the stage's tb_exit snapshot is the only save worth keeping
+    return cfg
+
+
 def resume_of(cfg, running):
     """The requeue twin of an arm: a full load of this run's own running checkpoint `running`, named, so a missing
     file raises at load (continue_from_checkpoint without a name starts fresh when no matching file is found)."""
@@ -479,8 +513,20 @@ if __name__ == '__main__':
                                                       'submit_exp6_dec11_long_resume.sbatch) loading this TB snapshot')
     p.add_argument('--t5-wall', action='store_true', help='cluster: write long_T5_wall.yaml (+ _resume) and '
                    'submit_exp6_dec11_t5wall[_resume].sbatch, loading long_ctl_T5\'s running checkpoint')
+    p.add_argument('--cap', action='store_true', help='cluster: write the capacity-test arms CAP_ARMS (cap*.yaml, '
+                   'submit_exp6_dec11_cap.sbatch), loading a copy of long_ctl\'s running checkpoint made at job start')
     a = p.parse_args()
-    if a.t5_wall:
+    if a.cap:
+        names = list(CAP_ARMS)
+        for name, n_mol in CAP_ARMS.items():
+            write(cap_arm(STORE, SMILES, name, n_mol), name=name)
+        pre = (TBCTL_PREFLIGHT + CAP_PREFLIGHT.replace('@SRC@', CAP_SOURCE)
+               .replace('@RUNNING@', running_name(HERE / 'long_ctl.yaml')))
+        (HERE / f'submit_{TAG}_cap.sbatch').write_text(
+            long_sbatch(walled(sbatch(names, pre), CAP_WALL, LONG_RAM_GB), requeue=False),
+            encoding='utf-8', newline='\n')
+        print(f'{", ".join(names)} and submit_{TAG}_cap.sbatch in {HERE}, from {CAP_SOURCE}')
+    elif a.t5_wall:
         source = running_name(HERE / 'long_ctl_T5.yaml')
         cfg = long_t5_wall(STORE, SMILES, source)
         write(cfg, name=LONG_T5_WALL)

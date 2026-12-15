@@ -1518,6 +1518,12 @@ def get_gfn_backward_loss(loss_coeffs,
                      'log_Z': log_Z_learned.detach(), 'log_r': log_r.detach(),
                      'flow_states': states.detach(),
                      'resid': ((log_pf - log_pb) - (log_r - log_Z_learned)).detach()}
+        # cfg:grad_noise_probe (train.py::Modeller._grad_noise_probe): on a step the probe is due, the per-row losses
+        # WITH their graph and the reduction's weights, so the probe can take half-batch gradients of exactly this
+        # branch's loss. Popped by the probe in the same step.
+        if getattr(gfn, '_grad_probe_due', False) and combined_losses.requires_grad:
+            loss_dict['_probe_rows'] = combined_losses.flatten()
+            loss_dict['_probe_w'] = None if sample_weights is None else w
         # component split of log w -- see the note on the forward branch. The
         # backward means are the load-bearing pair: bwd logpb_mean rising while
         # logpf_mean holds is the P_B-widening degenerate route.

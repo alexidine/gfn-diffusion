@@ -215,6 +215,7 @@ traj_checkpoint: false         # gradient-checkpoint each rollout step: trajecto
 traj_checkpoint_modes: [fwd]   # branches that checkpoint while traj_checkpoint is on: null = all, else a subset of [fwd, bwd, replay]; set_traj_checkpoint clears it to null
 # The bar grad_clip_guard uses for each branch's first warmup_steps observations (warmup_clip static), and the Z head clip in the z_calibration sidecars. `auto` is fitted to SDE policy gradients and refused under model.kind nf.
 gradient_norm_clip: auto     # explicit number overrides
+grad_noise_probe: null       # {every: N}: every Nth fused step, half-batch gradients of bwd and replay -> gnoise/* (noise scale B_simple, bwd-replay cosine, rows past the Huber knee); null = off
 grad_clip_guard:             # the policy clip: a per-branch tracked quantile bar on pre-clip grad norms (grad_clip_guard.py)
   enabled: true                # false -> the bar is gradient_norm_clip, unchanged
   p: 0.99                      # target quantile; the bar binds on 1-p of steps

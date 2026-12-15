@@ -676,6 +676,9 @@ class Modeller:
         # cfg zsg_panel merged over config_invariants.ZSG_PANEL_DEFAULTS (off); raises here on a malformed block
         from config_invariants import parse_zsg_panel
         self.zsg_panel_spec = parse_zsg_panel(getattr(self.args, 'zsg_panel', None))
+        # cfg grad_noise_probe: None (off) or {'every': N}; raises here on a malformed block (_grad_noise_probe)
+        from config_invariants import parse_grad_noise_probe
+        self.grad_noise_probe_spec = parse_grad_noise_probe(getattr(self.args, 'grad_noise_probe', None))
         self.init_train_constants()
 
     #: Consecutive telemetry failures tolerated before the run is torn down. A
@@ -6581,6 +6584,9 @@ class Modeller:
                    step_type,  # 'fwd' | 'bwd' | 'replay' | 'fused'
                    ):
         discretizer = get_discretizer(trajectory_T(self.args))
+        # cfg grad_noise_probe: armed only inside fused_train_step; a step that raised there before disarming it
+        # (an out-of-memory in a branch) must not leave the next step's losses exporting their rows
+        self.gfn_model._grad_probe_due = False
 
         accum_target = self.args.fused_grad_accum_min_samples if step_type == 'fused' else 0
         # batch >= target degenerates to a plain unscaled step: accumulation
@@ -6969,6 +6975,12 @@ class Modeller:
         self.gfn_model._live_fwd = None
         self.gfn_model._live_bwd = None
         self.gfn_model._live_replay = None
+        # cfg grad_noise_probe: the branch losses below export their per-row losses with graph on a due step
+        # (gflownet_losses.get_gfn_backward_loss '_probe_rows'); read and dropped by _grad_noise_probe at the end
+        spec = getattr(self, 'grad_noise_probe_spec', None)
+        self.gfn_model._grad_probe_due = bool(
+            spec is not None and not getattr(self, '_grad_noise_probe_dead', False)
+            and self.step_ind is not None and int(self.step_ind) % spec['every'] == 0)
         # score matching (gflownet_losses.py aux terms) and the pathwise terms' gradients: each branch call below
         # writes its own
         self.gfn_model._aux_terms = None
@@ -7212,6 +7224,15 @@ class Modeller:
         # share into bwd, and a force-refresh-only branch contributes zero.
         self._probe_weights = {k: weights[k] / total_weight
                                for k in sub_losses if weights[k] > 0}
+        # cfg grad_noise_probe: reads the exported rows' gradients (no .grad written, graph retained for the real
+        # backward in step_loss) and drops the exports whether or not it ran
+        if self.gfn_model._grad_probe_due:
+            self._grad_noise_probe(sub_losses, self._probe_weights)
+        self.gfn_model._grad_probe_due = False
+        for _, d, _ in sub_losses.values():
+            if isinstance(d, dict):
+                d.pop('_probe_rows', None)
+                d.pop('_probe_w', None)
 
         if fwd_ran and not fwd_z_pin:
             # the replay-gap tether's readings on a training rollout step (stage.replay_tether; _replay_gap_sensor):
@@ -7250,6 +7271,142 @@ class Modeller:
                     self._update_rolling(loss_dict, sub_loss, sub_type)
             else:
                 self._update_rolling(loss_dict, sub_loss, sub_type)
+
+    #: branches the gradient-noise probe reads: the two that train the policy through get_gfn_backward_loss
+    GRAD_NOISE_BRANCHES = ('bwd', 'replay')
+
+    def _grad_noise_probe(self, sub_losses, coef):
+        """cfg grad_noise_probe: _grad_noise_probe_once, guarded. A DIAGNOSTIC MUST NOT KILL OR CHANGE THE RUN: out of
+        memory skips this probe (re-raised, it would reach the trainer's OOM handler and cut the batch, a training
+        change made by a diagnostic) and is counted as gnoise/oom_skips; any other exception disables the probe for the
+        rest of the run, loudly, with gnoise/disabled logged from then on. Either way the probe's tensors are dropped
+        and the step's own backward runs as it would have."""
+        acc = self.__dict__.setdefault('_gnoise_acc', {})
+        try:
+            self._grad_noise_probe_once(sub_losses, coef, acc)
+        except torch.cuda.OutOfMemoryError:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            tot, c = acc.get('oom_skips', (0.0, 0))
+            acc['oom_skips'] = (tot + 1.0, 1)
+        except Exception as e:
+            self._grad_noise_probe_dead = True
+            print(f"grad_noise_probe: DISABLED for the rest of this run -- it raised {type(e).__name__}: {e}\n"
+                  f"  Training is unaffected (the probe reads gradients, it does not write them).", flush=True)
+
+    def _grad_noise_probe_once(self, sub_losses, coef, acc):
+        """cfg grad_noise_probe {every: N}: on every Nth fused step, for each trained policy branch (bwd, replay), the
+        gradient of the branch loss on two disjoint random halves of its rows (torch.autograd.grad with retain_graph,
+        so the step's own backward in step_loss is untouched and no .grad is written; the split draws from its own
+        generator, so the run's RNG stream is unchanged). Per branch, with g_A, g_B the half-batch gradients over all
+        trainable parameters and b rows per half:
+          g2 = g_A . g_B             an unbiased estimate of |G|^2 (the halves are independent draws)
+          tr_sigma = b |g_A - g_B|^2 / 2   the per-row gradient variance summed over parameters
+        B_simple = tr_sigma / g2 (McCandlish et al. 2018, the simple noise scale) is the batch size at which noise and
+        signal in one step are equal: far above the run's batch, a step is mostly noise. Read in the raw gradient
+        basis, not the optimizer's preconditioned one. Rows drawn together for one condition are correlated, so
+        tr_sigma reads low when a branch's draw groups rows by condition.
+        Also per branch: the share of rows past the branch's Huber knee (|resid| > beta), and the share of the loss's
+        push (per-row |dL/dr| = min(|r|, beta), times the reduction's weights) those rows carry; and the cosine
+        between the two branches' full gradients (g_A + g_B) / 2. Accumulated over probes and published as means
+        (ratio of sums for B_simple) at the next log_metrics under gnoise/*. A branch at repeats > 1 is skipped: its
+        rows are tiled copies, and a random split would not give independent halves. So is a branch carrying a term
+        that couples rows (vg_lb, vg_lme or emp_z: a batch-statistic centre the half-batch gradient also flows through).
+        The knee readings use the residual the TB loss measures: against loss_dict['log_z_target'] where the branch
+        reports one (tb_z_source persistent), else against the learned Z (loss_dict['resid'])."""
+        params = [p for p in self.gfn_model.parameters() if p.requires_grad]
+        gen = torch.Generator(device='cpu')
+        gen.manual_seed(int(self.step_ind))
+        full = {}
+        for k in self.GRAD_NOISE_BRANCHES:
+            if k not in sub_losses or not sub_losses[k][2]:
+                continue
+            d = sub_losses[k][1]
+            rows = d.get('_probe_rows') if isinstance(d, dict) else None
+            if rows is None:
+                continue
+            if self.mode_repeats(k) > 1:
+                acc[f'{k}/skipped_repeats'] = (1.0, 1)
+                continue
+            lc = getattr(self.args, f'{k}_loss_coeffs')
+            if any(float(getattr(lc, t, 0.0) or 0.0) > 0 for t in ('vg_lb', 'vg_lme', 'emp_z')):
+                acc[f'{k}/skipped_coupled'] = (1.0, 1)
+                continue
+            w = d.get('_probe_w')
+            n = int(rows.numel())
+            b = n // 2
+            if b < 2:
+                continue
+            perm = torch.randperm(n, generator=gen).to(rows.device)
+            halves = (perm[:b], perm[b:2 * b])
+
+            def half_loss(idx):
+                if w is None:
+                    return rows[idx].mean()
+                wi = w[idx]
+                return (rows[idx] * wi).sum() / torch.clamp(wi.sum(), min=1e-12)
+
+            grads = [torch.autograd.grad(half_loss(idx), params, retain_graph=True, allow_unused=True)
+                     for idx in halves]
+            dot = diff2 = 0.0
+            g_full = []
+            for ga, gb, p in zip(grads[0], grads[1], params):
+                ga = torch.zeros_like(p) if ga is None else ga.detach()
+                gb = torch.zeros_like(p) if gb is None else gb.detach()
+                dot += float((ga * gb).sum())
+                diff2 += float(((ga - gb) ** 2).sum())
+                g_full.append((ga + gb) / 2)
+            del grads
+            full[k] = g_full
+            tr_sigma = b * diff2 / 2.0
+            norm = sum(float((g ** 2).sum()) for g in g_full) ** 0.5
+            # the Huber knee: per-row push min(|r|, beta) (loss = beta * smooth_l1(r, 0, beta))
+            beta = float(getattr(lc, 'beta', float('inf')) or float('inf'))
+            r = d.get('resid')
+            zt = d.get('log_z_target')
+            if zt is not None and all(d.get(x) is not None for x in ('log_pf', 'log_pb', 'log_r')):
+                r = (d['log_pf'] - d['log_pb']) - (d['log_r'] - zt)
+            if r is not None:
+                r = r.detach().flatten().abs().float()
+                past = r > beta
+                push = torch.clamp(r, max=beta)
+                ww = (torch.ones_like(push) if w is None else w.detach().flatten().float()[:push.numel()])
+                past_push = float((push * ww * past).sum() / torch.clamp((push * ww).sum(), min=1e-12))
+                vals = {'past_knee_frac': float(past.float().mean()), 'past_knee_push_share': past_push}
+            else:
+                vals = {}
+            vals.update({'g2': dot, 'tr_sigma': tr_sigma, 'norm': norm, 'weighted_norm': coef.get(k, 0.0) * norm,
+                         'half_rows': float(b)})
+            for name, v in vals.items():
+                tot, c = acc.get(f'{k}/{name}', (0.0, 0))
+                acc[f'{k}/{name}'] = (tot + v, c + 1)
+        if len(full) == 2:
+            a, c_ = full['bwd'], full['replay']
+            dot = sum(float((x * y).sum()) for x, y in zip(a, c_))
+            na = sum(float((x ** 2).sum()) for x in a) ** 0.5
+            nc = sum(float((y ** 2).sum()) for y in c_) ** 0.5
+            if na > 0 and nc > 0:
+                tot, c = acc.get('cos_bwd_replay', (0.0, 0))
+                acc['cos_bwd_replay'] = (tot + dot / (na * nc), c + 1)
+        if full:   # a probe counts only when it measured a branch
+            tot, c = acc.get('probes', (0.0, 0))
+            acc['probes'] = (tot + 1.0, 1)
+
+    def _grad_noise_metrics(self):
+        """gnoise/* for log_metrics from the probes since the last publish (_grad_noise_probe), and resets them.
+        B_simple is the ratio of the summed tr_sigma and g2, not a mean of per-probe ratios (g2 can be near zero or
+        negative on one probe)."""
+        out = {}
+        if getattr(self, '_grad_noise_probe_dead', False):
+            out['gnoise/disabled'] = 1.0
+        acc = self.__dict__.pop('_gnoise_acc', None) or {}
+        for key, (tot, c) in acc.items():
+            out[f'gnoise/{key}'] = tot if key in ('probes', 'oom_skips') else tot / max(c, 1)
+        for k in self.GRAD_NOISE_BRANCHES:
+            if f'{k}/g2' in acc and f'{k}/tr_sigma' in acc:
+                g2 = acc[f'{k}/g2'][0]
+                out[f'gnoise/{k}/B_simple'] = acc[f'{k}/tr_sigma'][0] / g2 if g2 > 0 else float('inf')
+        return out
 
     def _ramp_params(self):
         """
@@ -12967,6 +13124,8 @@ class Modeller:
                         for k, v in getattr(self, '_pooled_stats', {}).items()})
         acc = self.__dict__.pop('_pooled_running', None) or {}
         metrics.update({'pooled/%s_avg' % k: total / n for k, (total, n) in acc.items()})
+        # cfg grad_noise_probe: means over the probes since the last publish (empty when the probe is off)
+        metrics.update(self._grad_noise_metrics())
         # the force model on this eval's rollout states (force_agreement_stats); empty without a force term
         metrics.update(getattr(self, '_force_stats', {}))
 

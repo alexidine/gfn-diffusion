@@ -31,7 +31,7 @@ POLICY_ATTRIBUTES = (
 # construction (GFN does not have them then either), but the trajectory calls must write the ones they own
 WRITTEN_STATE = ('_mle_parts', '_pb_frozen', '_stash_live_branches', '_live_fwd', '_live_bwd', '_live_replay',
                  'path_grad_scale_live', '_reward_grad_stats', '_path_grad_stats', '_replay_force_stats',
-                 '_force_stats', '_z_cal_embedding', '_aux_terms', '_pathwise_grads')
+                 '_force_stats', '_z_cal_embedding', '_aux_terms', '_pathwise_grads', '_grad_probe_due')
 
 # read only through getattr with a default (absent = the z-calibration step silently does nothing)
 GETATTR_ONLY = ('_z_cal_embedding',)
