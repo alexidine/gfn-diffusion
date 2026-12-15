@@ -6,10 +6,10 @@ seed: 12345
 device: cuda
 cuda_memory_fraction: 0.97
 anomaly_detection: false
-continue_from_checkpoint: true
+continue_from_checkpoint: false
 mlip_path: null
 checkpoints_dir: /scratch/mk8347/projects/gfn_cond/gfn-diffusion/energy_sampling/checkpoints
-checkpoint_name: null
+checkpoint_name: exp6_dec11_long_ctl_exp6-store_train_framefix-T2.5-a858dc_running.pt
 load_weights_only: false
 prior_path: /scratch/mk8347/data/crystal_datasets/conditional/pool8x6_dec03/store_dec04/store/store_train_framefix.pt
 molecules_path: /scratch/mk8347/data/crystal_datasets/conditional/pool8x6_dec03/store_dec04/store/conditions.pt
@@ -46,7 +46,7 @@ harvest:
   min_abs_resid: 1.0
   shard_rows: 20000
   dir: null
-archive_period: 5000
+archive_period: 25000
 archive_buffers: false
 override_learning_rates: false
 checkpoint_read_only: false

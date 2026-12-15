@@ -258,8 +258,10 @@ def resume_probe(store, smiles, source=PROBE_SOURCE, steps=PROBE_STEPS):
 #: start (148 h of training after load and margin) at rates between the dec13 cluster figures (0.52 steps/s at period
 #: 5, 0.58 for tbctl_f30) and those projected with the cheaper tether sensor of 1de58281 (rollout step 4.3 -> ~3.1 s:
 #: ~0.63 and ~0.68): 0.56 and 0.60 steps/s.
-#: Each arm also gets <arm>_resume.yaml (continue_from_checkpoint, same run_name) for a requeue after a crash:
-#: resubmitting the arm yaml itself would restart from CK and overwrite the run.
+#: Each arm also gets <arm>_resume.yaml for a requeue after a crash: a full load of the run's own running checkpoint,
+#: named (checkpoint_name), so a missing file fails at load instead of starting fresh; archive_period LONG_RESUME_ARCHIVE.
+#: Resubmitting the arm yaml itself would restart from CK and overwrite the run: the long sbatch carries --no-requeue
+#: and refuses an arm whose running checkpoint already exists (LONG_GUARD).
 LONG_PEAK = 2e-5
 #: the long arms' store noising (owner 2026-12-14): the three-point curvature kick for every growth child, its trial
 #: log-uniform over 0.1-0.4 A, at a fixed 100 kicks per step on every arm (a quarter of the 400 fresh rollout rows a
@@ -268,6 +270,8 @@ LONG_PEAK = 2e-5
 LONG_KICK = {'growth_kick_law': 'curv', 'curv_log_range': [-1.0, -0.39794000867203766], 'growth_per_step': 100.0}
 LONG_RAM_GB = 144
 LONG_WALL = '7-00:00:00'
+#: the resume twins' archive cadence (TB steps): a full ~3.7 GB copy each, vs the arms' 5000
+LONG_RESUME_ARCHIVE = 25000
 #: long_ctl_T5 (owner 2026-12-14): long_ctl at energy_config.temperature 5.0 (the store's rows were cut within
 #: 5 kT of the search's kT 2.494, so 2.5 kT at T 5.0; its growth kicks fill to window_kT x 5.0 above the floor)
 LONG_ARMS = {
@@ -282,6 +286,9 @@ def long_arm(store, smiles, name, source, settings, fracs, steps, temperature=No
     cfg = tb_ctl(store, smiles, name, source, tb_steps=steps, ram_gb=LONG_RAM_GB, peak=LONG_PEAK, settings=settings)
     if temperature is not None:
         cfg['energy_config']['temperature'] = float(temperature)
+        # the temperature is part of the problem identity: a weights-only load from CK (another temperature) is
+        # refused unless exempted (checkpointing.Checkpointer.WARM_START_EXEMPTIBLE)
+        cfg['warm_start_ignore_problem_keys'] = ['energy_config.temperature']
     if fracs is not None:
         t = tb_stage(cfg)
         assert t['fracs'] == TB_FRACS and set(fracs) == set(TB_FRACS) and abs(sum(fracs.values()) - 1) < 1e-9, fracs
@@ -293,11 +300,48 @@ def long_arm(store, smiles, name, source, settings, fracs, steps, temperature=No
     return cfg
 
 
-def resume_of(cfg):
-    """The requeue twin of an arm: this run's own running checkpoint, full load."""
+def resume_of(cfg, running):
+    """The requeue twin of an arm: a full load of this run's own running checkpoint `running`, named, so a missing
+    file raises at load (continue_from_checkpoint without a name starts fresh when no matching file is found)."""
     cfg = dict(cfg)
-    cfg.update(continue_from_checkpoint=True, checkpoint_name=None, load_weights_only=False)
+    cfg.update(continue_from_checkpoint=False, checkpoint_name=running, load_weights_only=False,
+               warm_start_ignore_problem_keys=None, archive_period=LONG_RESUME_ARCHIVE)
     return cfg
+
+
+def running_name(path):
+    """The running checkpoint's file name for the arm config at `path`: <tag>_<run_name>_<problem slug>_running.pt,
+    the slug computed by the trainer's own utils.problem_slug (Checkpointer.path_for)."""
+    import utils
+    a = utils.resolve_derived_config(utils.preflight_config(utils.dict2namespace(utils.load_yaml(str(path)))))
+    return f'{a.tag}_{a.run_name}_{utils.problem_slug(a, utils.get_problem_definition(a))}_running.pt'
+
+
+#: the long sbatch's per-arm guard, after the template's checkpoint lines: an arm that loads weights from a source
+#: (load_weights_only true) whose run already has a running checkpoint is refused (a resubmit or requeue would restart
+#: it from the source and overwrite that file); the glob is anchored on the energy so long_ctl does not match long_ctl_T5
+LONG_GUARD = """    if [ "$(awk '/^load_weights_only:/{print $2}' ${ARMS}/${ARM}.yaml)" = "true" ]; then
+        RUN=$(awk '/^run_name:/{print $2}' ${ARMS}/${ARM}.yaml)
+        if ls ${CKDIR}/@TAG@_${RUN}_exp6-*_running.pt > /dev/null 2>&1; then
+            echo "FATAL: ${ARM} would restart run @TAG@_${RUN} from its source, but ${CKDIR} already holds its running checkpoint -- requeue with the resume sbatch" >&2; exit 1
+        fi
+    fi
+"""
+
+
+def long_sbatch(text, requeue):
+    """The long arms' sbatch: LONG_GUARD after the template's checkpoint checks, the resume check's glob anchored
+    on the energy, and --no-requeue unless `requeue`."""
+    at = '    cp ${ARMS}/${ARM}.yaml ${LOGS}/${ARM}_${SLURM_JOB_ID}.yaml\n'
+    assert text.count(at) == 1, 'template copy line'
+    text = text.replace(at, LONG_GUARD.replace('@TAG@', TAG) + at)
+    glob = f'${{CKDIR}}/{TAG}_${{RUN}}_*_running.pt'
+    assert text.count(glob) == 1, 'template resume glob'
+    text = text.replace(glob, f'${{CKDIR}}/{TAG}_${{RUN}}_exp6-*_running.pt')
+    if not requeue:
+        line = next(l for l in text.splitlines() if l.startswith('#SBATCH --array='))
+        text = text.replace(line, line + '\n#SBATCH --no-requeue', 1)
+    return text
 
 
 def walled(text, wall, ram_gb):
@@ -372,10 +416,11 @@ if __name__ == '__main__':
             settings, fracs, steps, temperature = LONG_ARMS[name]
             cfg = long_arm(STORE, SMILES, name, a.long_from, settings, fracs, steps, temperature)
             write(cfg, name=name)
-            write(resume_of(cfg), name=f'{name}_resume')
-        for suffix, names in (('long', arms), ('long_resume', [f'{n}_resume' for n in arms])):
+            write(resume_of(cfg, running_name(HERE / f'{name}.yaml')), name=f'{name}_resume')
+        for suffix, names, requeue in (('long', arms, False), ('long_resume', [f'{n}_resume' for n in arms], True)):
             (HERE / f'submit_{TAG}_{suffix}.sbatch').write_text(
-                walled(sbatch(names, TBCTL_PREFLIGHT), LONG_WALL, LONG_RAM_GB), encoding='utf-8', newline='\n')
+                long_sbatch(walled(sbatch(names, TBCTL_PREFLIGHT), LONG_WALL, LONG_RAM_GB), requeue),
+                encoding='utf-8', newline='\n')
         print(f'{", ".join(arms)} (+ _resume) and submit_{TAG}_long[_resume].sbatch in {HERE}, from {a.long_from}')
     elif a.resume_probe:
         write(resume_probe(STORE, SMILES), name='resume_probe')

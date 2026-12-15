@@ -9,6 +9,7 @@
 #SBATCH --account=torch_pr_226_chemistry
 #SBATCH --job-name=exp6_dec11
 #SBATCH --array=0-3
+#SBATCH --no-requeue
 #SBATCH --output=/scratch/mk8347/projects/gfn_cond/gfn-diffusion/energy_sampling/configs/exp6_dec11/joblogs/%x_%A_%a.out
 
 # exp6_dec11 (make.py, from submit_template.sbatch): one arm per array index: long_ctl long_bwd50 long_f30 long_ctl_T5 (settings in each arm yaml).
@@ -45,11 +46,17 @@ for ARM in ${GROUP}; do
     SRC=$(awk '/^checkpoint_name:/{print $2}' ${ARMS}/${ARM}.yaml)
     if [ "$(awk '/^continue_from_checkpoint:/{print $2}' ${ARMS}/${ARM}.yaml)" = "true" ]; then
         RUN=$(awk '/^run_name:/{print $2}' ${ARMS}/${ARM}.yaml)
-        if ! ls ${CKDIR}/exp6_dec11_${RUN}_*_running.pt > /dev/null 2>&1; then
+        if ! ls ${CKDIR}/exp6_dec11_${RUN}_exp6-*_running.pt > /dev/null 2>&1; then
             echo "FATAL: ${ARM} resumes run exp6_dec11_${RUN}, but ${CKDIR} has no running checkpoint for it" >&2; exit 1
         fi
     elif [ -n "${SRC}" ] && [ "${SRC}" != "null" ] && [ ! -s ${CKDIR}/${SRC} ]; then
         echo "FATAL: ${ARM} loads weights from ${CKDIR}/${SRC}, which is missing" >&2; exit 1
+    fi
+    if [ "$(awk '/^load_weights_only:/{print $2}' ${ARMS}/${ARM}.yaml)" = "true" ]; then
+        RUN=$(awk '/^run_name:/{print $2}' ${ARMS}/${ARM}.yaml)
+        if ls ${CKDIR}/exp6_dec11_${RUN}_exp6-*_running.pt > /dev/null 2>&1; then
+            echo "FATAL: ${ARM} would restart run exp6_dec11_${RUN} from its source, but ${CKDIR} already holds its running checkpoint -- requeue with the resume sbatch" >&2; exit 1
+        fi
     fi
     cp ${ARMS}/${ARM}.yaml ${LOGS}/${ARM}_${SLURM_JOB_ID}.yaml
 done
