@@ -2502,11 +2502,13 @@ def replay_seat_problems(stage, coeff, glob) -> list[str]:
                               stage's condition_draw: nothing else aligns replay's
                               conditions with bwd's.
       fwd_z_sidecar           needs the forward branch Z-only (freeze_policy >
-                              0.5), emp_z > 0, and forward groups of >= 2 rows
-                              (repeats >= 2 AND a condition- or tile-grouped
-                              estimate to centre on; with vg_by_condition 0 and
+                              0.5), emp_z > 0, and a condition- or tile-grouped
+                              estimate to centre on (with vg_by_condition 0 and
                               no vg flavour on, emp_z has no log Z estimate at
-                              all). The fwd frac floor (min_fracs.fwd, else
+                              all); forward repeats >= 1, and >= 2 when a
+                              VarGrad term is on (zero on singleton groups).
+                              Standalone emp_z at repeats 1 regresses Z(c) onto
+                              each row's own log w. The fwd frac floor (min_fracs.fwd, else
                               controller.min_mode_frac) must sit below the
                               deactivate threshold, or fwd trains in the mix too.
       replay_warmup_rows      must be below buffers.replay_buffer.max_size, or the
@@ -2586,12 +2588,15 @@ def replay_seat_problems(stage, coeff, glob) -> list[str]:
         reps = _num(coeff('fwd', 'repeats'))
         grouped = ((_num(coeff('fwd', 'vg_by_condition')) or 0.0) > 0.5
                    or any((_num(coeff('fwd', k)) or 0.0) > 0 for k in BRANCH_VARGRAD_COEFFS))
-        if reps is None or reps < 2 or not grouped:
+        vg_on = any((_num(coeff('fwd', k)) or 0.0) > 0 for k in BRANCH_VARGRAD_COEFFS)
+        if reps is None or reps < 1 or not grouped or (vg_on and reps < 2):
             out.append(f"fwd_z_sidecar with fwd repeats={reps} and "
                        f"{'a' if grouped else 'NO'} grouped estimate (vg_by_condition or a "
-                       f"vg flavour). emp_z's target needs forward groups of >= 2 rows: at "
-                       f"repeats 1 every group is a singleton and the sidecar trains "
-                       f"nothing, and with no grouped estimate emp_z has no log Z target.")
+                       f"vg flavour){' and a VarGrad term' if vg_on else ''}. With no grouped "
+                       f"estimate emp_z has no log Z target; a VarGrad term needs forward "
+                       f"groups of >= 2 rows (identically zero on singletons). Standalone "
+                       f"emp_z (vg_by_condition, no VarGrad) takes repeats 1: with the policy "
+                       f"frozen each row's log w is Z(c)'s per-row target.")
         deact = getattr(stage, 'deactivate_threshold', None)
         if deact is None:
             deact = _num(glob('controller.deactivate_threshold'))

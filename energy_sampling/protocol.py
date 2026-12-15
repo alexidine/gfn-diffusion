@@ -839,12 +839,18 @@ class Stage:
                     f"declared on the stage, got {ez!r}. emp_z is what pins Z(c) on "
                     f"the rollout; the z_level_fill refuses a Z(c) head.")
             reps = fwd_lc.get('repeats')
-            if reps is not None and not (_is_number(reps) and reps >= 2):
+            vg_on = any(_is_number(fwd_lc.get(k)) and fwd_lc.get(k) > 0 for k in ('vg_lb', 'vg_lme'))
+            if reps is not None and not (_is_number(reps) and reps >= 1):
                 raise ValueError(
                     f"stage '{self.name}': fwd_z_sidecar with loss_coeffs.fwd.repeats="
-                    f"{reps!r}. emp_z's per-condition target needs groups of >= 2 "
-                    f"forward rows; at repeats 1 every group is a singleton and the "
-                    f"sidecar trains nothing.")
+                    f"{reps!r}; it needs at least one forward row per condition.")
+            if vg_on and reps is not None and not (_is_number(reps) and reps >= 2):
+                raise ValueError(
+                    f"stage '{self.name}': fwd_z_sidecar with a forward VarGrad term and "
+                    f"loss_coeffs.fwd.repeats={reps!r}. VarGrad needs groups of >= 2 "
+                    f"forward rows; at repeats 1 every group is a singleton and the term "
+                    f"is identically zero. (Standalone emp_z takes repeats 1: with the "
+                    f"policy frozen, each row's log w is Z(c)'s per-row target.)")
             deact = self.deactivate_threshold
             if deact is None:
                 raise ValueError(

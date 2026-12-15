@@ -228,6 +228,46 @@ TB_CTL_LR_GROUPS = {
 }
 
 
+#: the dec15 hypothesis tests beside the long arms (--tests-from CK, CK = tbctl_k5's source exp6_dec11_mle_src_dec13.pt):
+#: tbctl_k5_rerun = tbctl_k5 on the current code (the control both tests read against: rules out code drift since
+#: dec13); tbctl_k5_r1 = tbctl_k5 with ONE forward rollout per condition (fwd repeats 1: ~40% fewer energy calls per
+#: step, half the fresh on-policy rows; growth kicks kept at tbctl_k5's 100 per step). Both on submit_exp6_dec11_tbtest.
+#: mlemore_lr1e-4 = a FULL resume of mle_lr1e-4's final snapshot (weights, Adam, weight average, LR clock at its held
+#: 1e-4, step count) with its MLE stage extended by MLE_MORE_STEPS, so it ends at global step 150,000 like the main MLE
+#: run (submit_exp6_dec11_mlemore.sbatch); tbctl_k5_mlemore = tbctl_k5 from mlemore's final weights
+#: (submit_exp6_dec11_mlemore_tb.sbatch: submit after mlemore finishes; the template refuses a missing source).
+TEST_GROUP = ('tbctl_k5_rerun', 'tbctl_k5_r1')
+MLE_MORE_SOURCE = 'exp6_dec11_mle_lr1e-4_exp6-store_train_framefix-T2.5-a858dc_final.pt'
+MLE_MORE_STEPS = 33700
+MLE_MORE_NAME = 'mlemore_lr1e-4'
+MLE_MORE_FINAL = f'{TAG}_{MLE_MORE_NAME}_exp6-store_train_framefix-T2.5-a858dc_final.pt'
+#: the tbtest sbatch's extra preflight: the single-row forward Z target the r1 arm needs
+R1_PREFLIGHT = """if ! grep -q 'min_group_count=1 if freeze_policy' ${WORKDIR}/gflownet_losses.py; then
+    echo "FATAL: ${WORKDIR} lacks the single-row forward Z target (fwd repeats 1 under the Z sidecar) -- git pull gfn-diffusion" >&2; exit 1
+fi
+"""
+
+
+def tb_ctl_r1(store, smiles, name, source):
+    """tbctl_k5 with fwd repeats 1. growth_per_step is set by controllers() at repeats 2 (100 per step) and kept."""
+    cfg = tb_ctl(store, smiles, name, source, settings='tbctl_k5')
+    tb_stage(cfg)['loss_coeffs']['fwd']['repeats'] = 1.0
+    assert cfg['buffers']['store']['growth_per_step'] == 100.0, cfg['buffers']['store']['growth_per_step']
+    return cfg
+
+
+def mle_more(store, smiles, name=MLE_MORE_NAME, source=MLE_MORE_SOURCE, steps=MLE_MORE_STEPS):
+    """A FULL resume of the mle_lr1e-4 arm's final snapshot, its MLE stage cap raised by `steps`. The LR schedule's last
+    segment is an open hold at 1e-4 and the stage clock is restored, so the LR stays at 1e-4 with Adam's moments kept:
+    no jump and no ramp needed. fresh_on_switch: MLE reads file anchors only, so the source run's sidecar is skipped."""
+    cfg = mle_lr(store, smiles, name, MLE_LR_ARMS['mle_lr1e-4'], source)
+    first = cfg['protocols'][cfg['protocol']]['stages'][0]
+    first['max_steps'] = MLE_LR_STEPS + steps
+    cfg.update(load_weights_only=False, epochs=MLE_LR_STEPS + steps + uni.LOOP_MARGIN)
+    cfg['buffers']['fresh_on_switch'] = True
+    return cfg
+
+
 #: the resume probe (--resume-probe): a FULL load (load_weights_only false) of tbctl_ctl's tb_exit snapshot under a new
 #: run name, its TB stage extended by PROBE_STEPS with the LR held at the snapshot's last value (the cosine given its
 #: explicit length, then a hold at its end value: no jump). It exercises what a resumed leg of a long arm loads on the
@@ -404,6 +444,8 @@ if __name__ == '__main__':
                                                '(default: beside make.py)')
     p.add_argument('--mle-lr-from', default=None, help='cluster: write the MLE LR continuation arms (mle_lr*.yaml, '
                                                         'submit_exp6_dec11_mlelr.sbatch) loading this MLE checkpoint name')
+    p.add_argument('--tests-from', default=None, help='cluster: write the dec15 test arms (tbctl_k5_rerun, '
+                   'tbctl_k5_r1, mlemore_lr1e-4, tbctl_k5_mlemore) and their three sbatches; CK = tbctl_k5\'s source')
     p.add_argument('--resume-probe', action='store_true', help='cluster: write resume_probe.yaml and '
                                                                 'submit_exp6_dec11_probe.sbatch (wall PROBE_WALL)')
     p.add_argument('--long-from', default=None, help='cluster: write the week-long arms LONG_ARMS (long_*.yaml, '
@@ -422,6 +464,17 @@ if __name__ == '__main__':
                 long_sbatch(walled(sbatch(names, TBCTL_PREFLIGHT), LONG_WALL, LONG_RAM_GB), requeue),
                 encoding='utf-8', newline='\n')
         print(f'{", ".join(arms)} (+ _resume) and submit_{TAG}_long[_resume].sbatch in {HERE}, from {a.long_from}')
+    elif a.tests_from:
+        write(tb_ctl(STORE, SMILES, 'tbctl_k5_rerun', a.tests_from, settings='tbctl_k5'), name='tbctl_k5_rerun')
+        write(tb_ctl_r1(STORE, SMILES, 'tbctl_k5_r1', a.tests_from), name='tbctl_k5_r1')
+        write(mle_more(STORE, SMILES), name=MLE_MORE_NAME)
+        write(tb_ctl(STORE, SMILES, 'tbctl_k5_mlemore', MLE_MORE_FINAL, settings='tbctl_k5'), name='tbctl_k5_mlemore')
+        for arms, sb, pre in ((list(TEST_GROUP), 'tbtest', TBCTL_PREFLIGHT + R1_PREFLIGHT), ([MLE_MORE_NAME], 'mlemore', ''),
+                              (['tbctl_k5_mlemore'], 'mlemore_tb', TBCTL_PREFLIGHT)):
+            (HERE / f'submit_{TAG}_{sb}.sbatch').write_text(long_sbatch(sbatch(arms, pre), requeue=False),
+                                                            encoding='utf-8', newline='\n')
+        print(f'tbctl_k5_rerun, tbctl_k5_r1 (submit_{TAG}_tbtest), {MLE_MORE_NAME} (submit_{TAG}_mlemore) and '
+              f'tbctl_k5_mlemore (submit_{TAG}_mlemore_tb, after {MLE_MORE_FINAL} exists) in {HERE}')
     elif a.resume_probe:
         write(resume_probe(STORE, SMILES), name='resume_probe')
         text = sbatch(['resume_probe'], TBCTL_PREFLIGHT)

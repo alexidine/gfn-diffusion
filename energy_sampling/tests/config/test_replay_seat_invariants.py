@@ -80,8 +80,12 @@ def test_a_bad_base_source_is_refused_on_every_stage():
 
 def test_the_sidecar_needs_forward_groups_from_the_resolved_block():
     cfg = _s7_cfg()
-    del _stage(cfg)['loss_coeffs']['fwd']['repeats']           # base repeats 1
-    assert any('repeats=1' in m for m in _msgs(cfg))
+    del _stage(cfg)['loss_coeffs']['fwd']['repeats']           # base repeats 1: standalone emp_z takes it
+    assert not any('fwd_z_sidecar' in m for m in _msgs(cfg))
+    cfg = _s7_cfg()
+    del _stage(cfg)['loss_coeffs']['fwd']['repeats']
+    _stage(cfg)['loss_coeffs']['fwd']['vg_lb'] = 1.0            # a VarGrad term is zero on singletons
+    assert any('repeats=1' in m and 'VarGrad' in m for m in _msgs(cfg))
     cfg = _s7_cfg()
     _stage(cfg)['loss_coeffs']['fwd']['vg_by_condition'] = 0.0  # no grouped estimate
     assert any('NO grouped estimate' in m for m in _msgs(cfg))

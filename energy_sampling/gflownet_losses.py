@@ -810,8 +810,16 @@ def get_gfn_forward_loss(loss_coeffs,
             losses.append(vg_loss * loss_coeffs.vg_lme)
 
         else:  # emp_z standalone: Jensen-mean target (the vargrad-Z experiment -- drive Z exactly at the empirical lower bound)
+            # With the policy frozen (the forward Z sidecar) a singleton group's own log w is a
+            # per-row target for Z(c) alone. Inside the Huber knee (|log w - Z| < beta) it has the
+            # group mean's fixed point (the mean of log w over the condition's draws) at twice the
+            # variance per draw; past the knee Z(c) settles at the Huber location of single rows,
+            # not of pair means, so on a wide skewed log w the two differ. So forward repeats 1
+            # still pins Z(c) there; at repeats >= 2 every forward group already has >= 2 rows and
+            # nothing changes. With the policy live, singletons stay masked as before.
             log_Z_emp_rows, emp_mask, _ = condition_grouped_empirical_z(
                 log_pb, log_pf, log_r, group_id, lme=False, beta=beta,
+                min_group_count=1 if freeze_policy else 2,
                 detach_center=vg_detach_center)
 
         if loss_coeffs.emp_z > 0:
@@ -2308,8 +2316,11 @@ def condition_grouped_empirical_z(log_pb, log_pf, log_r, condition_id,
       logmeanexp flavor when lme=True. DETACHED; see the contract note below.
     - mask_rows (bool): rows whose group had >= min_group_count samples. A
       singleton group's "estimate" is the row's own ratio -- regressing Z
-      onto it degenerates to per-trajectory TB, exactly what emp_z exists to
-      avoid -- so those rows carry no emp_z gradient.
+      onto it degenerates to per-trajectory TB -- so by default (2) those rows
+      carry no emp_z gradient. The forward Z sidecar (policy frozen) passes 1:
+      there the per-row target trains Z(c) alone, with the group mean's fixed
+      point inside the Huber knee (the Huber location of single rows past it),
+      which is what lets forward repeats 1 still pin Z(c).
     - vg_loss: per-row huber deviation of log_ratio from its group estimate
       (the classic VarGrad policy loss; identically zero on singleton groups).
 

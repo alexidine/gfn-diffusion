@@ -8658,9 +8658,10 @@ class Modeller:
         head's shared offset comes to rest where the residuals' clipped mean is zero: a Huber location with knee beta,
         not a mean. On a wide, skewed log w the two sit tens of nats apart (a local norbornane smoke: mean -46.7,
         root -6.6 on one 2000-row eval), and a seed at the mean would hand the sidecar that gap to walk. emp_z's
-        targets are per-condition group means of forward groups of >= 2 rows; a uniform draw over many conditions is
-        nearly all singletons, so the root here is taken over rows, which matches it exactly only when groups are
-        singletons and is otherwise wider than the pair means by the within-condition spread.
+        targets are per-condition group means of forward groups of >= 2 rows (at forward repeats 1 under the sidecar,
+        each row's own log w); a uniform draw over many conditions is nearly all singletons, so the root here is taken
+        over rows, which matches it exactly only when groups are singletons and is otherwise wider than the pair means
+        by the within-condition spread.
 
         A Z measurement, not an eval: no tracker, anchor or replay-buffer writes. On the store route the scored rows
         are written to the store, tagged and undrawn. Applied to every policy copy (_policies). Left as loaded, with a

@@ -163,11 +163,17 @@ def test_stage_shape_refusals(change, match):
     (dict(freeze_policy=0.0), 'freeze_policy'),
     (dict(emp_z=None), 'emp_z'),
     (dict(emp_z=0.0), 'emp_z'),
-    (dict(repeats=1.0), 'repeats'),
+    (dict(repeats=0.0), 'repeats'),
+    (dict(repeats=1.0, vg_lb=1.0), 'VarGrad'),
 ])
 def test_forward_coefficient_refusals(change, match):
     with pytest.raises(ValueError, match=match):
         Stage(_fwd(_s7(), **change), 1)
+
+
+def test_the_sidecar_takes_one_forward_row_per_condition():
+    # standalone emp_z at repeats 1: each row's log w is Z(c)'s per-row target (policy frozen)
+    Stage(_fwd(_s7(), repeats=1.0), 1)
 
 
 def test_a_balance_that_boosts_fwd_is_refused():
