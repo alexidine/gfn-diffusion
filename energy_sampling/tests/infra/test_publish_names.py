@@ -1,4 +1,6 @@
 """The crystal trainer's published names (publish_names.py): what one report becomes on wandb."""
+from pathlib import Path
+
 import pytest
 
 import publish_names as P
@@ -177,9 +179,10 @@ def test_level5_constant_keys_out_draw_section_xcond_names():
 
 
 def test_topline_copies_the_first_present_source():
-    out = P.publish({'eval_fwd/jensen_z': -3.0, 'gap/test_mle': 0.2, 'gap/heldout_mle': 0.1, 'fwd/tb_err': 1.5,
-                     'top/J_b_minus_J_f': 0.7})
-    assert out['top/J_f'] == -3.0 and out['top/gap_test_mle'] == 0.2 and out['top/gap_heldout_mle'] == 0.1
+    out = P.publish({'eval_fwd/jensen_z': -3.0, 'gap/nll_new_molecules_minus_train': 0.2,
+                     'gap/nll_unseen_crystals_minus_train': 0.1, 'fwd/tb_err': 1.5, 'top/J_b_minus_J_f': 0.7})
+    assert out['top/J_f'] == -3.0 and out['top/nll_new_molecules_minus_train'] == 0.2
+    assert out['top/nll_unseen_crystals_minus_train'] == 0.1
     assert out['top/tb_err_fwd'] == 1.5 and out['top/J_b_minus_J_f'] == 0.7
     assert out['eval_fwd_train/logz_meanlog'] == -3.0                         # the source is still published too
     assert 'top/tb_err_replay' not in out
@@ -206,3 +209,16 @@ def test_the_trainer_writes_the_settings_to_the_config_once_per_value(monkeypatc
     m._log_metrics({'xcond/n_conditions': 30})
     assert configs == [{'xcond/n_conditions': 20}, {'xcond/n_conditions': 30}]
     assert all('xcond/n_conditions' not in x for x in logged) and logged[0]['xcond/own_cond_top1'] == 0.5
+
+
+def test_config_diff_lists_only_the_settings_that_differ(tmp_path):
+    from energy_sampling.train import config_diff, _flat_config
+    from types import SimpleNamespace
+    assert _flat_config(SimpleNamespace(a=1, b=SimpleNamespace(c=[1, 2], d='x'))) == {'a': 1, 'b_c': [1, 2], 'b_d': 'x'}
+    canon = Path(__file__).resolve().parents[2] / 'configs' / 'mk_dev.yaml'
+    text = canon.read_text(encoding='utf-8')
+    assert config_diff(canon, canon) == {}
+    line = next(l for l in text.splitlines() if l.startswith('eval_period:'))
+    run = tmp_path / 'run.yaml'
+    run.write_text(text.replace(line, 'eval_period: 123', 1), encoding='utf-8')
+    assert config_diff(run, canon) == {'eval_period': 123}

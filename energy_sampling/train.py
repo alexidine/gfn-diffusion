@@ -3,6 +3,7 @@ import copy
 import gc
 import math
 import os
+import sys
 import threading
 from collections import defaultdict, deque
 from copy import deepcopy
@@ -232,43 +233,95 @@ def generalisation_gaps(out, trained=None) -> dict:
     return {gap: out[a] - out[b] for gap, (a, b) in gaps.items() if a in out and b in out}
 
 
-#: eval_gaps' sets: the writer key of each statistic on each held-out set
-GAP_STATS = {
-    'heldout': {'tb_err': 'eval_bwd_heldout/tb_err', 'mle': 'eval_bwd/mle_heldout_rows', 'r2': 'eval_bwd_heldout/r2'},
-    'test': {'tb_err': 'eval_bwd_test/tb_err', 'mle': 'eval_test/mle', 'r2': 'eval_bwd_test/r2'},
-    'test_random': {'tb_err': 'eval_bwd_test_random/tb_err', 'mle': 'eval_bwd_test_random/mle',
-                    'r2': 'eval_bwd_test_random/r2'},
-    'test_scaffold': {'tb_err': 'eval_bwd_test_scaffold/tb_err', 'mle': 'eval_bwd_test_scaffold/mle',
-                      'r2': 'eval_bwd_test_scaffold/r2'},
-    'fwd_test': {'tb_err': 'eval_test/tb_err', 'r2': 'eval_test/r2', 'excess_kT_p50': 'eval_test/excess_stored_kT_p50'},
+#: eval_gaps' comparisons (owner, 2026-12-15: like for like only, named in plain words): (name, set prefix, reference
+#: prefix). Each set is cut by the training list's own rule (eval_panels.panel_rows) or is its forward counterpart; the
+#: test_molecules_path crystals (eval_bwd_test) are not -- that file keeps each condition's 8 lowest rows -- so no gap reads
+#: them
+GAP_SETS = (
+    ('unseen_crystals', 'heldout', 'train'),      # held-out crystals of training molecules vs the training list
+    ('new_molecules', 'test_random', 'train'),     # crystals of held-out molecules, random split (test_crystals_path)
+    ('new_scaffolds', 'test_scaffold', 'train'),   # crystals of held-out molecules, scaffold split
+    ('draws_new_molecules', 'fwd_test', 'fwd_train'),   # forward draws on held-out vs on training molecules
+)
+#: the writer key of each statistic on each set: tb_level the mean TB residual (the set's log w above the learned log Z),
+#: tb_spread its scatter (tb_err^2 = tb_level^2 + tb_spread^2), nll -log q (the NF's exact density), energy_p50_kT the
+#: median energy of a forward draw above the best stored crystal of its condition
+GAP_KEYS = {
+    'train': {'tb_level': 'eval_bwd/tb_resid', 'tb_spread': 'eval_bwd/scatter_err', 'tb_r2': 'eval_bwd/r2',
+              'nll': 'eval_bwd/mle'},
+    'heldout': {'tb_level': 'eval_bwd_heldout/tb_resid', 'tb_spread': 'eval_bwd_heldout/scatter_err',
+                'tb_r2': 'eval_bwd_heldout/r2', 'nll': 'eval_bwd/mle_heldout_rows'},
+    'test_random': {'tb_level': 'eval_bwd_test_random/tb_resid', 'tb_spread': 'eval_bwd_test_random/scatter_err',
+                    'tb_r2': 'eval_bwd_test_random/r2', 'nll': 'eval_bwd_test_random/mle'},
+    'test_scaffold': {'tb_level': 'eval_bwd_test_scaffold/tb_resid', 'tb_spread': 'eval_bwd_test_scaffold/scatter_err',
+                      'tb_r2': 'eval_bwd_test_scaffold/r2', 'nll': 'eval_bwd_test_scaffold/mle'},
+    'fwd_train': {'tb_level': 'eval_fwd/tb_resid', 'tb_spread': 'eval_fwd/scatter_err', 'tb_r2': 'eval_fwd/r2',
+                  'energy_p50_kT': 'eval_fwd/excess_stored_kT_p50'},
+    'fwd_test': {'tb_level': 'eval_test/tb_resid', 'tb_spread': 'eval_test/scatter_err', 'tb_r2': 'eval_test/r2',
+                 'energy_p50_kT': 'eval_test/excess_stored_kT_p50'},
 }
-#: their training references: the stored training list for the backward sets, the forward draws on training molecules
-#: for fwd_test
-GAP_REFS = {'tb_err': 'eval_bwd/tb_err', 'mle': 'eval_bwd/mle', 'r2': 'eval_bwd/r2'}
-GAP_FWD_REFS = {'tb_err': 'eval_fwd/tb_err', 'r2': 'eval_fwd/r2', 'excess_kT_p50': 'eval_fwd/excess_stored_kT_p50'}
 
 
 def eval_gaps(m) -> dict:
     """The at-a-glance gaps of one evaluation's readouts `m` (writer names), each where both sides are present:
-      gap/<set>_<stat>   the held-out set minus its training reference: heldout (held-out crystals of training
-                         molecules), test, test_random, test_scaffold (stored crystals of held-out molecules) against the
-                         stored training list (eval_bwd/); fwd_test (forward draws on held-out molecules) against the
-                         forward draws on training molecules (eval_fwd/); stat tb_err, mle, r2, excess_kT_p50
-                         (> 0 = the held-out set worse, but for r2, where < 0 is worse)
+      gap/<stat>_<set>_minus_train   the statistic on a held-out set minus on its training reference (GAP_SETS):
+                         unseen_crystals (held-out crystals of training molecules), new_molecules and new_scaffolds
+                         (stored crystals of held-out molecules, random and scaffold split, under test_crystals_path)
+                         against the stored training list; draws_new_molecules (forward draws on held-out molecules)
+                         against the forward draws on training molecules. stat (GAP_KEYS): tb_level, tb_spread, tb_r2,
+                         nll, energy_p50_kT. > 0 = the held-out side higher (worse, but for tb_r2)
       top/fwd_z_gap      forward log-mean-exp minus mean-log of log w (eval_fwd emp_z - jensen_z), >= 0
       top/J_b_minus_J_f  the backward minus the forward mean log w on the training molecules, the width of the bracket
                          J_f <= log Z <= J_b"""
     out = {}
-    for name, stats in GAP_STATS.items():
-        refs = GAP_FWD_REFS if name == 'fwd_test' else GAP_REFS
-        for stat, key in stats.items():
-            if key in m and refs.get(stat) in m:
-                out[f'gap/{name}_{stat}'] = float(m[key]) - float(m[refs[stat]])
+    for name, held, ref in GAP_SETS:
+        for stat, key in GAP_KEYS[held].items():
+            rkey = GAP_KEYS[ref].get(stat)
+            if key in m and rkey in m:
+                out[f'gap/{stat}_{name}_minus_train'] = float(m[key]) - float(m[rkey])
     if 'eval_fwd/emp_z' in m and 'eval_fwd/jensen_z' in m:
         out['top/fwd_z_gap'] = float(m['eval_fwd/emp_z']) - float(m['eval_fwd/jensen_z'])
     if 'eval_bwd/jensen_z' in m and 'eval_fwd/jensen_z' in m:
         out['top/J_b_minus_J_f'] = float(m['eval_bwd/jensen_z']) - float(m['eval_fwd/jensen_z'])
     return out
+
+
+#: the run-config block that holds this run's settings that differ from the canonical config (config_diff): its
+#: capital first letter sorts it ahead of every lower-case key, so wandb's run comparison shows it on its first page,
+#: which the full flattened config (about 1,800 keys) runs past (owner, 2026-12-15)
+CONFIG_DIFF_BLOCK = 'Diff_vs_mk_dev'
+
+
+def _flat_config(x, pre=''):
+    """{key: leaf} of a nested config namespace / dict, keys joined by '_' (flatten_wandb_params' scheme), a list of
+    plain values kept whole, a list of blocks flattened by index."""
+    d = vars(x) if hasattr(x, '__dict__') else x
+    out = {}
+    if isinstance(d, dict):
+        for k, v in d.items():
+            out.update(_flat_config(v, f'{pre}{k}_'))
+        return out
+    if isinstance(d, (list, tuple)):
+        if all(not hasattr(e, '__dict__') and not isinstance(e, (dict, list, tuple)) for e in d):
+            return {pre[:-1]: list(d)}
+        for i, v in enumerate(d):
+            out.update(_flat_config(v, f'{pre}{i}_'))
+        return out
+    return {pre[:-1]: d if isinstance(d, (int, float, str, bool, type(None))) else str(d)}
+
+
+def config_diff(run_path, canonical_path):
+    """{flat key: this run's value} of every setting where the run's config file differs from the canonical one, both
+    read as a launch reads them (load_yaml, preflight_config, resolve_derived_config, printing nothing), '<absent>' for
+    a key the run's file does not set."""
+    import contextlib
+    import io
+    from utils import load_yaml, dict2namespace, preflight_config, resolve_derived_config
+    read = lambda p: _flat_config(resolve_derived_config(preflight_config(dict2namespace(load_yaml(p)))))
+    with contextlib.redirect_stdout(io.StringIO()):
+        run, canon = read(run_path), read(canonical_path)
+    return {k: run.get(k, '<absent>') for k in sorted(set(run) | set(canon))
+            if run.get(k, '<absent>') != canon.get(k, '<absent>')}
 
 
 def eval_cadence_fires(step_ind, every_n_evals, eval_period) -> bool:
@@ -905,10 +958,17 @@ class Modeller:
         block -- an empty override would be a silent loss of the eval's physical reading.
         """
         metrics['Mean Packing Coeff'] = val(sample_batch.packing_coeff.mean())
+        # the loose tail the mean hides (owner, 2026-12-15): shares of draws packed below 0.55 (the stores' packing
+        # window floor) and below 0.35
+        for bar in Modeller.PACKING_TAIL_BARS:
+            metrics[f'Packing Below {bar:g} Fraction'] = val((sample_batch.packing_coeff < bar).float().mean())
         metrics['Packing Coeff'] = arr(sample_batch.packing_coeff.clip(max=2))
         if 'Reduction Energy' not in self._unbuilt_figures():
             metrics['Reduction Energy'] = arr((1e-3 + sample_batch.reduction_en).log10())
         metrics['Reduced Valid Fraction'] = np.mean(arr(sample_batch.reduction_en) < 1e-1)
+
+    #: packing coefficients below which log_physical_properties counts the share of forward draws
+    PACKING_TAIL_BARS = (0.55, 0.35)
 
     def _has_prior_sampler(self):
         """Is there anything to draw prior samples FROM?
@@ -5744,6 +5804,8 @@ class Modeller:
                          name=self.run_name,
                          tags=[self.args.tag] + (['smoke'] if getattr(self.args, 'smoke', False) else []))):
             self.times['initialization_start'] = time()
+            if type(self) is Modeller:
+                self._publish_config_diff()
             # every chart's x-axis: the step counted from the weights' origin (checkpointing MODELLER_STATE_DEFAULTS
             # step_offset); equal to the step on a fresh run
             wandb.define_metric('global_step')
@@ -12263,6 +12325,26 @@ class Modeller:
         return list(zip((str(i) for i in ids), torch.as_tensor(batch.sg_ind).reshape(-1).tolist(),
                         torch.as_tensor(batch.z_prime).reshape(-1).tolist()))
 
+    def _publish_config_diff(self):
+        """The run config's CONFIG_DIFF_BLOCK: the launch config's settings that differ from configs/mk_dev.yaml
+        (config_diff), so a run comparison shows what sets runs apart without searching the flattened config. The launch
+        config is the --config of this process; without one (a Modeller built in code) nothing is written. A config
+        that does not read prints why and writes nothing."""
+        argv = sys.argv[1:]
+        if '--config' not in argv or argv.index('--config') + 1 >= len(argv):
+            return
+        run_path = argv[argv.index('--config') + 1]
+        canonical = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'configs', 'mk_dev.yaml')
+        try:
+            diff = config_diff(run_path, canonical)
+        except Exception as e:   # a comparison readout: never stops a launch, but says it is missing
+            print(f"config diff against {canonical} not written: {type(e).__name__}: {e}", flush=True)
+            return
+        if wandb.run is not None:
+            wandb.run.config.update({CONFIG_DIFF_BLOCK: diff}, allow_val_change=True)
+        print(f"config diff: {len(diff)} settings differ from configs/mk_dev.yaml, in the run config under "
+              f"{CONFIG_DIFF_BLOCK}", flush=True)
+
     def _frozen_eval_panels(self) -> bool:
         """The backward eval sets read frozen lists cut by the one selection rule (_eval_panels): the crystal trainer
         only. The conformer and INN trainers and the toy routes keep their own eval draws."""
@@ -17012,8 +17094,7 @@ if __name__ == '__main__':
     try:
         require_free_gpu()
     except GPUBusy as _e:
-        # SystemExit, not sys.exit: `sys` is not imported in this module, and a
-        # NameError here would defeat the check it is guarding.
+        # SystemExit with the refusal as its message: the process ends before any model is built
         raise SystemExit(str(_e))
 
     modeller = Modeller(args=_args)

@@ -115,6 +115,8 @@ RULES = (
     (r'eval_test/Reasonable Sample Fraction', RENAME, 'eval_fwd_test/reasonable_frac'),
     (r'Mean mol_energy', RENAME, 'sample/energy_mean'),
     (r'Mean Packing Coeff', RENAME, 'sample/packing_mean'),
+    (r'Packing Below 0\.55 Fraction', RENAME, 'sample/packing_below_0p55_frac'),
+    (r'Packing Below 0\.35 Fraction', RENAME, 'sample/packing_below_0p35_frac'),
     (r'Mean Sample Energy', DETAIL, 'sample/gfn_energy_mean'),
     (r'Mean Sample Reward', DETAIL, 'sample/log_r_mean'),
     (r'Mean (.+)', DETAIL, r'sample/mean_\1'),
@@ -215,8 +217,8 @@ TOP = (
     ('top/tb_err_fwd', ('fwd/tb_err',)),
     ('top/tb_err_bwd', ('bwd/tb_err',)),
     ('top/tb_err_replay', ('replay/tb_err',)),
-    ('top/gap_heldout_mle', ('gap/heldout_mle',)),
-    ('top/gap_test_mle', ('gap/test_random_mle', 'gap/test_mle')),
+    ('top/nll_unseen_crystals_minus_train', ('gap/nll_unseen_crystals_minus_train',)),
+    ('top/nll_new_molecules_minus_train', ('gap/nll_new_molecules_minus_train',)),
 )
 
 #: figures and histogram arrays the crystal trainer does not build (Modeller passes them to eval_figs as `skip` and
