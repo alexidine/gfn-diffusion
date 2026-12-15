@@ -185,7 +185,7 @@ The parameter groups are `forward_policy`, the flow's blocks; `conditions_embedd
 
 ## Owner choices
 
-*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
+- Priorities, 2026-12-15, owner: frame augmentation (`rotate_frames`, `mirror_frames`) is a late polish or a quick test on the crystal runs, not a long arm. Reason given: earlier runs showed marginal benefit at this molecule size, and the model learns the rotation-augmented space quickly.
 
 ## Config keys
 
