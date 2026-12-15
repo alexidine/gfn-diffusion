@@ -44,14 +44,17 @@ STAGES = [
 ]
 TIGHT = (1e-3, 1e-2, 0.05, 0.1)  # Angstrom: tolerances for naming a relaxed minimum
 CHUNK = 25  # crystals relaxed per batch
-UNITS = {'elj': 'raw eLJ units per molecule', 'exp6': 'kJ/mol per molecule', 'exp6_tuned': 'kJ/mol per molecule'}
+UNITS = {'elj': 'raw eLJ units per molecule', 'exp6': 'kJ/mol per molecule', 'exp6_tuned': 'kJ/mol per molecule',
+         'exp6_tuned_sharp': 'kJ/mol per molecule'}
 #: exp-6 energies by name, each the 'exp6' compute with its options: FIT parameters with MMFF charges, or the
 #: parameter set fitted to MACE-CSP (energies/exp6_params/tuned_v2.json, the training potential) with MMFF charges and
-#: the cutoff envelope (owner, 2026-12-14: envelope on for future search and training)
+#: the cutoff envelope (owner, 2026-12-14: envelope on for future search and training), or the same set with the
+#: sharp cutoff the exp6_dec11 training runs and the pool8x6_dec03 store were scored with (envelope null)
 TUNED_V2 = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'energies',
                         'exp6_params', 'tuned_v2.json')
 EXP6 = {'exp6': {'params': 'fit', 'charges': 'mmff'},
-        'exp6_tuned': {'params': TUNED_V2, 'charges': 'mmff', 'envelope': 1.0}}
+        'exp6_tuned': {'params': TUNED_V2, 'charges': 'mmff', 'envelope': 1.0},
+        'exp6_tuned_sharp': {'params': TUNED_V2, 'charges': 'mmff', 'envelope': None}}
 
 
 def target_of(energy):

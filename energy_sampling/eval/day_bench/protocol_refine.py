@@ -110,11 +110,32 @@ def molecules_of(atoms, ref):
     return out, max(rmsd)
 
 
+#: cell angles (deg) the crystal builder keeps: ``clean_cell_parameters`` (mode 'hard', angle_pad 0.6) clips angles to
+#: pi/2 +/- 0.3 pi before any energy call, so a cell outside this range is distorted unless it is reduced first
+ANGLE_RANGE = (36.0, 144.0)
+
+
+def out_of_range(atoms):
+    """True when a cell angle lies outside ``ANGLE_RANGE``."""
+    ang = atoms.cell.cellpar()[3:]
+    return bool((ang < ANGLE_RANGE[0]).any() or (ang > ANGLE_RANGE[1]).any())
+
+
 def reduced(atoms):
-    """A copy of ``atoms`` in its Niggli-reduced cell: the same crystal in another basis, molecule labels kept."""
+    """A copy of ``atoms`` in its Niggli-reduced cell: the same crystal in another basis, molecule labels kept and each
+    labelled molecule rejoined whole by minimum image (the reduction wraps atoms into the new cell)."""
     from ase.build import niggli_reduce
     out = atoms.copy()
     niggli_reduce(out)
+    if 'bb_indices' in out.arrays:
+        labels, z = out.arrays['bb_indices'], out.get_atomic_numbers()
+        frac, cell, pos = out.get_scaled_positions(), np.asarray(out.cell), out.get_positions()
+        for g in np.unique(labels):
+            idx = np.nonzero(labels == g)[0]
+            p = _rejoined(z[idx], frac[idx], cell)
+            if p is not None:
+                pos[idx] = p
+        out.set_positions(pos)
     return out
 
 
@@ -173,6 +194,9 @@ def main():
             row['note'] = f'molecule: {err}'[:100]
             continue
         row['legit'] = True
+        if out_of_range(atoms):  # the builder would clip this cell's angles: build the same crystal in a reduced basis
+            atoms = reduced(atoms)
+            row['note'] = 'cell angle outside the builder range: rebuilt from the Niggli-reduced cell'
         c, residual = p1_crystal(atoms, ref, identifier=row['file'])
         if c is not None and residual > REBUILD_TOL:
             # the same crystal in its Niggli-reduced basis: three of imidazole's Day cells (2026-11-30) rebuilt about

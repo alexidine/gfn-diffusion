@@ -284,3 +284,19 @@ def test_report_colours_are_distinct_per_source():
     c = colours(['random', 'pv_r25_decay', 'mcf', 'MolCrystalFlow', 'long_ctl'])
     assert c['random'] == STYLE['random'] and c['MolCrystalFlow'] == STYLE['MolCrystalFlow']
     assert len(set(c.values())) == len(c)
+
+
+def test_oblique_cell_is_reduced_into_the_builder_range_with_molecules_whole():
+    from eval.day_bench.protocol_refine import ANGLE_RANGE, out_of_range, reduced
+    # a monoclinic cell with beta 158 deg (fowbau's Day QR-14-9823-3 has 158.2): the builder would clip it to 144
+    a_, b_, c_, beta = 23.9, 5.4, 10.8, np.radians(158.2)
+    cell = np.array([[a_, 0, 0], [0, b_, 0], [c_ * np.cos(beta), 0, c_ * np.sin(beta)]])
+    # one two-atom molecule straddling the cell's far corner: whole in Cartesian space, its bond 1.4 A
+    a = Atoms('C2', positions=[[0.5, 0.5, 0.5], [0.5 - 1.4, 0.5, 0.5]], cell=cell, pbc=True)
+    a.arrays['bb_indices'] = np.array([0, 0])
+    assert out_of_range(a)
+    b = reduced(a)
+    ang = b.cell.cellpar()[3:]
+    assert not out_of_range(b) and (ang >= ANGLE_RANGE[0]).all() and (ang <= ANGLE_RANGE[1]).all()
+    assert abs(b.cell.volume - a.cell.volume) < 1e-6
+    assert abs(np.linalg.norm(b.positions[0] - b.positions[1]) - 1.4) < 1e-9   # rejoined, not split by the wrap
