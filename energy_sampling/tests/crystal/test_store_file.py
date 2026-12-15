@@ -120,6 +120,9 @@ def _args(capsys, table, prior_path, space_groups=(14,)):
     a.space_groups, a.z_primes = list(space_groups), [1]
     a.energy_config.crystal_coordinates = 'fd'
     a.energy_config.exp6_smiles = str(table)
+    kw = a.energy_config.exp6_kwargs
+    kw = {} if kw is None else (dict(vars(kw)) if hasattr(kw, '__dict__') else dict(kw))
+    a.energy_config.exp6_kwargs = dict(kw, envelope=None)   # the tiny net is scored with a sharp cutoff
     a.energy_config.temperature = 2.5
     a.prior_path = str(prior_path)
     a.eval_num_samples, a.seed = 4, 0
@@ -194,6 +197,16 @@ def test_loader_seeds_the_file_rows_and_refuses_a_file_that_does_not_rescore(tmp
     m2._store_file_templates(data2)
     with pytest.raises(ValueError, match='miss their stored values'):
         m2._load_store_file(data2)
+
+    # a file whose shards record another exp-6 cutoff switch than the run's: the switch moves E by ~0.03 kT, under
+    # the rescore bar above, so the recorded settings are compared
+    other = dict(part, record={'shards': [{'energy': {'target': 'exp6', 'exp6_kwargs': {'envelope': 1.0}}}]})
+    torch.save(other, tmp_path / 'other.pt')
+    m3 = _modeller(_args(capsys, table, tmp_path / 'other.pt'))
+    data3 = SF.load(str(tmp_path / 'other.pt'))
+    m3._store_file_templates(data3)
+    with pytest.raises(ValueError, match='cutoff switch'):
+        m3._load_store_file(data3)
 
 
 def test_loader_keeps_only_the_runs_space_groups(tmp_path, capsys):

@@ -62,6 +62,8 @@ def exp6_route(cfg, smiles):
     assert cfg['energy_config']['exp6_kwargs']['params'].endswith('tuned_v2.json'), cfg['energy_config']['exp6_kwargs']
     assert cfg['energy_config']['exp6_kwargs']['charges'] == 'mmff', cfg['energy_config']['exp6_kwargs']
     cfg['energy_function'] = 'exp6'
+    # sharp cutoff by design: the pool8x6 store was scored without the switch, and run and store must score one energy
+    cfg['energy_config']['exp6_kwargs']['envelope'] = None
     cfg['energy_config']['exp6_smiles'] = smiles
     nf = cfg['model']['nf']
     assert nf['n_blocks'] == 1 and nf['row_tokens'] == 'prefix' and nf['block_orders'] == 'auto', nf

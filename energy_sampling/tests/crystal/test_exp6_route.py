@@ -14,7 +14,9 @@ What each test would catch:
     only the mol_id buffer and store rows keep, or the SMILES left on the scored batch;
   * a condition molecule without a SMILES, or whose SMILES does not match its geometry, reaching training instead of
     being refused at init (train.py init_identifiers), or the exp6 route accepted without a SMILES table;
-  * the SMILES table's path renaming checkpoints or prior scan caches.
+  * the SMILES table's path renaming checkpoints or prior scan caches;
+  * an exp6 config that leaves the cutoff switch (exp6_kwargs.envelope) unnamed accepted, a sharp cutoff accepted
+    without its warning, an explicit null renaming live sharp runs, or a store file's recorded switch misread.
 
 CPU only. The acridine crystals are MXtalTools' tests/datasets/mini_acridine.pt (skipped when absent).
 
@@ -61,12 +63,19 @@ def _smiles_table(tmp_path, entries):
     return str(path)
 
 
-def _energy(args, **over):
+def _energy(args, declare=True, **over):
+    """MolecularCrystal on args' energy config with `over`; on the exp6 route `declare` names a sharp cutoff
+    (exp6_kwargs.envelope null) when the kwargs leave the envelope out, as the route requires."""
     cfg = {'device': 'cpu', 'energy_function': args.energy_function, 'mlip_path': args.mlip_path,
            'space_groups': args.space_groups, 'z_primes': args.z_primes, 'sg_conditioning': args.sg_conditioning,
            'temperature_conditioning': args.temperature_conditioning, 'zp_conditioning': args.zp_conditioning}
     cfg.update(vars(args.energy_config))
     cfg.update(over)
+    kw = cfg.get('exp6_kwargs')
+    if declare and cfg['energy_function'] == 'exp6':
+        kw = {} if kw is None else (dict(vars(kw)) if hasattr(kw, '__dict__') else dict(kw))
+        kw.setdefault('envelope', None)
+        cfg['exp6_kwargs'] = kw
     return MolecularCrystal(**cfg)
 
 
@@ -150,6 +159,42 @@ def test_exp6_settings_resolve_over_the_defaults_and_refuse_unknown_keys():
     assert exp6_settings({'charges': None, 'envelope': 1.0}) == {'charges': None, 'envelope': 1.0, 'params': 'fit'}
     with pytest.raises(ValueError, match='unknown keys'):
         exp6_settings({'param': 'w99'})
+    # an explicit null envelope is compute_exp6_energy's own default: one energy, one identity
+    assert exp6_settings({'params': 'w99', 'envelope': None}) == exp6_settings({'params': 'w99'})
+
+
+def test_the_exp6_route_requires_a_declared_envelope_and_flags_a_sharp_cutoff(capsys, tmp_path):
+    """Owner 2026-12-14: the cutoff switch is on unless a run is sharp by design. A config that leaves
+    exp6_kwargs.envelope out is refused; an explicit null is accepted with a printed warning and the same problem
+    hash as before the key existed; a width is quiet and its own problem."""
+    args = _args(capsys)
+    args.energy_function = 'exp6'
+    table = _smiles_table(tmp_path, {'X': ACRIDINE_SMILES})
+    with pytest.raises(ValueError, match='envelope is not set'):
+        _energy(args, declare=False, exp6_kwargs={'params': 'fit', 'charges': 'mmff'}, exp6_smiles=table)
+    capsys.readouterr()
+    ef = _energy(args, exp6_kwargs={'params': 'fit', 'charges': 'mmff', 'envelope': None}, exp6_smiles=table)
+    assert 'WARNING exp6 SHARP CUTOFF' in capsys.readouterr().out
+    assert 'envelope' not in ef.exp6_kwargs and 'exp6_envelope' not in ef.analyze_kwargs
+    ef = _energy(args, exp6_kwargs={'params': 'fit', 'charges': 'mmff', 'envelope': 1.0}, exp6_smiles=table)
+    assert 'SHARP CUTOFF' not in capsys.readouterr().out
+    assert ef.analyze_kwargs['exp6_envelope'] == 1.0
+
+    args.energy_config.exp6_kwargs = {'params': 'fit', 'charges': 'mmff'}
+    absent = utils.problem_hash(utils.get_problem_definition(args))
+    args.energy_config.exp6_kwargs = {'params': 'fit', 'charges': 'mmff', 'envelope': None}
+    assert utils.problem_hash(utils.get_problem_definition(args)) == absent   # live sharp runs resume unrenamed
+    args.energy_config.exp6_kwargs = {'params': 'fit', 'charges': 'mmff', 'envelope': 1.0}
+    assert utils.problem_hash(utils.get_problem_definition(args)) != absent
+
+
+def test_a_store_files_recorded_envelope_is_read_per_shard():
+    """store_file.recorded_exp6_envelopes, the set train.py _load_store_file compares with the run's envelope."""
+    import store_file as SF
+    shard = lambda kw: {'energy': {'target': 'exp6', 'exp6_kwargs': kw}}
+    assert SF.recorded_exp6_envelopes({'record': {'shards': [shard({'params': 'fit'})] * 2}}) == {None}
+    assert SF.recorded_exp6_envelopes({'record': {'shards': [shard({'envelope': 1.0}), shard({})]}}) == {1.0, None}
+    assert SF.recorded_exp6_envelopes({'record': {'shards': [{}]}}) == set()
 
 
 def test_misplaced_or_inert_settings_raise(capsys):

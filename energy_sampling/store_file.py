@@ -202,6 +202,13 @@ def finite_rows(data) -> torch.Tensor:
             & torch.isfinite(data['packing']) & (data['packing'] > 0))
 
 
+def recorded_exp6_envelopes(data) -> set:
+    """The exp-6 cutoff switch widths (exp6_kwargs.envelope, None = sharp) the file's shards record their energy under,
+    from each shard record's energy.exp6_kwargs; empty when no shard records an energy."""
+    rec = (data.get('record') or {}).get('shards') or [data.get('record') or {}]
+    return {((r['energy'].get('exp6_kwargs') or {}).get('envelope')) for r in rec if (r or {}).get('energy')}
+
+
 def describe(data) -> str:
     n = int(data['E'].numel())
     return (f"{n:,} rows over {len(data['keys'])} conditions of {len(data['molecules'])} molecules; "

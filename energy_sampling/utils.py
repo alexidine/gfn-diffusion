@@ -630,6 +630,11 @@ def preflight_config(args):
             f"variance heads are learned at one dt; evaluating at another integrates a "
             f"different SDE, and the resulting wass/r2 numbers are a dt artifact rather "
             f"than a measurement of the model.")
+    # the exp6 route names its cutoff switch (energies/molecular_crystal.py::exp6_envelope_declared, which the energy's
+    # constructor also calls): refused here too, so a config check catches it before a launch
+    if getattr(args, 'energy_function', None) == 'exp6':
+        from energies.molecular_crystal import exp6_envelope_declared
+        exp6_envelope_declared(getattr(getattr(args, 'energy_config', None), 'exp6_kwargs', None))
     return args
 
 

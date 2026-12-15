@@ -613,6 +613,7 @@ energy_config:
   exp6_kwargs:
     params: energies/exp6_params/tuned_v2.json
     charges: mmff
+    envelope: null
   exp6_smiles: /scratch/mk8347/data/crystal_datasets/conditional/pool8_nov09/mols/pool8_mols.tsv
   mlip_compile: false
   mlip_edge_chunk_size: null

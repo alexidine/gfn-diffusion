@@ -87,13 +87,29 @@ def _identifiers(batch):
 
 def exp6_settings(value):
     """energy_config.exp6_kwargs resolved: a plain dict (yaml nests dicts as Namespaces) over EXP6_KWARGS_DEFAULT,
-    keys sorted. Raises on a key compute_exp6_energy does not take (EXP6_KWARGS_KEYS)."""
+    keys sorted. Raises on a key compute_exp6_energy does not take (EXP6_KWARGS_KEYS). An `envelope` of None is
+    dropped: it is compute_exp6_energy's own default (a sharp cutoff), so an explicit null and an absent key name one
+    energy and one identity."""
     d = {} if value is None else (dict(vars(value)) if hasattr(value, '__dict__') else dict(value))
     bad = sorted(set(d) - set(EXP6_KWARGS_KEYS))
     if bad:
         raise ValueError(f'energy_config.exp6_kwargs: unknown keys {bad}; the exp6 compute takes {list(EXP6_KWARGS_KEYS)}')
     out = dict(EXP6_KWARGS_DEFAULT, **d)
+    if out.get('envelope', 0) is None:
+        del out['envelope']
     return {k: out[k] for k in sorted(out)}
+
+
+def exp6_envelope_declared(value):
+    """The exp6 route's cutoff switch, which a run must name (owner 2026-12-14: the switch is on unless a run is
+    sharp by design): the envelope width in Angstrom, or None for an explicit `envelope: null`. Raises when
+    exp6_kwargs does not carry the key."""
+    d = {} if value is None else (dict(vars(value)) if hasattr(value, '__dict__') else dict(value))
+    if 'envelope' not in d:
+        raise ValueError("energy_config.exp6_kwargs.envelope is not set: name the exp-6 cutoff switch, a width in "
+                         "Angstrom (1.0 tested), or null for a sharp cutoff by design (its energy steps as every pair "
+                         "crosses the cutoff and its gradient omits the steps); it must match the store the run reads")
+    return d['envelope']
 
 
 def mlip_dispersion_settings(value):
@@ -472,6 +488,10 @@ class MolecularCrystal(BaseSet):
             if abs(float(lj_coeff) - 1.0) > 1e-9:   # read inside compute_eLJ_energy only: inert here
                 raise ValueError(f'energy_config.lj_coeff {lj_coeff!r} on the exp6 route, which is in kJ/mol per '
                                  f'molecule with no correction factor: set it to 1.0')
+            if exp6_envelope_declared(exp6_kwargs) is None:
+                print('WARNING exp6 SHARP CUTOFF: energy_config.exp6_kwargs.envelope is null, so the exp-6 pair '
+                      'energies end sharply at the cutoff (energy steps at every pair crossing; gradients omit them). '
+                      'Sharp is by design only (owner 2026-12-14): the switch is on otherwise', flush=True)
             self.exp6_kwargs = exp6_settings(exp6_kwargs)
             from mxtaltools.analysis.exp6_ff import parameter_set
             parameter_set(self.exp6_kwargs['params'])   # an unknown name or unreadable file raises here, not mid-run

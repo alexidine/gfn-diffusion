@@ -9760,6 +9760,13 @@ class Modeller:
         if targets and targets != {str(self.args.energy_function)}:
             raise ValueError(f"store file {path}: its energies are {sorted(targets)}, this run's energy_function is "
                              f"{self.args.energy_function!r}")
+        if self.args.energy_function == 'exp6':   # the cutoff switch moves E by ~0.03 kT, under the score check's bar
+            run_env = (ef.exp6_kwargs or {}).get('envelope')
+            store_env = store_file.recorded_exp6_envelopes(data)
+            if store_env and store_env != {run_env}:
+                raise ValueError(f"store file {path}: its exp-6 cutoff switch (exp6_kwargs.envelope) is "
+                                 f"{sorted(store_env, key=str)} (None = sharp), this run's is {run_env}: the store "
+                                 f"and the trainer must score one energy")
         t0 = time()
         keys = self._store_file_keys
         r = self._store_file_read(data, keys)
