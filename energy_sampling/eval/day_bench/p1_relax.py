@@ -44,16 +44,28 @@ STAGES = [
 ]
 TIGHT = (1e-3, 1e-2, 0.05, 0.1)  # Angstrom: tolerances for naming a relaxed minimum
 CHUNK = 25  # crystals relaxed per batch
-UNITS = {'elj': 'raw eLJ units per molecule', 'exp6': 'kJ/mol per molecule'}
+UNITS = {'elj': 'raw eLJ units per molecule', 'exp6': 'kJ/mol per molecule', 'exp6_tuned': 'kJ/mol per molecule'}
+#: exp-6 energies by name, each the 'exp6' compute with its options: FIT parameters with MMFF charges, or the
+#: parameter set fitted to MACE-CSP (energies/exp6_params/tuned_v2.json, the training potential) with MMFF charges and
+#: the cutoff envelope (owner, 2026-12-14: envelope on for future search and training)
+TUNED_V2 = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'energies',
+                        'exp6_params', 'tuned_v2.json')
+EXP6 = {'exp6': {'params': 'fit', 'charges': 'mmff'},
+        'exp6_tuned': {'params': TUNED_V2, 'charges': 'mmff', 'envelope': 1.0}}
+
+
+def target_of(energy):
+    """The analysis key that evaluates ``energy``: 'exp6' for every named exp-6 set, else ``energy`` itself."""
+    return 'exp6' if energy in EXP6 else energy
 
 
 def stages_for(energy):
-    """The two stages with ``energy`` as the target: 'elj', or 'exp6' (FIT exp-6 with RDKit MMFF point charges; the
-    key always evaluates the exp-6 pair form, see ``MolCrystalAnalysis.compute_exp6_energy``)."""
-    out = [dict(s, optim_target=energy) for s in STAGES]
-    if energy == 'exp6':
+    """The two stages with ``energy`` as the target: 'elj', or a named exp-6 set (``EXP6``; the key always evaluates
+    the exp-6 pair form, see ``MolCrystalAnalysis.compute_exp6_energy``)."""
+    out = [dict(s, optim_target=target_of(energy)) for s in STAGES]
+    if energy in EXP6:
         for s in out:
-            s['exp6_kwargs'] = {'params': 'fit', 'charges': 'mmff'}
+            s['exp6_kwargs'] = dict(EXP6[energy])
     return out
 
 

@@ -48,7 +48,7 @@ import torch
 from ase.io import read, write
 
 from eval.day_bench.p1_ingest import ingest, make_reference, split_molecules
-from eval.day_bench.p1_relax import STAGES, TIGHT, p1_crystal, stages_for, to_atoms
+from eval.day_bench.p1_relax import STAGES, TIGHT, p1_crystal, stages_for, target_of, to_atoms
 from mxtaltools.crystal_search.crystal_opt_utils import canonicalize_aunit, wrap_centroid
 from mxtaltools.dataset_utils.utils import collate_data_list
 
@@ -69,17 +69,19 @@ def prepare(batch):
 
 
 def energy_grad(b, x, energy='exp6', exp6_kwargs=None):
-    """Target energy per molecule [n], its gradient with respect to ``x`` [n, P], and the cells' T_fc [n, 3, 3]."""
+    """Target energy per molecule [n], its gradient with respect to ``x`` [n, P], and the cells' T_fc [n, 3, 3].
+    ``energy`` is an analysis key or a named exp-6 set (p1_relax.EXP6), evaluated by its key with ``exp6_kwargs``."""
+    key = target_of(energy)
     p = x.clone().requires_grad_(True)
     c = b.clone().detach()
     c.set_cell_parameters(p, skip_box_analysis=True)
     c.clean_cell_parameters(mode='hard', canonicalize_orientations=True)
     zp = int(c.max_z_prime)
     c.aunit_centroid = wrap_centroid(p[:, 6:6 + 3 * zp])
-    out = c.analyze(computes=[energy], cutoff=10, rdf_cutoff=10, supercell_size=10, return_cluster=False, repulsion=1,
+    out = c.analyze(computes=[key], cutoff=10, rdf_cutoff=10, supercell_size=10, return_cluster=False, repulsion=1,
                     surface_padding=0, std_orientation=True, margin=0, elementwise=True, atomwise=False,
                     assign_outputs=False, bins=100, **{f'exp6_{k}': v for k, v in (exp6_kwargs or {}).items()})
-    e = out[energy]
+    e = out[key]
     g, = torch.autograd.grad(e.sum(), p)
     return e.detach().double(), g.detach().double(), c.T_fc.detach().double()
 

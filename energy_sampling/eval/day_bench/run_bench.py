@@ -27,6 +27,7 @@ D = 'D:/crystal_datasets'
 LANDSCAPES = f'{D}/day1000_fitdma/FIT-DMA_Landscapes'
 CORRECTED = 'C:/Users/mikem/Downloads/Delta-ML_Corr_Landscapes.zip'
 STEPS = ('reference', 'reference_refine', 'samples', 'refine', 'score', 'calibrate', 'report')
+THREAD_VARS = ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'NUMEXPR_NUM_THREADS')
 
 
 def samplers(a):
@@ -83,7 +84,7 @@ def plan(a, conformer='<conformer>'):
     if a.calibrate:
         cal = os.path.join(o, 'calibration')
         steps.append(('calibrate', None, os.path.join(cal, 'compack_calibration.csv'),
-                      m + ['eval.day_bench.protocol_compack', npz, cal]))
+                      m + ['eval.day_bench.protocol_compack', npz, cal, '--workers', str(getattr(a, 'threads', 3))]))
         identity = ['--calibration', os.path.join(cal, 'compack_calibration.csv'), '--level', a.level]
     if not identity:
         raise ValueError('identity: pass --tolerance or --calibrate')
@@ -114,6 +115,8 @@ def main():
     ap.add_argument('--panel', default=None,
                     help='level-weighted models: the panel file of their checkpoint (eval/day_bench/level_panel.py)')
     ap.add_argument('--device', default='cuda')
+    ap.add_argument('--threads', type=int, default=3,
+                    help='CPU threads per step (and COMPACK workers): the shared machine allows 3 processes x 3 threads')
     ap.add_argument('--redo', default=None, choices=STEPS)
     ap.add_argument('--dry_run', action='store_true')
     a = ap.parse_args()
@@ -133,8 +136,11 @@ def main():
         if a.dry_run:
             continue
         log = os.path.join(a.out_dir, 'logs', label.replace(':', '_') + '.log')
+        env = dict(os.environ, **{v: str(a.threads) for v in THREAD_VARS})
+        if a.device == 'cpu':
+            env['CUDA_VISIBLE_DEVICES'] = '-1'
         with open(log, 'w', encoding='utf-8') as fh:
-            r = subprocess.run(argv, stdout=fh, stderr=subprocess.STDOUT)
+            r = subprocess.run(argv, stdout=fh, stderr=subprocess.STDOUT, env=env)
         with open(log, encoding='utf-8', errors='replace') as fh:
             tail = [ln.rstrip() for ln in fh if ln.strip() and 'Warning' not in ln and 'warnings.warn' not in ln][-3:]
         print('       ' + '\n       '.join(tail), flush=True)
