@@ -2,19 +2,22 @@
 
 1. The experimental form is the CSD entry ``--refcode`` (Day's table S3 names it). It is compared by COMPACK
    (``compack_endpoints.engine``: 30% / 30 degrees, ``--shell`` molecules) with each of Day's own minima (``ref_all``
-   depth 0, Day's FIT+DMA geometry) in the experimental space group, or with every minimum if none of those matches.
-   The experimental minimum is the one matching the most molecules (then lowest RMSD).
+   depth 0, Day's FIT+DMA geometry) in the experimental space group, then with every other minimum if none of those
+   matches at least ``--match`` molecules (fowbau: space group 11 is absent from Day's set). The experimental minimum is
+   the one matching the most molecules (then lowest RMSD); the run stops if none matches ``--match``.
 2. The experimental mode is that minimum's mode: complete linkage on the reference minima's RDF distances (all space
    groups) cut at the COMPACK-calibrated tolerance (``--level``), as ``protocol_report.modes``.
 3. Per sampler in ``score_all.npz``: a draw finds the experimental form when its endpoint (deepest depth) is valid
    (legit, rebuilt, smallest contact at least ``--clash`` of the Bondi sum) and within the tolerance of a member of the
-   experimental mode, as ``protocol_report.found_matrices``. Reported: hits, raw hits (depth 0), expected draws to the
-   first hit (valid draws / hits), and the energy rank of the best-ranked hit among the sampler's own valid endpoints
-   (1 = its lowest-energy endpoint).
+   experimental mode, as ``protocol_report.found_matrices``; a raw hit (depth 0) needs legit, rebuilt and the raw
+   contact check only. Reported: hits, raw hits, and draws per hit (all draws / hits: an invalid draw costs a draw).
+   RDF hits are a screen only: complete linkage can merge other structures into the experimental mode.
 4. COMPACK check: each sampler's endpoints within ``--margin`` x tolerance of the experimental mode (default: every
    valid endpoint; a 15/20 match at 30% / 30 degrees is looser than the RDF identity cut, and matches were seen out to
-   3.7 x tolerance), nearest first, at most ``--cap``, are compared with the experimental crystal itself. Reported: endpoints compared, endpoints matching
-   at least ``--match`` of the shell, best RMSD.
+   3.7 x tolerance), nearest first, at most ``--cap``, are compared with the experimental crystal itself. Reported:
+   endpoints compared, comparisons with no verdict, endpoints matching at least ``--match`` of the shell, best RMSD.
+   ``exp_recovery_table`` turns the pairs file into the panel table (20/20 and 15/20 rules, intervals, leak flags).
+5. Control (the exp-6 ceiling): Day's experimental minimum relaxed under exp-6, compared with the experimental crystal.
 
 usage (from energy_sampling/, the CSD Python API venv):
     python -m eval.day_bench.exp_recovery PILOT MOL REFCODE OUT_DIR [--shell 20] [--match 15] [--margin inf]
@@ -63,7 +66,7 @@ def _compare(job):
     from eval.day_bench import compack_endpoints as ce
     try:
         n, rmsd = ce.compare(_ENGINE, ce.read(cif), _EXP, key, 'exp')
-        return key, n, rmsd, ''
+        return key, n, rmsd, '' if n is not None else 'timeout or no result'
     except Exception as e:  # unreadable or unperceivable structure: no verdict, recorded
         return key, None, None, f'{type(e).__name__}: {e}'[:120]
 
@@ -116,8 +119,14 @@ def main():
 
     # 1. which of Day's minima is the experimental form
     day_cif = lambda f: os.path.join(md, 'ref_all', 'cifs', f.replace('.extxyz', '.cif'))
-    cand = [i for i in range(len(z['ref_file'])) if z['ref_sg'][i] == exp_sg] or list(range(len(z['ref_file'])))
-    res = run([(i, day_cif(z['ref_file'][i])) for i in cand], a.shell, exp_cif, a.workers)
+    in_sg = [i for i in range(len(z['ref_file'])) if z['ref_sg'][i] == exp_sg]
+    res = run([(i, day_cif(z['ref_file'][i])) for i in in_sg], a.shell, exp_cif, a.workers) if in_sg else []
+    fallback = not any(n is not None and n >= a.match for _, n, _, _ in res)
+    if fallback:
+        rest = [i for i in range(len(z['ref_file'])) if i not in set(in_sg)]
+        print(f'{a.mol}: no Day minimum in space group {exp_sg} matches {a.match}/{a.shell}; comparing the other '
+              f'{len(rest)} minima', flush=True)
+        res += run([(i, day_cif(z['ref_file'][i])) for i in rest], a.shell, exp_cif, a.workers)
     mrows = [dict(minimum=z['ref_file'][i], day_sg=int(z['ref_sg'][i]), mode=int(lab_of[i]),
                   fitdma_rel=f'{z["ref_fitdma_rel"][i]:.2f}', corrected_rel=f'{z["ref_corrected_rel"][i]:.2f}',
                   nmatched='' if n is None else n, rmsd='' if r is None else f'{r:.3f}', error=err)
@@ -127,6 +136,8 @@ def main():
     if not ok:
         raise SystemExit(f'{a.mol}: no Day minimum could be compared with {a.refcode}')
     n_best, neg_rmsd, i_exp = max(ok)
+    if n_best < a.match:
+        raise SystemExit(f'{a.mol}: the best Day minimum matches {a.refcode} at {n_best}/{a.shell} only, below --match')
     mode = lab_of[i_exp]
     members = np.nonzero(lab_of == mode)[0]
     e_exp6 = z['ref_e'][members].min() - z['ref_e'].min()
@@ -142,7 +153,7 @@ def main():
 
     # 3. per sampler: hits on the experimental mode
     deep = int(z['depth'].max())
-    out, jobs, dist, rank_of = [], [], {}, {}
+    out, jobs, dist = [], [], {}
     for lab in sorted(set(z['label'])):
         folder = f'{lab}_refined'
         rows = list(csv.DictReader(open(os.path.join(md, folder, f'refine_{a.energy}.csv'))))
@@ -151,22 +162,21 @@ def main():
         sel = (z['label'] == lab) & (z['depth'] == deep)
         idx = {f: i for f, i in zip(z['fname'][sel], np.nonzero(sel)[0]) if f in valid}
         raw_sel = (z['label'] == lab) & (z['depth'] == 0)
-        raw_idx = {f: i for f, i in zip(z['fname'][raw_sel], np.nonzero(raw_sel)[0])
-                   if f in valid and float(valid[f]['ov_0']) >= a.clash}
+        raw_ok = {r['file'] for r in rows if r['legit'] == 'True' and r['rebuilt'] == 'True'
+                  and float(r['ov_0']) >= a.clash}
+        raw_idx = {f: i for f, i in zip(z['fname'][raw_sel], np.nonzero(raw_sel)[0]) if f in raw_ok}
         d_exp = {f: float(z['D'][i, members].min()) for f, i in idx.items()}
         hits = [f for f, d in d_exp.items() if d <= tol]
         raw_hits = sum(float(z['D'][i, members].min()) <= tol for i in raw_idx.values())
-        order = sorted(idx, key=lambda f: float(valid[f][f'e_{deep}']))
-        rank = {f: k + 1 for k, f in enumerate(order)}
         near = sorted((f for f, d in d_exp.items() if d <= a.margin * tol), key=d_exp.get)[:a.cap]
-        dist.update({(lab, f): d_exp[f] / tol for f in near})
-        rank_of.update({(lab, f): rank[f] for f in near})
+        dist.update({(lab, f): (d_exp[f] / tol, d_exp[f] <= tol) for f in near})
         jobs += [((lab, f), _cif_of(z['path'][idx[f]], cache)) for f in near]
         out.append({'molecule': a.mol, 'refcode': a.refcode, 'experimental space group': exp_sg,
+                    'matched Day minimum': z['ref_file'][i_exp], 'matched Day minimum space group':
+                    int(z['ref_sg'][i_exp]), 'matched outside the experimental space group': fallback,
                     'sampler': lab, 'draws': len(rows), 'valid endpoints': len(idx),
                     'endpoints finding the experimental mode': len(hits), 'raw draws finding it': raw_hits,
-                    'expected draws to first hit': f'{len(idx) / len(hits):.0f}' if hits else '',
-                    'best energy rank of a hit (1 = sampler lowest)': min(rank[f] for f in hits) if hits else '',
+                    'draws per RDF hit (all draws / hits)': f'{len(rows) / len(hits):.0f}' if hits else '',
                     'nearest endpoint distance (tolerance units)': f'{min(d_exp.values()) / tol:.2f}' if d_exp else '',
                     'experimental mode energy above lowest under exp-6 (kJ/mol)': f'{e_exp6:.2f}',
                     'exp-6 ceiling: Day experimental minimum relaxed, molecules matched': '' if n_ceil is None else n_ceil,
@@ -176,7 +186,8 @@ def main():
     pres = run(jobs, a.shell, exp_cif, a.workers) if jobs else []
     prow = []
     for (lab, f), n, r, err in pres:
-        prow.append(dict(sampler=lab, endpoint=f, distance_to_mode_tol_units=f'{dist[(lab, f)]:.2f}', nmatched='' if n is None else n,
+        prow.append(dict(sampler=lab, endpoint=f, distance_to_mode_tol_units=f'{dist[(lab, f)][0]:.2f}',
+                         rdf_hit=dist[(lab, f)][1], nmatched='' if n is None else n,
                          rmsd='' if r is None else f'{r:.3f}', error=err))
     by = {}
     for p in prow:
@@ -184,14 +195,13 @@ def main():
     for o in out:
         ps = by.get(o['sampler'], [])
         m = [p for p in ps if p['nmatched'] != '' and int(p['nmatched']) >= a.match]
-        inside = [p for p in ps if float(p['distance_to_mode_tol_units']) <= 1.0]
+        inside = [p for p in ps if p['rdf_hit']]
         o['COMPACK compared'] = len(ps)
+        o['COMPACK no verdict'] = sum(p['nmatched'] == '' for p in ps)
         o['RDF hits COMPACK-confirmed'] = sum(p in m for p in inside)
         o['near misses (beyond 1 tol) COMPACK-matched'] = sum(p not in inside for p in m)
         o[f'experimental form found (COMPACK >= {a.match}/{a.shell})'] = len(m)
-        o['expected draws to first COMPACK match'] = f'{o["valid endpoints"] / len(m):.0f}' if m else ''
-        o['best energy rank of a COMPACK match (1 = sampler lowest)'] = min((rank_of[(o['sampler'], p['endpoint'])]
-                                                                            for p in m), default='')
+        o['draws per COMPACK match (all draws / matches)'] = f'{o["draws"] / len(m):.0f}' if m else ''
         o['farthest COMPACK match (tolerance units)'] = max((float(p['distance_to_mode_tol_units']) for p in m),
                                                             default='')
         o['COMPACK best RMSD (A)'] = min((float(p['rmsd']) for p in m), default='')
