@@ -2365,8 +2365,47 @@ def test_fresh_boost_moves_rows_to_the_deficit_basin(tmp_path):
     assert bool((ctr[0::2] == ctr[1::2]).all())   # curv pairs share a centre
 
 
+def test_fresh_probe_reads_wider_probes_and_leaves_training_unchanged(tmp_path):
+    """fresh_probe_hi: training (trace, weights) identical to the plain sensor run; one probe per new row
+    (fs_probe_calls = refresh_calls = rows read); the rows read are probes, never stored, made by the store's kick law
+    with hi = fresh_probe_hi on the probe generator (the stored rows keep tb_kick_hi on the training generator)."""
+    import unittest.mock as um
+    tmp = str(tmp_path)
+    kw = dict(FS_KW, tb_kick_hi=1.0, fresh_sense=1, store_diag=1)
+    reads, kicks = [], []
+    orig_read, orig_kick = run.Arm._fs_read, run.Arm.kick_rows
+
+    def read(self, x, cid, mode):
+        reads.append(x.clone())
+        return orig_read(self, x, cid, mode)
+
+    def kick(self, x, law, noise, lo, hi, gen, modes=None, conds=None):
+        fs = getattr(self, '_fs', None)
+        kicks.append((hi, fs is not None and gen is fs.get('gen')))
+        return orig_kick(self, x, law, noise, lo, hi, gen, modes=modes, conds=conds)
+    a, _ = arm(tmp, 'plain', **kw)
+    with um.patch.object(run.Arm, '_fs_read', read), um.patch.object(run.Arm, 'kick_rows', kick):
+        b, _ = arm(tmp, 'probe', fresh_probe_hi=7.746, **kw)
+    assert trace(tmp, 'plain') == trace(tmp, 'probe') and len(trace(tmp, 'probe')) > 0
+    for pa, pb in zip(a.flow_params, b.flow_params):
+        assert torch.equal(pa, pb)
+    last = [r for r in map(json.loads, open(os.path.join(tmp, 'probe', 'metrics.jsonl'))) if r['phase'] == 'tb'][-1]
+    assert last['fs_probe_calls'] == last['refresh_calls'] == last['fs_reads'] > 0
+    plain = [r for r in map(json.loads, open(os.path.join(tmp, 'plain', 'metrics.jsonl'))) if r['phase'] == 'tb'][-1]
+    assert plain['fs_probe_calls'] == 0
+    probe_k = [h for h, g in kicks if g]
+    assert probe_k and all(h == 7.746 for h in probe_k)               # probes: the probe width, probe generator
+    assert 1.0 in {h for h, g in kicks if not g} and max(h for h, g in kicks if not g) < 7.746   # store: narrow
+    assert sum(r.shape[0] for r in reads) == last['fs_reads']
+    st = b._st['X'][:b._st['n']]
+    assert not any(bool((st == p).all(1).any()) for p in torch.cat(reads))   # no probe was stored
+
+
 def test_fresh_refusals():
     for cfg, msg in ((dict(FS_KW, fresh_sense=2), 'fresh_sense 2'),
+                     (dict(FS_KW, fresh_probe_hi=7.0), 'fresh_probe_hi'),
+                     (dict(FS_KW, fresh_sense=1, fresh_probe_hi=-1.0), 'fresh_probe_hi'),
+                     (dict(FS_KW, fresh_sense=1, fresh_probe_hi=0.1), 'must exceed tb_kick_lo'),
                      (dict(SD_KW, fresh_sense=1), 'fresh_sense reads'),
                      (dict(FS_KW, fresh_sense=1, fresh_boost=0.5), 'fresh_boost 0.5'),
                      (dict(FS_KW, fresh_boost=2.0), 'fresh_boost steers'),

@@ -450,6 +450,10 @@ DEFAULTS = dict(
     #                    most (fresh_boost - 1) x the refresh count per live step. 0 = off
     fresh_gap=1.0,   # nats: the deficit a basin must exceed before fresh_boost acts on it
     fresh_rate=0.2,  # fresh_sense: weight of each refresh event's mean d in a basin's average (0 < rate <= 1)
+    fresh_probe_hi=0.0,  # > 0 (needs fresh_sense): the sensor reads probe rows instead of the new stored rows: one per
+    #                    new row, from the same minimum by the store's kick law with tb_kick_hi replaced by this value,
+    #                    on their own generator (training draws unchanged). Probes are never stored or trained on; one
+    #                    energy call each (fs_probe_calls, in neither calls nor stored_calls, like twin_calls). 0 = off
     level_kappa=0.0,  # center 'exact': L(c) = exact log Z(c) + level_kappa (nats)
     head_nf=0,         # > 0: the level head's regression target uses only the first head_nf draws per condition
     knee_mad=0.0,      # > 0 (own-level pooled loss only): each side's knee = knee_mad x its residual scale this step,
@@ -2313,6 +2317,11 @@ class Arm:
             bad.append(f"fresh_gap {c.get('fresh_gap')}: >= 0 nats")
         if not fsk and (fbo, float(c.get('fresh_gap', 1.0)), float(c.get('fresh_rate', 0.2))) != (0.0, 1.0, 0.2):
             bad.append('fresh_boost / fresh_gap / fresh_rate act only with fresh_sense 1')
+        fph = float(c.get('fresh_probe_hi', 0.0))
+        if fph < 0.0 or (fph > 0.0 and not fsk):
+            bad.append(f'fresh_probe_hi {fph}: 0 (off) or > 0 with fresh_sense 1')
+        if fph > 0.0 and not fph > float(c['tb_kick_lo']):
+            bad.append(f"fresh_probe_hi {fph}: must exceed tb_kick_lo {c['tb_kick_lo']}")
         skw = str(c.get('tb_copies_skew', '')).strip()
         if skw:
             try:
@@ -2488,7 +2497,9 @@ class Arm:
         if int(self.cfg.get('fresh_sense', 0)):   # the fresh-row sensor's basins: fixed (a new row keeps an existing
             # row's minimum, so its condition and mode; the key set never changes)
             key = self._st['cid'][:n].long() * SD_STRIDE + self._st['mode'][:n].long()
-            self._fs = {'keys': torch.unique(key), 'reads': 0, 'boost_calls': 0}
+            self._fs = {'keys': torch.unique(key), 'reads': 0, 'boost_calls': 0, 'probe_calls': 0}
+            if float(self.cfg.get('fresh_probe_hi', 0.0)) > 0:   # probes on their own generator: training unchanged
+                self._fs['gen'] = torch.Generator(device=self.dev).manual_seed(43_000 + max(self.cfg['tb_seed'], 0))
             B = self._fs['keys'].numel()
             self._fs['avg'] = torch.full((B,), math.nan, dtype=torch.float64, device=self.dev)
             self._fs['n'] = torch.zeros(B, dtype=torch.long, device=self.dev)
@@ -2600,6 +2611,11 @@ class Arm:
         st['uses'][dst] = 0
         st['last'][dst] = -1
         if getattr(self, '_fs', None) is not None:   # fresh_sense: each new row read once, before training on it
+            if 'gen' in self._fs:   # fresh_probe_hi: read probe rows of the same minima at the probe width instead
+                ph = float(self.cfg['fresh_probe_hi']) * float(self.cfg['tb_reach_mult'])
+                new = self.kick_rows(ctr.double(), law, noise, lo, ph, self._fs['gen'], modes=mode,
+                                     conds=self.C[cid]).float()
+                self._fs['probe_calls'] += new.shape[0]
             self._fs_read(new, cid, mode)
         if k_app:
             st['n'] = n + k_app
@@ -4360,6 +4376,7 @@ class Arm:
                     # energy call each, in stored_calls), basins read, basins asking for extra rows now
                     D_ = self._fs_deficit()
                     extra.update(fs_reads=self._fs['reads'], fs_boost_calls=self._fs['boost_calls'],
+                                 fs_probe_calls=self._fs['probe_calls'],
                                  fs_basins_read=int((self._fs['n'] > 0).sum()),
                                  fs_basins_boosted=int((self._fs_boost() > 0).sum()) if fs_boost else 0,
                                  fs_d_p90=(float(torch.quantile(D_[torch.isfinite(D_)], 0.9))
