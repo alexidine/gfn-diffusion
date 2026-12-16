@@ -27,6 +27,8 @@ Outputs, per source, medians over ``--orders`` random orders of its draws:
   its hits (1 / sum of squared hit shares, each finding draw assigned to its nearest mode) beside the reference's
   Boltzmann effective number;
 - ``protocol_ledger<tag>.csv``: draws, legit, rebuilt, and energy calls to each depth;
+- ``protocol_modes<tag>.csv`` and ``.png``: every window mode (lowest first) with, per source, the draws that found
+  it at the deepest depth and raw;
 - ``protocol_effort<tag>.csv``: per source, the best-depth coverage (window modes and Boltzmann mass) at fixed
   cumulative call counts (``EFFORT_GRID``), for averaging over molecules.
 
@@ -243,7 +245,7 @@ def main():
           f'Boltzmann weight (300 K); reference effective number of modes in the window {neff_ref:.1f}', flush=True)
 
     rng = np.random.default_rng(0)
-    res, found_deep, info = {}, {}, {}
+    res, found_deep, info, hits_of = {}, {}, {}, {}
     for spec in a.sources:
         lab, dirs = spec.split('=', 1)
         rows, folders = [], []
@@ -257,6 +259,7 @@ def main():
         runs = {k: (coverage_runs(F[k], score_win, perms), coverage_runs(F[k], score_mass, perms)) for k in depths}
         res[lab] = dict(runs=runs, cost=cost, perms=perms, n=len(rows))
         found_deep[lab] = F[deep].any(0)
+        hits_of[lab] = (F[deep].sum(0), F[0].sum(0))
         info[lab] = dict(rows=rows, nearest=nearest[deep], zs={int(r['z']) for r in rows if r.get('z', '') != ''})
 
     union = np.zeros_like(win)
@@ -340,6 +343,66 @@ def main():
     draw_surface(os.path.join(a.out_dir, f'protocol_surface{tag}.png'), res, depths, title, a.orders)
     draw_draws(os.path.join(a.out_dir, f'protocol_draws{tag}.png'), res, depths, title, a.orders)
     draw_effort(os.path.join(a.out_dir, f'protocol_effort{tag}.png'), res, depths, title, a.orders)
+    e_mode = np.where(np.isfinite(mt['corrected']), mt['corrected'], mt['fitdma'])
+    wmodes = np.nonzero(win)[0][np.argsort(e_mode[win])]
+    with open(os.path.join(a.out_dir, f'protocol_modes{tag}.csv'), 'w', newline='') as fh:
+        wr = csv.writer(fh)
+        wr.writerow(['mode', 'energy (kJ/mol above Day lowest; corrected, FIT+DMA where none)', 'molecules per primitive cell',
+                     'in the --inside groups'] + [f'{lab}: draws finding it at {deep} steps' for lab in res]
+                    + [f'{lab}: raw draws finding it' for lab in res])
+        for mo in wmodes:
+            wr.writerow([int(mo), f'{e_mode[mo]:.2f}', int(mt['zprim'][mo]), '' if inside is None else bool(inside[mo])]
+                        + [int(hits_of[lab][0][mo]) for lab in res] + [int(hits_of[lab][1][mo]) for lab in res])
+    draw_modes(os.path.join(a.out_dir, f'protocol_modes{tag}.png'), hits_of, wmodes, e_mode, inside, deep, title)
+
+
+def draw_modes(path, hits_of, wmodes, e_mode, inside, deep, title):
+    """Window modes (rows, lowest energy at top) against sources (columns): each cell the number of a source's draws
+    that found the mode after up to ``deep`` steps, a ring where some raw draw already lay on it; with ``inside``, a
+    marker for the modes outside those groups."""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import LinearSegmentedColormap, LogNorm
+    labs = list(hits_of)
+    if not len(wmodes) or not labs:
+        return
+    H = np.array([[hits_of[lab][0][mo] for lab in labs] for mo in wmodes], dtype=float)
+    R = np.array([[hits_of[lab][1][mo] for lab in labs] for mo in wmodes])
+    cmap = LinearSegmentedColormap.from_list('blue', ['#cce3fd', '#519ced', '#1b64be', '#0e3d7e'])
+    h = max(2.5, 0.16 * len(wmodes) + 1.6)
+    fig, ax = plt.subplots(figsize=(max(6.5, 2.6 + 0.75 * len(labs)), h), dpi=160)
+    Hm = np.ma.masked_less(H, 1)
+    im = ax.imshow(Hm, cmap=cmap, norm=LogNorm(vmin=1, vmax=max(2, H.max())), aspect='auto', interpolation='none')
+    ax.set_facecolor('#f4f4f4')
+    for x in np.arange(-0.5, len(labs), 1.0):  # white gaps between cells
+        ax.axvline(x, color='white', lw=2)
+    for y in np.arange(-0.5, len(wmodes), 1.0):
+        ax.axhline(y, color='white', lw=1)
+    yy, xx = np.nonzero(R > 0)
+    ax.scatter(xx, yy, s=14, facecolors='none', edgecolors=INK, linewidths=0.7)
+    ax.set_xticks(range(len(labs)), labs, fontsize=7.5, rotation=30, ha='right')
+    ylab = [f'{e_mode[mo]:+.1f}' + ('  (other group)' if inside is not None and not inside[mo] else '') for mo in wmodes]
+    ax.set_yticks(range(len(wmodes)), ylab, fontsize=6 if len(wmodes) > 40 else 7)
+    ax.tick_params(length=0, colors=INK)
+    for sp in ax.spines.values():
+        sp.set_visible(False)
+    from matplotlib.ticker import FixedLocator, FuncFormatter
+    cb = fig.colorbar(im, ax=ax, fraction=0.04, pad=0.02)
+    top = max(2, int(H.max()))
+    cb.ax.yaxis.set_major_locator(FixedLocator([v for v in (1, 2, 5, 10, 20, 50, 100, 200, 500) if v <= top]))
+    cb.ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f'{v:.0f}'))
+    cb.ax.yaxis.set_minor_locator(FixedLocator([]))
+    cb.ax.tick_params(labelsize=7)
+    cb.set_label(f'draws finding the mode at {deep} steps (log)', fontsize=7.5)
+    ax.set_ylabel('window modes, Day energy above Day\'s lowest (kJ/mol)', fontsize=7.5)
+    ax.set_title(f'Which window modes each source finds\ngrey = never found at {deep} steps; ring = some raw draw '
+                 f'already on it', fontsize=8, loc='left', color=INK)
+    fig.text(0.01, 0.005, title, fontsize=5.5, color=INK, ha='left', va='bottom', wrap=True)
+    fig.tight_layout(rect=(0, 0.05, 1, 1))
+    fig.savefig(path, facecolor='white')
+    plt.close(fig)
+    print(f'figure: {path}')
 
 
 def envelope(r, depths, grid, q):
