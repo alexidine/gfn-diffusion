@@ -186,6 +186,9 @@ The parameter groups are `forward_policy`, the flow's blocks; `conditions_embedd
 ## Owner choices
 
 - Priorities, 2026-12-15, owner: frame augmentation (`rotate_frames`, `mirror_frames`) is a late polish or a quick test on the crystal runs, not a long arm. Reason given: earlier runs showed marginal benefit at this molecule size, and the model learns the rotation-augmented space quickly.
+- Design, 2026-12-16, owner: under `atom_tokens` `'split_pooled'` the molecule reaches the flow only as the two pooled vectors $s$ and $p$ (128 wide each), by design. Reason given: they carry carefully designed kinds of geometric information.
+- Design, 2026-12-16, owner: the level head reads a detached copy of its input, by design.
+- Precision, 2026-12-16, owner: the conditioner's layers in bfloat16 (`cfg:model.nf.tf_fp32` false) are accepted; no issue seen.
 
 ## Config keys
 
