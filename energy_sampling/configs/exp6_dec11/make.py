@@ -465,7 +465,13 @@ CAPMLE_ARMS = {
     'capmle_w1024l12': {'tf_width': 1024, 'tf_layers': 12, 'tf_heads': 16},
     'capmle_bn32': {'cond_bottleneck': 32},
     'capmle_bn8': {'cond_bottleneck': 8},
+    # owner 2026-12-16: every block in the chart's own order, so all three read the prefix row features (under 'auto'
+    # a conditional policy alternates id / rev / permutation and only the id block is typed)
+    'capmle_ord_id3': {'block_orders': 'id,id,id'},
 }
+#: one sbatch per group: capmle_ord_id3 was added after the first six were pushed
+CAPMLE_GROUPS = {'capmle': ['capmle_ctl', 'capmle_deep16', 'capmle_w768', 'capmle_w1024l12', 'capmle_bn32', 'capmle_bn8'],
+                 'capmle_ord': ['capmle_ord_id3']}
 CAPMLE_STEPS = 75000
 CAPMLE_WALL = '12:00:00'
 
@@ -475,6 +481,7 @@ def capmle_arm(store, smiles, name, nf_over, steps=CAPMLE_STEPS):
     nf = cfg['model']['nf']
     assert (nf['tf_width'], nf['tf_layers'], nf['tf_heads']) == (512, 8, 8), nf
     assert not nf.get('cond_bottleneck'), nf.get('cond_bottleneck')
+    assert nf['block_orders'] == 'auto', nf['block_orders']
     nf.update(nf_over)
     cfg['run_name'] = name
     return cfg
@@ -603,9 +610,11 @@ if __name__ == '__main__':
     if a.cap_mle:
         for name, over in CAPMLE_ARMS.items():
             write(capmle_arm(STORE, SMILES, name, over), name=name)
-        (HERE / f'submit_{TAG}_capmle.sbatch').write_text(walled(sbatch(list(CAPMLE_ARMS)), CAPMLE_WALL, RAM_GB),
-                                                          encoding='utf-8', newline='\n')
-        print(f'{", ".join(CAPMLE_ARMS)} and submit_{TAG}_capmle.sbatch in {HERE}')
+        assert sorted(sum(CAPMLE_GROUPS.values(), [])) == sorted(CAPMLE_ARMS), CAPMLE_GROUPS
+        for group, names in CAPMLE_GROUPS.items():
+            (HERE / f'submit_{TAG}_{group}.sbatch').write_text(walled(sbatch(names), CAPMLE_WALL, RAM_GB),
+                                                               encoding='utf-8', newline='\n')
+        print(f'{", ".join(CAPMLE_ARMS)} and submit_{TAG}_{{{",".join(CAPMLE_GROUPS)}}}.sbatch in {HERE}')
     elif a.fork:
         for name, (peak, knees, top) in FORK_ARMS.items():
             write(fork_arm(STORE, SMILES, name, peak, knees, top), name=name)
