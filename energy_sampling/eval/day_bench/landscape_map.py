@@ -11,11 +11,13 @@ distance between two features is the benchmark distance wherever both structures
 a sample of pairs and printed). Writes ``OUT_DIR/<mol>_map.npz``: a 2-D UMAP of the features (Manhattan metric), the
 structure table, and the distance from every raw draw to every Day minimum as Day gave it (``D_raw_day``).
 
-``report`` (the panel; CPU): from each molecule's map file, ``score_all.npz`` and calibration,
+``report`` (the panel; CPU): from each molecule's map file (``--map_dir``, default OUT_DIR), ``score_all.npz`` and
+calibration, with the reference (modes, window) restricted to ``--groups`` (default ``all``: every Day group, the
+benchmark's headline view, owner 2026-12-16; ``2,14,19,61`` = the four groups our models express, the development view),
 - the space group each relaxed draw lands in (spglib on the deepest-depth structure, ``--symprec``) and the share in
-  the four groups;
-- reach (four-group view) counting only draws that land in the four groups, and reach at a fixed number N of such
-  draws (median over random orders), so a sampler that spends draws elsewhere is compared at an equal in-group budget;
+  the four groups our models express (``GROUPS``, whatever ``--groups`` is);
+- reach counting only draws that land in the four groups, and reach at a fixed number N of such draws (median over
+  random orders), so a sampler that spends draws elsewhere is compared at an equal in-group budget;
 - energy-free raw coverage: the share of window modes with a raw draw within r x the identity tolerance of some member
   as Day gave it, for several r, and each raw draw's distance to its nearest Day minimum in tolerance units -- no
   benchmark-energy step anywhere;
@@ -23,7 +25,8 @@ structure table, and the distance from every raw draw to every Day minimum as Da
 
 usage:
     python -m eval.day_bench.landscape_map features PILOT MOL OUT_DIR [--device cuda] [--energy exp6_tuned]
-    python -m eval.day_bench.landscape_map report PILOT OUT_DIR [--mols ...] [--groups 2,14,19,61] [--symprec 0.5]
+    python -m eval.day_bench.landscape_map report PILOT OUT_DIR [--mols ...] [--groups all|2,14,19,61] [--symprec 0.5]
+        [--map_dir DIR]
 """
 import argparse
 import csv
@@ -155,19 +158,21 @@ def landed_group(path, symprec):
 
 def report(a):
     from eval.day_bench import protocol_report as pr
-    groups = [int(g) for g in a.groups.split(',')]
+    ref_groups = None if a.groups == 'all' else [int(g) for g in a.groups.split(',')]
+    groups = list(GROUPS)  # landing: the groups our models express
+    map_dir = a.map_dir or a.out_dir
     os.makedirs(a.out_dir, exist_ok=True)
     land, matched, radius, nearest = [], [], [], []
     for mol in a.mols.split(','):
-        M = {k: v for k, v in np.load(os.path.join(a.out_dir, f'{mol}_map.npz')).items()}
+        M = {k: v for k, v in np.load(os.path.join(map_dir, f'{mol}_map.npz')).items()}
         z = {k: v for k, v in np.load(os.path.join(a.pilot, mol, 'score_all.npz')).items()}
         for k in ('label', 'folder', 'fname'):
             z[k] = z[k].astype(str)
         cal = {r['level']: r for r in csv.DictReader(open(os.path.join(a.pilot, mol, 'calibration',
                                                                        'compack_calibration.csv')))}
         tol = float(cal['15/20']['tolerance'])
-        keep = np.isin(z['ref_sg'], groups)
-        z4 = pr.restrict(z, groups)
+        keep = np.ones(len(z['ref_sg']), dtype=bool) if ref_groups is None else np.isin(z['ref_sg'], ref_groups)
+        z4 = z if ref_groups is None else pr.restrict(z, ref_groups)
         lab_of = pr.modes(z4['D_ref'], tol)
         win = pr.mode_table(z4, lab_of, 8.0)['in_window']
         score = win / win.sum()
@@ -176,6 +181,7 @@ def report(a):
         # the reference files in the map, in score order, to carry mode labels to the map's Day minima
         ref_files = z['ref_file'].astype(str)
         mode_of_file = {f: m for f, m in zip(ref_files[keep], lab_of)}
+        sg_of_file = dict(zip(ref_files, z['ref_sg'].tolist()))
         srcs = sources_of(a.pilot, mol, a.energy)
         map_rows = []
         for lab, d in srcs.items():
@@ -239,9 +245,9 @@ def report(a):
             m = mode_of_file.get(files[i], -1)
             row = dict(molecule=mol, sampler='Day', kind='ref', x=round(float(M['xy'][i, 0]), 3),
                        y=round(float(M['xy'][i, 1]), 3), mode=int(m), in_window=bool(m >= 0 and win[m]),
-                       in_groups=bool(m >= 0))
+                       in_groups=bool(m >= 0 and sg_of_file.get(files[i]) in groups))
             map_rows.append(row)
-        # reference row: how far exp-6 relaxation moves Day's own minima (four groups), in tolerance units -- the
+        # reference row: how far exp-6 relaxation moves Day's own minima (the --groups minima), in tolerance units -- the
         # distance at which a perfect exp-6 sampler would sit from Day's minima as Day gave them
         day_files = files[kind == 'day']
         sel4 = np.array([mode_of_file.get(f, -1) >= 0 for f in day_files])
@@ -370,7 +376,8 @@ def main():
     r = sub.add_parser('report')
     r.add_argument('pilot'), r.add_argument('out_dir')
     r.add_argument('--mols', default='dihixl,dunven,fowbau,lijfug,mexcup,xdhurc')
-    r.add_argument('--groups', default='2,14,19,61'), r.add_argument('--symprec', type=float, default=0.5)
+    r.add_argument('--groups', default='all'), r.add_argument('--symprec', type=float, default=0.5)
+    r.add_argument('--map_dir', default=None)
     r.add_argument('--energy', default='exp6_tuned')
     a = ap.parse_args()
     features(a) if a.cmd == 'features' else report(a)

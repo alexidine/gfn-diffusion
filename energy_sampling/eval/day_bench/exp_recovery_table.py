@@ -15,6 +15,14 @@ endpoint compared with the experimental crystal by COMPACK at 30% / 30 degrees, 
   PackFlow ``data/refcodes``); unknown where the list is not public.
 - the exp-6 ceiling (Day's experimental minimum relaxed under exp-6, against the experimental crystal) and flags for
   molecules where the reference itself is weak.
+- a reference, order of magnitude only: the draws per match an exact Boltzmann sampler of exp-6 would need, with our
+  model's space-group split and temperature (``long_f30/allocation.json``): sum over space groups of share x
+  (Boltzmann weight of the matching minima in that group / weight of all Day minima in that group), each minimum
+  weighted by its exp-6 energy after relaxation (``score_all.npz`` ref_e). Matching minima = Day minima whose exp-6
+  relaxed structure itself overlays the experimental crystal at the rule's molecule count
+  (``exp_recovery_minima`` -> exp_<mol>_minima_relaxed.csv), so the reference counts the same event as a sampler's
+  matches. Day's minima only, no vibrational entropy, a basin several Day minima relax into counted once per minimum;
+  the band shifts the matching minima's energies by -1 and +1 kJ/mol.
 
 usage (from energy_sampling/):
     python -m eval.day_bench.exp_recovery_table PILOT OUT_DIR
@@ -27,8 +35,11 @@ import glob
 import os
 import re
 
+import json
+
 import numpy as np
 from scipy.stats import beta
+
 
 CLARI_SPLIT = {'clari-h', 'clari-m', 'crystaf', 'packora'}  # trained on the Clari CSD split: all six panel molecules
 PACKFLOW_HELD_OUT = {'fowbau', 'xdhurc'}  # absent from PackFlow's data/refcodes splits
@@ -59,6 +70,36 @@ def per_match(n, k):
     return (n / k if k else np.inf), 1 / hi_p, (1 / lo_p if lo_p > 0 else np.inf)
 
 
+def boltzmann_reference(pilot, mol, matched, shift=0.0):
+    """Probability per draw that an exact exp-6 Boltzmann sampler with our space-group split ends in one of the Day
+    minima named in ``matched`` (their energies shifted by ``shift`` kJ/mol)."""
+    md = os.path.join(pilot, mol)
+    alloc = json.load(open(os.path.join(md, 'long_f30', 'allocation.json')))
+    kt = float(alloc['temperature'])
+    n = sum(alloc['counts'].values())
+    z = np.load(os.path.join(md, 'score_all.npz'))
+    mem = np.isin(z['ref_file'].astype(str), list(matched))
+    e = z['ref_e'] - z['ref_e'].min() + shift * mem
+    w = np.exp(-e / kt)
+    p = 0.0
+    for g, c in alloc['counts'].items():
+        k = z['ref_sg'] == int(g)
+        if w[k].sum() > 0:
+            p += c / n * w[k & mem].sum() / w[k].sum()
+    return p
+
+
+def reference_cells(pilot, out_dir, mol):
+    """{rule: (draws per match, low, high)} for the 20/20 and 15/20 rules; low/high from the -1/+1 kJ/mol shifts."""
+    rows = list(csv.DictReader(open(os.path.join(out_dir, f'exp_{mol}_minima_relaxed.csv'))))
+    out = {}
+    for rule in (20, 15):
+        matched = {r['minimum'] for r in rows if r['nmatched'] != '' and int(r['nmatched']) >= rule}
+        ps = [boltzmann_reference(pilot, mol, matched, sh) for sh in (0.0, -1.0, 1.0)]
+        out[rule] = tuple((1 / p if p > 0 else np.inf) for p in ps)
+    return out
+
+
 def fmt(x):
     return '' if not np.isfinite(x) else f'{x:.0f}' if x >= 10 else f'{x:.1f}'
 
@@ -71,7 +112,7 @@ def main():
     a = ap.parse_args()
     out = []
     for f in sorted(glob.glob(os.path.join(a.out_dir, 'exp_*.csv'))):
-        if f.endswith(('_minima.csv', '_pairs.csv', '_panel.csv')):
+        if f.endswith(('_minima.csv', '_pairs.csv', '_panel.csv', '_minima_relaxed.csv')):
             continue
         mol = os.path.basename(f)[4:-4]
         rows = list(csv.DictReader(open(f)))
@@ -81,6 +122,7 @@ def main():
         z = np.load(os.path.join(a.pilot, mol, 'score_all.npz'))
         zprim = int(z['ref_zprim'][list(z['ref_file'].astype(str)).index(best['minimum'])])
         exp_sg = int(rows[0]['experimental space group'])
+        ref = reference_cells(a.pilot, a.out_dir, mol)
         for r in rows:
             s = r['sampler']
             refine = list(csv.DictReader(open(os.path.join(a.pilot, mol, f'{s}_refined', f'refine_{a.energy}.csv'))))
@@ -114,6 +156,10 @@ def main():
                 f"{r.get('exp-6 ceiling: Day experimental minimum relaxed, molecules matched', '')}/"
                 f"{r.get('exp-6 ceiling RMSD (A)', '')}")
             row['flag'] = FLAGS.get(mol, '')
+            for rule in (20, 15):
+                v, lo, hi = ref[rule]
+                row[f'exact exp-6 sampler, our split: draws per {rule}/20 match (-1 to +1 kJ/mol)'] = (
+                    'no matching minimum' if not np.isfinite(v) else f'{fmt(v)} ({fmt(lo)}-{fmt(hi)})')
             out.append(row)
     path = os.path.join(a.out_dir, 'exp_recovery_panel.csv')
     with open(path, 'w', newline='') as fh:
@@ -137,6 +183,11 @@ def main():
             cells.append(f"{o['found (20/20 molecules)']}({o['found (>= 15/20 molecules)']}) "
                          f"{o['draws per match, 20/20']}[{o['draws per match, 20/20, 95% interval']}]{mark}".ljust(24))
         print(s.ljust(10) + ''.join(cells))
+    print('reference: exact exp-6 Boltzmann sampler with our split, draws per match at 20/20 [15/20], band -1/+1 kJ/mol')
+    for m in mols:
+        o = [x for x in out if x['molecule'] == m][0]
+        print(f"  {m}: {o['exact exp-6 sampler, our split: draws per 20/20 match (-1 to +1 kJ/mol)']} "
+              f"[{o['exact exp-6 sampler, our split: draws per 15/20 match (-1 to +1 kJ/mol)']}]")
     for m in mols:
         if FLAGS.get(m):
             print(f'  {m}: {FLAGS[m]}')

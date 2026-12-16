@@ -1,13 +1,15 @@
 """Panel summary of the Day benchmark: every sampler over every panel molecule, from each molecule's
-``protocol_report`` outputs (``report_4groups``: the reference restricted to the four groups our models express;
-``report_allgroups``: all of Day's groups, with reach inside and outside the four) and ``protocol_refine`` records.
+``protocol_report`` outputs (``report_allgroups``: all of Day's groups, with reach inside and outside the four;
+``report_4groups``: the reference restricted to the four groups our models express) and ``protocol_refine`` records.
+``--view`` picks the view behind the scorecard, reach and effort outputs: ``allgroups`` (the default: the benchmark's
+headline, owner 2026-12-16) or ``4groups`` (the parallel development view of our models' reachable set).
 
 Writes OUT_DIR/
-  panel_scorecard.csv and .md  one row per sampler: molecules scored, then medians over molecules of the four-group
-                               view's topline (reach and raw coverage of window modes, severe-overlap share, energy of
+  panel_scorecard.csv and .md  one row per sampler: molecules scored, then medians over molecules of the --view
+                               topline (reach and raw coverage of window modes, severe-overlap share, energy of
                                raw and relaxed draws above the lowest reference minimum, effective modes among hits,
                                Boltzmann mass reached, calls to half the window modes), and the leak flag;
-  panel_reach.csv              reach at the deepest depth per sampler and molecule (four-group view);
+  panel_reach.csv              reach at the deepest depth per sampler and molecule (--view);
   fig_reach.png                that matrix as a heat map, numbers in the cells;
   fig_effort.png               median over molecules of window-mode coverage against cumulative energy calls;
   fig_energy.png               raw and relaxed energies above the lowest reference minimum, every draw of every molecule;
@@ -24,6 +26,10 @@ import os
 
 import numpy as np
 
+#: the view behind the scorecard, reach and effort outputs; set from --view in main
+VIEW = 'allgroups'
+VIEW_LABEL = {'allgroups': "all of Day's groups", '4groups': 'four-group view'}
+
 from eval.day_bench.protocol_report import INK, GRID, colours
 
 #: the order samplers are listed in: ours first, then the published generators, then the random baselines
@@ -38,7 +44,7 @@ NAMES = {'long_f30': 'ours: long_f30', 'long_ctl': 'ours: long_ctl', 'long_T5_wa
 #: (bar the held-out families); 'no' = none of Day's molecules in our pool; 'unknown' = no split list released
 LEAK = {'long_f30': 'no', 'long_ctl': 'no', 'long_T5_wall': 'no', 'pv_r25_decay': 'no', 'packora': 'yes (Clari split)',
         'crystaf': 'yes (Clari split, inferred)', 'clari-h': 'yes (Clari split)', 'clari-m': 'yes (Clari split)',
-        'mcf': 'unknown', 'sala': 'unknown (no split list)', 'packflow': 'per refcode (list shipped, unchecked)',
+        'mcf': 'unknown', 'sala': 'unknown (no split list)', 'packflow': 'yes on 4 of 6 (fowbau, xdhurc held out; data/refcodes)',
         'random': 'n/a', 'pyxtal': 'n/a'}
 
 
@@ -67,10 +73,10 @@ def load(pilot, mols, tag, energy):
             p = os.path.join(pilot, m, f'report_{view}', f'protocol_topline{tag}.csv')
             if os.path.exists(p):
                 top[view][m] = {r['source']: r for r in read_csv(p)}
-        p = os.path.join(pilot, m, 'report_4groups', f'protocol_effort{tag}.csv')
+        p = os.path.join(pilot, m, f'report_{VIEW}', f'protocol_effort{tag}.csv')
         if os.path.exists(p):
             effort[m] = {(r['source'], r['share']): r for r in read_csv(p)}
-            led = os.path.join(pilot, m, 'report_4groups', f'protocol_ledger{tag}.csv')
+            led = os.path.join(pilot, m, f'report_{VIEW}', f'protocol_ledger{tag}.csv')
             if os.path.exists(led):  # the calls each source spent at its deepest depth: where its effort curve ends
                 for r in read_csv(led):
                     k = max((c for c in r if c.startswith('calls to depth ')), key=lambda c: int(c.split()[-1]))
@@ -155,8 +161,10 @@ def write_tables(out, rows, reach, samplers, mols, deep):
         return f'{v:,.0f}' if abs(v) >= 100 else f'{v:.1f}'
     lines = ['| ' + ' | '.join(keys) + ' |', '|' + '---|' * len(keys)]
     lines += ['| ' + ' | '.join(fmt(r[k]) for k in keys) + ' |' for r in rows]
-    caption = (f'*Medians over the panel molecules each sampler has been scored on (column "molecules"), four-group '
-               f'view: Day\'s minima in P-1, P2_1/c, P2_12_12_1 and Pbca, relaxed under tuned exp-6; window = within 8 '
+    scope = ('four-group view: Day\'s minima in P-1, P2_1/c, P2_12_12_1 and Pbca' if VIEW == '4groups'
+             else 'all of Day\'s space groups')
+    caption = (f'*Medians over the panel molecules each sampler has been scored on (column "molecules"), {scope}, '
+               f'minima relaxed under tuned exp-6; window = within 8 '
                f'kJ/mol of Day\'s lowest under both of Day\'s rankings; identity = RDF distance at the COMPACK-calibrated '
                f'tolerance per molecule (15 of 20 molecules matched, P = 0.9). Reach = share of window modes found by '
                f'any draw after up to {deep} optimisation steps; raw = before any step. Energies are per molecule, '
@@ -165,7 +173,7 @@ def write_tables(out, rows, reach, samplers, mols, deep):
     open(os.path.join(out, 'panel_scorecard.md'), 'w', encoding='utf-8').write(caption + '\n\n' + '\n'.join(lines) + '\n')
     with open(os.path.join(out, 'panel_reach.csv'), 'w', newline='') as fh:
         w = csv.writer(fh)
-        w.writerow([f'reach at {deep} steps (% of window modes, four-group view)'] + mols)
+        w.writerow([f'reach at {deep} steps (% of window modes, {VIEW_LABEL[VIEW]})'] + mols)
         for lab in samplers:
             w.writerow([NAMES.get(lab, lab)] + [('' if np.isnan(reach[lab][m]) else f'{reach[lab][m]:.1f}') for m in mols])
 
@@ -193,7 +201,7 @@ def fig_reach(out, reach, samplers, mols, deep):
     cb = fig.colorbar(im, ax=ax, fraction=0.035, pad=0.02)
     cb.ax.tick_params(labelsize=7)
     cb.set_label('% of window modes', fontsize=7.5)
-    ax.set_title(f'Reach at {deep} steps: share of Day\'s window modes found (four-group view; – = not scored)',
+    ax.set_title(f'Reach at {deep} steps: share of Day\'s window modes found ({VIEW_LABEL[VIEW]}; – = not scored)',
                  fontsize=8.5, loc='left', color=INK)
     fig.tight_layout()
     p = os.path.join(out, 'fig_reach.png')
@@ -268,7 +276,7 @@ def fig_effort(out, effort, samplers, mols):
     ax.set_xlabel('energy-and-gradient calls, cumulative over draws (log scale)\ndot at left = raw draws, no calls; '
                   'bar = median calls spent over molecules; line ends at the most any molecule spent', fontsize=8)
     ax.set_ylabel('window modes found (% , median over molecules)', fontsize=8)
-    ax.set_title('Coverage against optimisation effort, four-group view; best depth at each call count; '
+    ax.set_title(f'Coverage against optimisation effort, {VIEW_LABEL[VIEW]}; best depth at each call count; '
                  '(n) = molecules', fontsize=8.5, loc='left', color=INK)
     fig.tight_layout()
     p = os.path.join(out, 'fig_effort.png')
@@ -396,8 +404,8 @@ def write_dash(out, pilot, mols, tag, rows, top, effort, energies, samplers, dee
     put('scorecard.csv', list(sc[0]) if sc else ['sampler'], sc)
 
     key = f'reach at {deep} steps (% of window modes)'
-    rr = [dict(sampler=NAMES.get(lab, lab), molecule=m, reach=f(num(top['4groups'][m][lab][key])))
-          for lab in samplers for m in mols if lab in top['4groups'].get(m, {})]
+    rr = [dict(sampler=NAMES.get(lab, lab), molecule=m, reach=f(num(top[VIEW][m][lab][key])))
+          for lab in samplers for m in mols if lab in top[VIEW].get(m, {})]
     put('reach.csv', ['sampler', 'molecule', 'reach'], rr)
 
     er = []
@@ -472,13 +480,16 @@ def main():
     ap.add_argument('--tag', default='_15of20')
     ap.add_argument('--energy', default='exp6_tuned')
     ap.add_argument('--dash', action='store_true', help='also write the dashboard CSVs to OUT_DIR/dash')
+    ap.add_argument('--view', default='allgroups', choices=('allgroups', '4groups'))
     a = ap.parse_args()
+    global VIEW
+    VIEW = a.view
     mols = a.mols.split(',')
     top, effort, energies = load(a.pilot, mols, a.tag, a.energy)
-    samplers = sorted({s for m in mols for s in top['4groups'].get(m, {})}, key=order_key)
-    rows, deep = scorecard(top['4groups'], samplers, mols)
+    samplers = sorted({s for m in mols for s in top[VIEW].get(m, {})}, key=order_key)
+    rows, deep = scorecard(top[VIEW], samplers, mols)
     deep_key = f'reach at {deep} steps (% of window modes)'
-    reach = {lab: {m: num(top['4groups'].get(m, {}).get(lab, {}).get(deep_key)) for m in mols} for lab in samplers}
+    reach = {lab: {m: num(top[VIEW].get(m, {}).get(lab, {}).get(deep_key)) for m in mols} for lab in samplers}
     write_tables(a.out_dir, rows, reach, samplers, mols, deep)
     for p in (fig_reach(a.out_dir, reach, samplers, mols, deep), fig_effort(a.out_dir, effort, samplers, mols),
               fig_energy(a.out_dir, energies, samplers, mols), fig_groups(a.out_dir, top['allgroups'], samplers, mols)):

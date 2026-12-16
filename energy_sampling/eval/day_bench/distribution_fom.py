@@ -1,7 +1,8 @@
 """Distribution-level figures of merit for the Day benchmark panel: how far a sampler's draws, as a whole, are from
-Day's Boltzmann distribution over the four-group minima, in the benchmark's own RDF distance.
+Day's Boltzmann distribution over the minima of ``--groups``, in the benchmark's own RDF distance.
 
-Target: Day's four-group minima (P-1, P2_1/c, P2_1 2_1 2_1, Pbca), each weighted exp(-E/kT) at 300 K with Day's energy
+Target: Day's minima in ``--groups`` (default ``all``, the benchmark's headline view, owner 2026-12-16; ``2,14,19,61``
+= the four groups our models express, the development view), each weighted exp(-E/kT) at 300 K with Day's energy
 (the Delta-ML corrected one where it exists, FIT+DMA otherwise) -- no benchmark energy in the weights. Draws: every
 rebuilt draw of the sampler, equal weight. Three stages:
 - ``raw vs Day``: raw draws against the minima as Day gave them (``landscape_map``'s ``D_raw_day``; no exp-6 anywhere);
@@ -12,7 +13,7 @@ Per stage: W1 = the earth mover's distance between the two weighted point sets w
 any minimum and probability mass the draws leave uncovered; precision = share of draws within one tolerance of some
 minimum; recall = Boltzmann mass of minima with a draw within one tolerance.
 
-``--coverage OUT2_CSV`` also writes per sampler and molecule the coverage measures, over the four-group window modes
+``--coverage OUT2_CSV`` also writes per sampler and molecule the coverage measures, over the window modes of ``--groups``
 (equal weight per mode), that separate "does it miss modes" from per-draw quality:
 - observed reach after relaxation (window modes with at least one relaxed draw within the tolerance);
 - asymptotic reach: Chao2, the bias-corrected incidence-based richness estimate (each draw a sample, each found mode an
@@ -28,6 +29,7 @@ minimum; recall = Boltzmann mass of minima with a draw within one tolerance.
 
 usage:
     python -m eval.day_bench.distribution_fom PILOT MAP_DIR OUT_CSV [--mols ...] [--coverage OUT2_CSV]
+        [--groups all|2,14,19,61]
 """
 import argparse
 import csv
@@ -35,7 +37,6 @@ import os
 
 import numpy as np
 
-GROUPS = (2, 14, 19, 61)
 KT = 0.0083144626 * 300  # kJ/mol
 
 
@@ -45,7 +46,9 @@ def main():
     ap.add_argument('pilot'), ap.add_argument('map_dir'), ap.add_argument('out_csv')
     ap.add_argument('--mols', default='dihixl,dunven,fowbau,lijfug,mexcup,xdhurc')
     ap.add_argument('--coverage', default=None)
+    ap.add_argument('--groups', default='all', help="'all' or a comma list of space-group numbers")
     a = ap.parse_args()
+    groups = None if a.groups == 'all' else [int(g) for g in a.groups.split(',')]
     from eval.day_bench import protocol_report as pr
     out, cov_rows = [], []
     for mol in a.mols.split(','):
@@ -54,7 +57,7 @@ def main():
         cal = {r['level']: r for r in csv.DictReader(open(os.path.join(a.pilot, mol, 'calibration',
                                                                        'compack_calibration.csv')))}
         tol = float(cal['15/20']['tolerance'])
-        keep = np.isin(z['ref_sg'], GROUPS)
+        keep = np.ones(len(z['ref_sg']), dtype=bool) if groups is None else np.isin(z['ref_sg'], groups)
         e = np.where(np.isfinite(z['ref_corrected_rel']), z['ref_corrected_rel'], z['ref_fitdma_rel'])[keep]
         w = np.exp(-(e - e.min()) / KT)
         w = w / w.sum()
@@ -82,7 +85,7 @@ def main():
             zd = {k: v for k, v in z.items()}
             for k in ('label', 'folder', 'fname'):
                 zd[k] = zd[k].astype(str)
-            z4 = pr.restrict(zd, GROUPS)
+            z4 = zd if groups is None else pr.restrict(zd, groups)
             lab_of = pr.modes(z4['D_ref'], tol)
             win = pr.mode_table(z4, lab_of, 8.0)['in_window']
             wmodes = np.where(win)[0]
