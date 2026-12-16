@@ -453,6 +453,33 @@ def fork_arm(store, smiles, name, peak, knees, top, steps=CAP_STEPS):
     return cfg
 
 
+#: the capacity MLE leg (--cap-mle, owner 2026-12-16): fresh MLE arms of the production recipe (mle()) with one
+#: model.nf change each, all at batch 1000 and the held MLE LR, so a wall cut ends no schedule early. Each arm runs
+#: until CAPMLE_STEPS or the CAPMLE_WALL job limit, whichever comes first (no trainer wall stop: a wall-cut arm keeps
+#: its archives every archive_period steps); read at matched steps and at matched wall. capmle_ctl is the control and a
+#: replicate of the dec11 mle run. Width arms keep 64 dims per head.
+CAPMLE_ARMS = {
+    'capmle_ctl': {},
+    'capmle_deep16': {'tf_layers': 16},
+    'capmle_w768': {'tf_width': 768, 'tf_heads': 12},
+    'capmle_w1024l12': {'tf_width': 1024, 'tf_layers': 12, 'tf_heads': 16},
+    'capmle_bn32': {'cond_bottleneck': 32},
+    'capmle_bn8': {'cond_bottleneck': 8},
+}
+CAPMLE_STEPS = 75000
+CAPMLE_WALL = '12:00:00'
+
+
+def capmle_arm(store, smiles, name, nf_over, steps=CAPMLE_STEPS):
+    cfg = mle(store, smiles, mle_steps=steps)
+    nf = cfg['model']['nf']
+    assert (nf['tf_width'], nf['tf_layers'], nf['tf_heads']) == (512, 8, 8), nf
+    assert not nf.get('cond_bottleneck'), nf.get('cond_bottleneck')
+    nf.update(nf_over)
+    cfg['run_name'] = name
+    return cfg
+
+
 def resume_of(cfg, running):
     """The requeue twin of an arm: a full load of this run's own running checkpoint `running`, named, so a missing
     file raises at load (continue_from_checkpoint without a name starts fresh when no matching file is found)."""
@@ -570,8 +597,16 @@ if __name__ == '__main__':
                    'submit_exp6_dec11_cap.sbatch), loading a copy of long_ctl\'s running checkpoint made at job start')
     p.add_argument('--fork', action='store_true', help='cluster: write the plateau forks FORK_ARMS (fork_*.yaml, '
                    'submit_exp6_dec11_<group>.sbatch per FORK_GROUPS), loading capall\'s start CAP_SOURCE')
+    p.add_argument('--cap-mle', action='store_true', help='cluster: write the capacity MLE leg CAPMLE_ARMS '
+                   '(capmle_*.yaml, submit_exp6_dec11_capmle.sbatch, wall CAPMLE_WALL), fresh MLE from scratch')
     a = p.parse_args()
-    if a.fork:
+    if a.cap_mle:
+        for name, over in CAPMLE_ARMS.items():
+            write(capmle_arm(STORE, SMILES, name, over), name=name)
+        (HERE / f'submit_{TAG}_capmle.sbatch').write_text(walled(sbatch(list(CAPMLE_ARMS)), CAPMLE_WALL, RAM_GB),
+                                                          encoding='utf-8', newline='\n')
+        print(f'{", ".join(CAPMLE_ARMS)} and submit_{TAG}_capmle.sbatch in {HERE}')
+    elif a.fork:
         for name, (peak, knees, top) in FORK_ARMS.items():
             write(fork_arm(STORE, SMILES, name, peak, knees, top), name=name)
         for group, names in FORK_GROUPS.items():
