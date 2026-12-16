@@ -11,7 +11,7 @@ mover's distance), computed on the device in blocks against the reference only. 
 
 usage (licensed CSD Python API; GPU):
     python -m eval.day_bench.protocol_score OUT_NPZ REFCODE REF_DIR LABEL=DIR[+DIR...] [LABEL=DIR ...]
-        [--conformer SPEC] [--energy exp6] [--device cuda]
+        [--conformer SPEC] [--energy exp6] [--device cuda] [--vram 0.3]
 
 Writes OUT_NPZ: ``D`` [structures, minima], ``D_ref`` [minima, minima], per structure ``label``, ``folder``, ``depth``,
 ``fname``, ``path``; per minimum ``ref_file``, ``ref_fitdma_rel`` and ``ref_corrected_rel`` (kJ/mol above the
@@ -47,13 +47,14 @@ def main():
     ap.add_argument('--conformer', default=None)
     ap.add_argument('--energy', default='exp6')
     ap.add_argument('--device', default='cuda')
+    ap.add_argument('--vram', type=float, default=0.3, help='share of GPU memory this process may use')
     a = ap.parse_args()
     conformer = a.conformer or open(os.path.join(a.ref_dir, 'conformer.txt')).read().strip()
     from ccdc import io as ccdc_io
     from eval.day_bench.day_landscape import load_reference
     torch.set_num_threads(2)
     if str(a.device).startswith('cuda'):
-        torch.cuda.set_per_process_memory_fraction(0.3)
+        torch.cuda.set_per_process_memory_fraction(a.vram)
     ref = load_reference(a.refcode, conformer, ccdc_io.EntryReader('CSD'))
 
     day = {r['file']: r for r in csv.DictReader(open(os.path.join(a.ref_dir, 'reference.csv')))}
