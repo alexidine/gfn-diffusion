@@ -403,13 +403,19 @@ def cap_arm(store, smiles, name, n_mol, steps=CAP_STEPS):
 #: the plateau forks (--fork, owner 2026-12-16): capall with one knob changed, so the finished capall run is every
 #: arm's control: the same start (CAP_SOURCE, which must already exist: FORK_PREFLIGHT refuses to make a fresh copy,
 #: a later start than capall's), CAP_STEPS steps, the gradient noise probe on. Per arm: peak TB LR (absolute, ramped
-#: as tb_schedule) and Huber knees in nats overriding TB_KNEES. Per group, one sbatch.
+#: as tb_schedule), Huber knees in nats overriding TB_KNEES, and top-level config keys set (the optimizer group: capall
+#: is SOAP at config_invariants.SOAP_DEFAULTS; adam is torch Adam at its default betas 0.9 / 0.999). Per group, one
+#: sbatch.
 FORK_ARMS = {
-    'fork_lr2e-6': (2e-6, {}),
-    'fork_knee_replay5': (LONG_PEAK, {'replay': 5.0}),
-    'fork_knee_bwd25': (LONG_PEAK, {'bwd': 25.0}),
+    'fork_lr2e-6': (2e-6, {}, {}),
+    'fork_knee_replay5': (LONG_PEAK, {'replay': 5.0}, {}),
+    'fork_knee_bwd25': (LONG_PEAK, {'bwd': 25.0}, {}),
+    'fork_adam': (LONG_PEAK, {}, {'optimizer': 'adam'}),
+    'fork_soap_b2_99': (LONG_PEAK, {}, {'soap': {'betas': [0.95, 0.99]}}),
+    'fork_soap_f10': (LONG_PEAK, {}, {'soap': {'precondition_frequency': 10}}),
 }
-FORK_GROUPS = {'fork_lr': ['fork_lr2e-6'], 'fork_knee': ['fork_knee_replay5', 'fork_knee_bwd25']}
+FORK_GROUPS = {'fork_lr': ['fork_lr2e-6'], 'fork_knee': ['fork_knee_replay5', 'fork_knee_bwd25'],
+               'fork_opt': ['fork_adam', 'fork_soap_b2_99', 'fork_soap_f10']}
 FORK_PREFLIGHT = """if ! grep -q 'def _grad_noise_probe' ${WORKDIR}/train.py; then
     echo "FATAL: ${WORKDIR} lacks grad_noise_probe -- git pull gfn-diffusion" >&2; exit 1
 fi
@@ -420,8 +426,10 @@ echo "fork source: $(ls -l --time-style=+%Y-%m-%dT%H:%M ${CKDIR}/@SRC@)"
 """
 
 
-def fork_arm(store, smiles, name, peak, knees, steps=CAP_STEPS):
+def fork_arm(store, smiles, name, peak, knees, top, steps=CAP_STEPS):
     cfg = cap_arm(store, smiles, name, None, steps)
+    assert cfg['optimizer'] == 'soap' and cfg.get('soap') is None, (cfg['optimizer'], cfg.get('soap'))
+    cfg.update(top)
     t = tb_stage(cfg)
     t['lr_schedule'] = tb_schedule(peak / float(cfg['lr_control']['seed_lr']), steps)
     for branch, knee in knees.items():
@@ -549,8 +557,8 @@ if __name__ == '__main__':
                    'submit_exp6_dec11_<group>.sbatch per FORK_GROUPS), loading capall\'s start CAP_SOURCE')
     a = p.parse_args()
     if a.fork:
-        for name, (peak, knees) in FORK_ARMS.items():
-            write(fork_arm(STORE, SMILES, name, peak, knees), name=name)
+        for name, (peak, knees, top) in FORK_ARMS.items():
+            write(fork_arm(STORE, SMILES, name, peak, knees, top), name=name)
         for group, names in FORK_GROUPS.items():
             pre = TBCTL_PREFLIGHT + FORK_PREFLIGHT.replace('@SRC@', CAP_SOURCE)
             (HERE / f'submit_{TAG}_{group}.sbatch').write_text(
