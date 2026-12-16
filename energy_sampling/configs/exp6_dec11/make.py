@@ -413,9 +413,13 @@ FORK_ARMS = {
     'fork_adam': (LONG_PEAK, {}, {'optimizer': 'adam'}),
     'fork_soap_b2_99': (LONG_PEAK, {}, {'soap': {'betas': [0.95, 0.99]}}),
     'fork_soap_f10': (LONG_PEAK, {}, {'soap': {'precondition_frequency': 10}}),
+    # round 2 (owner 2026-12-16): on top of the round-1 winner, replay knee 5, so fork_knee_replay5 is the control
+    'fork_knee_replay10': (LONG_PEAK, {'replay': 10.0}, {}),
+    'fork_knee_r5_bwd5': (LONG_PEAK, {'replay': 5.0, 'bwd': 5.0}, {}),
 }
 FORK_GROUPS = {'fork_lr': ['fork_lr2e-6'], 'fork_knee': ['fork_knee_replay5', 'fork_knee_bwd25'],
-               'fork_opt': ['fork_adam', 'fork_soap_b2_99', 'fork_soap_f10']}
+               'fork_opt': ['fork_adam', 'fork_soap_b2_99', 'fork_soap_f10'],
+               'fork_knee2': ['fork_knee_replay10', 'fork_knee_r5_bwd5']}
 FORK_PREFLIGHT = """if ! grep -q 'def _grad_noise_probe' ${WORKDIR}/train.py; then
     echo "FATAL: ${WORKDIR} lacks grad_noise_probe -- git pull gfn-diffusion" >&2; exit 1
 fi
