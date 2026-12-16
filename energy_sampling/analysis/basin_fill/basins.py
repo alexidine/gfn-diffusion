@@ -5,7 +5,8 @@ Generative form, every map with unit Jacobian so densities stay exact:
   z_i ~ exp(-V_i(z_i)) per axis (harmonic, log-cosh softened, or harmonic plus a one-sided exponential wall);
   optional banana shear on the two softest axes, u_a = z_a + b z_s^2 (s = softest, a = next; minimum stays at 0);
   optional side lobe: a second copy shifted along the softest axis and raised by dE (a mixture);
-  x = R u, R a random rotation (seeded). Energies in kT; the main basin's minimum is at x = 0.
+  x = R u, R a random rotation (seeded). Energies in kT; the main basin's minimum is at x = 0 (not the funnel's: its
+folded normaliser puts the energy minimum deep in the neck, so its window floor is set from p, see e_floor).
 Funnel (Neal): z_0 ~ N(0, 1.5^2) on the softest axis, the others N(0, (s_i e^{z_0 / 2})^2), the conditional normaliser
 folded into the energy, so p is exact and hierarchical.
 
@@ -99,6 +100,10 @@ class Landscape:
         self.log_z = float(torch.logsumexp(lz, 0))
         self.comp_w = torch.softmax(lz, 0)
         self.e_floor = float(self.energy(torch.zeros(1, d, dtype=DT))[0])
+        if self.funnel:   # the folded normaliser makes the neck the energy minimum (far below E(0)); set the floor so the
+            # window floor + 10 kT keeps 92% of p, as on the other shapes
+            e = self.energy(self.sample(200_000, torch.Generator().manual_seed(11))[0])
+            self.e_floor = float(torch.quantile(e, 0.92)) - 10.0
 
     # ---------------------------------------------------------------- core (one component, in u coordinates)
     def _core_log_z(self):

@@ -33,11 +33,12 @@ import time
 import torch
 
 from basins import DT, Landscape
+from kick_parity import CURV_CAP, CURV_MIN_ROOM, curv_room, thermal_eps
 from model import decode, fit, latent_ctx, make
 
 STEPS = ('iso', 'curv', 'qdraw', 'pcn', 'pcnl', 'drift', 'hess', 'exact')
 DEFAULTS = dict(shape='crystal', d=12, seed=0, ratio=40.0, model='gmm', step='pcn', parents='uniform', gamma=0.5,
-                budget=1024, round=64, n0=16, fit0=800, fit_steps=500, lr=2e-3, r_lo=0.1, r_hi=3.0, b_lo=0.1, b_hi=0.7,
+                budget=1024, round=64, n0=16, fit0=200, fit_steps=500, lr=2e-3, r_lo=0.05, r_hi=1.3, b_lo=0.1, b_hi=0.7,
                 eta=0.5, window=10.0, n_eval=4096, n_qs=2048, fwd=64, clip=15.0, layers=4, hidden=32, K=4, out='')
 
 
@@ -58,16 +59,21 @@ class Fill:
         eg = torch.Generator().manual_seed(2_000 + c['seed'])      # truth draws: independent of the method's draws
         self.xe, _ = self.L.sample(c['n_eval'], eg)
         self.lpe = self.L.log_p(self.xe)
-        self.pool, _ = self.L.sample(c['budget'] + c['n0'] + 4 * c['round'], eg)   # the equal-size exact store
+        pool, _ = self.L.sample(4 * (c['budget'] + c['n0'] + 4 * c['round']), eg)
         C = torch.cov(self.xe.T)
         ev, V = torch.linalg.eigh(C)
         self.W = V @ torch.diag(ev.clamp_min(1e-12) ** -0.5) @ V.T                  # p-whitening
         self.top = self.L.e_floor + c['window']
         self.e_eval = self.L.energy(self.xe)
-        self.e_q75 = float(torch.quantile(self.e_eval, 0.75))
         self.pwin = float((self.e_eval <= self.top).double().mean())
-        lob = self.L.lobe_of(self.xe)
-        self.p_lobe = float((lob == 1).double().mean()) if len(self.L.comps) > 1 else None
+        # the coverage target is windowed p (docs/design/store_walker_selection.md section 1): truth draws and the
+        # equal-size exact reference store both restricted to the window; the tail = windowed p's top energy quarter
+        inw = self.e_eval <= self.top
+        self.xw, self.ew_e = self.xe[inw], self.e_eval[inw]
+        self.tail = self.ew_e > float(torch.quantile(self.ew_e, 0.75))
+        self.pool = pool[self.L.energy(pool) <= self.top]
+        self.p_lobe = float(self.in_lobe(self.xe).double().mean()) if len(self.L.comps) > 1 else None
+        self.r_th = float(torch.sqrt((self.L.s ** 2).sum()))   # the basin's thermal radius scale (kick radii unit)
         self.calls = 0
         self.calls_fwd = 0
         self.wasted = 0
@@ -78,6 +84,10 @@ class Fill:
         self.opt = None
         self.model = None
         self.recs = []
+
+    def in_lobe(self, x):
+        """In the side lobe: its component is the lower one there AND the point is inside the window."""
+        return (self.L.lobe_of(x) == 1) & (self.L.energy(x) <= self.top)
 
     # ------------------------------------------------------------------ store
     def add(self, x, fwd=False):
@@ -108,39 +118,34 @@ class Fill:
     # ------------------------------------------------------------------ steps
     def kick_iso(self, a):
         c = self.c
-        r = c['r_lo'] * (c['r_hi'] / c['r_lo']) ** torch.rand(a.shape[0], dtype=DT, generator=self.gen)
+        r = self.r_th * c['r_lo'] * (c['r_hi'] / c['r_lo']) ** torch.rand(a.shape[0], dtype=DT, generator=self.gen)
         return a + r[:, None] * unit(a.shape[0], c['d'], self.gen)
 
     def kick_curv(self, idx):
-        """Rays from parents idx; returns the number of calls spent (children added inside)."""
+        """Rays from parents idx, production's three-point form (train.py _grow_kick_rays with physical_kick
+        curv_room / thermal_eps / curv_second): trial and mirror at +-r1, slope and curvature by central difference,
+        eps ~ chi2_d / 2 conditioned on the second staying under the window on the ray's quadratic (slope included),
+        the second at r2 = sqrt(2 eps / kappa) along +u, capped at CURV_CAP x the trial range's top; rays with no bowl
+        or room below CURV_MIN_ROOM get no second. Returns the calls spent (children added inside)."""
         c = self.c
         a, e0 = self.X[idx], self.E[idx]
         n = a.shape[0]
-        r = c['r_lo'] * (c['r_hi'] / c['r_lo']) ** torch.rand(n, dtype=DT, generator=self.gen)
+        r = self.r_th * c['r_lo'] * (c['r_hi'] / c['r_lo']) ** torch.rand(n, dtype=DT, generator=self.gen)
         u = unit(n, c['d'], self.gen)
-        xp, xm = a + r[:, None] * u, a - r[:, None] * u
-        ep, em = self.add(xp), self.add(xm)
+        ep, em = self.add(a + r[:, None] * u), self.add(a - r[:, None] * u)
         kap = (ep + em - 2 * e0) / r ** 2
+        slope = (ep - em) / (2 * r)
         ok = torch.isfinite(kap) & (kap > 0)
         spent = 2 * n
         if bool(ok.any()):
-            room = (self.top - e0[ok]).clamp_min(0)
-            # eps ~ chi2_d / 2 truncated to [0, room] by rejection (bounded tries), then sign at random
-            eps = torch.full((int(ok.sum()),), float('nan'), dtype=DT)
-            for _ in range(50):
-                m = torch.isnan(eps)
-                if not bool(m.any()):
-                    break
-                draw = 0.5 * (torch.randn(int(m.sum()), c['d'], dtype=DT, generator=self.gen) ** 2).sum(1)
-                fit_ = draw <= room[m]
-                tmp = eps[m]
-                tmp[fit_] = draw[fit_]
-                eps[m] = tmp
-            eps = torch.where(torch.isnan(eps), room, eps)
-            r2 = torch.sqrt(2 * eps / kap[ok])
-            sg = torch.where(torch.rand(r2.shape[0], generator=self.gen) < 0.5, -1.0, 1.0).to(DT)
-            self.add(a[ok] + (sg * r2)[:, None] * u[ok])
-            spent += int(ok.sum())
+            em_ = curv_room(kap[ok], slope[ok], self.top - e0[ok], 1.0)
+            go = em_ >= CURV_MIN_ROOM
+            if bool(go.any()):
+                k_ = ok.nonzero().flatten()[go]
+                eps, _ = thermal_eps(torch.full((int(go.sum()),), float(c['d'])), em_[go], generator=self.gen)
+                r2 = torch.sqrt(2 * eps / kap[k_]).clamp(max=CURV_CAP * self.r_th * c['r_hi'])
+                self.add(a[k_] + r2[:, None] * u[k_])
+                spent += int(go.sum())
         return spent
 
     def latent_step(self, a, drift):
@@ -154,7 +159,9 @@ class Fill:
             zz = z.detach().clone().requires_grad_(True)
             with torch.enable_grad():
                 x = decode(self.model, zz, ctx)
-                lw = -self.L.energy(x) - self.model.log_q(x)
+                lq = (self.model.comp_logp(x)[0][torch.arange(n), ctx] if ctx is not None   # GMM: the frame's own
+                      else self.model.log_q(x))                                              # component density
+                lw = -self.L.energy(x) - lq
                 g, = torch.autograd.grad(lw.sum(), zz)
             dr = 0.5 * (b ** 2)[:, None] * g
             nr = dr.norm(dim=1, keepdim=True)
@@ -173,22 +180,28 @@ class Fill:
             S = torch.cov(xs.T)
             st = c['eta'] * (gr - gq) @ S
             nr = st.norm(dim=1, keepdim=True)
-            return a + st * (5.0 * float(self.L.s.max()) / nr.clamp_min(5.0 * float(self.L.s.max())))
+            cap = self.r_th * c['r_hi']
+            return a + st * (cap / nr.clamp_min(cap))
 
     def hess_step(self, a):
+        """Oracle: a draw from the parent's local quadratic, centred at its Newton point x0 - H^-1 grad E (exact on a
+        harmonic basin, independent of the parent), eigenvalues floored at 0.1 x the softest true curvature."""
         out = []
-        for x0 in a:
+        fl = 0.1 / float(self.L.s.max()) ** 2
+        G = -self.L.grad_log_r(a)
+        for x0, g in zip(a, G):
             H = self.L.hessian(x0)
             ev, V = torch.linalg.eigh(0.5 * (H + H.T))
-            ev = ev.clamp_min(1e-3 * float(ev.abs().max()))
-            out.append(x0 + V @ (torch.randn(a.shape[1], dtype=DT, generator=self.gen) / ev.sqrt()))
+            ev = ev.clamp_min(fl)
+            step = -V @ ((V.T @ g) / ev)
+            out.append(x0 + step + V @ (torch.randn(a.shape[1], dtype=DT, generator=self.gen) / ev.sqrt()))
         return torch.stack(out)
 
     def spend(self, k):
         """Spend about k calls on children by the step type; returns calls spent (>= 1)."""
         s = self.c['step']
         if s == 'curv':
-            rays = max(1, k // 3)
+            rays = max(1, -(-k // 3))
             return self.kick_curv(self.parents(rays))
         if s == 'exact':
             self.add(self.L.sample(k, self.gen)[0])
@@ -206,9 +219,12 @@ class Fill:
     # ------------------------------------------------------------------ fit and read
     def refit(self, steps):
         # stored children above the window are stored undrawn (as production); on-policy rows are always trained on,
-        # their energy clipped at floor + clip kT (as the trainer's reward clip), so q is pushed off high ground
+        # energies above floor + clip log-compressed (C + log(1 + E - C): still rising, so q is pushed off high ground;
+        # a flat clip made a plateau that the log-variance fit filled)
         ok = torch.isfinite(self.E) & ((self.E <= self.top) | self.fwd_row)
-        lr_ = -self.E[ok].clamp(max=self.L.e_floor + self.c['clip'])
+        C = self.L.e_floor + self.c['clip']
+        e = self.E[ok]
+        lr_ = -torch.where(e > C, C + torch.log1p((e - C).clamp_min(0)), e)
         self.opt, loss = fit(self.model, self.X[ok], lr_, steps, self.gen, lr=self.c['lr'], opt=self.opt)
         return loss
 
@@ -218,28 +234,34 @@ class Fill:
         lq = self.model.log_q(self.xe)
         kl = float((self.lpe - lq).mean())
         n = self.X.shape[0]
-        # store coverage, model-free: the kicked rows only (on-policy rows are the same count in every arm), against an
-        # exact-p store of the same size; radius r = the exact store's median p-whitened nearest-row distance, so the
-        # exact store covers half the truth draws at r by construction. cov = share within r / exact share (1 = as an
-        # exact store); cov_tail the same over truth draws in p's top energy quarter (the thermal shell's outside)
-        kid = (~self.fwd_row) & torch.isfinite(self.E)
+        # store coverage of WINDOWED p, model-free, from the in-window kicked rows (on-policy rows are the same count in
+        # every arm; above-window rows are waste), against an exact in-window store of the same size. Recall at the
+        # reference's own radii, so a store narrower than p cannot score above 1 by crowding the core:
+        #   cov90 = d90(store) / d90(exact): the 90th percentile of whitened truth-to-nearest-row distance (1 = exact,
+        #           higher = worse; dominated by the worst-covered tenth)
+        #   cov_tail = share of the windowed tail (top energy quarter) within r_t / exact share, r_t = the exact
+        #           store's median tail distance (exact = 1 by construction; NaN if the exact store hits < 30)
+        kid = (~self.fwd_row) & torch.isfinite(self.E) & (self.E <= self.top)
         kid[0] = False
         Xk = self.X[kid]
-        ew = self.xe @ self.W
-        dn = torch.cdist(ew, Xk @ self.W).min(1).values
-        pn = torch.cdist(ew, self.pool[:max(Xk.shape[0], 1)] @ self.W).min(1).values
-        r = pn.median()
-        tail = self.e_eval > self.e_q75
-        cov = float((dn <= r).double().mean() / (pn <= r).double().mean())
-        cov_tail = float((dn[tail] <= r).double().mean() / (pn[tail] <= r).double().mean().clamp_min(1e-9))
+        m = max(Xk.shape[0], 1)
+        ew = self.xw @ self.W
+        dn = torch.cdist(ew, Xk @ self.W).min(1).values if Xk.shape[0] else torch.full((ew.shape[0],), float('inf'))
+        pn = torch.cdist(ew, self.pool[:m] @ self.W).min(1).values
+        cov90 = float(torch.quantile(dn, 0.9) / torch.quantile(pn, 0.9))
+        rt = pn[self.tail].median()
+        hp = int((pn[self.tail] <= rt).sum())
+        cov_tail = float((dn[self.tail] <= rt).double().mean() / (pn[self.tail] <= rt).double().mean()) if hp >= 30 \
+            else float('nan')
+        cov = float((dn <= pn.median()).double().mean() / 0.5)
         xs = self.model.sample(c['n_qs'], self.gen)
         es = self.L.energy(xs)
-        rec = dict(calls=self.calls, calls_fwd=self.calls_fwd, rows=n, kl=kl, cov=cov, cov_tail=cov_tail, waste=self.wasted / max(self.calls, 1),
+        rec = dict(calls=self.calls, calls_fwd=self.calls_fwd, rows=n, kept=int(Xk.shape[0]), kl=kl, cov=cov, cov90=cov90, cov_tail=cov_tail, waste=self.wasted / max(self.calls, 1),
                    qwin=float((es <= self.top).double().mean()), pwin=self.pwin, loss=loss)
         if self.p_lobe is not None:
-            rec['q_lobe'] = float((self.L.lobe_of(xs) == 1).double().mean())
+            rec['q_lobe'] = float(self.in_lobe(xs).double().mean())
             rec['p_lobe'] = self.p_lobe
-            rec['rows_lobe'] = int((self.L.lobe_of(Xk) == 1).sum())
+            rec['rows_lobe'] = int(self.in_lobe(Xk).sum())
         self.recs.append(rec)
         return rec
 
@@ -252,10 +274,11 @@ class Fill:
                           layers=c['layers'], hidden=c['hidden'], K=c['K'])
         loss = self.refit(c['fit0'])
         self.read(loss)
-        while self.calls < c['budget']:
+        rounds = -(-(c['budget'] - c['n0']) // c['round'])
+        for _ in range(rounds):   # a fixed round count for every arm (curv's rays may spend a few calls less)
             if c['fwd'] > 0:   # on-policy draws, as TB's forward rollouts: same count in every arm, own call count
                 self.add(self.model.sample(c['fwd'], self.gen), fwd=True)
-            self.spend(min(c['round'], c['budget'] - self.calls))
+            self.spend(max(1, min(c['round'], c['budget'] - self.calls)))
             loss = self.refit(c['fit_steps'])
             self.read(loss)
         thr = lambda t: next((r['calls'] for r in self.recs if r['kl'] <= t), None)

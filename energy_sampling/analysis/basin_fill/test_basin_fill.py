@@ -52,7 +52,7 @@ def test_budget_accounting_and_parents(step):
     draws apart, never takes an on-policy or above-window row as a parent, and reads every round."""
     f = Fill(dict(d=4, step=step, budget=48, round=16, n0=8, fit0=50, fit_steps=20, fwd=8, n_eval=256, n_qs=256))
     s = f.run()
-    assert 48 <= f.calls <= 48 + 2
+    assert 48 - 3 <= f.calls <= 48 + 3   # curv: whole rays of 2-3 calls
     assert f.calls_fwd == 8 * (len(f.recs) - 1)
     el = f.eligible()
     assert not bool(f.fwd_row[el].any()) and bool((f.E[el] <= f.top).all())
@@ -60,11 +60,32 @@ def test_budget_accounting_and_parents(step):
 
 
 def test_exact_store_covers_like_the_reference():
-    """The 'exact' arm's coverage readout sits near 1 (it is an exact store of the same size)."""
-    covs = []
+    """The 'exact' arm's coverage readouts sit near 1 (an exact store of the same size), and a store shrunk toward the
+    minimum reads worse on cov90 and cov_tail (the readouts are not fooled by crowding the core)."""
+    cv, c90, ct = [], [], []
     for seed in range(3):
-        f = Fill(dict(d=6, step='exact', budget=256, round=64, fit0=50, fit_steps=20, fwd=0, seed=seed, n_eval=2048,
+        f = Fill(dict(d=6, step='exact', budget=256, round=64, fit0=50, fit_steps=20, fwd=0, seed=seed, n_eval=4096,
                       n_qs=256))
         f.run()
-        covs.append(f.recs[-1]['cov'])
-    assert abs(sum(covs) / 3 - 1) < 0.1
+        r = f.recs[-1]
+        cv.append(r['cov'])
+        c90.append(r['cov90'])
+        ct.append(r['cov_tail'])
+        f.X = torch.cat([f.X[:1], 0.7 * f.X[1:]])
+        f.E = f.L.energy(f.X)
+        f.fwd_row = torch.zeros(f.X.shape[0], dtype=torch.bool)
+        s = f.read(None)
+        assert s['cov90'] > r['cov90'] and s['cov_tail'] < r['cov_tail']
+    assert abs(sum(cv) / 3 - 1) < 0.1 and abs(sum(c90) / 3 - 1) < 0.1 and abs(sum(ct) / 3 - 1) < 0.25
+
+
+def test_kick_parity_with_production():
+    """kick_parity's copies equal physical_kick's (skipped where the crystal stack does not import)."""
+    pk = pytest.importorskip('energy_sampling.physical_kick')
+    import kick_parity as kp
+    k, b, r = torch.tensor([0.5, 2.0, 3.0]), torch.tensor([-1.0, 0.3, 2.0]), torch.tensor([4.0, 0.5, float('inf')])
+    assert torch.allclose(kp.curv_room(k, b, r, 1.0), pk.curv_room(k, b, r, 1.0))
+    g1, g2 = torch.Generator().manual_seed(0), torch.Generator().manual_seed(0)
+    assert torch.allclose(kp.thermal_eps(torch.full((3,), 12.0), torch.tensor([1.0, 5.0, 9.0]), g1)[0],
+                          pk.thermal_eps(torch.full((3,), 12.0), torch.tensor([1.0, 5.0, 9.0]), g2)[0])
+    assert (kp.CURV_CAP, kp.CURV_MIN_ROOM) == (pk.CURV_CAP, pk.CURV_MIN_ROOM)
