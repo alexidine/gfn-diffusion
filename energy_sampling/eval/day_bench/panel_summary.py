@@ -70,6 +70,13 @@ def load(pilot, mols, tag, energy):
         p = os.path.join(pilot, m, 'report_4groups', f'protocol_effort{tag}.csv')
         if os.path.exists(p):
             effort[m] = {(r['source'], r['share']): r for r in read_csv(p)}
+            led = os.path.join(pilot, m, 'report_4groups', f'protocol_ledger{tag}.csv')
+            if os.path.exists(led):  # the calls each source spent at its deepest depth: where its effort curve ends
+                for r in read_csv(led):
+                    k = max((c for c in r if c.startswith('calls to depth ')), key=lambda c: int(c.split()[-1]))
+                    for share in ('window modes', 'Boltzmann mass'):
+                        if (r['source'], share) in effort[m]:
+                            effort[m][(r['source'], share)][BUDGET] = num(r[k])
         ref = read_csv(os.path.join(pilot, m, 'ref_all', f'refine_{energy}.csv'))
         deep_ref = max(int(k[2:]) for k in ref[0] if k.startswith('e_') and k[2:].isdigit())
         e_ref = min(num(r[f'e_{deep_ref}']) for r in ref if r['rebuilt'] == 'True')
@@ -195,6 +202,32 @@ def fig_reach(out, reach, samplers, mols, deep):
     return p
 
 
+BUDGET = '_budget'
+NOT_CALLS = ('source', 'share', 'raw (no calls)', BUDGET)
+
+
+def effort_curve(effort, lab, mols):
+    """Median over molecules of best-depth window-mode coverage against cumulative calls, ending at the most calls any
+    molecule spent (deepest depth, all draws): (calls, coverage share, raw share, molecules, median calls spent) or
+    None. Past its own spend a molecule holds its final coverage, so the end value is the median final coverage, the
+    scorecard's reach."""
+    rows = [effort[m][(lab, 'window modes')] for m in mols if (lab, 'window modes') in effort.get(m, {})]
+    if not rows:
+        return None
+    cols = [k for k in rows[0] if k not in NOT_CALLS]
+    grid = np.array([float(k) for k in cols])
+    cov = np.median(np.array([[num(r[k]) for k in cols] for r in rows]), 0)
+    raw = float(np.median([num(r['raw (no calls)']) for r in rows]))
+    spent = [r.get(BUDGET, np.nan) for r in rows]
+    if not np.all(np.isfinite(spent)):  # no ledger: the whole grid
+        return grid, cov, raw, len(rows), np.nan
+    end = float(np.max(spent))
+    keep = grid < end
+    # each molecule's final coverage: its value at the first grid point at or past its own spend
+    at_end = np.median([num(r[cols[min(len(cols) - 1, int(np.searchsorted(grid, sp)))]]) for r, sp in zip(rows, spent)])
+    return np.append(grid[keep], end), np.append(cov[keep], at_end), raw, len(rows), float(np.median(spent))
+
+
 def fig_effort(out, effort, samplers, mols):
     import matplotlib
     matplotlib.use('Agg')
@@ -203,40 +236,37 @@ def fig_effort(out, effort, samplers, mols):
     fig, ax = plt.subplots(figsize=(8.2, 4.6), dpi=160)
     ends = []
     for lab in samplers:
-        curves, raw = [], []
-        for m in mols:
-            r = effort.get(m, {}).get((lab, 'window modes'))
-            if r is None:
-                continue
-            grid = np.array([float(k) for k in r if k not in ('source', 'share', 'raw (no calls)')])
-            curves.append(np.array([num(r[k]) for k in r if k not in ('source', 'share', 'raw (no calls)')]))
-            raw.append(num(r['raw (no calls)']))
-        if not curves:
+        c = effort_curve(effort, lab, mols)
+        if c is None:
             continue
-        med = 100 * np.median(np.stack(curves), 0)
-        ax.plot(grid, med, color=col[lab], lw=2.0)
-        ax.plot([grid[0] * 0.6], [100 * np.median(raw)], marker='o', ms=5, color=col[lab], mec='white', mew=1.0)
-        ends.append((med[-1], lab, len(curves)))
+        grid, cov, raw, n, mid = c
+        ax.plot(grid, 100 * cov, color=col[lab], lw=2.0)
+        if np.isfinite(mid):
+            ax.plot([mid], [100 * np.interp(np.log(mid), np.log(grid), cov)], marker='|', ms=9, mew=2.0,
+                    color=col[lab])
+        ax.plot([6], [100 * raw], marker='o', ms=5, color=col[lab], mec='white', mew=1.0)
+        ends.append((100 * cov[-1], lab, n, grid[-1]))
     if not ends:  # no molecule has an effort file yet (reports written before protocol_effort<tag>.csv existed)
         plt.close(fig)
         return None
     # direct labels at the right end, nudged apart
     ends.sort()
+    right = max(e[3] for e in ends) * 2.5
     last = -10
-    for v, lab, n in ends:
+    for v, lab, n, x in ends:
         y = max(v, last + 4.5)
-        ax.text(grid[-1] * 1.25, y, f'{NAMES.get(lab, lab)} ({n})', fontsize=7.5, va='center', color=INK)
-        ax.plot([grid[-1], grid[-1] * 1.2], [v, y], color=GRID, lw=0.6)
+        ax.text(right * 1.1, y, f'{NAMES.get(lab, lab)} ({n})', fontsize=7.5, va='center', color=INK)
+        ax.plot([x * 1.15, right], [v, y], color=GRID, lw=0.6)
         last = y
     ax.set_xscale('log')
-    ax.set_xlim(grid[0] * 0.4, grid[-1] * 30)
+    ax.set_xlim(3, right * 12)
     ax.set_ylim(0, 100)
     ax.grid(color=GRID, lw=0.5)
     for sp in ('top', 'right'):
         ax.spines[sp].set_visible(False)
     ax.tick_params(labelsize=7.5, colors=INK)
-    ax.set_xlabel('energy-and-gradient calls, cumulative over draws (log scale; dot at left = raw draws, no calls)',
-                  fontsize=8)
+    ax.set_xlabel('energy-and-gradient calls, cumulative over draws (log scale)\ndot at left = raw draws, no calls; '
+                  'bar = median calls spent over molecules; line ends at the most any molecule spent', fontsize=8)
     ax.set_ylabel('window modes found (% , median over molecules)', fontsize=8)
     ax.set_title('Coverage against optimisation effort, four-group view; best depth at each call count; '
                  '(n) = molecules', fontsize=8.5, loc='left', color=INK)
@@ -321,12 +351,13 @@ def fig_groups(out, topall, samplers, mols):
     ax.set_xlabel('reach at the deepest depth (% of window modes; median over molecules)', fontsize=8)
     ax.plot([], [], 'o', color=blue, label='modes in the four groups')
     ax.plot([], [], 'D', color=orange, label='modes in Day\'s other groups')
-    ax.legend(fontsize=7.5, loc='lower right', frameon=False)
+    ax.legend(fontsize=7.5, loc='upper left', bbox_to_anchor=(0, -0.45 / (0.9 + 0.42 * len(labs)) - 0.08), ncol=2,
+              frameon=False)
     ax.set_title('All-group view: what each sampler finds inside and outside the four groups our models express',
                  fontsize=8.5, loc='left', color=INK)
     fig.tight_layout()
     p = os.path.join(out, 'fig_groups.png')
-    fig.savefig(p, facecolor='white')
+    fig.savefig(p, facecolor='white', bbox_inches='tight')
     plt.close(fig)
     return p
 
@@ -371,13 +402,12 @@ def write_dash(out, pilot, mols, tag, rows, top, effort, energies, samplers, dee
 
     er = []
     for lab in samplers:
-        curves = [effort[m][(lab, 'window modes')] for m in mols if (lab, 'window modes') in effort.get(m, {})]
-        if not curves:
+        c = effort_curve(effort, lab, mols)
+        if c is None:
             continue
-        cols = [k for k in curves[0] if k not in ('source', 'share', 'raw (no calls)')]
-        med = np.median(np.array([[num(c[k]) for k in cols] for c in curves]), 0)
-        er += [dict(sampler=NAMES.get(lab, lab), calls=int(float(k)), coverage=f(100 * v), molecules=len(curves))
-               for k, v in zip(cols, med)]
+        grid, cov, _, n, _ = c
+        er += [dict(sampler=NAMES.get(lab, lab), calls=int(g), coverage=f(100 * v), molecules=n)
+               for g, v in zip(grid, cov)]
     put('effort.csv', ['sampler', 'calls', 'coverage', 'molecules'], er)
 
     en = []
