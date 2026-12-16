@@ -1,6 +1,7 @@
 <!-- Status: PROPOSAL (design argument, not policy). Drafted 2026-12-16 by agents for the owner's request to define desiderata, constraints and tradeoffs before choosing a q-informed store kernel. Literature sweep, crystal-basin characterisation and constraint list were gathered by three agents, drafted, adversarially reviewed and revised; spot-checked by hand: long_ctl.yaml (window_kT 10, fwd_rollout_every 5, exp6 envelope null), pool8x6 condition count 269,796, MIPCAS anchor counts. Paper citations not web-verified. Nothing here has been run. -->
 
 > **Owner, 2026-12-16:** decision A answered: append-only walkers do NOT fall under the 2026-12-13 rule (recorded in wiki row-store.md Owner choices). Owner also: walker and model speeds are both under our control; the noising rate may rise and be adaptive where a sensor shows missing mass, with the model saying when to stop. Decisions B and C open.
+> **Owner, 2026-12-16 (scope):** keep two levels separate: *exploration* sampling applies to a whole condition (finding basins), *basin filling* applies to one or more anchor states. This note is about basin filling; both can be model-guided. Consequence: the basin deficit is measured relative to the condition median, so it reallocates within a condition and is blind to condition-wide shortfalls (for example a basin q lacks entirely); those belong to exploration.
 
 # Selection note: a q-informed walker kernel for store coverage
 
