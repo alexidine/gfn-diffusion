@@ -127,12 +127,25 @@ def visits(store, rows, step):
     return (1.0 / (1.0 + store.draws[rows].float())).clamp_min(VISITS_FLOOR)
 
 
+RESID_SCALE, RESID_POWER, RESID_FLOOR = 16.0, 0.5, 0.1
+
+
+def residual(store, rows, step):
+    """w = clamp((|resid| / RESID_SCALE) ** RESID_POWER, RESID_FLOOR, 1): a row is drawn more the larger its last TB
+    residual, either sign, from the resid column rewritten on each training draw. Gentle by construction: weights span
+    at most 1 / RESID_FLOOR within a condition. A row with a NaN resid (after a rewind) is unknown: w = 1."""
+    rows = torch.as_tensor(rows).long()
+    r = store.resid[rows]
+    w = (r.abs() / RESID_SCALE).pow(RESID_POWER).clamp(RESID_FLOOR, 1.0)
+    return torch.where(torch.isnan(r), torch.ones_like(w), w)
+
+
 #: rule(store, rows, step) -> [len(rows)] weights >= 0, or None for uniform within the condition
-REPLAY_WEIGHTS = {'uniform': uniform, 'duty': duty, 'visits': visits}
+REPLAY_WEIGHTS = {'uniform': uniform, 'duty': duty, 'visits': visits, 'residual': residual}
 #: rules that choose which rows are drawn and leave the loss unweighted, with weights in [0, 1]: CrystalStore.draw_accepted
-UNCORRECTED_RULES = ('duty', 'visits')
+UNCORRECTED_RULES = ('duty', 'visits', 'residual')
 #: the weight floor of each rule that has one, for the store/replay_w_floor_frac readout
-RULE_FLOORS = {'duty': DUTY_FLOOR, 'visits': VISITS_FLOOR}
+RULE_FLOORS = {'duty': DUTY_FLOOR, 'visits': VISITS_FLOOR, 'residual': RESID_FLOOR}
 ACCEPT_ROUNDS = 128                     # proposal rounds of CrystalStore.draw_accepted before its open slots take the scan
 
 
