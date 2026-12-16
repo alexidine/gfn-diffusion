@@ -400,6 +400,36 @@ def cap_arm(store, smiles, name, n_mol, steps=CAP_STEPS):
     return cfg
 
 
+#: the plateau forks (--fork, owner 2026-12-16): capall with one knob changed, so the finished capall run is every
+#: arm's control: the same start (CAP_SOURCE, which must already exist: FORK_PREFLIGHT refuses to make a fresh copy,
+#: a later start than capall's), CAP_STEPS steps, the gradient noise probe on. Per arm: peak TB LR (absolute, ramped
+#: as tb_schedule) and Huber knees in nats overriding TB_KNEES. Per group, one sbatch.
+FORK_ARMS = {
+    'fork_lr2e-6': (2e-6, {}),
+    'fork_knee_replay5': (LONG_PEAK, {'replay': 5.0}),
+    'fork_knee_bwd25': (LONG_PEAK, {'bwd': 25.0}),
+}
+FORK_GROUPS = {'fork_lr': ['fork_lr2e-6'], 'fork_knee': ['fork_knee_replay5', 'fork_knee_bwd25']}
+FORK_PREFLIGHT = """if ! grep -q 'def _grad_noise_probe' ${WORKDIR}/train.py; then
+    echo "FATAL: ${WORKDIR} lacks grad_noise_probe -- git pull gfn-diffusion" >&2; exit 1
+fi
+if [ ! -s ${CKDIR}/@SRC@ ]; then
+    echo "FATAL: no ${CKDIR}/@SRC@: the forks start where capall started, and a fresh copy of long_ctl's running checkpoint would not" >&2; exit 1
+fi
+echo "fork source: $(ls -l --time-style=+%Y-%m-%dT%H:%M ${CKDIR}/@SRC@)"
+"""
+
+
+def fork_arm(store, smiles, name, peak, knees, steps=CAP_STEPS):
+    cfg = cap_arm(store, smiles, name, None, steps)
+    t = tb_stage(cfg)
+    t['lr_schedule'] = tb_schedule(peak / float(cfg['lr_control']['seed_lr']), steps)
+    for branch, knee in knees.items():
+        assert t['loss_coeffs'][branch]['beta'] == TB_KNEES[branch], (branch, t['loss_coeffs'][branch])
+        t['loss_coeffs'][branch]['beta'] = float(knee)
+    return cfg
+
+
 def resume_of(cfg, running):
     """The requeue twin of an arm: a full load of this run's own running checkpoint `running`, named, so a missing
     file raises at load (continue_from_checkpoint without a name starts fresh when no matching file is found)."""
@@ -515,8 +545,19 @@ if __name__ == '__main__':
                    'submit_exp6_dec11_t5wall[_resume].sbatch, loading long_ctl_T5\'s running checkpoint')
     p.add_argument('--cap', action='store_true', help='cluster: write the capacity-test arms CAP_ARMS (cap*.yaml, '
                    'submit_exp6_dec11_cap.sbatch), loading a copy of long_ctl\'s running checkpoint made at job start')
+    p.add_argument('--fork', action='store_true', help='cluster: write the plateau forks FORK_ARMS (fork_*.yaml, '
+                   'submit_exp6_dec11_<group>.sbatch per FORK_GROUPS), loading capall\'s start CAP_SOURCE')
     a = p.parse_args()
-    if a.cap:
+    if a.fork:
+        for name, (peak, knees) in FORK_ARMS.items():
+            write(fork_arm(STORE, SMILES, name, peak, knees), name=name)
+        for group, names in FORK_GROUPS.items():
+            pre = TBCTL_PREFLIGHT + FORK_PREFLIGHT.replace('@SRC@', CAP_SOURCE)
+            (HERE / f'submit_{TAG}_{group}.sbatch').write_text(
+                long_sbatch(walled(sbatch(names, pre), CAP_WALL, LONG_RAM_GB), requeue=False),
+                encoding='utf-8', newline='\n')
+        print(f'{", ".join(FORK_ARMS)} and submit_{TAG}_{{{",".join(FORK_GROUPS)}}}.sbatch in {HERE}, from {CAP_SOURCE}')
+    elif a.cap:
         names = list(CAP_ARMS)
         for name, n_mol in CAP_ARMS.items():
             write(cap_arm(STORE, SMILES, name, n_mol), name=name)
