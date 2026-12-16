@@ -416,10 +416,18 @@ FORK_ARMS = {
     # round 2 (owner 2026-12-16): on top of the round-1 winner, replay knee 5, so fork_knee_replay5 is the control
     'fork_knee_replay10': (LONG_PEAK, {'replay': 10.0}, {}),
     'fork_knee_r5_bwd5': (LONG_PEAK, {'replay': 5.0, 'bwd': 5.0}, {}),
+    'fork_resid_r5': (LONG_PEAK, {'replay': 5.0}, {}),
 }
+#: per arm, buffers.store keys set: fork_resid_r5 swaps the replay draw rule duty for crystal_store.residual
+FORK_STORE = {'fork_resid_r5': {'replay_weight': 'residual'}}
 FORK_GROUPS = {'fork_lr': ['fork_lr2e-6'], 'fork_knee': ['fork_knee_replay5', 'fork_knee_bwd25'],
                'fork_opt': ['fork_adam', 'fork_soap_b2_99', 'fork_soap_f10'],
-               'fork_knee2': ['fork_knee_replay10', 'fork_knee_r5_bwd5']}
+               'fork_knee2': ['fork_knee_replay10', 'fork_knee_r5_bwd5'], 'fork_resid': ['fork_resid_r5']}
+#: extra preflight per group: the cluster checkout must hold the rule the group's arms name
+FORK_GROUP_PREFLIGHT = {'fork_resid': """if ! grep -q "'residual': residual" ${WORKDIR}/crystal_store.py; then
+    echo "FATAL: ${WORKDIR} lacks the residual replay rule -- git pull gfn-diffusion" >&2; exit 1
+fi
+"""}
 FORK_PREFLIGHT = """if ! grep -q 'def _grad_noise_probe' ${WORKDIR}/train.py; then
     echo "FATAL: ${WORKDIR} lacks grad_noise_probe -- git pull gfn-diffusion" >&2; exit 1
 fi
@@ -439,6 +447,9 @@ def fork_arm(store, smiles, name, peak, knees, top, steps=CAP_STEPS):
     for branch, knee in knees.items():
         assert t['loss_coeffs'][branch]['beta'] == TB_KNEES[branch], (branch, t['loss_coeffs'][branch])
         t['loss_coeffs'][branch]['beta'] = float(knee)
+    for key, value in FORK_STORE.get(name, {}).items():
+        assert key in cfg['buffers']['store'], key
+        cfg['buffers']['store'][key] = value
     return cfg
 
 
@@ -564,7 +575,7 @@ if __name__ == '__main__':
         for name, (peak, knees, top) in FORK_ARMS.items():
             write(fork_arm(STORE, SMILES, name, peak, knees, top), name=name)
         for group, names in FORK_GROUPS.items():
-            pre = TBCTL_PREFLIGHT + FORK_PREFLIGHT.replace('@SRC@', CAP_SOURCE)
+            pre = TBCTL_PREFLIGHT + FORK_PREFLIGHT.replace('@SRC@', CAP_SOURCE) + FORK_GROUP_PREFLIGHT.get(group, '')
             (HERE / f'submit_{TAG}_{group}.sbatch').write_text(
                 long_sbatch(walled(sbatch(names, pre), CAP_WALL, LONG_RAM_GB), requeue=False),
                 encoding='utf-8', newline='\n')

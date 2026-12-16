@@ -1,4 +1,4 @@
-"""The duty replay rule (crystal_store.duty; train.py Modeller._store_replay_rows; config_invariants.row_store_problems), on
+"""The replay draw rules duty, visits and residual (crystal_store.duty / visits / residual; train.py Modeller._store_replay_rows; config_invariants.row_store_problems), on
 a real CrystalStore. CPU, no energy computed.
 
     python -m pytest -q tests/crystal/test_replay_duty.py
@@ -146,8 +146,45 @@ def test_the_accepted_draw_refuses_a_weight_outside_zero_to_one(bad):
         m.row_store.draw_accepted(CS.ONPOLICY, 8, lambda s, r, step: torch.full((len(r),), bad), 0)
 
 
-def test_only_duty_and_visits_skip_the_correction():
-    assert CS.UNCORRECTED_RULES == ('duty', 'visits') and set(CS.UNCORRECTED_RULES) <= set(CS.REPLAY_WEIGHTS)
+def test_only_duty_visits_and_residual_skip_the_correction():
+    assert CS.UNCORRECTED_RULES == ('duty', 'visits', 'residual') and set(CS.UNCORRECTED_RULES) <= set(CS.REPLAY_WEIGHTS)
+
+
+@pytest.mark.parametrize('r, want', [(0.0, 0.1), (0.16, 0.1), (1.0, 0.25), (4.0, 0.5), (-4.0, 0.5), (16.0, 1.0),
+                                     (-16.0, 1.0), (100.0, 1.0)])
+def test_residual_weighs_a_row_by_the_root_of_its_residual_between_floor_and_one(r, want):
+    m, rows = admitted([0], [-8.0], [-2.0])
+    st = m.row_store
+    st.resid[rows] = r
+    assert (CS.RESID_SCALE, CS.RESID_POWER, CS.RESID_FLOOR) == (16.0, 0.5, 0.1)
+    assert float(CS.residual(st, rows, 0)) == pytest.approx(want, rel=1e-6)
+
+
+def test_residual_gives_a_rewound_row_full_weight():
+    m, rows = admitted([0], [-8.0], [-2.0])
+    st = m.row_store
+    st.touch(rows, st.epoch, torch.tensor([-9.0]), torch.tensor([0.0]), 50)
+    assert float(CS.residual(st, rows, 50)) == pytest.approx(CS.RESID_FLOOR)
+    assert st.invalidate_q_after(10) == 1
+    assert CS.residual(st, rows, 50).tolist() == [1.0]
+
+
+def test_the_residual_draw_follows_the_rule_and_leaves_the_loss_unweighted():
+    m, rows = admitted([0, 0], [-8.0, -8.0], [-2.0, -2.0])
+    st = m.row_store
+    st.touch(rows, st.epoch, torch.full((2,), -2.0), torch.tensor([16.0, -1.0]), 9)     # w = 1 and 1/4
+    m._store_cfg['replay_weight'] = 'residual'
+    drawn, w = m._store_replay_rows(8000)
+    assert w is None
+    assert float((drawn == rows[1]).double().mean()) == pytest.approx(0.25 / 1.25, abs=0.02)
+
+
+@pytest.mark.parametrize('key', ['rotate_frames', 'mirror_frames'])
+def test_residual_with_random_frames_is_not_refused(key):
+    cfg = yaml.safe_load((CONFIGS / 'unified_nov23' / 'unified.yaml').read_text(encoding='utf-8'))
+    cfg['buffers']['store']['replay_weight'] = 'residual'
+    cfg['model']['nf'][key] = True
+    assert not [m for sev, m in ci.row_store_problems(ci.canonical_model_section(cfg)) if sev == ci.ERROR]
 
 
 def test_visits_weighs_a_row_by_one_over_one_plus_its_draws_down_to_the_floor():
