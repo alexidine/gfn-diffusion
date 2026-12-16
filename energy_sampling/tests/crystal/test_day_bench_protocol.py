@@ -280,10 +280,14 @@ def test_exp6_sanity_pieces():
 
 
 def test_report_colours_are_distinct_per_source():
-    from eval.day_bench.protocol_report import STYLE, colours
-    c = colours(['random', 'pv_r25_decay', 'mcf', 'MolCrystalFlow', 'long_ctl'])
-    assert c['random'] == STYLE['random'] and c['MolCrystalFlow'] == STYLE['MolCrystalFlow']
-    assert len(set(c.values())) == len(c)
+    from eval.day_bench.protocol_report import NEUTRAL, PALETTE, SLOT, colours
+    c = colours(['random', 'pv_r25_decay', 'mcf', 'MolCrystalFlow', 'long_ctl', 'clari-h', 'sala'])
+    assert c['random'] == NEUTRAL['random'] and c['pv_r25_decay'] == PALETTE[0]   # first arm of ours: slot 1
+    assert c['mcf'] == PALETTE[SLOT['mcf']] and c['clari-h'] == PALETTE[SLOT['clari-h']]
+    assert c['sala'] == PALETTE[SLOT['sala']]
+    assert len(set(c.values())) == len(c)   # MolCrystalFlow (mcf's slot taken) and long_ctl get free colours
+    # a sampler keeps its colour when other sources come and go
+    assert colours(['sala'])['sala'] == colours(['random', 'clari-m', 'sala'])['sala']
 
 
 def test_oblique_cell_is_reduced_into_the_builder_range_with_molecules_whole():

@@ -26,7 +26,9 @@ Outputs, per source, medians over ``--orders`` random orders of its draws:
   depth by another source, never by this one), and the effective number of modes among
   its hits (1 / sum of squared hit shares, each finding draw assigned to its nearest mode) beside the reference's
   Boltzmann effective number;
-- ``protocol_ledger<tag>.csv``: draws, legit, rebuilt, and energy calls to each depth.
+- ``protocol_ledger<tag>.csv``: draws, legit, rebuilt, and energy calls to each depth;
+- ``protocol_effort<tag>.csv``: per source, the best-depth coverage (window modes and Boltzmann mass) at fixed
+  cumulative call counts (``EFFORT_GRID``), for averaging over molecules.
 
 Space-group views: ``--groups G`` keeps only the reference minima Day found in the groups G (``restrict``), the
 landscape a sampler confined to G is compared on. ``--inside G`` keeps every minimum and adds, per source, the reach on
@@ -46,15 +48,31 @@ from scipy.cluster.hierarchy import fcluster, linkage
 from scipy.spatial.distance import squareform
 
 KT = 0.0083144626 * 300  # kJ/mol
-STYLE = {'Clari-M': '#eb6834', 'Clari-H': '#b5431b', 'MolCrystalFlow': '#008300', 'random': '#6b6b6b'}
-#: categorical colours, in a fixed order, for sources STYLE does not name (validated palette, light surface)
-PALETTE = ('#2a78d6', '#1baf7a', '#eda100', '#e87ba4', '#6250d6', '#e34948', '#eb6834', '#008300')
+#: categorical colours in their fixed order (the dataviz reference palette, light surface; this order passes the
+#: adjacent-pair colour-vision and normal-vision checks of its validator; four slots are under 3:1 contrast, so every
+#: figure names its series in text as well)
+PALETTE = ('#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2', '#ec4647')
+#: a fixed slot per sampler, so a sampler keeps its colour in every figure: ours first (any arm of our model, by
+#: its label's prefix), then the published generators; random search is neutral grey, outside the palette
+SLOT = {'clari-m': 1, 'mcf': 2, 'molcrystalflow': 2, 'clari-h': 3, 'crystaf': 4, 'packora': 5, 'sala': 6,
+        'packflow': 7}
+OURS = ('long_', 'pv_', 'ours', 'mle', 'tb')
+NEUTRAL = {'random': '#8a8a8a', 'pyxtal': '#5c5c5c'}
 
 
 def colours(labels):
-    """{label: colour}: STYLE's where it names the source, else the next PALETTE colour not already in use, in the
-    order the sources were given, so every source of one report has its own colour."""
-    out = {lab: STYLE[lab] for lab in labels if lab in STYLE}
+    """{label: colour}: grey for the random baselines, the first palette slot for the first arm of our model, a
+    sampler's fixed SLOT otherwise, and for anything else (a second arm of ours, an unknown source) the next palette
+    colour not already in use, in the order given."""
+    out = {}
+    for lab in labels:
+        key = lab.lower()
+        if key in NEUTRAL:
+            out[lab] = NEUTRAL[key]
+        elif key in SLOT and PALETTE[SLOT[key]] not in out.values():
+            out[lab] = PALETTE[SLOT[key]]
+        elif key.startswith(OURS) and PALETTE[0] not in out.values():
+            out[lab] = PALETTE[0]
     free = [c for c in PALETTE if c not in out.values()]
     for lab in labels:
         if lab not in out:
@@ -62,6 +80,8 @@ def colours(labels):
     return out
 INK, GRID = '#1f2328', '#c8ccd1'
 N_GRID = (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000)
+#: cumulative energy-and-gradient calls at which ``protocol_effort<tag>.csv`` records the best-depth coverage
+EFFORT_GRID = np.unique(np.round(np.geomspace(10, 1e7, 61)))
 
 
 def modes(D_ref, tol):
@@ -302,6 +322,13 @@ def main():
             wr.writerow([f'{lab}: rows E (optimisation steps per draw), columns N (draws)'] + ns)
             for k, row in zip(depths, S):
                 wr.writerow([k] + [f'{v:.4f}' for v in row])
+    with open(os.path.join(a.out_dir, f'protocol_effort{tag}.csv'), 'w', newline='') as fh:
+        wr = csv.writer(fh)
+        wr.writerow(['source', 'share', 'raw (no calls)'] + [f'{int(g)}' for g in EFFORT_GRID])
+        for lab, r in res.items():
+            for q, name in enumerate(('window modes', 'Boltzmann mass')):
+                wr.writerow([lab, name, f'{np.median(r["runs"][0][q][:, -1]):.4f}']
+                            + [f'{v:.4f}' for v in envelope(r, depths, EFFORT_GRID, q)])
     print(f'topline: identity tolerance {tol:.4f} ({basis}); severe = van der Waals overlap below {a.clash:g}; '
           f'coverage = share of the {win.sum()} window modes found, medians over {a.orders} orders of the draws:')
     for t in top:
@@ -343,7 +370,7 @@ def draw_surface(path, res, depths, title, orders):
         ax.set_xlabel('N: draws', fontsize=8)
         if c == 0:
             ax.set_ylabel('E: optimisation steps per draw (0 = raw)', fontsize=8)
-        ax.set_title(lab, fontsize=10, loc='left', color=COLOURS[lab])
+        ax.set_title(lab, fontsize=10, loc='left', color=INK)
     fig.colorbar(im, ax=axes[0, :].tolist(), fraction=0.02, label='window modes found (share)')
     fig.suptitle(f'coverage surface C(E, N); medians over {orders} random orders of the draws\n{title}', fontsize=7.5,
                  x=0.01, y=1.1, ha='left')
@@ -376,7 +403,7 @@ def draw_draws(path, res, depths, title, orders):
             if c == 0:
                 ax.set_ylabel(name, fontsize=8.5)
             if q == 0:
-                ax.set_title(lab, fontsize=10, loc='left', color=COLOURS[lab])
+                ax.set_title(lab, fontsize=10, loc='left', color=INK)
             if q == 0 and c == 0:
                 ax.legend(title='optimisation depth', fontsize=7, title_fontsize=7.5, loc='upper left')
     fig.suptitle(f'coverage against draws at each optimisation depth; medians over {orders} random orders of the draws, '
