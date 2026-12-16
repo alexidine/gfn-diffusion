@@ -39,7 +39,7 @@ from model import decode, fit, latent_ctx, make
 STEPS = ('iso', 'curv', 'qdraw', 'pcn', 'pcnl', 'drift', 'hess', 'exact')
 DEFAULTS = dict(shape='crystal', d=12, seed=0, ratio=40.0, model='gmm', step='pcn', parents='uniform', gamma=0.5,
                 budget=1024, round=64, n0=16, fit0=200, fit_steps=500, lr=2e-3, r_lo=0.05, r_hi=1.3, b_lo=0.1, b_hi=0.7,
-                eta=0.5, window=10.0, n_eval=4096, n_qs=2048, fwd=64, clip=15.0, layers=4, hidden=32, K=4, out='')
+                eta=0.5, bend=1.0, window=10.0, n_eval=4096, n_qs=2048, fwd=64, clip=15.0, layers=4, hidden=32, K=4, out='')
 
 
 def unit(n, d, gen):
@@ -54,7 +54,7 @@ class Fill:
             raise ValueError(f"step {c['step']!r}: one of {STEPS}")
         if c['parents'] not in ('uniform', 'w'):
             raise ValueError(f"parents {c['parents']!r}: uniform or w")
-        self.L = Landscape(c['shape'], c['d'], c['seed'], c['ratio'])
+        self.L = Landscape(c['shape'], c['d'], c['seed'], c['ratio'], c['bend'])
         self.gen = torch.Generator().manual_seed(1_000 + c['seed'])
         eg = torch.Generator().manual_seed(2_000 + c['seed'])      # truth draws: independent of the method's draws
         self.xe, _ = self.L.sample(c['n_eval'], eg)
@@ -71,6 +71,12 @@ class Fill:
         inw = self.e_eval <= self.top
         self.xw, self.ew_e = self.xe[inw], self.e_eval[inw]
         self.tail = self.ew_e > float(torch.quantile(self.ew_e, 0.75))
+        # the non-Gaussian quarter: windowed truth draws where p most exceeds its own moment-matched Gaussian (the
+        # regions a Gaussian picture of the basin misses: banana tips, funnel mouth, softened tails, lobes)
+        mu = self.xe.mean(0)
+        g_ = torch.distributions.MultivariateNormal(mu, covariance_matrix=C)
+        lr_g = self.L.log_p(self.xw) - g_.log_prob(self.xw)
+        self.ng = lr_g > float(torch.quantile(lr_g, 0.75))
         self.pool = pool[self.L.energy(pool) <= self.top]
         self.p_lobe = float(self.in_lobe(self.xe).double().mean()) if len(self.L.comps) > 1 else None
         self.r_th = float(torch.sqrt((self.L.s ** 2).sum()))   # the basin's thermal radius scale (kick radii unit)
@@ -254,9 +260,13 @@ class Fill:
         cov_tail = float((dn[self.tail] <= rt).double().mean() / (pn[self.tail] <= rt).double().mean()) if hp >= 30 \
             else float('nan')
         cov = float((dn <= pn.median()).double().mean() / 0.5)
+        rg = pn[self.ng].median()
+        hg = int((pn[self.ng] <= rg).sum())
+        cov_ng = float((dn[self.ng] <= rg).double().mean() / (pn[self.ng] <= rg).double().mean()) if hg >= 30 \
+            else float('nan')
         xs = self.model.sample(c['n_qs'], self.gen)
         es = self.L.energy(xs)
-        rec = dict(calls=self.calls, calls_fwd=self.calls_fwd, rows=n, kept=int(Xk.shape[0]), kl=kl, cov=cov, cov90=cov90, cov_tail=cov_tail, waste=self.wasted / max(self.calls, 1),
+        rec = dict(calls=self.calls, calls_fwd=self.calls_fwd, rows=n, kept=int(Xk.shape[0]), kl=kl, cov=cov, cov90=cov90, cov_tail=cov_tail, cov_ng=cov_ng, waste=self.wasted / max(self.calls, 1),
                    qwin=float((es <= self.top).double().mean()), pwin=self.pwin, loss=loss)
         if self.p_lobe is not None:
             rec['q_lobe'] = float(self.in_lobe(xs).double().mean())

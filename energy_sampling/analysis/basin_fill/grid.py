@@ -52,7 +52,7 @@ def main():
                 print(f'FAILED {name}: {err}', flush=True)
             else:
                 print(f"{name}: kl {fin['kl']:.2f} cov {fin['cov']:.2f} tail {fin['cov_tail']:.2f} "
-                      f"waste {fin['waste']:.2f} ({wall:.0f}s)", flush=True)
+                      f"ng {fin.get('cov_ng', float('nan')):.2f} waste {fin['waste']:.2f} ({wall:.0f}s)", flush=True)
 
 
 if __name__ == '__main__':

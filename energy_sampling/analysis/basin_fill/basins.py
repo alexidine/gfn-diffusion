@@ -19,6 +19,7 @@ Shapes (widths log-spaced over d axes, softest 1, stiffest 1 / sqrt(ratio): rati
            basin traits in docs/design/store_walker_selection.md section 6, not fitted to them]
   lobe     crystal plus a side lobe 5 sd along the softest axis, raised 1 kT
   funnel   Neal's funnel on the softest axis over aniso widths
+bend (default 1) scales the banana shear and the funnel's neck spread (by sqrt(bend)): the harsher-shape knob.
 """
 import math
 
@@ -67,7 +68,7 @@ class Axis:
 
 
 class Landscape:
-    def __init__(self, shape, d=12, seed=0, ratio=40.0):
+    def __init__(self, shape, d=12, seed=0, ratio=40.0, bend=1.0):
         if shape not in SHAPES:
             raise ValueError(f'shape {shape!r}: one of {SHAPES}')
         self.shape, self.d = shape, d
@@ -84,11 +85,11 @@ class Landscape:
         self.axes = [Axis(k, float(w)) for k, w in zip(kinds, s)]
         self.shear = None   # (a, s_idx, b)
         if shape == 'banana':
-            self.shear = (1, 0, 1.5 * float(s[1]) / float(s[0]) ** 2)
+            self.shear = (1, 0, 1.5 * bend * float(s[1]) / float(s[0]) ** 2)
         if shape in ('crystal', 'lobe'):
-            self.shear = (1, 0, 1.0 * float(s[1]) / float(s[0]) ** 2)
+            self.shear = (1, 0, 1.0 * bend * float(s[1]) / float(s[0]) ** 2)
         self.funnel = shape == 'funnel'
-        self.f_sd = 1.5
+        self.f_sd = 1.5 * bend ** 0.5
         q, _ = torch.linalg.qr(torch.randn(d, d, dtype=DT, generator=g))
         self.R = q
         off = torch.zeros(d, dtype=DT)
