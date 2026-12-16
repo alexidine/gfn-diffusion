@@ -2220,3 +2220,102 @@ def test_curv_and_forget_refusals():
                      (dict(CURV_KW, lineprobe=3, tb_steps=0), 'tb_steps'),
                      (dict(forget_probes=4), 'forget_probes reads')):
         _refused(_cfg(cfg), msg)
+
+
+SD_KW = dict(tb_steps=10, eval_every=5, **{**CURV_KW, **BAND_KW})
+
+
+def test_store_diag_leaves_training_unchanged(tmp_path):
+    """store_diag 1 is a readout: the same run with and without it has the same TB loss trace and final weights, also
+    on the battery path (replay, refresh with twins, M-estimate level, EMA, isolated evals)."""
+    tmp = str(tmp_path)
+    for tag, kw in (('a', SD_KW), ('b', dict(SD_KW, center='mest', mle_live=1, replay=1, tb_refresh_n=2.0,
+                                             tb_ema=0.999, eval_iso=1))):
+        a, _ = arm(tmp, f'off{tag}', **kw)
+        b, _ = arm(tmp, f'on{tag}', store_diag=1, **kw)
+        assert trace(tmp, f'off{tag}') == trace(tmp, f'on{tag}') and len(trace(tmp, f'on{tag}')) > 0
+        for pa, pb in zip(a.flow_params, b.flow_params):
+            assert torch.equal(pa, pb)
+
+
+def test_store_diag_readouts(tmp_path):
+    """Every TB eval carries sd_* and one store_diag.jsonl line; per basin the harmonic shares of a condition sum to 1,
+    the draw shares to at most 1, every read row and centre is counted once, and drained / judged counts agree with
+    the per-basin truth written."""
+    tmp = str(tmp_path)
+    a, _ = arm(tmp, 'sd', store_diag=1, **SD_KW)
+    recs = [json.loads(l) for l in open(os.path.join(tmp, 'sd', 'metrics.jsonl'))]
+    tb = [r['train'] for r in recs if r['phase'] == 'tb']
+    assert tb and all('sd_rho_mass' in r and r['sd_basins'] > 0 for r in tb)
+    assert all('sd_basins' not in r['train'] for r in recs if r['phase'] == 'mle')
+    lines = [json.loads(l) for l in open(os.path.join(tmp, 'sd', 'store_diag.jsonl'))]
+    assert len(lines) == len(tb)
+    n = min(a.C.shape[0], a.cfg['eval_conds'])
+    rows = int((a.cidtb < n).sum())
+    for L, r in zip(lines, tb):
+        assert sum(L['n_rows']) == min(rows, run.SD_ROWS) and len(L['cid']) == r['sd_basins']
+        assert sum(L['n_draw']) <= n * a.cfg['eval_samples']
+        for ci in set(L['cid']):
+            hs = [h for h, c_ in zip(L['harm_share'], L['cid']) if c_ == ci and h is not None]
+            assert not hs or abs(sum(hs) - 1.0) < 1e-3
+        dr = sum(1 for p, q in zip(L['p'], L['q']) if p >= 1e-3 and q < 0.1 * p)
+        assert dr == r['sd_drained_n']
+
+
+def test_store_diag_exact_draws_read_thermal_and_harmonic_mass(tmp_path):
+    """Planted truth: with exact target draws in place of the model's, every judged basin's equipartition reading
+    t_eq and its truth t_true sit near 1 (both thermal), and on Gaussian basins the harmonic shares from stored
+    energies, forces and ray curvatures rank the basins like the exact masses."""
+    tmp = str(tmp_path)
+    kw = dict(CURV_KW, tb_steps=10, eval_every=5, N=6, kinds='cccccc', M=4, sigma=0.05, n_cond=2, n_held=1,
+              eval_conds=2, eval_samples=4096, tb_copies=8, tb_kick_lo=0.5, tb_kick_hi=3.0)   # centres = exact minima
+    a, _ = arm(tmp, 'ex', store_diag=1, **kw)
+    n, S = 2, 4096
+    rep = a.C[:n].repeat_interleave(S, 0)
+    xp, _ = a.t.sample(rep, gen=torch.Generator(device=a.dev).manual_seed(7))
+    lr = a.t.log_r(xp.double(), rep).view(n, S)
+    a.phase = 'tb'
+    a._evq = (xp.float(), lr, None, n, S, xp)
+    a.sd_file = None
+    o = a._sd_stats()
+    assert o['sd_judged'] > 0 and o['sd_drained_n'] == 0
+    assert 0.85 < o['sd_ttrue_med'] < 1.15, o
+    assert 0.7 < o['sd_teq_med'] < 1.3, o
+    a._evq = (xp.float(), lr, None, n, S, xp)
+    import io
+    buf = io.StringIO()
+    a.sd_file = buf
+    a._sd_stats()
+    L = json.loads(buf.getvalue())
+    assert L['q_share'] == L['p_share'] and all(abs(v) < 1e-9 for v in L['lqp_vor'] if v is not None)
+    assert L['t_eq'] == L['t_eq_p'] and all(v == 1.0 for v in L['harm_pd'])
+    pairs = [(h, p) for h, p, c_ in zip(L['harm_share'], L['p'], L['cid']) if h is not None and c_ == 0]
+    hs = torch.tensor([h for h, _ in pairs]); ps = torch.tensor([p for _, p in pairs])
+    assert len(pairs) >= 3 and float((hs - ps).abs().max()) < 0.1, pairs   # Gaussian basins: harmonic mass ~ exact
+
+
+def test_tb_copies_skew_plants_weights(tmp_path):
+    """tb_copies_skew 'f,k': the picked basins (a share of the found ones) hold k x the copies of the rest (curv: whole
+    pairs); the pick is fixed by the seed and the rows of the unpicked basins keep their count."""
+    tmp = str(tmp_path)
+    a, _ = arm(tmp, 'sk', tb_copies_skew='0.5,3', **{**SD_KW, 'tb_steps': 2, 'tb_copies': 2})
+    cond, mode, xc = a._centres(a.C, a.cov)
+    sb = a._store_build(cond, mode, xc)
+    key = cond * run.SD_STRIDE + mode
+    picked = torch.isin(key, a._skew_keys)
+    assert bool(picked.any()) and bool((~picked).any())
+    assert bool((sb['reps'][picked] == 6).all()) and bool((sb['reps'][~picked] == 2).all())
+    b, _ = arm(tmp, 'sk2', tb_copies_skew='0.5,3', **{**SD_KW, 'tb_steps': 2, 'tb_copies': 2})
+    assert torch.equal(a._skew_keys, b._skew_keys)
+
+
+def test_store_diag_and_skew_refusals():
+    for cfg, msg in ((dict(store_diag=2), 'store_diag 2'),
+                     (dict(store_diag=1), 'store_diag reads'),
+                     (dict(CURV_KW, store_diag=1, tb_steps=0), 'store_diag reads'),
+                     (dict(CURV_KW, store_diag=1, tb_reuse_cap=3), 'tb_reuse_cap'),
+                     (dict(CURV_KW, tb_copies_skew='2,3'), 'tb_copies_skew'),
+                     (dict(CURV_KW, tb_copies_skew='x'), 'tb_copies_skew'),
+                     (dict(tb_copies_skew='0.5,3'), 'tb_copies_skew reweights'),
+                     (dict(CURV_KW, tb_copies_skew='0.5,3', tb_copies_by='mass'), 'tb_copies_skew reweights')):
+        _refused(_cfg(cfg), msg)

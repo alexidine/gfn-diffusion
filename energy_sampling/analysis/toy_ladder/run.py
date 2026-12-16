@@ -112,6 +112,9 @@ def forget_sets(c):
 
 
 LINE_ANCHORS = 4096   # mle_watch / lineprobe: at most this many anchors read (a fixed-seed subset)
+SD_STRIDE = 1 << 20   # store_diag / tb_copies_skew: a basin's key, condition x SD_STRIDE + basin
+SD_ROWS = 32768   # store_diag: at most this many stored rows read per eval (a fixed-seed subset)
+SD_MIN = 32   # store_diag: a basin's t_eq / t_true need at least this many of the model's draws in it
 DRAINED_QP = 0.1   # mle_watch / lineprobe scores: a basin with q/p below this counts as drained (toy-only label)
 
 
@@ -426,6 +429,13 @@ DEFAULTS = dict(
     #                    log q at k unseen points spread inside the stored span: probe residual log q + E_fit, beside
     #                    the stored rows' and the anchor's own residuals, per anchor minus its condition's median. Keys
     #                    lp_*; per-anchor values in lineprobe.jsonl
+    store_diag=0,  # 1 (tb_rows centres_kicked; readout only, never acts): at every TB eval, per found basin, three
+    #                    store-failure sensors built only from what a crystal run has (stored rows with energies and
+    #                    forces, live log q, the model's own draws with energies, held-out twins), beside the toy's exact
+    #                    truth for each (_sd_stats). Keys sd_*; per-basin values in store_diag.jsonl
+    tb_copies_skew='',  # 'f,k' (tb_rows centres_kicked, tb_copies_by equal): a planted anchor mis-weighting. A share f
+    #                    of the found basins (fixed seed 32,000 + seed) get k x the stored rows of the rest (copies
+    #                    rounded, at least 1; curv then rounds up to whole pairs). '' = every basin alike
     level_kappa=0.0,  # center 'exact': L(c) = exact log Z(c) + level_kappa (nats)
     head_nf=0,         # > 0: the level head's regression target uses only the first head_nf draws per condition
     knee_mad=0.0,      # > 0 (own-level pooled loss only): each side's knee = knee_mad x its residual scale this step,
@@ -1086,6 +1096,16 @@ class Arm:
             reps = torch.full_like(cond, max(1, int(round(c['tb_copies'] * float(c['tb_copies_mult'])))))
         else:
             raise ValueError(f"tb_copies_by {c['tb_copies_by']!r}: equal or mass")
+        sk = str(c.get('tb_copies_skew', '')).strip()
+        self._skew_keys = None
+        if sk:   # planted mis-weighting: a fixed-seed share of the found basins at k x the copies
+            fr, fa = (float(v) for v in sk.split(','))
+            key = cond * SD_STRIDE + mode
+            ub, inv = torch.unique(key, return_inverse=True)
+            gs = torch.Generator(device=self.dev).manual_seed(32_000 + max(c['seed'], 0))
+            pick = torch.rand(ub.numel(), generator=gs, device=self.dev, dtype=torch.float64) < fr
+            reps = torch.where(pick[inv], (reps.double() * fa).round().clamp_min(1).long(), reps)
+            self._skew_keys = ub[pick]
         if c['tb_kick_law'] == 'curv':   # whole pairs per minimum: copies rounded up to even (curv_kick, _store_refresh)
             reps = (reps + 1) // 2 * 2
         Xc = xc.repeat_interleave(reps, 0)
@@ -1453,6 +1473,236 @@ class Arm:
         out['lp_fit_err_f'] = float((-ef - lrp).abs().median())
         out['lp_fit_err_n'] = float((-en - lrp).abs().median())
         self._lp_write(line)
+        return out
+
+    @staticmethod
+    def _spear(a, b):
+        """Spearman rank correlation over the pairs where both are finite (None below 4 pairs or with no spread)."""
+        ok = torch.isfinite(a) & torch.isfinite(b)
+        if int(ok.sum()) < 4:
+            return None
+        ra = torch.argsort(torch.argsort(a[ok])).double()
+        rb = torch.argsort(torch.argsort(b[ok])).double()
+        ra, rb = ra - ra.mean(), rb - rb.mean()
+        den = (ra.pow(2).sum() * rb.pow(2).sum()).sqrt()
+        return float((ra * rb).sum() / den) if float(den) > 0 else None
+
+    @torch.no_grad()
+    def _sd_stats(self):
+        """store_diag (readout only; nothing acts on it; DEFAULTS store_diag). At a TB eval, per found basin b of the
+        evaluated training conditions (basin = the stored centres' basin label: the toy's stand-in for deduplicating
+        a crystal store's minima into basins), three sensors from what a crystal run has, and the toy's exact truth:
+          mass (anchor mis-weighting / drain): d_mass = ln(q_share_b) - ln(harm_share_b). q_share_b: the share of the
+            model's eval draws whose NEAREST stored centre (same condition, minimum image) is in b; harm_share_b: the
+            basin's harmonic mass over its condition's found basins, from each centre's energy E0, force g = grad log R
+            and Hessian H of E (a crystal store has them at its minima): ln m = -E0 + g' H^-1 g / 2 + (N/2) ln 2 pi
+            - ln det H / 2 (centres with H not positive definite left out), median over the basin's centres.
+            d_mass_ray: the same with one curvature per centre, kbar = exp(mean ln kappa) over its stored rows' rays
+            (ray_kappa_force), ln m = -E0 + |g|^2 / (2 kbar) + (N/2) ln(2 pi / kbar): no Hessian, wrong on stretched
+            basins (review 2026-12-16), logged for comparison. Truth: ln(q_b / p_b), q_b from the draws' exact
+            responsibilities (per component); lqp_vor = ln(q_share_b / p_share_b), p_share_b from p's exact eval draws
+            under the same nearest-centre rule (the truth for the split the sensor uses; nested components overlap).
+            t_eq_p: the equipartition reading on p's exact draws (what a thermal model reads under this rule).
+          width (children / kernel too narrow): t_eq = median over b's draws (nearest-centre rule) of E(x) - E_min,b,
+            over the median of Gamma(N/2) (equipartition: 1 for a Boltzmann basin, whatever its shape; < 1 = q too
+            narrow / cold). E_min,b = the lowest stored energy in b (its centres and rows). Truth: t_true = median
+            |k|^2 / median chi2_N over draws of b by drawn exact label, k = offsets / per-row widths.
+          overfit (local): ovf = median over b's stored rows of r(x) - r(twin), r = log q - log R, twin = the row's
+            held-out independent kick (Xho2_tb; on the crystal a held-back pre-built child). Truth: ovf_true, the same
+            against the row's mirror through its centre (Xho_tb; same target density by symmetry).
+        Also a_rel: median over b's centres of r(centre), minus the condition's median over centres. Basins with fewer
+        than SD_MIN draws read None for t_eq / t_true. Keys sd_*: rank correlations sensor vs truth over basins, and
+        drained basins (p_b >= 1e-3, q_b < 0.1 p_b) and their median percentile under d_mass and a_rel (0 lowest).
+        Per-basin values in store_diag.jsonl. Reads evaluate()'s draws of this eval (no new draws, no RNG)."""
+        ev = getattr(self, '_evq', None)
+        self._evq = None
+        if not int(self.cfg['store_diag']) or self.phase != 'tb' or ev is None:
+            return {}
+        t, c = self.t, self.cfg
+        N = int(c['N'])
+        xq, lrq, lqq, n, S, xp = ev
+        st_n = self.Xtb.shape[0]
+        sub = torch.randperm(st_n, device=self.dev, generator=torch.Generator(device=self.dev).manual_seed(51_000))
+        sub = sub[:SD_ROWS]
+        X, cid = self.Xtb[sub], self.cidtb[sub]
+        keep = cid < n
+        X, cid = X[keep], cid[keep]
+        ctr, mode = self._tb_centres[sub][keep].double(), self._tb_modes[sub][keep]
+        ho, ho2 = self.Xho_tb[sub][keep], self.Xho2_tb[sub][keep]
+        if X.shape[0] == 0:
+            return {}
+        Cn = self.C[:n]
+        wrap = lambda d: torch.where(t.circ, d - 2.0 * torch.round(d / 2.0), d)
+        # centres: the store's unique (condition, centre) among the rows read
+        uk, ainv = torch.unique(torch.cat([cid[:, None].double(), ctr], 1), dim=0, return_inverse=True)
+        A, acid, ax = uk.shape[0], uk[:, 0].long(), uk[:, 1:]
+        amode = torch.zeros(A, dtype=torch.long, device=self.dev).scatter_(0, ainv, mode)
+        with torch.enable_grad():   # energy, force and Hessian at each centre (a crystal store has them at its minima)
+            xg = ax.clone().requires_grad_(True)
+            lr0 = t.log_r(xg, Cn[acid])
+            g = torch.autograd.grad(lr0.sum(), xg, create_graph=True)[0]
+            H = torch.stack([torch.autograd.grad(g[:, i].sum(), xg, retain_graph=i < N - 1)[0] for i in range(N)], 1)
+        g, lr0 = g.detach().double(), lr0.detach().double()
+        H = -0.5 * (H + H.transpose(1, 2)).detach().double()                   # Hessian of E = -log R
+        L_, info = torch.linalg.cholesky_ex(H)
+        pd = info == 0
+        Ls = torch.where(pd[:, None, None], L_, torch.eye(N, dtype=H.dtype, device=self.dev).expand_as(L_))
+        quad = (g[:, :, None] * torch.cholesky_solve(g[:, :, None], Ls)).sum((1, 2))
+        ldet = 2.0 * torch.diagonal(Ls, dim1=1, dim2=2).log().sum(1)
+        harm = torch.where(pd, lr0 + 0.5 * quad + 0.5 * N * math.log(2.0 * math.pi) - 0.5 * ldet,
+                           torch.full_like(lr0, math.nan))                     # ln of the harmonic mass, [A]
+        lrs = t.log_r(X.double(), Cn[cid]).double()
+        d = wrap(X.double() - ctr)
+        s = d.norm(dim=1)
+        u = d / s.clamp_min(1e-300)[:, None]
+        b = -(g[ainv] * u).sum(1)                                              # dE/ds, E = -log R
+        kap = ray_kappa_force(s[:, None], -lrs[:, None], -lr0[ainv], b)
+        okr = torch.isfinite(kap) & (kap > 0) & (s > 0)
+        lk_sum = torch.zeros(A, dtype=torch.float64, device=self.dev).index_add_(
+            0, ainv[okr], kap[okr].log())
+        lk_n = torch.zeros(A, dtype=torch.float64, device=self.dev).index_add_(
+            0, ainv[okr], torch.ones_like(kap[okr]))
+        kbar = torch.where(lk_n > 0, (lk_sum / lk_n.clamp_min(1)).exp(), torch.full_like(lk_sum, math.nan))
+        harm_ray = lr0 + (g * g).sum(1) / (2.0 * kbar) + 0.5 * N * torch.log(2.0 * math.pi / kbar)   # one curvature
+        # basins (condition, label) among the centres read
+        akey = acid * SD_STRIDE + amode
+        bk, binv = torch.unique(akey, return_inverse=True)
+        B = bk.shape[0]
+        bcid, bmode = bk // SD_STRIDE, bk % SD_STRIDE
+        rkey = cid * SD_STRIDE + mode
+        rb = torch.searchsorted(bk, rkey)                                      # each row's basin index
+
+        def bmed(v, idx):
+            """Median of v per basin index idx (NaN for a basin with no finite value)."""
+            out = torch.full((B,), math.nan, dtype=torch.float64, device=self.dev)
+            ok = torch.isfinite(v)
+            for j in torch.unique(idx[ok]).tolist():
+                out[j] = v[ok & (idx == j)].double().median()
+            return out
+        h_b, hr_b = bmed(harm, binv), bmed(harm_ray, binv)
+        e_min = torch.full((B,), math.inf, dtype=torch.float64, device=self.dev)
+        e_min = e_min.scatter_reduce(0, binv, -lr0, reduce='amin').scatter_reduce(0, rb, -lrs, reduce='amin')
+        # harmonic share within each condition (basins with a finite estimate)
+        def share(hv):
+            out = torch.full((B,), math.nan, dtype=torch.float64, device=self.dev)
+            for ci in torch.unique(bcid).tolist():
+                sel = (bcid == ci) & torch.isfinite(hv)
+                if bool(sel.any()):
+                    out[sel] = torch.softmax(hv[sel], 0)
+            return out
+        hs, hs_ray = share(h_b), share(hr_b)
+
+        def nearest(x):
+            """Each draw's basin index by its nearest stored centre of the same condition (minimum image), chunked;
+            -1 where its condition has no centre read."""
+            xs = x.double().view(n, S, -1)
+            nb = torch.full((n, S), -1, dtype=torch.long, device=self.dev)
+            for ci in range(n):
+                ai = (acid == ci).nonzero(as_tuple=True)[0]
+                if ai.numel() == 0:
+                    continue
+                axc = ax[ai].float()
+                k = max(1, (1 << 24) // (ai.numel() * N))
+                for i in range(0, S, k):
+                    dd = wrap(xs[ci, i:i + k, None, :].float() - axc[None])
+                    dist = torch.nan_to_num(dd.norm(dim=2), nan=math.inf)
+                    nb[ci, i:i + k] = binv[ai[dist.argmin(1)]]
+            return nb.flatten()
+        gmed = self._chi2_quantiles(N, (0.5,))[0] / 2.0                       # median of Gamma(N/2, 1)
+
+        def counts_teq(nbf, lr_):
+            """Draws per basin and the equipartition reading t_eq per basin from draws with log R lr_ [n S]."""
+            cnt_ = torch.zeros(B, dtype=torch.float64, device=self.dev).index_add_(
+                0, nbf[nbf >= 0], torch.ones(int((nbf >= 0).sum()), dtype=torch.float64, device=self.dev))
+            de = (-lr_.flatten()).double() - e_min[nbf.clamp_min(0)]
+            de = torch.where((nbf >= 0) & torch.isfinite(de), de, torch.full_like(de, math.nan))
+            te = bmed(de, nbf.clamp_min(0)) / gmed
+            return cnt_, torch.where(cnt_ >= SD_MIN, te, torch.full_like(te, math.nan))
+        nbf = nearest(xq)
+        cnt, t_eq = counts_teq(nbf, lrq)
+        q_share = cnt / S
+        d_mass = torch.log(q_share + 0.5 / S) - torch.log(hs)
+        d_mass_ray = torch.log(q_share + 0.5 / S) - torch.log(hs_ray)
+        # the same rule on p's exact draws (toy only): p_share, the mass truth for the nearest-centre split, and t_eq_p,
+        # the equipartition reading of a perfectly thermal model (its calibration under this rule)
+        lrp = t.log_r(xp.double(), Cn.repeat_interleave(S, 0)).view(n, S)
+        cnt_p, t_eq_p = counts_teq(nearest(xp), lrp)
+        p_share = cnt_p / S
+        lqp_vor = torch.log(q_share + 0.5 / S) - torch.log(p_share + 0.5 / S)
+        # truth: masses by exact responsibility, in-basin temperature by drawn exact label
+        rep = Cn.repeat_interleave(S, 0)
+        xd = xq.double()
+        resp = t.resp(xd, rep)                                                  # [nS, M]
+        mq_all = resp.view(n, S, -1).mean(1)                                    # [n, M]
+        mp_all = t.mode_mass(Cn)
+        q_b, p_b = mq_all[bcid, bmode], mp_all[bcid, bmode]
+        bad = ~torch.isfinite(resp).all(-1, keepdim=True)
+        lab = torch.multinomial(torch.where(bad, torch.ones_like(resp), resp), 1,
+                                generator=torch.Generator(device=self.dev).manual_seed(52_000)).squeeze(-1)
+        k2 = ((t.offsets(xd, rep, lab) / t.sig_of(lab, rep)) ** 2).sum(1)
+        cond = torch.arange(n, device=self.dev).repeat_interleave(S)
+        tb_idx = torch.searchsorted(bk, cond * SD_STRIDE + lab).clamp_max(B - 1)
+        inb = bk[tb_idx] == cond * SD_STRIDE + lab
+        n_true = torch.zeros(B, dtype=torch.float64, device=self.dev).index_add_(
+            0, tb_idx[inb], torch.ones(int(inb.sum()), dtype=torch.float64, device=self.dev))
+        cmed = self._chi2_quantiles(N, (0.5,))[0]
+        t_true = bmed(torch.where(inb, k2, torch.full_like(k2, math.nan)), tb_idx) / cmed
+        t_true = torch.where(n_true >= SD_MIN, t_true, torch.full_like(t_true, math.nan))
+        # overfit: stored rows against held-out twins (sensor) and mirrors (truth); r = log q - log R
+        cf = Cn[cid].float()
+        r_x = self._log_q(X, cf).double() - lrs
+        r_h2 = self._log_q(ho2, cf).double() - t.log_r(ho2.double(), Cn[cid]).double()
+        r_h = self._log_q(ho, cf).double() - t.log_r(ho.double(), Cn[cid]).double()
+        ovf = bmed(r_x - r_h2, rb)
+        ovf_true = bmed(r_x - r_h, rb)
+        # anchor residual relative to its condition's median over centres
+        r_a = self._log_q(ax.float(), Cn[acid].float()).double() - lr0
+        a_rel = bmed(self._rel_median(r_a, acid), binv)
+        n_anch = torch.bincount(binv, minlength=B)
+        n_rows = torch.bincount(rb, minlength=B)
+        skew = (torch.isin(bk, self._skew_keys) if getattr(self, '_skew_keys', None) is not None
+                else torch.zeros(B, dtype=torch.bool, device=self.dev))
+        lqp = q_b.clamp_min(1e-6).log() - p_b.clamp_min(1e-12).log()
+        judged = p_b >= self.THERMAL_P_MIN
+        # toy check on the reference energy: the lowest stored energy above the basin centre's exact energy (0 when a
+        # stored centre is the minimum, as a crystal's search minima are; band anchors sit above it)
+        e_gap = e_min + t.log_r(t.mu(Cn)[bcid, bmode].double(), Cn[bcid]).double()
+        drained = judged & (q_b < DRAINED_QP * p_b)
+
+        def pct(v):
+            ok = torch.isfinite(v) & judged
+            if not bool((ok & drained).any()):
+                return None
+            r = torch.argsort(torch.argsort(v[ok])).double() * 100.0 / max(int(ok.sum()) - 1, 1)
+            return float(r[drained[ok]].median())
+        jm = lambda v: torch.where(judged, v, torch.full_like(v, math.nan))
+        out = {'sd_basins': int(B), 'sd_judged': int(judged.sum()), 'sd_drained_n': int(drained.sum()),
+               'sd_rho_mass': self._spear(jm(d_mass), lqp), 'sd_rho_a_mass': self._spear(jm(a_rel), lqp),
+               'sd_rho_mass_vor': self._spear(jm(d_mass), lqp_vor), 'sd_rho_mass_ray': self._spear(jm(d_mass_ray), lqp),
+               'sd_rho_harm': self._spear(jm(hs), p_share),
+               'sd_rho_width': self._spear(jm(t_eq.log()), t_true.log()),
+               'sd_rho_ovf': self._spear(jm(ovf), ovf_true),
+               'sd_drained_pct_mass': pct(d_mass), 'sd_drained_pct_a': pct(a_rel),
+               'sd_teq_med': float(t_eq[torch.isfinite(t_eq)].median()) if bool(torch.isfinite(t_eq).any()) else None,
+               'sd_ttrue_med': (float(t_true[torch.isfinite(t_true)].median())
+                                if bool(torch.isfinite(t_true).any()) else None),
+               'sd_ovf_med': float(ovf[torch.isfinite(ovf)].median()) if bool(torch.isfinite(ovf).any()) else None,
+               'sd_ovf_true_med': (float(ovf_true[torch.isfinite(ovf_true)].median())
+                                   if bool(torch.isfinite(ovf_true).any()) else None),
+               'sd_harm_ok': float(torch.isfinite(h_b).double().mean()),
+               'sd_emin_gap_med': float(e_gap[torch.isfinite(e_gap)].median()) if bool(torch.isfinite(e_gap).any()) else None,
+               'sd_unassigned': float((nbf < 0).double().mean())}
+        f = getattr(self, 'sd_file', None)
+        if f is not None:
+            rl = lambda v: [None if not math.isfinite(x) else float(f'{x:.4g}') for x in v.double().tolist()]
+            f.write(json.dumps({'phase': self.phase, 'step': self.step, 'cid': bcid.tolist(), 'mode': bmode.tolist(),
+                                'n_anch': n_anch.tolist(), 'n_rows': n_rows.tolist(), 'skew': skew.int().tolist(),
+                                'p': rl(p_b), 'q': rl(q_b), 't_true': rl(t_true), 'ovf_true': rl(ovf_true),
+                                'q_share': rl(q_share), 'harm_share': rl(hs), 'd_mass': rl(d_mass), 't_eq': rl(t_eq),
+                                'p_share': rl(p_share), 'lqp_vor': rl(lqp_vor), 'harm_share_ray': rl(hs_ray),
+                                'd_mass_ray': rl(d_mass_ray), 't_eq_p': rl(t_eq_p), 'harm_pd': rl(bmed(pd.double(), binv)),
+                                'ovf': rl(ovf), 'a_rel': rl(a_rel), 'n_draw': cnt.long().tolist(),
+                                'e_gap': rl(e_gap)}) + '\n')
         return out
 
     @torch.no_grad()
@@ -2021,6 +2271,24 @@ class Arm:
                        'or loguni (a direction from each anchor through its child)')
         if lpk and int(c['tb_steps']) <= 0:
             bad.append('lineprobe reads the TB store: needs tb_steps > 0')
+        sdk = int(c.get('store_diag', 0))
+        if sdk not in (0, 1):
+            bad.append(f'store_diag {sdk}: 0 or 1')
+        if sdk and (c['tb_rows'] != 'centres_kicked' or int(c['tb_steps']) <= 0):
+            bad.append('store_diag reads the centres_kicked store in TB: needs tb_rows centres_kicked and tb_steps > 0')
+        if sdk and int(c.get('tb_reuse_cap', 0)) > 0:
+            bad.append('store_diag reads each stored row against its held-out twin, which tb_reuse_cap leaves stale')
+        skw = str(c.get('tb_copies_skew', '')).strip()
+        if skw:
+            try:
+                fr_, fa_ = (float(v) for v in skw.split(','))
+                if not (0.0 < fr_ <= 1.0 and fa_ > 0.0):
+                    raise ValueError
+            except ValueError:
+                bad.append(f'tb_copies_skew {skw!r}: "f,k" with 0 < f <= 1 (share of basins) and k > 0 (copy factor)')
+            if c['tb_rows'] != 'centres_kicked' or c['tb_copies_by'] != 'equal':
+                bad.append('tb_copies_skew reweights the centres_kicked store: needs tb_rows centres_kicked and '
+                           'tb_copies_by equal')
         if int(c.get('forget_window', 0)) < 0:
             bad.append(f"forget_window {c['forget_window']}: >= 0 (steps back to the reference; 0 = TB start)")
         if int(c['replay']) and (int(c['replay_iw']) or int(c['replay_stale'])) and not (
@@ -2489,6 +2757,8 @@ class Arm:
         xq = self._sample_q(repf)
         lq = self._log_q(xq, repf).double().view(n, S)
         lr = t.log_r(xq.double(), rep).view(n, S)
+        if int(c['store_diag']) and self.phase == 'tb' and X is not None and X is getattr(self, 'X', None):
+            self._evq = (xq, lr, lq, n, S, xp)   # store_diag reads this eval's draws, q's and p's (no new draws)
         if (int(c['replay_eval']) and self.phase == 'tb' and getattr(self, '_rb', None) is not None
                 and C.shape == self.C[:n].shape and bool((C == self.C[:n]).all())):   # replay_eval: keep the training
             # conditions' evaluation draws (scored already) in the replay store, and count them as energy calls
@@ -2935,6 +3205,7 @@ class Arm:
         rec['train'].update(self._forget_stats())   # forget_probes: readout only
         rec['train'].update(self._mlew_stats())   # mle_watch: readout only
         rec['train'].update(self._lp_stats())   # lineprobe: readout only
+        rec['train'].update(self._sd_stats())   # store_diag: readout only
         if getattr(self, '_eval_hook', None) is not None:   # ovf_target: the refresh controller reads this eval's ovf_tb_ho
             rec.update(self._eval_hook(rec['train']))
         rec['train']['score_err'] = self.score_err()
@@ -4107,6 +4378,8 @@ class Arm:
         self.per_mode = open(os.path.join(out, 'per_mode.jsonl'), 'w', buffering=1)
         self.lp_file = (open(os.path.join(out, 'lineprobe.jsonl'), 'w', buffering=1)   # mle_watch / lineprobe values
                         if int(self.cfg['mle_watch']) or int(self.cfg['lineprobe']) else None)
+        self.sd_file = (open(os.path.join(out, 'store_diag.jsonl'), 'w', buffering=1)   # store_diag per-basin values
+                        if int(self.cfg['store_diag']) else None)
         if self.cls is not None:   # the cell classes, once (cell_classes; no RNG)
             json.dump(self.cells, open(os.path.join(out, 'cells.json'), 'w'))
         if self.start is not None:   # a saved MLE start: its MLE records, then one fresh eval of the loaded state
