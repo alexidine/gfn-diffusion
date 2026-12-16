@@ -313,3 +313,28 @@ def test_report_space_group_views_restrict_and_split_the_reference():
     assert r['D'].shape == (3, 3) and list(r['D'][1]) == [4.0, 5.0, 7.0] and list(r['label']) == ['a', 'a', 'b']
     # modes: {0, 2} (P-1 with Pca2_1) and {1} (P2_1/c) and {3} (Pbca); inside {2, 14} -> mode 0 (one member) and mode 1
     assert list(modes_inside(z, np.array([0, 1, 0, 2]), [2, 14])) == [True, True, False]
+
+
+def test_conformer_fit_places_day_conformer_on_heavy_atoms_with_mirror_images():
+    from ase.io import read as ase_read
+    from eval.day_bench.conformer_fit import DayConformer, fit_crystal
+    # a chiral molecule: CHFClBr is not CHNOF, so use a rigid chiral stand-in with H: (R)-CH(F)(OH)NH2-like tetrahedron
+    conf = Atoms('CFONHHHH', positions=[[0, 0, 0], [1.35, 0, 0], [-0.45, 1.27, 0], [-0.45, -0.64, 1.1],
+                                         [-0.45, -0.64, -1.1], [-1.4, 1.3, 0], [-1.4, -0.6, 1.2], [0.1, -1.5, 1.4]])
+    day = DayConformer(conf)
+    rot = lambda a: np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]])
+    copies = [conf.positions @ rot(0.7).T + [2.0, 2.0, 2.0],
+              (conf.positions * [-1, 1, 1]) @ rot(2.1).T + [7.5, 7.0, 6.5]]   # the second copy is the mirror image
+    full = Atoms(numbers=np.tile(conf.numbers, 2), positions=np.concatenate(copies), cell=np.eye(3) * 10, pbc=True)
+    heavy = full[full.numbers > 1]
+    heavy.positions += [5.0, 5.0, 5.0]
+    heavy.wrap()   # the second molecule now straddles the cell edge
+    placed, rmsd, mirrored = fit_crystal(heavy, day)
+    assert len(rmsd) == 2 and max(rmsd) < 1e-6 and mirrored == 1
+    assert len(placed) == 2 * len(conf) and list(np.unique(placed.arrays['bb_indices'])) == [0, 1]
+    # every placed hydrogen sits where the generating copy had it, up to the lattice
+    ref = full.copy(); ref.positions += [5.0, 5.0, 5.0]
+    for h in np.nonzero(placed.numbers == 1)[0]:
+        d = (ref.positions[ref.numbers == 1] - placed.positions[h]) @ np.linalg.inv(ref.cell)
+        d -= np.round(d)
+        assert np.linalg.norm(d @ ref.cell, axis=1).min() < 1e-6
