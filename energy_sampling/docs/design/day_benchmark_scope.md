@@ -134,6 +134,19 @@ What exists in `eval/day_bench/`, written to the decisions above. Development co
 - MXtalTools `8f4c29ad`: `canonicalize_aunit` applies a half-cell origin shift where a group's operators and box use
   different origin choices. P4₂/n, one of the 26, refused 18 of 46 Day rows before the fix and none after (task B2).
 - Tests: `tests/crystal/test_day_bench_protocol.py`, 17 CPU tests (2026-11-30).
+- Added 2026-12-15/16:
+  - `protocol_refine.py` builds a cell with an angle outside the crystal builder's [36, 144] deg range from its
+    Niggli-reduced cell (molecules rejoined), since `clean_cell_parameters` clips such angles before any energy call;
+    44 of the panel's 988 four-group references were distorted before the fix.
+  - `protocol_report.py`: `--groups` (reference restricted to those groups) and `--inside` (all groups, with reach
+    inside and outside them and the share of window hits outside); a fixed colour per sampler; the effort curves as
+    data (`protocol_effort<tag>.csv`).
+  - `protocol_p1gen.py` (inputs and collection for the P1 generators: Day's conformer, the CSD SMILES, 500 samples
+    over 2/4/8 molecules per cell by CSD frequency), `conformer_fit.py` (heavy-atom generators), `protocol_pyxtal.py`
+    (PyXtal random baseline), `panel_summary.py` (scorecard and figures over the panel).
+  - Owner, 2026-12-15: the panel's references cover all of Day's groups, reported in the two views above; random and
+    classical baselines are de-prioritised for now.
+  - Tests: 24 CPU tests.
 - Smoke, imidazole, 2026-11-03: Day reference of 250 minima, then 100 MolCrystalFlow draws refined to 1,000 steps,
   scored and reported (`artifacts/generator_scouting_oct19/pilot_nov03/`). This is a test of the pipeline, not a
   result.
@@ -506,6 +519,26 @@ row says otherwise. "Have" means installed on this machine.
 | FastCSP (Genarris 3 + UMA relaxation) | open source per its paper, code under `facebookresearch/fairchem` (web search 2026-11-03; repository and licence not opened, U) | U | conformer; Genarris draws over groups and Z | U; the paper's relaxations cost 138–172 V100 GPU-s each | **classical arm, recommended** (owner 2026-11-03: Genarris or FastCSP). Run its Genarris 3 generation stage as the sampler, then our shared relaxation and ledger, so only the proposal distribution differs. |
 | Genarris 3 alone | believed open source (U) | U | conformer, Z | U | the same arm as FastCSP's generation stage; choose one after checking the code |
 | ours (energy-trained, molecule- and group-conditioned) | in development | ours | Day's conformer; groups by learned weights | inference only; training calls amortised | **core**, entering when trained on the Day-excluded pool with the frame-rule fix in (dependencies below) |
+
+**Status recheck, 2026-12-15/16 (supersedes Table 3 where they differ; observation).** Source: a sourced survey with
+an adversarial re-check of each claim (66 confirmed, 8 corrected, 8 unverifiable), then installs and 20-sample smoke
+runs on MEXCUP the same night (owner approved the four installs). The records and the smoke notes are under
+`artifacts/generator_scouting_oct19/pilot_dec15/` (`published_generators_plan_dec15.md`, `generator_smoke_dec16.md`;
+git-ignored, so the lines below are the durable summary).
+- Corrections to Table 3: PackFlow (`learningmatter-mit/packflow`, public 2026-09-12) and CellNet
+  (`qzhu2017/CellNet-prototype`, public 2026-09-28) already had code on 2026-11-02; OrgFlow has public training code
+  and no weights; the F. Cai rigid flow reports 6.9% exact match (not 0%) but has no checkpoint; the workstation driver
+  supports CUDA 13.4; OXtal's local blocker is a JIT-built LayerNorm kernel for sm_70–90, which reading the code
+  suggests is opt-in (untested).
+- Installed and sampled locally (venvs `C:/Users/mikem/venvs/{sala,packflow,packora,crystaf}`): Packora-L (13 s per
+  sample, GPU) and CrystAF-UMA (0.12 s per sample, GPU, through Clari's builder) pass ingestion unchanged (20 of 20);
+  SALA (3.5 s, GPU) and PackFlow (1.8 s, CPU) emit heavy atoms only and enter through `eval/day_bench/conformer_fit.py`
+  (Day's conformer fitted onto their molecules, 19 of 20 each; the 20th has two molecules fused by a severe contact
+  and counts as not legit).
+- Not runnable: OrgFlow and the F. Cai flow (no weights), CG-OMatG and PRISM (nothing released). Cluster only, kit
+  written: OXtal (cell-less clusters; needs a lattice extractor). Owner choice pending: CellNet as published (CHARMM
+  licence, very large CPU cost) or its cell flow plus our PyXtal placement, labelled as a hybrid.
+- The Clari authors' updated benchmark (arXiv 2606.03199v2) compares Clari-M, -L, -H and OXtal only.
 
 **Leakage per data-trained model.** Clari, Packora and CrystAF share a split that keeps every CSD crystal deposited by
 1 May 2025. Only Day families among OXtal's targets (18) or in the CSD Teaching Subset (19) are held out from that line.
