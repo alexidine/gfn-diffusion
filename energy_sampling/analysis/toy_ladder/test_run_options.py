@@ -2319,3 +2319,58 @@ def test_store_diag_and_skew_refusals():
                      (dict(tb_copies_skew='0.5,3'), 'tb_copies_skew reweights'),
                      (dict(CURV_KW, tb_copies_skew='0.5,3', tb_copies_by='mass'), 'tb_copies_skew reweights')):
         _refused(_cfg(cfg), msg)
+
+
+# fresh-row sensor (fresh_sense) and extra kicks toward basins in deficit (fresh_boost), 2026-12-16
+FS_KW = dict(SD_KW, tb_refresh_n=2.0)
+
+
+def test_fresh_sense_leaves_training_unchanged(tmp_path):
+    """fresh_sense 1 (readout): same TB loss trace and final weights as without it; it reads every new row once
+    (fs_reads = rows made) and store_diag carries a per-basin fresh_d."""
+    tmp = str(tmp_path)
+    a, _ = arm(tmp, 'off', store_diag=1, **FS_KW)
+    b, _ = arm(tmp, 'on', store_diag=1, fresh_sense=1, **FS_KW)
+    assert trace(tmp, 'off') == trace(tmp, 'on') and len(trace(tmp, 'on')) > 0
+    for pa, pb in zip(a.flow_params, b.flow_params):
+        assert torch.equal(pa, pb)
+    last = [r for r in map(json.loads, open(os.path.join(tmp, 'on', 'metrics.jsonl'))) if r['phase'] == 'tb'][-1]
+    assert last['fs_reads'] > 0 and last['fs_boost_calls'] == 0 and last['fs_basins_read'] > 0
+    assert last['fs_reads'] == last['refresh_calls']
+    L = [json.loads(l) for l in open(os.path.join(tmp, 'on', 'store_diag.jsonl'))][-1]
+    assert any(v is not None for v in L['fresh_d'])
+
+
+def test_fresh_boost_moves_rows_to_the_deficit_basin(tmp_path):
+    """fresh_boost: with one basin planted far in deficit, only it asks for extra rows (at most fresh_boost - 1 times
+    its share); an extra refresh re-parents the most-used slots onto that basin (pairs kept whole for curv), keeps the
+    store size, and reads every new row."""
+    a, _ = arm(str(tmp_path), 'fb', fresh_sense=1, fresh_boost=4.0, fresh_gap=1.0, **{**FS_KW, 'tb_steps': 2})
+    fs = a._fs
+    B = fs['keys'].numel()
+    assert B >= 3
+    fs['avg'] = torch.zeros(B, dtype=torch.float64, device=a.dev)
+    fs['avg'][1] = 10.0   # basin 1: 10 nats short of the median
+    bo = a._fs_boost()
+    assert float(bo[1]) == 3.0 and bool((bo[torch.arange(B) != 1] == 0).all())
+    n0, r0 = a._st['n'], fs['reads']
+    bi = a._fs_basin(a._st['cid'][:n0], a._st['mode'][:n0])
+    a._st['uses'][:n0] = 1
+    a._st['uses'][(bi != 1).nonzero()[:4, 0]] = 5   # the most-used rows: outside basin 1
+    made, app = a._store_refresh(4, pw=bo[bi])
+    assert (made, app) == (4, 0) and a._st['n'] == n0 and fs['reads'] == r0 + 4
+    bi2 = a._fs_basin(a._st['cid'][:n0], a._st['mode'][:n0])
+    assert int((bi2 == 1).sum()) == int((bi == 1).sum()) + 4
+    ctr = a._st['ctr'][:n0]
+    assert bool((ctr[0::2] == ctr[1::2]).all())   # curv pairs share a centre
+
+
+def test_fresh_refusals():
+    for cfg, msg in ((dict(FS_KW, fresh_sense=2), 'fresh_sense 2'),
+                     (dict(SD_KW, fresh_sense=1), 'fresh_sense reads'),
+                     (dict(FS_KW, fresh_sense=1, fresh_boost=0.5), 'fresh_boost 0.5'),
+                     (dict(FS_KW, fresh_boost=2.0), 'fresh_boost steers'),
+                     (dict(FS_KW, fresh_sense=1, fresh_rate=0.0), 'fresh_rate'),
+                     (dict(FS_KW, fresh_sense=1, fresh_gap=-1.0), 'fresh_gap'),
+                     (dict(FS_KW, fresh_gap=2.0), 'act only with fresh_sense')):
+        _refused(_cfg(cfg), msg)

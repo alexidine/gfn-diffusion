@@ -436,6 +436,20 @@ DEFAULTS = dict(
     tb_copies_skew='',  # 'f,k' (tb_rows centres_kicked, tb_copies_by equal): a planted anchor mis-weighting. A share f
     #                    of the found basins (fixed seed 32,000 + seed) get k x the stored rows of the rest (copies
     #                    rounded, at least 1; curv then rounds up to whole pairs). '' = every basin alike
+    fresh_sense=0,   # 1 (with the continuous refresh, tb_refresh_n / ovf_target): every new stored row is read once,
+    #                    when it is made and before any training on it: d = log R - log q (the model's shortfall there,
+    #                    nats). Per found basin (condition x anchor mode) an exponential average of d over its new rows
+    #                    (weight fresh_rate per refresh event). The basin's deficit D = that average minus its
+    #                    condition's median over basins read. Readout only unless fresh_boost; no RNG, no energy calls
+    #                    beyond the row's own. Keys fs_*; per-basin D in store_diag.jsonl ('fresh_d') when store_diag
+    fresh_boost=0.0,   # > 1 (needs fresh_sense): extra new rows toward basins in deficit, on top of the refresh. A basin
+    #                    with D > fresh_gap asks for min(fresh_boost, exp(D - fresh_gap)) - 1 times its share of the
+    #                    refresh count per live step (0 at D <= fresh_gap); each extra row is a fresh kick from a row of
+    #                    a boosted basin (drawn by that weight) and replaces one of the store's most-used rows (pairs for
+    #                    curv), so the store size is unchanged and weight moves to the basins in deficit. Bounded: at
+    #                    most (fresh_boost - 1) x the refresh count per live step. 0 = off
+    fresh_gap=1.0,   # nats: the deficit a basin must exceed before fresh_boost acts on it
+    fresh_rate=0.2,  # fresh_sense: weight of each refresh event's mean d in a basin's average (0 < rate <= 1)
     level_kappa=0.0,  # center 'exact': L(c) = exact log Z(c) + level_kappa (nats)
     head_nf=0,         # > 0: the level head's regression target uses only the first head_nf draws per condition
     knee_mad=0.0,      # > 0 (own-level pooled loss only): each side's knee = knee_mad x its residual scale this step,
@@ -1692,6 +1706,12 @@ class Arm:
                'sd_harm_ok': float(torch.isfinite(h_b).double().mean()),
                'sd_emin_gap_med': float(e_gap[torch.isfinite(e_gap)].median()) if bool(torch.isfinite(e_gap).any()) else None,
                'sd_unassigned': float((nbf < 0).double().mean())}
+        fresh_d = torch.full((B,), math.nan, dtype=torch.float64, device=self.dev)
+        if getattr(self, '_fs', None) is not None:   # fresh_sense's per-basin deficit (high = shortfall), matched by key
+            fk, D_ = self._fs['keys'], self._fs_deficit()
+            j_ = torch.searchsorted(fk, bk).clamp_max(fk.numel() - 1)
+            fresh_d = torch.where(fk[j_] == bk, D_[j_], fresh_d)
+            out.update(sd_rho_fresh=self._spear(jm(-fresh_d), lqp), sd_drained_pct_fresh=pct(-fresh_d))
         f = getattr(self, 'sd_file', None)
         if f is not None:
             rl = lambda v: [None if not math.isfinite(x) else float(f'{x:.4g}') for x in v.double().tolist()]
@@ -1702,7 +1722,7 @@ class Arm:
                                 'p_share': rl(p_share), 'lqp_vor': rl(lqp_vor), 'harm_share_ray': rl(hs_ray),
                                 'd_mass_ray': rl(d_mass_ray), 't_eq_p': rl(t_eq_p), 'harm_pd': rl(bmed(pd.double(), binv)),
                                 'ovf': rl(ovf), 'a_rel': rl(a_rel), 'n_draw': cnt.long().tolist(),
-                                'e_gap': rl(e_gap)}) + '\n')
+                                'e_gap': rl(e_gap), 'fresh_d': rl(fresh_d)}) + '\n')
         return out
 
     @torch.no_grad()
@@ -2278,6 +2298,21 @@ class Arm:
             bad.append('store_diag reads the centres_kicked store in TB: needs tb_rows centres_kicked and tb_steps > 0')
         if sdk and int(c.get('tb_reuse_cap', 0)) > 0:
             bad.append('store_diag reads each stored row against its held-out twin, which tb_reuse_cap leaves stale')
+        fsk, fbo = int(c.get('fresh_sense', 0)), float(c.get('fresh_boost', 0.0))
+        if fsk not in (0, 1):
+            bad.append(f'fresh_sense {fsk}: 0 or 1')
+        if fsk and not (float(c.get('tb_refresh_n', 0.0)) > 0 or float(c.get('ovf_target', 0.0)) > 0):
+            bad.append('fresh_sense reads the new rows of the continuous refresh: needs tb_refresh_n > 0 or ovf_target > 0')
+        if fbo != 0.0 and not fbo > 1.0:
+            bad.append(f'fresh_boost {fbo}: 0 (off) or > 1 (the largest multiple of a basin\'s refresh share)')
+        if fbo > 1.0 and not fsk:
+            bad.append('fresh_boost steers by the fresh-row deficit: needs fresh_sense 1')
+        if not 0.0 < float(c.get('fresh_rate', 0.2)) <= 1.0:
+            bad.append(f"fresh_rate {c.get('fresh_rate')}: in (0, 1]")
+        if float(c.get('fresh_gap', 1.0)) < 0.0:
+            bad.append(f"fresh_gap {c.get('fresh_gap')}: >= 0 nats")
+        if not fsk and (fbo, float(c.get('fresh_gap', 1.0)), float(c.get('fresh_rate', 0.2))) != (0.0, 1.0, 0.2):
+            bad.append('fresh_boost / fresh_gap / fresh_rate act only with fresh_sense 1')
         skw = str(c.get('tb_copies_skew', '')).strip()
         if skw:
             try:
@@ -2450,6 +2485,50 @@ class Arm:
                         self.cfg['tb_kick_hi'] * rm)   # the store's own kick law and width (as tb_reuse_cap's)
         self._twin_gen = torch.Generator(device=self.dev).manual_seed(41_000 + max(self.cfg['tb_seed'], 0))
         self._store_views()
+        if int(self.cfg.get('fresh_sense', 0)):   # the fresh-row sensor's basins: fixed (a new row keeps an existing
+            # row's minimum, so its condition and mode; the key set never changes)
+            key = self._st['cid'][:n].long() * SD_STRIDE + self._st['mode'][:n].long()
+            self._fs = {'keys': torch.unique(key), 'reads': 0, 'boost_calls': 0}
+            B = self._fs['keys'].numel()
+            self._fs['avg'] = torch.full((B,), math.nan, dtype=torch.float64, device=self.dev)
+            self._fs['n'] = torch.zeros(B, dtype=torch.long, device=self.dev)
+            self._fs['bcid'] = (self._fs['keys'] // SD_STRIDE).long()
+
+    def _fs_basin(self, cid, mode):
+        """Index into the fresh sensor's basin table of rows with condition cid and mode."""
+        return torch.searchsorted(self._fs['keys'], cid.long() * SD_STRIDE + mode.long())
+
+    @torch.no_grad()
+    def _fs_read(self, x, cid, mode):
+        """fresh_sense: read new rows once, before any training on them: d = log R - log q per row; each basin's
+        average moves toward the mean d of its rows here by fresh_rate (first read: set to it)."""
+        fs = self._fs
+        d = (self.t.log_r(x.double(), self.C[cid]).double() - self._log_q(x.float(), self.C[cid].float()).double())
+        ok = torch.isfinite(d)
+        if not bool(ok.any()):
+            return
+        b = self._fs_basin(cid[ok], mode[ok])
+        B = fs['keys'].numel()
+        cnt = torch.zeros(B, dtype=torch.float64, device=self.dev).index_add_(0, b, torch.ones_like(d[ok]))
+        sm = torch.zeros(B, dtype=torch.float64, device=self.dev).index_add_(0, b, d[ok])
+        hit = cnt > 0
+        mean = sm / cnt.clamp_min(1.0)
+        a = float(self.cfg['fresh_rate'])
+        fs['avg'] = torch.where(hit, torch.where(torch.isnan(fs['avg']), mean, fs['avg'] + a * (mean - fs['avg'])),
+                                fs['avg'])
+        fs['n'] += cnt.long()
+        fs['reads'] += int(ok.sum())
+
+    def _fs_deficit(self):
+        """Per basin D = average fresh shortfall minus its condition's median over the basins read (NaN: unread)."""
+        return self._rel_median(self._fs['avg'], self._fs['bcid'])
+
+    def _fs_boost(self):
+        """fresh_boost: per basin, the extra share asked for, min(fresh_boost, exp(D - gap)) - 1 where D > gap, else 0."""
+        D = self._fs_deficit()
+        k, gap = float(self.cfg['fresh_boost']), float(self.cfg['fresh_gap'])
+        ex = torch.clamp(torch.exp(torch.nan_to_num(D, nan=-math.inf) - gap), max=k) - 1.0
+        return ex.clamp_min(0.0)
 
     def _store_views(self):
         st, n = self._st, self._st['n']
@@ -2459,7 +2538,7 @@ class Arm:
         self._tb_centres, self._tb_modes = st['ctr'][:n], st['mode'][:n]
         self._tb_last = st['last'][:n]
 
-    def _store_refresh(self, m):
+    def _store_refresh(self, m, pw=None):
         """Make m new stored rows, each a fresh kick of a minimum by the store's law on the training generator (owner
         2026-12-10). Below the cap they are appended, each from the minimum of a row drawn uniformly from the store (so
         each basin keeps its share; no row's use count changes); at the cap each replaces one of the most-used rows
@@ -2468,14 +2547,18 @@ class Arm:
         store slots (2j, 2j + 1) are a pair on one ray from one minimum, built so and kept so: m and the appended count
         are whole pairs, an appended pair is kicked from one parent row's minimum, and at the cap the most-used PAIRS
         (summed uses; ties: lowest pair index) are replaced, each from its own minimum, so no slot changes its minimum,
-        basin or condition. Returns (new rows, rows appended)."""
+        basin or condition. Returns (new rows, rows appended).
+        pw (fresh_boost): per-row parent weights [n]; then all m rows replace the most-used rows (pairs) and are kicked
+        from parents drawn by pw (curv: whole parent pairs, weight of the pair's first row), so the replaced slots take
+        the parent's minimum, basin and condition (weight moves to the basins pw favours); nothing is appended.
+        fresh_sense: every new row is read once here (_fs_read), before any training on it."""
         st = self._st
         n = st['n']
         m = min(int(m), n)
         if m <= 0:
             return 0, 0
         law, noise, lo, hi = self._st_law
-        k_app = min(m, st['cap'] - n)
+        k_app = 0 if pw is not None else min(m, st['cap'] - n)
         if law == 'curv':   # whole pairs (slots 2j, 2j + 1 share a minimum; curv_kick reads consecutive equal centres)
             m -= m % 2
             k_app -= k_app % 2
@@ -2492,6 +2575,13 @@ class Arm:
             key = st['uses'][:n] * n + (n - 1 - torch.arange(n, device=self.dev))   # most uses first, then lowest index
             rep = torch.topk(key, m - k_app).indices                                 # rows replaced (at the cap)
         e = torch.cat([par, rep])
+        if pw is not None:   # fresh_boost: the replaced slots get new parents drawn by pw
+            if law == 'curv':
+                pp = torch.multinomial(pw[:2 * npr].view(npr, 2)[:, 0].double(), rep.numel() // 2, replacement=True,
+                                       generator=self.gen)
+                e = torch.stack([2 * pp, 2 * pp + 1], 1).flatten()
+            else:
+                e = torch.multinomial(pw[:n].double(), rep.numel(), replacement=True, generator=self.gen)
         ctr, mode, cid = st['ctr'][e], st['mode'][e], st['cid'][e]
         new = self.kick_rows(ctr.double(), law, noise, lo, hi, self.gen, modes=mode, conds=self.C[cid]).float()
         twin = self.kick_rows(ctr.double(), law, noise, lo, hi, self._twin_gen, modes=mode, conds=self.C[cid]).float()
@@ -2509,6 +2599,8 @@ class Arm:
         st['ctr'][dst], st['mode'][dst], st['cid'][dst] = ctr, mode, cid
         st['uses'][dst] = 0
         st['last'][dst] = -1
+        if getattr(self, '_fs', None) is not None:   # fresh_sense: each new row read once, before training on it
+            self._fs_read(new, cid, mode)
         if k_app:
             st['n'] = n + k_app
             self._store_views()
@@ -3725,6 +3817,7 @@ class Arm:
                                  "slots (its reading would always be missing and the controller would never act)")
         self._refresh_n = float(c['tb_refresh_n'])   # rows re-kicked per live step (the controller moves it)
         refresh_acc, refresh_calls = 0.0, 0   # the fractional carry; new rows made (one energy call each)
+        fs_boost, boost_acc = st_on and float(c['fresh_boost']) > 1.0, 0.0   # fresh_boost's extra rows and their carry
         _B, _k = min(c['conds_per_step'], self.C.shape[0]), max(int(c['replay_live_every']), 1) if int(c['replay']) else 1
         n_max = int(c['ovf_n_max']) or c['bwd_per_cond'] * _B * _k   # every stored row used since the last live step
         self._eval_hook = None
@@ -3918,8 +4011,23 @@ class Arm:
                     refresh_acc -= m_
                     made_, grown_ = self._store_refresh(m_)
                     refresh_calls += made_
-                    if grown_:   # appended rows: the aligned draw's grouping rebuilt over the live rows (only appends
-                        # change it: a replaced row keeps its minimum, so its condition)
+                    if fs_boost:   # fresh_boost: extra rows toward basins in deficit, (n x their asked share) per step
+                        n_ = self._st['n']
+                        bi = self._fs_basin(self._st['cid'][:n_], self._st['mode'][:n_])
+                        pw_ = self._fs_boost()[bi]
+                        boost_acc += self._refresh_n * float(pw_.mean())
+                        mb_ = int(boost_acc)
+                        if c['tb_kick_law'] == 'curv':
+                            mb_ -= mb_ % 2
+                        if mb_ > 0 and bool((pw_ > 0).any()):
+                            boost_acc -= mb_
+                            made_b, _ = self._store_refresh(mb_, pw=pw_)
+                            self._fs['boost_calls'] += made_b
+                            grown_ = grown_ or made_b   # boosted slots may change condition: regroup as for appends
+                        elif not bool((pw_ > 0).any()):
+                            boost_acc = 0.0
+                    if grown_:   # appended rows: the aligned draw's grouping rebuilt over the live rows (appends change
+                        # it, and fresh_boost's re-parented slots; a plainly replaced row keeps its minimum, so its condition)
                         Xtb, cidtb = self.Xtb, self.cidtb
                         order = torch.argsort(cidtb)
                         counts = torch.bincount(cidtb, minlength=self.C.shape[0])
@@ -4237,7 +4345,8 @@ class Arm:
             if self.step % c['eval_every'] == 0 or s == c['tb_steps'] - 1:
                 extra = {'loss': loss.item(), 'lr': c['tb_lr'] * mult, 'calls': calls + getattr(self, '_eval_calls', 0),
                          **self._rb_stats(s), 'stored_rows': n_stored,
-                         'stored_calls': n_stored + int(n_refresh) + n_kicked + refresh_calls,
+                         'stored_calls': n_stored + int(n_refresh) + n_kicked + refresh_calls + (
+                             self._fs['boost_calls'] if getattr(self, '_fs', None) is not None else 0),
                          'clipped_steps': n_clip, 'nonfinite_steps': n_nonfinite}
                 if tb_b0 < 1.0:   # this step's tempering
                     extra['tb_beta'] = round(bt, 6)
@@ -4247,6 +4356,14 @@ class Arm:
                     # the initial twins' and the evaluations' draws, in neither calls nor stored_calls
                     extra.update(store_rows=self._st['n'], refresh_n=round(self._refresh_n, 4),
                                  refresh_calls=refresh_calls, twin_calls=getattr(self, '_twin_calls', 0))
+                if getattr(self, '_fs', None) is not None:   # fresh_sense: rows read so far, extra rows made (one
+                    # energy call each, in stored_calls), basins read, basins asking for extra rows now
+                    D_ = self._fs_deficit()
+                    extra.update(fs_reads=self._fs['reads'], fs_boost_calls=self._fs['boost_calls'],
+                                 fs_basins_read=int((self._fs['n'] > 0).sum()),
+                                 fs_basins_boosted=int((self._fs_boost() > 0).sum()) if fs_boost else 0,
+                                 fs_d_p90=(float(torch.quantile(D_[torch.isfinite(D_)], 0.9))
+                                           if bool(torch.isfinite(D_).any()) else None))
                 self._tb_s = s   # the eval's TB step (the idle-binned overfit reading)
                 for k in ('pooled_lambda_b', 'pooled_knee_frac', 'tail_dropped', 'pooled_mixed_frac', 'knee_f', 'knee_b',
                           'lvl_pos'):
