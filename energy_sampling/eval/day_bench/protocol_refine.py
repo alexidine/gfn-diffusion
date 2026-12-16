@@ -110,15 +110,12 @@ def molecules_of(atoms, ref):
     return out, max(rmsd)
 
 
-#: cell angles (deg) the crystal builder keeps: ``clean_cell_parameters`` (mode 'hard', angle_pad 0.6) clips angles to
-#: pi/2 +/- 0.3 pi before any energy call, so a cell outside this range is distorted unless it is reduced first
-ANGLE_RANGE = (36.0, 144.0)
-
-
 def out_of_range(atoms):
-    """True when a cell angle lies outside ``ANGLE_RANGE``."""
-    ang = atoms.cell.cellpar()[3:]
-    return bool((ang < ANGLE_RANGE[0]).any() or (ang > ANGLE_RANGE[1]).any())
+    """True when a cell angle lies outside the bound ``clean_cell_parameters`` clips to before any energy call
+    (MXtalTools ``crystal_ops.angles_outside_clean_range``, [36, 144] deg), so the crystal would be evaluated sheared
+    unless it is built from a reduced cell."""
+    from mxtaltools.dataset_utils.data_class_methods.crystal_ops import angles_outside_clean_range
+    return bool(angles_outside_clean_range(torch.tensor(np.radians(atoms.cell.cellpar()[3:]))[None]).any())
 
 
 def reduced(atoms):

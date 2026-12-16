@@ -64,11 +64,11 @@ def fake_candidates(e, dmin, e_ref_min, tol, margin):
     return np.nonzero((e < e_ref_min - margin) & (dmin > tol))[0]
 
 
-def check(mol_dir, energy, tol, top, window, margin, sampler, reader):
+def check(mol_dir, energy, tol, top, window, margin, sampler, reader, ref_name='ref', score_name='score.npz'):
     from ase.io import read, write
     from eval.day_bench.day_landscape import load_reference
     from eval.day_bench.protocol_placement import pair_distances
-    ref_dir = os.path.join(mol_dir, 'ref')
+    ref_dir = os.path.join(mol_dir, ref_name)
     refcode = os.path.basename(os.path.normpath(mol_dir)).upper()
     ref = load_reference(refcode, open(os.path.join(ref_dir, 'conformer.txt')).read().strip(), reader)
     k = deepest(ref_dir)
@@ -92,7 +92,7 @@ def check(mol_dir, energy, tol, top, window, margin, sampler, reader):
     e_rel = np.array([relaxed[f] - e_ref_min for f in lowest])
     kept = (d_pack <= tol) & (e_rel <= window)
     # fake basins: the sampler's endpoints against the reference minima
-    z = np.load(os.path.join(mol_dir, 'score.npz'))
+    z = np.load(os.path.join(mol_dir, score_name))
     sel = (z['label'] == sampler) & (z['depth'] == z['depth'][z['label'] == sampler].max())
     files, dmin = z['fname'][sel], z['D'][sel].min(1)
     sdir = os.path.join(mol_dir, f'{sampler}_refined')
@@ -124,13 +124,15 @@ def main():
     ap.add_argument('--window', type=float, default=8.0)
     ap.add_argument('--margin', type=float, default=3.0)
     ap.add_argument('--sampler', default='random')
+    ap.add_argument('--ref_name', default='ref', help='reference folder inside each molecule folder')
+    ap.add_argument('--score_name', default='score.npz', help='protocol_score file inside each molecule folder')
     a = ap.parse_args()
     from ccdc import io as ccdc_io
     reader = ccdc_io.EntryReader('CSD')
     os.makedirs(a.out_dir, exist_ok=True)
     rows, fakes = [], []
     for d in a.mol_dirs:
-        s, f = check(d, a.energy, a.tol, a.top, a.window, a.margin, a.sampler, reader)
+        s, f = check(d, a.energy, a.tol, a.top, a.window, a.margin, a.sampler, reader, a.ref_name, a.score_name)
         rows.append(s)
         fakes += f
         print(s, flush=True)

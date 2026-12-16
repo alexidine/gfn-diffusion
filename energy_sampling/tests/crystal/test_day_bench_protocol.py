@@ -287,7 +287,7 @@ def test_report_colours_are_distinct_per_source():
 
 
 def test_oblique_cell_is_reduced_into_the_builder_range_with_molecules_whole():
-    from eval.day_bench.protocol_refine import ANGLE_RANGE, out_of_range, reduced
+    from eval.day_bench.protocol_refine import out_of_range, reduced
     # a monoclinic cell with beta 158 deg (fowbau's Day QR-14-9823-3 has 158.2): the builder would clip it to 144
     a_, b_, c_, beta = 23.9, 5.4, 10.8, np.radians(158.2)
     cell = np.array([[a_, 0, 0], [0, b_, 0], [c_ * np.cos(beta), 0, c_ * np.sin(beta)]])
@@ -297,6 +297,19 @@ def test_oblique_cell_is_reduced_into_the_builder_range_with_molecules_whole():
     assert out_of_range(a)
     b = reduced(a)
     ang = b.cell.cellpar()[3:]
-    assert not out_of_range(b) and (ang >= ANGLE_RANGE[0]).all() and (ang <= ANGLE_RANGE[1]).all()
+    assert not out_of_range(b) and (ang >= 36).all() and (ang <= 144).all()
     assert abs(b.cell.volume - a.cell.volume) < 1e-6
     assert abs(np.linalg.norm(b.positions[0] - b.positions[1]) - 1.4) < 1e-9   # rejoined, not split by the wrap
+
+
+def test_report_space_group_views_restrict_and_split_the_reference():
+    from eval.day_bench.protocol_report import modes_inside, restrict
+    z = dict(ref_sg=np.array([2, 14, 33, 61]), ref_e=np.array([0.0, 1.0, 2.0, 3.0]),
+             D_ref=np.arange(16, dtype=float).reshape(4, 4), D=np.arange(12, dtype=float).reshape(3, 4),
+             label=np.array(['a', 'a', 'b']))
+    r = restrict(z, [2, 14, 61])
+    assert list(r['ref_sg']) == [2, 14, 61] and list(r['ref_e']) == [0.0, 1.0, 3.0]
+    assert r['D_ref'].shape == (3, 3) and r['D_ref'][2, 2] == z['D_ref'][3, 3] and r['D_ref'][0, 2] == z['D_ref'][0, 3]
+    assert r['D'].shape == (3, 3) and list(r['D'][1]) == [4.0, 5.0, 7.0] and list(r['label']) == ['a', 'a', 'b']
+    # modes: {0, 2} (P-1 with Pca2_1) and {1} (P2_1/c) and {3} (Pbca); inside {2, 14} -> mode 0 (one member) and mode 1
+    assert list(modes_inside(z, np.array([0, 1, 0, 2]), [2, 14])) == [True, True, False]

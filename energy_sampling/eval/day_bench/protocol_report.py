@@ -28,9 +28,14 @@ Outputs, per source, medians over ``--orders`` random orders of its draws:
   Boltzmann effective number;
 - ``protocol_ledger<tag>.csv``: draws, legit, rebuilt, and energy calls to each depth.
 
+Space-group views: ``--groups G`` keeps only the reference minima Day found in the groups G (``restrict``), the
+landscape a sampler confined to G is compared on. ``--inside G`` keeps every minimum and adds, per source, the reach on
+the window modes inside G (a member in G) and outside it, and the share of its window hits whose nearest mode lies
+outside G: how much a sampler not confined to G finds beyond it.
+
 usage:
     python -m eval.day_bench.protocol_report SCORE_NPZ OUT_DIR LABEL=DIR[+DIR...] [...] (--tolerance D | --calibration
-        CSV --level 15/20) [--clash 0.75] [--window 8] [--orders 200] [--energy exp6]
+        CSV --level 15/20) [--clash 0.75] [--window 8] [--orders 200] [--energy exp6] [--groups G | --inside G]
 """
 import argparse
 import csv
@@ -66,6 +71,26 @@ def modes(D_ref, tol):
     D = np.maximum(D_ref, D_ref.T)
     np.fill_diagonal(D, 0.0)
     return fcluster(linkage(squareform(D, checks=False), method='complete'), t=tol, criterion='distance') - 1
+
+
+def restrict(z, groups):
+    """``z`` with only the reference minima whose Day space group is in ``groups``: the per-minimum arrays, ``D_ref``
+    and the reference columns of ``D``."""
+    keep = np.isin(z['ref_sg'], list(groups))
+    out = dict(z)
+    for k, v in z.items():
+        if (k.startswith('ref_') or k == 'D_ref') and len(v) == len(keep):
+            out[k] = v[keep]
+    out['D_ref'] = out['D_ref'][:, keep]
+    out['D'] = z['D'][:, keep]
+    return out
+
+
+def modes_inside(z, lab_of, groups):
+    """Bool per mode: some member's Day space group is in ``groups``."""
+    n = lab_of.max() + 1
+    inside = np.isin(z['ref_sg'], list(groups))
+    return np.array([inside[lab_of == m].any() for m in range(n)])
 
 
 def mode_table(z, lab_of, window):
@@ -163,6 +188,8 @@ def main():
     ap.add_argument('--window', type=float, default=8.0)
     ap.add_argument('--orders', type=int, default=200)
     ap.add_argument('--energy', default='exp6')
+    ap.add_argument('--groups', default=None, help='keep only the reference minima in these space groups, e.g. 2,14')
+    ap.add_argument('--inside', default=None, help='report reach and hits inside / outside these space groups')
     a = ap.parse_args()
     if a.tolerance is None:
         cal = {r['level']: r for r in csv.DictReader(open(a.calibration))}
@@ -173,12 +200,19 @@ def main():
     z = {k: v for k, v in np.load(a.score_npz).items()}
     for k in ('label', 'folder', 'fname'):
         z[k] = z[k].astype(str)
+    if a.groups and a.inside:
+        raise SystemExit('--groups and --inside are two views; give one')
+    if a.groups:
+        n_all = len(z['ref_sg'])
+        z = restrict(z, [int(g) for g in a.groups.split(',')])
+        print(f'space groups {a.groups}: {len(z["ref_sg"])} of {n_all} reference minima kept', flush=True)
     depths = sorted(set(int(k) for k in z['depth']))
     deep = max(depths)
 
     lab_of = modes(z['D_ref'], tol)
     mt = mode_table(z, lab_of, a.window)
     win = mt['in_window']
+    inside = modes_inside(z, lab_of, [int(g) for g in a.inside.split(',')]) if a.inside else None
     score_win = win / win.sum()
     score_mass = mt['weight'] / mt['weight'].sum()
     w_win = mt['weight'][win] / mt['weight'][win].sum()
@@ -245,7 +279,13 @@ def main():
             f'median energy at {deep} steps (above lowest reference minimum)':
             float(np.median([float(x[f'e_{deep}']) for x in ok]) - e_ref) if ok else np.nan,
             'raw mass (% Boltzmann)': 100 * np.median(r['runs'][0][1][:, -1]),
-            f'mass at {deep} steps (% Boltzmann)': 100 * np.median(r['runs'][deep][1][:, -1])})
+            f'mass at {deep} steps (% Boltzmann)': 100 * np.median(r['runs'][deep][1][:, -1]),
+            **({} if inside is None else {
+                f'reach at {deep} steps, window modes in {a.inside} (%)':
+                100 * (cov_deep & win & inside).sum() / max(1, (win & inside).sum()),
+                f'reach at {deep} steps, window modes outside {a.inside} (%)':
+                100 * (cov_deep & win & ~inside).sum() / max(1, (win & ~inside).sum()),
+                f'window hits outside {a.inside} (% of hits)': 100 * np.mean(~inside[hits]) if len(hits) else np.nan})})
         ledger.append({'source': lab, 'draws': n, 'legit': sum(x['legit'] == 'True' for x in rows),
                        'rebuilt': len(ok), **{f'calls to depth {k}': int(r['cost'][k].sum()) for k in depths},
                        'median FIRE steps (rebuilt)': float(np.median([int(x['steps']) for x in ok])) if ok else np.nan})
