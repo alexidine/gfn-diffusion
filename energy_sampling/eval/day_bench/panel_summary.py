@@ -331,6 +331,109 @@ def fig_groups(out, topall, samplers, mols):
     return p
 
 
+def write_dash(out, pilot, mols, tag, rows, top, effort, energies, samplers, deep):
+    """Long-form CSVs for the results dashboard (OUT_DIR/dash/): one file per dataset, keyed by readable names."""
+    d = os.path.join(out, 'dash')
+    os.makedirs(d, exist_ok=True)
+
+    def put(name, keys, recs):
+        with open(os.path.join(d, name), 'w', newline='', encoding='utf-8') as fh:
+            w = csv.DictWriter(fh, keys)
+            w.writeheader()
+            for r in recs:
+                w.writerow({k: ('' if isinstance(r.get(k), float) and not np.isfinite(r[k]) else r.get(k, ''))
+                            for k in keys})
+
+    def f(v, nd=1):
+        return '' if v is None or (isinstance(v, float) and not np.isfinite(v)) else round(float(v), nd)
+
+    sc = []
+    for lab, r in zip(samplers, rows):
+        sc.append(dict(sampler=NAMES.get(lab, lab), kind=('ours' if LEAK.get(lab) == 'no' else 'baseline'
+                                                           if lab in ('random', 'pyxtal') else 'published'),
+                       molecules=r['molecules'], reach=f(r[f'reach at {deep} steps (% of window modes)']),
+                       raw_coverage=f(r['raw coverage (% of window modes)']),
+                       boltzmann_mass=f(r[f'Boltzmann mass at {deep} steps (%)']),
+                       severe_raw=f(r['severe overlap, raw (% of rebuilt)']),
+                       raw_within_10=f(r['raw within 10 kJ/mol of lowest reference (%)']),
+                       raw_energy=f(r['median raw energy above lowest reference (kJ/mol)']),
+                       deep_energy=f(r[f'median energy at {deep} steps above lowest reference (kJ/mol)']),
+                       effective_modes=f(r['effective modes among hits']),
+                       calls_half=('' if not np.isfinite(r['energy calls to half the window modes'])
+                                   else int(r['energy calls to half the window modes'])),
+                       leak=r['trained on Day crystals']))
+    put('scorecard.csv', list(sc[0]) if sc else ['sampler'], sc)
+
+    key = f'reach at {deep} steps (% of window modes)'
+    rr = [dict(sampler=NAMES.get(lab, lab), molecule=m, reach=f(num(top['4groups'][m][lab][key])))
+          for lab in samplers for m in mols if lab in top['4groups'].get(m, {})]
+    put('reach.csv', ['sampler', 'molecule', 'reach'], rr)
+
+    er = []
+    for lab in samplers:
+        curves = [effort[m][(lab, 'window modes')] for m in mols if (lab, 'window modes') in effort.get(m, {})]
+        if not curves:
+            continue
+        cols = [k for k in curves[0] if k not in ('source', 'share', 'raw (no calls)')]
+        med = np.median(np.array([[num(c[k]) for k in cols] for c in curves]), 0)
+        er += [dict(sampler=NAMES.get(lab, lab), calls=int(float(k)), coverage=f(100 * v), molecules=len(curves))
+               for k, v in zip(cols, med)]
+    put('effort.csv', ['sampler', 'calls', 'coverage', 'molecules'], er)
+
+    en = []
+    for lab in samplers:
+        for q, stage in enumerate(('raw', f'{deep} steps')):
+            v = [energies[m][lab][q] for m in mols if lab in energies.get(m, {})]
+            if not v:
+                continue
+            v = np.concatenate(v)
+            v = v[np.isfinite(v)]
+            p = np.percentile(v, [5, 25, 50, 75, 95])
+            en.append(dict(sampler=NAMES.get(lab, lab), stage=stage, draws=len(v), p5=f(p[0]), p25=f(p[1]),
+                           median=f(p[2]), p75=f(p[3]), p95=f(p[4])))
+    put('energy.csv', ['sampler', 'stage', 'draws', 'p5', 'p25', 'median', 'p75', 'p95'], en)
+
+    gr = []
+    for lab in samplers:
+        recs = [top['allgroups'][m][lab] for m in mols if lab in top['allgroups'].get(m, {})]
+        if not recs:
+            continue
+        k_in = next((k for k in recs[0] if ', window modes in ' in k), None)
+        k_out = next((k for k in recs[0] if ', window modes outside ' in k), None)
+        k_hit = next((k for k in recs[0] if k.startswith('window hits outside')), None)
+        if not k_in:
+            continue
+        gr.append(dict(sampler=NAMES.get(lab, lab), molecules=len(recs),
+                       reach_inside=f(np.nanmedian([num(r[k_in]) for r in recs])),
+                       reach_outside=f(np.nanmedian([num(r[k_out]) for r in recs])),
+                       hits_outside=f(np.nanmedian([num(r[k_hit]) for r in recs]))))
+    put('groups.csv', ['sampler', 'molecules', 'reach_inside', 'reach_outside', 'hits_outside'], gr)
+
+    mo = []
+    for m in mols:
+        p = os.path.join(pilot, m, 'report_allgroups', f'protocol_modes{tag}.csv')
+        if not os.path.exists(p):
+            continue
+        for rank, r in enumerate(read_csv(p)):
+            for lab in samplers:
+                kd = f'{lab}: draws finding it at {deep} steps'
+                if kd not in r:
+                    continue
+                mo.append(dict(molecule=m, rank=rank + 1, energy=r[next(k for k in r if k.startswith('energy'))],
+                               inside=r['in the --inside groups'], sampler=NAMES.get(lab, lab), found=int(r[kd]),
+                               raw=int(r[f'{lab}: raw draws finding it'])))
+    put('modes.csv', ['molecule', 'rank', 'energy', 'inside', 'sampler', 'found', 'raw'], mo)
+
+    p = os.path.join(pilot, 'exp6_sanity_all', 'exp6_sanity.csv')
+    if os.path.exists(p):
+        ex = [dict(molecule=r['molecule'], checked=r['real_checked'], kept=r['real_kept'],
+                   lost=int(r['real_checked']) - int(r['real_kept']), fake_basins=r['fake_candidates'],
+                   lowest_below_reference=f(num(r['lowest_endpoint_below_reference']), 2), verdict=r['verdict'])
+              for r in read_csv(p)]
+        put('exp6.csv', ['molecule', 'checked', 'kept', 'lost', 'fake_basins', 'lowest_below_reference', 'verdict'], ex)
+    return d
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('pilot')
@@ -338,6 +441,7 @@ def main():
     ap.add_argument('--mols', default='dihixl,dunven,fowbau,lijfug,mexcup,xdhurc')
     ap.add_argument('--tag', default='_15of20')
     ap.add_argument('--energy', default='exp6_tuned')
+    ap.add_argument('--dash', action='store_true', help='also write the dashboard CSVs to OUT_DIR/dash')
     a = ap.parse_args()
     mols = a.mols.split(',')
     top, effort, energies = load(a.pilot, mols, a.tag, a.energy)
@@ -350,6 +454,8 @@ def main():
               fig_energy(a.out_dir, energies, samplers, mols), fig_groups(a.out_dir, top['allgroups'], samplers, mols)):
         if p:
             print(f'figure: {p}')
+    if a.dash:
+        print(f'dashboard files: {write_dash(a.out_dir, a.pilot, mols, a.tag, rows, top, effort, energies, samplers, deep)}')
     print(open(os.path.join(a.out_dir, 'panel_scorecard.md'), encoding='utf-8').read())
 
 
