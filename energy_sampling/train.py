@@ -243,42 +243,49 @@ GAP_SETS = (
     ('new_scaffolds', 'test_scaffold', 'train'),   # crystals of held-out molecules, scaffold split
     ('draws_new_molecules', 'fwd_test', 'fwd_train'),   # forward draws on held-out vs on training molecules
 )
-#: the writer key of each statistic on each set: tb_level the mean TB residual (the set's log w above the learned log Z),
-#: tb_spread its scatter (tb_err^2 = tb_level^2 + tb_spread^2), nll -log q (the NF's exact density), energy_p50_kT the
-#: median energy of a forward draw above the best stored crystal of its condition
+#: the writer key of each statistic on each set: tb_offset the size of the mean TB residual (|tb_resid|, the set's
+#: log w off the learned log Z, either side), tb_spread its scatter (tb_err^2 = tb_offset^2 + tb_spread^2),
+#: tb_unexplained 1 - r2 of the TB parity fit, nll -log q (the NF's exact density), energy_p50_kT the median energy of a
+#: forward draw above the best stored crystal of its condition. Each grows as the fit worsens
 GAP_KEYS = {
-    'train': {'tb_level': 'eval_bwd/tb_resid', 'tb_spread': 'eval_bwd/scatter_err', 'tb_r2': 'eval_bwd/r2',
+    'train': {'tb_offset': 'eval_bwd/tb_resid', 'tb_spread': 'eval_bwd/scatter_err', 'tb_unexplained': 'eval_bwd/r2',
               'nll': 'eval_bwd/mle'},
-    'heldout': {'tb_level': 'eval_bwd_heldout/tb_resid', 'tb_spread': 'eval_bwd_heldout/scatter_err',
-                'tb_r2': 'eval_bwd_heldout/r2', 'nll': 'eval_bwd/mle_heldout_rows'},
-    'test_random': {'tb_level': 'eval_bwd_test_random/tb_resid', 'tb_spread': 'eval_bwd_test_random/scatter_err',
-                    'tb_r2': 'eval_bwd_test_random/r2', 'nll': 'eval_bwd_test_random/mle'},
-    'test_scaffold': {'tb_level': 'eval_bwd_test_scaffold/tb_resid', 'tb_spread': 'eval_bwd_test_scaffold/scatter_err',
-                      'tb_r2': 'eval_bwd_test_scaffold/r2', 'nll': 'eval_bwd_test_scaffold/mle'},
-    'fwd_train': {'tb_level': 'eval_fwd/tb_resid', 'tb_spread': 'eval_fwd/scatter_err', 'tb_r2': 'eval_fwd/r2',
+    'heldout': {'tb_offset': 'eval_bwd_heldout/tb_resid', 'tb_spread': 'eval_bwd_heldout/scatter_err',
+                'tb_unexplained': 'eval_bwd_heldout/r2', 'nll': 'eval_bwd/mle_heldout_rows'},
+    'test_random': {'tb_offset': 'eval_bwd_test_random/tb_resid', 'tb_spread': 'eval_bwd_test_random/scatter_err',
+                    'tb_unexplained': 'eval_bwd_test_random/r2', 'nll': 'eval_bwd_test_random/mle'},
+    'test_scaffold': {'tb_offset': 'eval_bwd_test_scaffold/tb_resid',
+                      'tb_spread': 'eval_bwd_test_scaffold/scatter_err', 'tb_unexplained': 'eval_bwd_test_scaffold/r2',
+                      'nll': 'eval_bwd_test_scaffold/mle'},
+    'fwd_train': {'tb_offset': 'eval_fwd/tb_resid', 'tb_spread': 'eval_fwd/scatter_err', 'tb_unexplained': 'eval_fwd/r2',
                   'energy_p50_kT': 'eval_fwd/excess_stored_kT_p50'},
-    'fwd_test': {'tb_level': 'eval_test/tb_resid', 'tb_spread': 'eval_test/scatter_err', 'tb_r2': 'eval_test/r2',
-                 'energy_p50_kT': 'eval_test/excess_stored_kT_p50'},
+    'fwd_test': {'tb_offset': 'eval_test/tb_resid', 'tb_spread': 'eval_test/scatter_err',
+                 'tb_unexplained': 'eval_test/r2', 'energy_p50_kT': 'eval_test/excess_stored_kT_p50'},
 }
+#: the map from a statistic's writer value to its worse-is-higher form
+GAP_BADNESS = {'tb_offset': abs, 'tb_unexplained': lambda r2: 1.0 - r2}
 
 
 def eval_gaps(m) -> dict:
     """The at-a-glance gaps of one evaluation's readouts `m` (writer names), each where both sides are present:
-      gap/<stat>_<set>_minus_train   the statistic on a held-out set minus on its training reference (GAP_SETS):
+      gap/<stat>_<set>   the statistic on a held-out set minus on its training reference (GAP_SETS):
                          unseen_crystals (held-out crystals of training molecules), new_molecules and new_scaffolds
                          (stored crystals of held-out molecules, random and scaffold split, under test_crystals_path)
                          against the stored training list; draws_new_molecules (forward draws on held-out molecules)
-                         against the forward draws on training molecules. stat (GAP_KEYS): tb_level, tb_spread, tb_r2,
-                         nll, energy_p50_kT. > 0 = the held-out side higher (worse, but for tb_r2)
+                         against the forward draws on training molecules. stat (GAP_KEYS, GAP_BADNESS): tb_offset,
+                         tb_spread, tb_unexplained, nll, energy_p50_kT, each in its worse-is-higher form, so > 0 = the
+                         held-out side worse on every gap
       top/fwd_z_gap      forward log-mean-exp minus mean-log of log w (eval_fwd emp_z - jensen_z), >= 0
-      top/J_b_minus_J_f  the backward minus the forward mean log w on the training molecules, the width of the bracket
-                         J_f <= log Z <= J_b"""
+      top/J_b_minus_J_f  the backward minus the forward mean log w on the training molecules: KL(Q||P) + KL(P^||Q) -
+                         KL(P^||P) (Q forward, P target, P^ the stored crystals' paths under P_B) plus the two sets'
+                         mean log Z(c) difference; the width of the bracket J_f <= log Z <= J_b when P^ = P"""
     out = {}
     for name, held, ref in GAP_SETS:
         for stat, key in GAP_KEYS[held].items():
             rkey = GAP_KEYS[ref].get(stat)
             if key in m and rkey in m:
-                out[f'gap/{stat}_{name}_minus_train'] = float(m[key]) - float(m[rkey])
+                bad = GAP_BADNESS.get(stat, float)
+                out[f'gap/{stat}_{name}'] = bad(float(m[key])) - bad(float(m[rkey]))
     if 'eval_fwd/emp_z' in m and 'eval_fwd/jensen_z' in m:
         out['top/fwd_z_gap'] = float(m['eval_fwd/emp_z']) - float(m['eval_fwd/jensen_z'])
     if 'eval_bwd/jensen_z' in m and 'eval_fwd/jensen_z' in m:

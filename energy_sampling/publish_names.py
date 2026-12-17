@@ -217,8 +217,8 @@ TOP = (
     ('top/tb_err_fwd', ('fwd/tb_err',)),
     ('top/tb_err_bwd', ('bwd/tb_err',)),
     ('top/tb_err_replay', ('replay/tb_err',)),
-    ('top/nll_unseen_crystals_minus_train', ('gap/nll_unseen_crystals_minus_train',)),
-    ('top/nll_new_molecules_minus_train', ('gap/nll_new_molecules_minus_train',)),
+    ('top/gap_nll_unseen_crystals', ('gap/nll_unseen_crystals',)),
+    ('top/gap_nll_new_molecules', ('gap/nll_new_molecules',)),
 )
 
 #: figures and histogram arrays the crystal trainer does not build (Modeller passes them to eval_figs as `skip` and

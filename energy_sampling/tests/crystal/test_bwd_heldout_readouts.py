@@ -244,23 +244,24 @@ def test_a_conditions_file_without_chart_points_is_scored_on_a_copy():
     assert seen == [False, True] and 0 not in rows.tolist()                     # train as stored; test on a copy
 
 
-def test_eval_gaps_are_matched_heldout_minus_training_in_plain_names():
+def test_eval_gaps_are_matched_heldout_minus_training_worse_is_higher():
     from energy_sampling.train import eval_gaps
     m = {'eval_bwd/mle': 5.0, 'eval_bwd/mle_heldout_rows': 5.3, 'eval_bwd_test_random/mle': 5.6, 'eval_bwd/r2': 0.9,
          'eval_bwd_heldout/r2': 0.8, 'eval_bwd/tb_resid': 6.0, 'eval_bwd_heldout/tb_resid': 5.0,
          'eval_bwd/scatter_err': 4.0, 'eval_bwd_heldout/scatter_err': 4.5,
-         'eval_fwd/tb_resid': 2.0, 'eval_test/tb_resid': 2.5, 'eval_fwd/jensen_z': -4.0,
+         'eval_fwd/tb_resid': 2.0, 'eval_test/tb_resid': -2.5, 'eval_fwd/jensen_z': -4.0,
          'eval_fwd/emp_z': -3.5, 'eval_bwd/jensen_z': -2.0, 'eval_fwd/excess_stored_kT_p50': 3.0,
          'eval_test/excess_stored_kT_p50': 4.5,
          'eval_test/mle': 3.0, 'eval_bwd_test/tb_resid': 11.0}       # the test_molecules_path crystals: unmatched
     g = eval_gaps(m)
-    assert g['gap/nll_unseen_crystals_minus_train'] == pytest.approx(0.3)
-    assert g['gap/nll_new_molecules_minus_train'] == pytest.approx(0.6)
-    assert g['gap/tb_level_unseen_crystals_minus_train'] == pytest.approx(-1.0)
-    assert g['gap/tb_spread_unseen_crystals_minus_train'] == pytest.approx(0.5)
-    assert g['gap/tb_r2_unseen_crystals_minus_train'] == pytest.approx(-0.1)
-    assert g['gap/tb_level_draws_new_molecules_minus_train'] == pytest.approx(0.5)
-    assert g['gap/energy_p50_kT_draws_new_molecules_minus_train'] == pytest.approx(1.5)
+    assert g['gap/nll_unseen_crystals'] == pytest.approx(0.3)
+    assert g['gap/nll_new_molecules'] == pytest.approx(0.6)
+    assert g['gap/tb_offset_unseen_crystals'] == pytest.approx(-1.0)         # |5| - |6|: held-out closer to log Z
+    assert g['gap/tb_spread_unseen_crystals'] == pytest.approx(0.5)
+    assert g['gap/tb_unexplained_unseen_crystals'] == pytest.approx(0.1)     # (1 - 0.8) - (1 - 0.9): r2 fell
+    assert g['gap/tb_offset_draws_new_molecules'] == pytest.approx(0.5)      # |-2.5| - |2|: the other side, further
+    assert g['gap/energy_p50_kT_draws_new_molecules'] == pytest.approx(1.5)
+    assert not any(k.endswith('minus_train') for k in g)
     assert g['top/fwd_z_gap'] == pytest.approx(0.5) and g['top/J_b_minus_J_f'] == pytest.approx(2.0)
     assert not any('new_scaffolds' in k for k in g)                             # a side absent: no gap
     assert not any(k.startswith('gap/') and 'test' in k for k in g)            # the unmatched file: no gap

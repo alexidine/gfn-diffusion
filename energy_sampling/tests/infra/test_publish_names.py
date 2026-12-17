@@ -189,10 +189,10 @@ def test_level5_constant_keys_out_draw_section_xcond_names():
 
 
 def test_topline_copies_the_first_present_source():
-    out = P.publish({'eval_fwd/jensen_z': -3.0, 'gap/nll_new_molecules_minus_train': 0.2,
-                     'gap/nll_unseen_crystals_minus_train': 0.1, 'fwd/tb_err': 1.5, 'top/J_b_minus_J_f': 0.7})
-    assert out['top/J_f'] == -3.0 and out['top/nll_new_molecules_minus_train'] == 0.2
-    assert out['top/nll_unseen_crystals_minus_train'] == 0.1
+    out = P.publish({'eval_fwd/jensen_z': -3.0, 'gap/nll_new_molecules': 0.2,
+                     'gap/nll_unseen_crystals': 0.1, 'fwd/tb_err': 1.5, 'top/J_b_minus_J_f': 0.7})
+    assert out['top/J_f'] == -3.0 and out['top/gap_nll_new_molecules'] == 0.2
+    assert out['top/gap_nll_unseen_crystals'] == 0.1
     assert out['top/tb_err_fwd'] == 1.5 and out['top/J_b_minus_J_f'] == 0.7
     assert out['eval_fwd_train/logz_meanlog'] == -3.0                         # the source is still published too
     assert 'top/tb_err_replay' not in out
