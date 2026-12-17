@@ -148,3 +148,42 @@ def test_decode_and_gradient_with_transformer_conditioner(tmp_path):
     fd = (f._r(f.decode(ff._wrap(z + h * v))) - f._r(f.decode(ff._wrap(z - h * v)))) / (2 * h)
     an = (gz * v).sum(1)
     assert torch.allclose(fd, an, rtol=0.05, atol=0.05 * float(an.abs().max()) + 1e-2)
+
+
+@pytest.fixture(scope='module')
+def aniso_start(tmp_path_factory):
+    d = tmp_path_factory.mktemp('ffa')
+    base = os.path.join(d, 'base.json')
+    json.dump({**SMALL, 'aniso': 25.0}, open(base, 'w'))
+    sp = os.path.join(d, 'start.pt')
+    ff.make_start({**ff.DEFAULTS, 'base_config': base, 'seed': 0, 'device': 'cpu', 'start': sp, 'duty': 1.0,
+                   'out': os.path.join(d, 'start')})
+    return base, sp, str(d)
+
+
+def test_dimer_rotation_lowers_curvature_and_is_inherited(start, aniso_start):
+    """The dimer kernel's children carry the rotated direction v; on an anisotropic basin the energy curvature along v
+    is lower than along the ray it came from (one rotation step away from the stiff part); dimer_p 0 uses no inherited
+    direction."""
+    f = fill(aniso_start, kernel='dimer', duty=1.0)
+    f.init_store()
+    n0 = f.X.shape[0]
+    f.round()
+    assert torch.isfinite(f.V[n0:]).all() and not torch.isfinite(f.V[:n0]).any()
+    # curvature along a random u vs along its rotation, at stored rows (finite differences of exact energies)
+    x = f.X[:16]
+    g = torch.Generator().manual_seed(3)
+    u = torch.randn(16, f.N, dtype=torch.float64, generator=g)
+    u = u / u.norm(dim=1, keepdim=True)
+    h = 1e-3
+    _, g0 = f.grad_log_r(x)
+    _, g1 = f.grad_log_r(f.t.fold(x + h * u))
+    Hu = -(g1 - g0) / h
+    v = u - ((u * Hu).sum(1) / (Hu * Hu).sum(1))[:, None] * Hu
+    v = v / v.norm(dim=1, keepdim=True)
+    curv = lambda d: (f.energy(f.t.fold(x + h * d)) + f.energy(f.t.fold(x - h * d)) - 2 * f.energy(x)) / h ** 2
+    assert float(curv(v).median()) < float(curv(u).median())
+    f0 = fill(start, kernel='dimer', dimer_p=0.0, duty=1.0)
+    f0.init_store()
+    f0.round(); f0.round()
+    assert f0.dimer_used == 0 and f0.dimer_rays > 0

@@ -61,7 +61,7 @@ from energies.ar_transformer import CausalTransformerConditioner  # noqa: E402
 from energies.prior_flow import _wrap  # noqa: E402
 from models.spline_flow import _pin, invert_block_cached  # noqa: E402
 
-KERNELS = ('prod', 'mala', 'lat', 'lgrad', 'lgrad2')
+KERNELS = ('prod', 'mala', 'lat', 'lgrad', 'lgrad2', 'dimer')
 FITS = ('mle', 'tb')
 GRAD_MIN = 0.1        # lgrad: |g| l below this (nats along the step) -> random direction
 ACC_LAT, ACC_GRAD, ACC_MALA = 0.234, 0.85, 0.574   # random latent walk; gradient-directed rays; MALA
@@ -70,7 +70,8 @@ STEP_BOUNDS = {'lat': (1e-4, 1.0), 'mala': (1e-5, 0.5)}   # latent l (base units
 DEFAULTS = dict(kernel='prod', fit='mle', seed=0, device='cuda', start='', out='', base_config='', make_start=0, calib=0,
                 init_copies=64, window=25.0, per_round=4, budget=256, fit_steps=25, fit_lr=1e-4, fit_batch=1024,
                 tb0_steps=500, l0=0.05, mala0=1.0, adapt_pow=0.6, ref_n=256, eval_n=4096,
-                model_draws=32768, checkpoints='0,16,32,64,128,256', duty=0.5)
+                model_draws=32768, checkpoints='0,16,32,64,128,256', duty=0.5,
+                dimer_p=1.0)
 
 # the start's settings: the target, the flow and the MLE phase (taken from the base config)
 START_EXTRA = ('mle_live', 'mle_max', 'mle_min', 'mle_lr', 'mle_ramp', 'mle_patience', 'mle_batch', 'mle_ema',
@@ -123,7 +124,7 @@ class FlowFill:
             raise ValueError(f"kernel {c['kernel']!r}: one of {KERNELS}")
         if c['fit'] not in FITS:
             raise ValueError(f"fit {c['fit']!r}: one of {FITS}")
-        if c['kernel'] in ('prod', 'lgrad2') and int(c['per_round']) % 2:
+        if c['kernel'] in ('prod', 'lgrad2', 'dimer') and int(c['per_round']) % 2:
             raise ValueError(f"kernel {c['kernel']}: per_round must be even (children come in pairs on a ray)")
         acfg = arm_cfg(c['base_config'], c['seed'], c['device'])
         acfg['init_from'] = c['start']
@@ -196,6 +197,7 @@ class FlowFill:
         keep = e <= self.win[lin]
         self.X, self.lin, self.E = x[keep], lin[keep], e[keep]
         self.parent_ok = torch.ones(self.X.shape[0], dtype=torch.bool, device=self.dev)
+        self.V = torch.full_like(self.X, float('nan'))                 # dimer: each row's inherited ray direction
         self.init_rows = int(self.X.shape[0])
         self.init_dropped = int((~keep).sum())
         lo, hi = STEP_BOUNDS['mala'] if c['kernel'] == 'mala' else STEP_BOUNDS['lat']
@@ -203,8 +205,9 @@ class FlowFill:
         self.log_step = torch.full((self.M,), math.log(min(max(s0, lo), hi)), dtype=torch.float64, device=self.dev)
         self.n_adapt = 0
 
-    def add(self, x, lin, parent_ok=None):
-        """Pay one call per row; store the rows inside their lineage's window. Returns (energies, stored mask)."""
+    def add(self, x, lin, parent_ok=None, v=None):
+        """Pay one call per row; store the rows inside their lineage's window (with v [n, N], each row's direction for
+        its own future rays: the dimer kernel; NaN = none). Returns (energies, stored mask)."""
         e = self.energy(x)
         self.calls += x.shape[0]
         keep = e <= self.win[lin]
@@ -214,6 +217,8 @@ class FlowFill:
         self.lin = torch.cat([self.lin, lin[keep]])
         self.E = torch.cat([self.E, e[keep]])
         self.parent_ok = torch.cat([self.parent_ok, ok[keep]])
+        vv = torch.full_like(x, float('nan')) if v is None else v
+        self.V = torch.cat([self.V, vv[keep]])
         return e, keep
 
     def parents(self, k):
@@ -349,10 +354,49 @@ class FlowFill:
                               'kapE': float(kapE[i]), 'kapQ': float(kapQ[i]), 'lam': float(lam[i])})
         self.adapt(lin, alpha, ACC_GRAD, STEP_BOUNDS['lat'])
 
+    def round_dimer(self):
+        """The production two-point ray (toy run.curv_kick's rule, the parent's force giving its slope) along a direction
+        handed down by dimer rotation (Henkelman & Jonsson 1999): a parent that carries a direction v uses it with
+        probability dimer_p, else a uniform direction. The trial's force (free with its call) gives Hu ~ (grad E(x1) -
+        grad E(x)) / r1, and one rotation step v' = u - (u.Hu / |Hu|^2) Hu (the Barzilai-Borwein short step; v' is
+        H-conjugate to u) turns the ray away from its stiff part; both children carry v' for their own future rays."""
+        a, k = self.arm, int(self.c['per_round'])
+        idx, lin = self.parents(k // 2)
+        x = self.X[idx]
+        n = x.shape[0]
+        u = torch.randn(n, self.N, dtype=torch.float64, generator=self.gen, device=self.dev)
+        u = u / u.norm(dim=1, keepdim=True)
+        vp = self.V[idx]
+        use = torch.isfinite(vp).all(1) & (torch.rand(n, dtype=torch.float64, generator=self.gen, device=self.dev)
+                                           < float(self.c['dimer_p']))
+        u = torch.where(use[:, None], vp / vp.norm(dim=1, keepdim=True).clamp_min(1e-300), u)
+        lo, hi = math.log10(float(a.cfg['tb_kick_lo'])), math.log10(float(a.cfg['tb_kick_hi']))
+        r1 = self.t.sigma * 10.0 ** (lo + (hi - lo) * torch.rand(n, dtype=torch.float64, generator=self.gen,
+                                                                    device=self.dev))
+        x1 = self.t.fold(x + r1[:, None] * u)
+        lr0, g0 = self.grad_log_r(x)                                    # grad log R = -grad E (kT units)
+        lr1, g1 = self.grad_log_r(x1)
+        e0, e1 = -lr0, -lr1
+        slope = -(g0 * u).sum(1)
+        kap = 2.0 * (e1 - e0 - slope * r1) / r1 ** 2
+        eps = 0.5 * (torch.randn(n, self.N, dtype=torch.float64, generator=self.gen, device=self.dev) ** 2).sum(1)
+        cap = toy.CURV_CAP * self.t.sigma * float(a.cfg['tb_kick_hi'])
+        r2 = torch.sqrt(2.0 * eps / kap.clamp_min(1e-300)).clamp(max=cap)
+        x2 = self.t.fold(torch.where((kap > 0)[:, None], x + r2[:, None] * u, x - r1[:, None] * u))
+        Hu = -(g1 - g0) / r1[:, None]                                   # grad E difference / r1
+        v = u - ((u * Hu).sum(1) / (Hu * Hu).sum(1).clamp_min(1e-300))[:, None] * Hu
+        v = torch.where(torch.isfinite(v).all(1, keepdim=True) & (v.norm(dim=1, keepdim=True) > 0),
+                        v / v.norm(dim=1, keepdim=True).clamp_min(1e-300), u)
+        self.add(torch.cat([x1, x2]), torch.cat([lin, lin]), v=torch.cat([v, v]))
+        self.dimer_used = getattr(self, 'dimer_used', 0) + int(use.sum())
+        self.dimer_rays = getattr(self, 'dimer_rays', 0) + n
+
     def round(self):
         k = self.c['kernel']
         if k == 'prod':
             self.round_prod()
+        elif k == 'dimer':
+            self.round_dimer()
         elif k == 'mala':
             self.round_mala()
         else:
@@ -416,6 +460,33 @@ class FlowFill:
             self.tick()
         self.p_mass = self.t.mode_mass(self.c0)[0].double()
 
+    @torch.no_grad()
+    def angular(self, basin):
+        """Angular readout (2026-12-17: the coverage readout is blind to it): over the rows the kernel added (not the
+        starting store) lying in each basin's outer half by energy (quartiles 3-4), the mean share of the whitened
+        displacement |y|^2 on the basin's 3 widest and 3 narrowest axes, over the share a thermal draw has (3/N): 1 =
+        correct, < 1 on the soft axes = starved. Median over basins with >= 5 such rows."""
+        soft, stiff = [], []
+        new = torch.arange(self.X.shape[0], device=self.dev) >= self.init_rows
+        for m in range(self.M):
+            sel = (basin == m) & new
+            if int(sel.sum()) < 5:
+                continue
+            band = torch.bucketize(self.E[sel], self.qcut[m])
+            xs = self.X[sel][band >= 2]
+            if xs.shape[0] < 5:
+                continue
+            mm = torch.full((xs.shape[0],), m, device=self.dev, dtype=torch.long)
+            y = self.whiten(xs, mm)
+            sh = y ** 2 / (y ** 2).sum(1, keepdim=True)
+            order = self.t.sig_of(mm[:1], self.cond(1))[0].argsort()
+            soft.append(float(sh[:, order[-3:]].sum(1).mean()) * self.N / 3)
+            stiff.append(float(sh[:, order[:3]].sum(1).mean()) * self.N / 3)
+        if not soft:
+            return {}
+        return {'ang_soft3': float(torch.tensor(soft).median()), 'ang_stiff3': float(torch.tensor(stiff).median()),
+                'ang_basins': len(soft)}
+
     def whiten(self, x, modes, chunk=8192):
         """Offsets from each row's basin centre in its own frame, over the basin's widths (t.offsets builds an
         [n, M, N] centre table, so rows go in chunks)."""
@@ -449,11 +520,15 @@ class FlowFill:
             self.tick()
         cov_m = hits / (0.5 * tot.clamp_min(1))                         # per basin, 1 = the reference store
         pooled = hits.sum(0) / (0.5 * tot.sum(0))
+        ang = self.angular(basin)
         # model: per-basin mass from flow draws (model_draws 0: none, e.g. the exact-store calibration)
         nd = int(self.c['model_draws'])
         if nd <= 0:
-            return {'rows': int(self.X.shape[0]), **{f'cov_q{b + 1}': float(pooled[b]) for b in range(4)},
-                    **{f'cov_q{b + 1}_med': float(cov_m[:, b].median()) for b in range(4)}}
+            return {'calls_per_lineage': step_calls, 'calls': self.calls, 'waste': self.waste / max(self.calls, 1),
+                    'rows': int(self.X.shape[0]), **{f'cov_q{b + 1}': float(pooled[b]) for b in range(4)},
+                    **{f'cov_q{b + 1}_med': float(cov_m[:, b].median()) for b in range(4)}, **ang,
+                    **({'dimer_used_share': self.dimer_used / max(self.dimer_rays, 1)}
+                       if getattr(self, 'dimer_rays', 0) else {})}
         xs = []
         for i in range(0, nd, 8192):
             xs.append(self.flow.sample(min(8192, nd - i), self.cond(min(8192, nd - i)).float()).double())
@@ -464,7 +539,7 @@ class FlowFill:
         lr = torch.log(qm.clamp_min(1.0 / xs.shape[0])) - torch.log(self.p_mass)
         rb = rows_mb.sum(0)
         rec = {'calls_per_lineage': step_calls, 'calls': self.calls, 'waste': self.waste / max(self.calls, 1),
-               'rows': int(self.X.shape[0]),
+               'rows': int(self.X.shape[0]), **ang,
                **{f'cov_q{b + 1}': float(pooled[b]) for b in range(4)},
                **{f'cov_q{b + 1}_med': float(cov_m[:, b].median()) for b in range(4)},
                'cov_q4_p10': float(torch.quantile(cov_m[:, 3], 0.1)),
