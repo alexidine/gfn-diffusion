@@ -38,10 +38,10 @@ from basins import DT, Landscape
 from kick_parity import CURV_CAP, CURV_MIN_ROOM, curv_room, thermal_eps
 from model import decode, fit, latent_ctx, make
 
-STEPS = ('iso', 'curv', 'qdraw', 'pcn', 'pcnl', 'drift', 'hess', 'exact')
+STEPS = ('iso', 'curv', 'qdraw', 'pcn', 'pcnl', 'drift', 'lang', 'svgd', 'hess', 'exact')
 DEFAULTS = dict(shape='crystal', d=12, seed=0, ratio=40.0, model='gmm', step='pcn', parents='uniform', gamma=0.5,
                 budget=1024, round=64, n0=16, fit0=200, fit_steps=500, lr=2e-3, r_lo=0.05, r_hi=1.3, b_lo=0.1, b_hi=0.7,
-                eta=0.5, bend=1.0, fit='mle', mh=1, window=10.0, n_eval=4096, n_qs=2048, fwd=64, clip=15.0, layers=4, hidden=32, K=4, out='')
+                eta=0.5, lam=1.0, bend=1.0, fit='mle', mh=1, window=10.0, n_eval=4096, n_qs=2048, fwd=64, clip=15.0, layers=4, hidden=32, K=4, out='')
 
 
 def unit(n, d, gen):
@@ -200,6 +200,58 @@ class Fill:
             cap = self.r_th * c['r_hi']
             return a + st * (cap / nr.clamp_min(cap))
 
+    def _cov_q(self):
+        with torch.no_grad():
+            xs = self.model.sample(self.c['n_qs'], self.gen)
+            S = torch.cov(xs.T)
+            ev, V = torch.linalg.eigh(0.5 * (S + S.T))
+            return S, V @ torch.diag(ev.clamp_min(1e-12).sqrt()) @ V.T
+
+    def _cap(self, a, st):
+        cap = self.r_th * self.c['r_hi']
+        nr = st.norm(dim=1, keepdim=True)
+        return a + st * (cap / nr.clamp_min(cap))
+
+    def lang_step(self, a):
+        """Langevin with a store bias: x' = x + eta S (grad log R - lam grad log q) + sqrt(2 eta) S^1/2 xi, S = q's
+        covariance. lam 0: unadjusted Langevin on R; lam > 0: bias potential lam kT log q_store (the well-tempered
+        metadynamics form, store density -> p at temperature (1 + lam) T at stationarity)."""
+        c = self.c
+        gr = self.L.grad_log_r(a)
+        x = a.detach().clone().requires_grad_(True)
+        with torch.enable_grad():
+            gq, = torch.autograd.grad(self.model.log_q(x).sum(), x)
+        S, Sh = self._cov_q()
+        with torch.no_grad():
+            st = c['eta'] * (gr - c['lam'] * gq) @ S
+            st = st + math.sqrt(2 * c['eta']) * torch.randn(a.shape, dtype=DT, generator=self.gen) @ Sh
+            return self._cap(a, st)
+
+    def svgd_step(self, a):
+        """SVGD direction against the store's in-window rows as particles (Liu & Wang 2016), kernel-normalised: phi(x) =
+        sum_j k_j [grad log R(x_j) + grad_{x_j} log k(x_j, x)] / sum_j k_j (in place of SVGD's 1/n mean; was mean_j
+        [k(x_j, x) grad log R(x_j) + grad_{x_j} k(x_j, x)], RBF kernel, median-heuristic bandwidth in q-whitened
+        coordinates; the child is the parent moved by eta S phi (stored rows never move). Scores at store rows come with
+        their energies (forces), so no extra calls."""
+        c = self.c
+        el = self.eligible()
+        Xs = self.X[el]
+        S, Sh = self._cov_q()
+        Wi = torch.linalg.inv(Sh)
+        with torch.no_grad():
+            Zs, Za = Xs @ Wi, a @ Wi
+            D2 = torch.cdist(Za, Zs) ** 2                                       # [n_parents, n_store]
+            h = (torch.median(torch.cdist(Zs, Zs) ** 2) / math.log(Xs.shape[0] + 1)).clamp_min(1e-6)
+            K = torch.exp(-D2 / h)
+            gs = self.L.grad_log_r(Xs)                                          # store rows' scores (forces)
+            nk = K.sum(1, keepdim=True).clamp_min(1e-12)   # kernel-normalised (the store rows are fixed, so the plain
+            # 1/n average over ~1,000 mostly far rows shrinks phi to nothing; normalising by the kernel mass keeps
+            # SVGD's direction at the scale of the local score)
+            att = K @ gs / nk
+            rep = (2.0 / h) * (K[:, :, None] * (Za[:, None, :] - Zs[None])).sum(1) / nk   # whitened coords
+            phi = att + rep @ Wi.T                                              # back to x-space gradient units
+            return self._cap(a, c['eta'] * phi @ S)
+
     def hess_step(self, a):
         """Oracle: a draw from the parent's local quadratic, centred at its Newton point x0 - H^-1 grad E (exact on a
         harmonic basin, independent of the parent), eigenvalues floored at 0.1 x the softest true curvature."""
@@ -230,6 +282,7 @@ class Fill:
         a = self.X[pi]
         x = {'iso': lambda: self.kick_iso(a), 'pcn': lambda: self.latent_step(a, False),
              'pcnl': lambda: self.latent_step(a, True), 'drift': lambda: self.drift_step(a),
+             'lang': lambda: self.lang_step(a), 'svgd': lambda: self.svgd_step(a),
              'hess': lambda: self.hess_step(a)}[s]()
         n0 = self.X.shape[0]
         e = self.add(x)
