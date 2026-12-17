@@ -103,3 +103,21 @@ def test_mh_refused_proposals_are_stored_but_never_parents():
     f.run()
     assert f.calls == 80 and 0 < f.n_acc < 72
     assert int(f.no_parent.sum()) == 72 - f.n_acc
+
+
+def test_half_start_and_mismatch_parents_favour_the_gap_side():
+    """init 'half': the starting rows all lie on u0 < 0; parents 'delta' (ranked by the score mismatch) are drawn from
+    eligible rows only and sit nearer the gap (higher u0) than uniformly drawn parents."""
+    f = Fill(dict(d=6, step='mala', lam=0.0, init='half', init_n=256, budget=256, round=32, fit0=400, fit_steps=50,
+                  n_eval=1024, n_qs=512, parents='delta', gamma=2.0))
+    f.run()   # budget = the starting rows: no rounds, so the store is still the half and q is fit to it
+    first = f.X[1:]
+    assert bool((f.L.to_u(first)[:, 0] < 0).all())
+    el = set(f.eligible().tolist())
+    g = torch.Generator().manual_seed(0)
+    f.gen = g
+    pd = f.parents(4000)
+    assert set(pd.tolist()) <= el
+    f.c['parents'] = 'uniform'
+    pu = f.parents(4000)
+    assert float(f.L.to_u(f.X[pd])[:, 0].mean()) > float(f.L.to_u(f.X[pu])[:, 0].mean())

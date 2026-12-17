@@ -41,7 +41,7 @@ from model import decode, fit, latent_ctx, make
 STEPS = ('iso', 'curv', 'qdraw', 'pcn', 'pcnl', 'drift', 'lang', 'mala', 'svgd', 'hess', 'exact')
 DEFAULTS = dict(shape='crystal', d=12, seed=0, ratio=40.0, model='gmm', step='pcn', parents='uniform', gamma=0.5,
                 budget=1024, round=64, n0=16, fit0=200, fit_steps=500, lr=2e-3, r_lo=0.05, r_hi=1.3, b_lo=0.1, b_hi=0.7,
-                eta=0.5, lam=1.0, bend=1.0, fit='mle', mh=1, window=10.0, n_eval=4096, n_qs=2048, fwd=64, clip=15.0, layers=4, hidden=32, K=4, out='')
+                eta=0.5, lam=1.0, kappa=0.0, init='min', init_n=256, bend=1.0, fit='mle', mh=1, window=10.0, n_eval=4096, n_qs=2048, fwd=64, clip=15.0, layers=4, hidden=32, K=4, out='')
 
 
 def unit(n, d, gen):
@@ -54,8 +54,10 @@ class Fill:
         self.c = c = {**DEFAULTS, **cfg}
         if c['step'] not in STEPS:
             raise ValueError(f"step {c['step']!r}: one of {STEPS}")
-        if c['parents'] not in ('uniform', 'w'):
-            raise ValueError(f"parents {c['parents']!r}: uniform or w")
+        if c['parents'] not in ('uniform', 'w', 'delta'):
+            raise ValueError(f"parents {c['parents']!r}: uniform, w or delta")
+        if c['init'] not in ('min', 'half', 'narrow'):
+            raise ValueError(f"init {c['init']!r}: min, half or narrow")
         self.L = Landscape(c['shape'], c['d'], c['seed'], c['ratio'], c['bend'])
         self.gen = torch.Generator().manual_seed(1_000 + c['seed'])
         eg = torch.Generator().manual_seed(2_000 + c['seed'])      # truth draws: independent of the method's draws
@@ -73,6 +75,9 @@ class Fill:
         inw = self.e_eval <= self.top
         self.xw, self.ew_e = self.xe[inw], self.e_eval[inw]
         self.tail = self.ew_e > float(torch.quantile(self.ew_e, 0.75))
+        # the gap the starting store leaves: the empty half (init 'half': windowed truth with u0 > 0 on the softest
+        # axis), else the outer quarter
+        self.gap = (self.L.to_u(self.xw)[:, 0] > 0) if c['init'] == 'half' else self.tail
         # the non-Gaussian quarter: windowed truth draws where p most exceeds its own moment-matched Gaussian (the
         # regions a Gaussian picture of the basin misses: banana tips, funnel mouth, softened tails, lobes)
         mu = self.xe.mean(0)
@@ -87,6 +92,8 @@ class Fill:
         self.r_abs, self.r_abs_t = pf.median(), pf[self.tail].median()
         self.isl_ref = float((pf <= self.r_abs).double().mean())
         self.isl_ref_t = float((pf[self.tail] <= self.r_abs_t).double().mean())
+        self.r_abs_g = pf[self.gap].median()
+        self.isl_ref_g = float((pf[self.gap] <= self.r_abs_g).double().mean())
         self.p_lobe = float(self.in_lobe(self.xe).double().mean()) if len(self.L.comps) > 1 else None
         self.r_th = float(torch.sqrt((self.L.s ** 2).sum()))   # the basin's thermal radius scale (kick radii unit)
         self.calls = 0
@@ -123,10 +130,28 @@ class Fill:
     def eligible(self):
         return (torch.isfinite(self.E) & (self.E <= self.top) & ~self.fwd_row & ~self.no_parent).nonzero().flatten()
 
+    def score_mismatch(self, x):
+        """delta(x) = grad log R - grad log q_store at rows x (the force comes with each row's energy call; q's gradient
+        is free), and its size in the store's own metric |S^1/2 delta| (S = q's covariance)."""
+        gR = self.L.grad_log_r(x)
+        xx = x.detach().clone().requires_grad_(True)
+        with torch.enable_grad():
+            gq, = torch.autograd.grad(self.model.log_q(xx).sum(), xx)
+        d = gR - gq
+        _, Sh = self._cov_q()
+        return d, (d @ Sh).norm(dim=1)
+
     def parents(self, n):
         el = self.eligible()
         if self.c['parents'] == 'uniform' or self.model is None:
             return el[torch.randint(0, el.numel(), (n,), generator=self.gen)]
+        if self.c['parents'] == 'delta':   # rows on a deficit frontier: rank by |delta|, weight rank^gamma (ranks, not
+            # raw sizes, so a large gradient of the mixture between its components cannot dominate)
+            _, sz = self.score_mismatch(self.X[el])
+            rk = torch.empty_like(sz)
+            rk[torch.argsort(sz)] = torch.arange(1, sz.numel() + 1, dtype=DT)
+            pr = rk ** self.c['gamma']
+            return el[torch.multinomial(pr / pr.sum(), n, replacement=True, generator=self.gen)]
         with torch.no_grad():
             lw = -self.E[el] - self.model.log_q(self.X[el])
         pr = torch.softmax(self.c['gamma'] * lw, 0)
@@ -237,11 +262,16 @@ class Fill:
         Si = torch.linalg.inv(S)
 
         def g_and_lp(x):
+            """(proposal drift, log target): drift = grad log target + kappa (grad log R - grad log q), so kappa > 0
+            leans the proposal along the score mismatch while the Metropolis test keeps the target R / q^lam."""
             xx = x.detach().clone().requires_grad_(True)
             with torch.enable_grad():
-                lp = -self.L.energy(xx) - c['lam'] * self.model.log_q(xx)
-                g, = torch.autograd.grad(lp.sum(), xx)
-            return g, lp.detach()
+                lr = -self.L.energy(xx)
+                lq = self.model.log_q(xx)
+                gR, = torch.autograd.grad(lr.sum(), xx, retain_graph=True)
+                gq, = torch.autograd.grad(lq.sum(), xx)
+            lp = (lr - c['lam'] * lq).detach()
+            return gR - c['lam'] * gq + c['kappa'] * (gR - gq), lp
         g0, lp0 = g_and_lp(a)
         with torch.no_grad():
             m0 = a + c['eta'] * g0 @ S
@@ -377,13 +407,14 @@ class Fill:
         cov = float((dn <= pn.median()).double().mean() / 0.5)
         island = float((dn <= self.r_abs).double().mean()) / self.isl_ref          # 1 = a full-budget exact store
         island_t = float((dn[self.tail] <= self.r_abs_t).double().mean()) / self.isl_ref_t
+        island_g = float((dn[self.gap] <= self.r_abs_g).double().mean()) / self.isl_ref_g
         rg = pn[self.ng].median()
         hg = int((pn[self.ng] <= rg).sum())
         cov_ng = float((dn[self.ng] <= rg).double().mean() / (pn[self.ng] <= rg).double().mean()) if hg >= 30 \
             else float('nan')
         xs = self.model.sample(c['n_qs'], self.gen)
         es = self.L.energy(xs)
-        rec = dict(calls=self.calls, calls_fwd=self.calls_fwd, rows=n, kept=int(Xk.shape[0]), acc=getattr(self, 'n_acc', None), kl=kl, cov=cov, cov90=cov90, cov_tail=cov_tail, cov_ng=cov_ng, island=island, island_t=island_t, waste=self.wasted / max(self.calls, 1),
+        rec = dict(calls=self.calls, calls_fwd=self.calls_fwd, rows=n, kept=int(Xk.shape[0]), acc=getattr(self, 'n_acc', None), kl=kl, cov=cov, cov90=cov90, cov_tail=cov_tail, cov_ng=cov_ng, island=island, island_t=island_t, island_g=island_g, waste=self.wasted / max(self.calls, 1),
                    qwin=float((es <= self.top).double().mean()), pwin=self.pwin, loss=loss)
         if self.p_lobe is not None:
             rec['q_lobe'] = float(self.in_lobe(xs).double().mean())
@@ -395,13 +426,25 @@ class Fill:
     def run(self):
         c = self.c
         t0 = time.time()
-        # round 0: n0 iso kicks from the starting minimum (every arm alike), then the first fit
-        self.add(self.kick_iso(self.X[torch.zeros(c['n0'], dtype=torch.long)]))
+        # round 0, every arm alike: 'min' n0 iso kicks from the minimum; 'half' init_n exact in-window draws on one side
+        # of the softest axis (u0 < 0); 'narrow' init_n exact in-window draws shrunk to 0.6 about the minimum. The
+        # starting rows count against the budget.
+        if c['init'] == 'min':
+            self.add(self.kick_iso(self.X[torch.zeros(c['n0'], dtype=torch.long)]))
+        else:
+            ig = torch.Generator().manual_seed(3_000 + c['seed'])
+            xs, _ = self.L.sample(40 * c['init_n'], ig)
+            if c['init'] == 'half':
+                xs = xs[self.L.to_u(xs)[:, 0] < 0]
+            else:
+                xs = 0.6 * xs
+            xs = xs[self.L.energy(xs) <= self.top][:c['init_n']]
+            self.add(xs)
         self.model = make(c['model'], c['d'], c['seed'], self.X[torch.isfinite(self.E) & (self.E <= self.top)],
                           layers=c['layers'], hidden=c['hidden'], K=c['K'])
         loss = self.refit(c['fit0'])
         self.read(loss)
-        rounds = -(-(c['budget'] - c['n0']) // c['round'])
+        rounds = -(-(c['budget'] - self.calls) // c['round'])
         for _ in range(rounds):   # a fixed round count for every arm (curv's rays may spend a few calls less)
             if c['fwd'] > 0 and c['fit'] != 'mle':   # on-policy draws, as TB's forward rollouts: same count in every arm, own call count
                 self.add(self.model.sample(c['fwd'], self.gen), fwd=True)
