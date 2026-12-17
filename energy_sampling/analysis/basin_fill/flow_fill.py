@@ -90,6 +90,8 @@ def arm_cfg(base_path, seed, device, save=''):
                battery='flow_fill', eval_held=0)
     if device == 'cpu':
         cfg['mem_frac'] = 1.0
+    cfg['gpu_util_cap'] = min(float(cfg.get('gpu_util_cap', 50.0)) or 50.0, 50.0)   # the MLE start's own pacing at
+    # the fill loop's duty (2026-12-17: the machine hard-froze during an unpaced grid)
     return cfg
 
 
