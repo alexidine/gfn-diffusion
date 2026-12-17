@@ -169,7 +169,8 @@ The owner is wary of energy calls spent on sensing (2026-12-17). Ways the cost c
   the 2026-12-14 no-force decision was made under the hard-cutoff exp-6 energy, and the exp-6 envelope now being adopted
   may change that measurement. Owner (2026-12-17): "there is a real world version of this where we have physical grads
   on all anchors". With an anchor force the ray also needs no mirror point (the two-point form), so the free kick
-  direction can be chosen purely as a good kick.
+  direction can be chosen purely as a good kick. Owner (2026-12-17): "on real exp6 we would rebuild the store with
+  smooth cutoffs and local physical forces", so the grid may include force-based arms.
 - **Caveat on "the rays are the kicks"** (owner, 2026-12-17): it holds only "to the extent that the ray states are also
   good kicks". The mirror point is forced to the opposite side of the anchor, so near a wall it is the likely waste.
 - **Adaptive step sizing from children's energies alone**, as in adaptive MCMC (Haario et al. 2001; Andrieu and Thoms
