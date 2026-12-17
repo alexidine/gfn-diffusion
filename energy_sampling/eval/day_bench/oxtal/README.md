@@ -136,6 +136,6 @@ The code is MIT. The weights are CC BY-NC 4.0 (`LICENSE-MODEL-WEIGHTS`), because
 ## Review of 2026-12-16 (applied)
 
 An independent read of OXtal at `ca982aeb` confirmed every override, the input schema, the output paths and the biotite calls. Applied from it:
-prody and freesasa skipped (no Linux 3.11 wheel, never imported); a gcc check for the ihm / crcmod source builds; PYTHONPATH and HF cache variables unset; the weights sha256 asserted; A100 pinned for both jobs so smoke timing transfers; the panel as a per-molecule array; an unfinished earlier output moved aside before a rerun.
+prody and freesasa skipped (no Linux 3.11 wheel, never imported); ihm and crcmod (source-only; Torch login nodes have no gcc) skipped with modelcif and tos, the only packages that need them, which no OXtal file imports; PYTHONPATH and HF cache variables unset; the weights sha256 asserted; A100 pinned for both jobs so smoke timing transfers; the panel as a per-molecule array; an unfinished earlier output moved aside before a rerun.
 
 Not changed, on purpose: the SMILES are the stereo-free ones every other generator received (`<mol>/p1gen/smiles.txt`). fowbau has two unassigned stereocentres (RDKit embeds the cis and trans-fused forms about half each) and dihixl two enantiomers; OXtal embeds one conformer per seed and copies it 30 times. The lattice extractor must record each copy's diastereomer and handedness. Seeds do not make runs reproducible: the RDKit embed is unseeded.

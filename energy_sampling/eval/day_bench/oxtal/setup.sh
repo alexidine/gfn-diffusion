@@ -1,6 +1,6 @@
 #!/bin/bash
 # OXtal (github.com/OXtal/OXtal) one-time environment build on Torch. Run on a LOGIN node: it needs internet, no GPU,
-# and builds two small source packages (ihm, crcmod) with the node's gcc. Rerunning is safe: finished steps are skipped and every check runs again.
+# and compiles nothing. Rerunning is safe: finished steps are skipped and every check runs again.
 #   bash energy_sampling/eval/day_bench/oxtal/setup.sh   (from the gfn-diffusion checkout)
 # Everything lands under BASE:
 #   tools/uv          uv UV_VERSION (Astral's standalone installer)
@@ -51,11 +51,12 @@ echo "OXtal at $(git -C ${OX} rev-parse HEAD)"
 # (torch 2.10.0+cu128 from download.pytorch.org/whl/cu128, numpy 1.26.4, ...). The lock also lists deepspeed>=0.18.3
 # as a dependency of oxtal-env although pyproject.toml does not; deepspeed serves only the optional EvoformerAttention
 # kernel (needs CUTLASS), which the run turns off, so it is skipped here. prody and freesasa have no CPython 3.11
-# Linux wheel in the lock and no OXtal file imports them (review 2026-12-16), so they are skipped too; ihm and crcmod
-# are source-only and need gcc.
-command -v gcc >/dev/null || { echo "FATAL: no gcc on this node for the ihm / crcmod source builds"; exit 1; }
+# Linux wheel in the lock and no OXtal file imports them (review 2026-12-16), so they are skipped too. ihm and crcmod
+# are source-only (Torch login nodes have no gcc) and come in only through modelcif and tos, which no OXtal .py file
+# imports (all 103 grepped at the pinned commit, 2026-12-16), so those four are skipped as well.
 ${UV} python install ${PYTHON_VERSION}
-( cd ${OX} && ${UV} sync --frozen --python ${PYTHON_VERSION} --no-install-package deepspeed --no-install-package prody --no-install-package freesasa )
+( cd ${OX} && ${UV} sync --frozen --python ${PYTHON_VERSION} --no-install-package deepspeed --no-install-package prody --no-install-package freesasa \
+    --no-install-package modelcif --no-install-package ihm --no-install-package tos --no-install-package crcmod )
 
 # 4. every installed package must carry a version the lock lists
 ${PY} - ${OX}/uv.lock <<'PY'
