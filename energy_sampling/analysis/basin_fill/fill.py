@@ -38,7 +38,7 @@ from basins import DT, Landscape
 from kick_parity import CURV_CAP, CURV_MIN_ROOM, curv_room, thermal_eps
 from model import decode, fit, latent_ctx, make
 
-STEPS = ('iso', 'curv', 'qdraw', 'pcn', 'pcnl', 'drift', 'lang', 'svgd', 'hess', 'exact')
+STEPS = ('iso', 'curv', 'qdraw', 'pcn', 'pcnl', 'drift', 'lang', 'mala', 'svgd', 'hess', 'exact')
 DEFAULTS = dict(shape='crystal', d=12, seed=0, ratio=40.0, model='gmm', step='pcn', parents='uniform', gamma=0.5,
                 budget=1024, round=64, n0=16, fit0=200, fit_steps=500, lr=2e-3, r_lo=0.05, r_hi=1.3, b_lo=0.1, b_hi=0.7,
                 eta=0.5, lam=1.0, bend=1.0, fit='mle', mh=1, window=10.0, n_eval=4096, n_qs=2048, fwd=64, clip=15.0, layers=4, hidden=32, K=4, out='')
@@ -227,6 +227,39 @@ class Fill:
             st = st + math.sqrt(2 * c['eta']) * torch.randn(a.shape, dtype=DT, generator=self.gen) @ Sh
             return self._cap(a, st)
 
+    def mala_step(self, pi, a):
+        """MALA (Roberts & Tweedie 1996) on pi = R / q^lam: the lang proposal, then a Metropolis-Hastings test with both
+        proposal densities, which removes the discrete-step heating of the unadjusted step (eta = 0.5 is the critical
+        step for lang). The child's force comes with its energy call, so the reverse density costs nothing. Every proposal
+        is stored and paid; only accepted ones become parents. Returns the children."""
+        c = self.c
+        S, Sh = self._cov_q()
+        Si = torch.linalg.inv(S)
+
+        def g_and_lp(x):
+            xx = x.detach().clone().requires_grad_(True)
+            with torch.enable_grad():
+                lp = -self.L.energy(xx) - c['lam'] * self.model.log_q(xx)
+                g, = torch.autograd.grad(lp.sum(), xx)
+            return g, lp.detach()
+        g0, lp0 = g_and_lp(a)
+        with torch.no_grad():
+            m0 = a + c['eta'] * g0 @ S
+            x1 = self._cap(a, (m0 - a) + math.sqrt(2 * c['eta']) * torch.randn(a.shape, dtype=DT, generator=self.gen) @ Sh)
+        e1 = self.add(x1)
+        n0 = self.X.shape[0] - x1.shape[0]
+        g1, lp1 = g_and_lp(x1)
+        with torch.no_grad():
+            m1 = x1 + c['eta'] * g1 @ S
+            fwd = -((x1 - m0) @ Si * (x1 - m0)).sum(1) / (4 * c['eta'])
+            bwd = -((a - m1) @ Si * (a - m1)).sum(1) / (4 * c['eta'])
+            la = lp1 - lp0 + bwd - fwd
+            la = torch.where(torch.isfinite(e1) & (e1 <= self.top), la, torch.full_like(la, -math.inf))
+            acc = torch.log(torch.rand(x1.shape[0], dtype=DT, generator=self.gen)) < la
+        self.no_parent[n0:] = ~acc
+        self.n_acc = getattr(self, 'n_acc', 0) + int(acc.sum())
+        return x1
+
     def svgd_step(self, a):
         """SVGD direction against the store's in-window rows as particles (Liu & Wang 2016), kernel-normalised: phi(x) =
         sum_j k_j [grad log R(x_j) + grad_{x_j} log k(x_j, x)] / sum_j k_j (in place of SVGD's 1/n mean; was mean_j
@@ -280,6 +313,9 @@ class Fill:
             return k
         pi = self.parents(k)
         a = self.X[pi]
+        if s == 'mala':
+            self.mala_step(pi, a)
+            return k
         x = {'iso': lambda: self.kick_iso(a), 'pcn': lambda: self.latent_step(a, False),
              'pcnl': lambda: self.latent_step(a, True), 'drift': lambda: self.drift_step(a),
              'lang': lambda: self.lang_step(a), 'svgd': lambda: self.svgd_step(a),
