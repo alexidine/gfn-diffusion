@@ -377,6 +377,7 @@ class FlowFill:
             torch.nn.utils.clip_grad_norm_(self.arm.flow_params, 1.0)
             self.opt.step()
             last = float(loss.item())
+            self.tick()
         self.flow.eval()
         return last
 
@@ -412,6 +413,7 @@ class FlowFill:
                 if rb.shape[0]:
                     self.rho[m, b] = torch.cdist(xb, rb).min(1).values.median()
             self.ev.append(row)
+            self.tick()
         self.p_mass = self.t.mode_mass(self.c0)[0].double()
 
     def whiten(self, x, modes, chunk=8192):
@@ -444,6 +446,7 @@ class FlowFill:
                 if bool((sb == b).any()) and torch.isfinite(self.rho[m, b]):
                     d = torch.cdist(self.ev[m][b], sw[sb == b]).min(1).values
                     hits[m, b] = float((d <= self.rho[m, b]).sum())
+            self.tick()
         cov_m = hits / (0.5 * tot.clamp_min(1))                         # per basin, 1 = the reference store
         pooled = hits.sum(0) / (0.5 * tot.sum(0))
         # model: per-basin mass from flow draws (model_draws 0: none, e.g. the exact-store calibration)
@@ -451,8 +454,11 @@ class FlowFill:
         if nd <= 0:
             return {'rows': int(self.X.shape[0]), **{f'cov_q{b + 1}': float(pooled[b]) for b in range(4)},
                     **{f'cov_q{b + 1}_med': float(cov_m[:, b].median()) for b in range(4)}}
-        xs = torch.cat([self.flow.sample(min(8192, nd - i), self.cond(min(8192, nd - i)).float()).double()
-                        for i in range(0, nd, 8192)])
+        xs = []
+        for i in range(0, nd, 8192):
+            xs.append(self.flow.sample(min(8192, nd - i), self.cond(min(8192, nd - i)).float()).double())
+            self.tick()
+        xs = torch.cat(xs)
         mb = self.t.resp(xs, self.cond(xs.shape[0])).argmax(-1)
         qm = torch.bincount(mb, minlength=M).double() / xs.shape[0]
         lr = torch.log(qm.clamp_min(1.0 / xs.shape[0])) - torch.log(self.p_mass)
@@ -486,20 +492,26 @@ class FlowFill:
         return rec
 
     # ------------------------------------------------------------------ run
-    def pace(self, busy):
-        """GPU duty cap (2026-12-17: the machine hard-froze during an unpaced grid): after `busy` seconds of work,
-        sleep so that work is at most `duty` of wall time (duty >= 1: no pacing)."""
+    def tick(self):
+        """GPU duty cap (2026-12-17: the machine hard-froze during an unpaced grid; a cap per round left the TB fit
+        and the readouts unpaced, 96% measured): called after every optimiser step, kernel round and readout chunk; it
+        waits for the device, then sleeps so the work since the last tick is at most `duty` of wall time (duty >= 1:
+        no pacing)."""
         d = float(self.c['duty'])
         if self.dev.type == 'cuda':
             torch.cuda.synchronize(self.dev)
+        now = time.time()
+        busy = now - getattr(self, '_t_last', now)
         if 0 < d < 1:
             time.sleep(busy * (1.0 / d - 1.0))
+        self._t_last = time.time()
 
     def run(self):
         c = self.c
         os.makedirs(c['out'], exist_ok=True)
         json.dump(c, open(os.path.join(c['out'], 'config.json'), 'w'), indent=1)
         t0 = time.time()
+        self._t_last = t0
         self.flow.eval()
         self.init_store()
         if c['fit'] == 'tb' and int(c['tb0_steps']) > 0:
@@ -513,10 +525,9 @@ class FlowFill:
             f.write(json.dumps({**self.readout(0), 'wall_s': round(time.time() - t0, 1)}) + '\n')
         loss = None
         for r in range(1, rounds + 1):
-            tb = time.time()
             self.round()
+            self.tick()
             loss = self.fit_steps(int(c['fit_steps']))
-            self.pace(time.time() - tb)
             if r * per in cps:
                 f.write(json.dumps({**self.readout(r * per), 'loss': loss, 'wall_s': round(time.time() - t0, 1)}) + '\n')
         f.close()
