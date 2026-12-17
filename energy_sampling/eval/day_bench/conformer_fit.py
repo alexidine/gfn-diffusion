@@ -4,13 +4,16 @@ only, in their own conformer (SALA, PackFlow; later OXtal once a cell is extract
 A sample is a P1 cell of heavy atoms (``ase.io.read`` expands a CIF's symmetry operators). Its molecules are the
 connected components of the heavy-atom bond graph under the minimum image (bond: distance below a scale times the
 covalent radii sum), each rejoined whole. The scale steps down ``BOND_SCALES`` until every component has Day's heavy-atom
-count: a severe intermolecular contact (two molecules about 1.5 A apart) otherwise joins two molecules into one. Each component is matched to Day's heavy-atom graph by element-preserving
-isomorphism; over every isomorphism and over Day's conformer and its mirror image, the Kabsch fit with the lowest
-heavy-atom RMSD is kept, and that rigid motion places all of Day's atoms, hydrogens included. The mirror image is
-allowed per molecule: in a centrosymmetric packing half the molecules are the other enantiomer of any one conformer,
-and the benchmark energy is mirror-invariant, so a crystal of mirrored copies is the same crystal as its mirror; the
-count of mirrored placements is recorded. A component whose graph does not match Day's raises ValueError (the sample
-is not a crystal of this molecule). ``fit_folder`` still writes such a sample, unchanged, so the relaxation step
+count: a severe intermolecular contact (two molecules about 1.5 A apart) otherwise joins two molecules into one.
+Each component is matched to Day's heavy-atom graph (built at ``BOND_SCALES[0]``) by element-preserving isomorphism,
+the component's own graph stepping down ``BOND_SCALES`` until one matches (a compressed cross-ring distance, as in a
+four-membered ring, counts as a bond at the larger scales); over every isomorphism at that scale and over Day's
+conformer and its mirror image, the Kabsch fit with the lowest heavy-atom RMSD is kept, and that rigid motion places
+all of Day's atoms, hydrogens included. The mirror image is allowed per molecule: in a centrosymmetric packing half the
+molecules are the other enantiomer of any one conformer, and the benchmark energy is mirror-invariant, so a crystal of
+mirrored copies is the same crystal as its mirror; the count of mirrored placements is recorded, and so is the smallest
+graph scale any molecule of the sample needed. A component whose graph matches Day's at no scale raises ValueError (the
+sample is not a crystal of this molecule). ``fit_folder`` still writes such a sample, unchanged, so the relaxation step
 counts it as not legit and every generator keeps its full sample count.
 
 The heavy-atom fit RMSD is the generator's conformer distortion against Day's: the benchmark relaxes the placed
@@ -18,7 +21,8 @@ crystal rigidly, so it is reported per sample beside the coverage, not hidden.
 
 usage (one folder):
     python -m eval.day_bench.conformer_fit RAW_DIR OUT_DIR DAY_CONFORMER_XYZ
-writes OUT_DIR/cifs/<stem>.extxyz (molecule label per atom in bb_indices) and OUT_DIR/fit.csv.
+writes OUT_DIR/cifs/<stem>.extxyz (molecule label per atom in bb_indices) and OUT_DIR/fit.csv (graph_scale: the
+smallest bond scale at which a molecule's heavy-atom graph matched Day's).
 """
 import argparse
 import csv
@@ -85,27 +89,30 @@ class DayConformer:
                                 + np.eye(len(hp)) * 1e9)
 
     def place(self, z_mol, pos_mol):
-        """(all-atom positions of Day's conformer fitted onto this heavy-atom molecule, heavy-atom RMSD, mirrored)."""
+        """(all-atom positions of Day's conformer fitted onto this heavy-atom molecule, heavy-atom RMSD, mirrored,
+        bond scale): the molecule's graph steps down ``BOND_SCALES``; the first scale with an isomorphism to Day's is
+        used."""
         hp = pos_mol
-        g = bond_graph(z_mol, np.linalg.norm(hp[:, None] - hp[None], axis=-1) + np.eye(len(hp)) * 1e9)
-        gm = nx.algorithms.isomorphism.GraphMatcher(self.graph, g, node_match=lambda a, b: a['z'] == b['z'])
-        best = (np.inf, None, False)
-        found = False
-        for iso in gm.isomorphisms_iter():  # Day heavy k -> molecule atom iso[k]
-            found = True
-            order = np.array([iso[k] for k in range(len(self.heavy))])
-            for mirror in (False, True):
-                q = self.pos * (np.array([-1.0, 1.0, 1.0]) if mirror else 1.0)
-                r, t, rmsd = kabsch(hp[order], q[self.heavy])
-                if rmsd < best[0]:
-                    best = (rmsd, q @ r.T + t, mirror)
-        if not found:
-            raise ValueError('heavy-atom bond graph differs from Day\'s conformer')
-        return best[1], best[0], best[2]
+        d = np.linalg.norm(hp[:, None] - hp[None], axis=-1) + np.eye(len(hp)) * 1e9
+        for scale in BOND_SCALES:
+            gm = nx.algorithms.isomorphism.GraphMatcher(self.graph, bond_graph(z_mol, d, scale),
+                                                        node_match=lambda a, b: a['z'] == b['z'])
+            best = (np.inf, None, False)
+            for iso in gm.isomorphisms_iter():  # Day heavy k -> molecule atom iso[k]
+                order = np.array([iso[k] for k in range(len(self.heavy))])
+                for mirror in (False, True):
+                    q = self.pos * (np.array([-1.0, 1.0, 1.0]) if mirror else 1.0)
+                    r, t, rmsd = kabsch(hp[order], q[self.heavy])
+                    if rmsd < best[0]:
+                        best = (rmsd, q @ r.T + t, mirror)
+            if best[1] is not None:
+                return best[1], best[0], best[2], scale
+        raise ValueError('heavy-atom bond graph differs from Day\'s conformer at every bond scale')
 
 
 def fit_crystal(atoms, day):
-    """(all-atom P1 cell with bb_indices, per-molecule heavy RMSD list, mirrored count) for a heavy-atom cell."""
+    """(all-atom P1 cell with bb_indices, per-molecule heavy RMSD list, mirrored count) for a heavy-atom cell; the
+    cell's info['graph_scale'] is the smallest bond scale at which a molecule's graph matched Day's."""
     z = atoms.get_atomic_numbers()
     if (z == 1).any():
         raise ValueError('the sample has hydrogens: it needs no conformer fit')
@@ -116,15 +123,17 @@ def fit_crystal(atoms, day):
             break
     else:
         raise ValueError(f'molecules of {sorted(sizes)} heavy atoms at every bond scale, Day\'s has {len(day.heavy)}')
-    pos, labels, rmsd, mirrored = [], [], [], 0
+    pos, labels, rmsd, mirrored, scales = [], [], [], 0, []
     for m, (idx, p) in enumerate(mols):
-        placed, e, mir = day.place(z[idx], p)
+        placed, e, mir, s = day.place(z[idx], p)
         pos.append(placed)
         labels += [m] * len(day.z)
         rmsd.append(e)
         mirrored += int(mir)
+        scales.append(s)
     out = Atoms(numbers=np.tile(day.z, len(pos)), positions=np.concatenate(pos), cell=atoms.cell, pbc=True)
     out.arrays['bb_indices'] = np.array(labels)
+    out.info['graph_scale'] = min(scales)
     return out, rmsd, mirrored
 
 
@@ -152,12 +161,14 @@ def fit_folder(raw, out_dir, conformer_xyz, start=0):
             continue
         write(os.path.join(out_dir, 'cifs', row['file']), placed, format='extxyz')
         row.update(ok=True, molecules=len(rmsd), max_fit_rmsd=round(max(rmsd), 4),
-                   mean_fit_rmsd=round(float(np.mean(rmsd)), 4), mirrored=mirrored)
+                   mean_fit_rmsd=round(float(np.mean(rmsd)), 4), mirrored=mirrored,
+                   graph_scale=placed.info['graph_scale'])
         rows.append(row)
     path = os.path.join(out_dir, 'fit.csv')
     new = not os.path.exists(path)
     with open(path, 'a', newline='') as fh:
-        w = csv.DictWriter(fh, ['file', 'source', 'ok', 'molecules', 'max_fit_rmsd', 'mean_fit_rmsd', 'mirrored', 'note'])
+        w = csv.DictWriter(fh, ['file', 'source', 'ok', 'molecules', 'max_fit_rmsd', 'mean_fit_rmsd', 'mirrored',
+                                'graph_scale', 'note'])
         if new:
             w.writeheader()
         w.writerows(rows)
@@ -174,7 +185,9 @@ def main():
     ok = [r for r in rows if r['ok']]
     print(f'{len(rows)} samples, {len(ok)} placed; max heavy-atom fit RMSD per sample (A): median '
           f'{np.median([r["max_fit_rmsd"] for r in ok]) if ok else float("nan"):.3f}; '
-          f'{sum(r["mirrored"] > 0 for r in ok)} with a mirrored placement', flush=True)
+          f'{sum(r["mirrored"] > 0 for r in ok)} with a mirrored placement; '
+          f'{sum(r["graph_scale"] < BOND_SCALES[0] for r in ok)} with a graph matched below bond scale {BOND_SCALES[0]}',
+          flush=True)
 
 
 if __name__ == '__main__':

@@ -13,7 +13,9 @@ corrected energy (FIT+DMA where none), summed over members.
 A draw *finds* a mode at depth k when the draw is legit and rebuilt, its depth-k structure is not severe (its van der
 Waals overlap, ``protocol_refine.overlap``, at least ``--clash``) and it lies within the tolerance of one of the mode's
 members. A draw's cost to depth k is min(steps, k) energy-and-gradient calls (a row stops once converged); a draw that
-was not rebuilt costs none and finds nothing.
+was not rebuilt costs none and finds nothing. A depth-k structure ``protocol_score`` left out of the scored set (its
+rebuild failed there) finds nothing at depth k and keeps its cost; a reference minimum it left out is absent. The
+identity tolerance must be finite and positive; otherwise the report exits with an error naming its source.
 
 Outputs, per source, medians over ``--orders`` random orders of its draws:
 - the surface C(E, N): unweighted coverage of the window's modes after N draws, each optimised for E steps (E = the
@@ -215,13 +217,23 @@ def main():
     a = ap.parse_args()
     if a.tolerance is None:
         cal = {r['level']: r for r in csv.DictReader(open(a.calibration))}
-        tol, tag = float(cal[a.level]['tolerance']), '_' + a.level.replace('/', 'of')
+        if a.level not in cal:
+            raise SystemExit(f'{a.calibration}: no level {a.level} (levels: {", ".join(cal)})')
+        tol, tag = float(cal[a.level]['tolerance'] or 'nan'), '_' + a.level.replace('/', 'of')
         basis = f'COMPACK {a.level} at P 0.9'
+        source = f'{a.calibration} level {a.level} (a calibration that failed to fit)'
     else:
         tol, tag, basis = a.tolerance, f'_tol{a.tolerance:g}', 'set by hand'
+        source = '--tolerance'
+    if not np.isfinite(tol) or tol <= 0:
+        raise SystemExit(f'{source}: identity tolerance {tol} is not a positive finite RDF distance; no report written')
     z = {k: v for k, v in np.load(a.score_npz).items()}
     for k in ('label', 'folder', 'fname'):
         z[k] = z[k].astype(str)
+    if 'drop_count' in z:  # protocol_score left these structures out: each finds nothing / is absent
+        print(f'rebuild check ({a.score_npz}): {int((z["dropped_kind"].astype(str) == "ref").sum())} reference minima '
+              f'and {int(z["drop_count"].sum())} of {int(z["drop_count_of"].sum())} sample structures left out of the '
+              f'scored set', flush=True)
     if a.groups and a.inside:
         raise SystemExit('--groups and --inside are two views; give one')
     if a.groups:

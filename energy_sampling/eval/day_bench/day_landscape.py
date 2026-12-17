@@ -143,18 +143,66 @@ def usable_smiles(ref):
     return ref
 
 
+#: Angstrom: two heavy atoms whose distances from the heavy-atom centroid differ by less than this count as tied for
+#: farthest. MXtalTools signs the molecule frame's axes by the farthest heavy atom
+#: (``geometry_utils.batch_get_furthest_node_vector``), so under a tie a rebuilt copy can take the other atom and flip
+#: axes (Day's CYCHEX and TRIZIN conformers: gap ~1e-6; BENZEN 1.85e-5 and ZZZSAE 1.96e-5 never flip).
+FARTHEST_TIE = 5e-6
+#: Angstrom: the radial move that breaks such a tie.
+FARTHEST_NUDGE = 1e-3
+
+
+def farthest_gap(z, pos):
+    """Largest minus second-largest heavy-atom distance from the heavy-atom centroid (Angstrom); nan below 2 heavy
+    atoms."""
+    heavy = pos[z > 1]
+    if len(heavy) < 2:
+        return float('nan')
+    d = np.sort(np.linalg.norm(heavy - heavy.mean(0), axis=1))
+    return float(d[-1] - d[-2])
+
+
+def untied(ref, refcode):
+    """``ref`` with its farthest heavy atom unique: when the two largest heavy-atom distances from the heavy-atom
+    centroid differ by less than ``FARTHEST_TIE``, the lowest-index heavy atom within ``FARTHEST_TIE`` of the largest
+    moves radially outward by ``FARTHEST_NUDGE`` (H atoms, bond graph and automorphisms kept; one stderr line with the
+    gap before and after). Fewer than 3 heavy atoms: unchanged, with a stderr warning that the pose about the heavy-atom
+    axis is undefined. Untied molecules are returned as they are."""
+    import sys
+    z, pos = np.asarray(ref.mol.z), np.asarray(ref.mol.pos)
+    heavy = np.nonzero(z > 1)[0]
+    if len(heavy) < 3:
+        print(f'load_reference: {refcode} has {len(heavy)} heavy atoms; its farthest heavy atom cannot fix the '
+              f'molecule frame, so its pose about the heavy-atom axis is undefined (left unchanged)',
+              file=sys.stderr, flush=True)
+        return ref
+    before = farthest_gap(z, pos)
+    if before >= FARTHEST_TIE:
+        return ref
+    c = pos[heavy].mean(0)
+    d = np.linalg.norm(pos[heavy] - c, axis=1)
+    k = heavy[np.nonzero(d >= d.max() - FARTHEST_TIE)[0][0]]
+    out = pos.copy()
+    out[k] = pos[k] + FARTHEST_NUDGE * (pos[k] - c) / np.linalg.norm(pos[k] - c)
+    ref.mol.pos = out
+    print(f'load_reference: {refcode} farthest heavy atoms tied (gap {before:.2e} A); heavy atom {k} moved '
+          f'{FARTHEST_NUDGE:g} A outward (gap {farthest_gap(z, out):.2e} A)', file=sys.stderr, flush=True)
+    return ref
+
+
 def load_reference(refcode, conformer, reader):
     """The rigid reference conformer named by ``conformer``: 'csd' (the refcode's deposited molecule) or
-    'day:<stem CIF>:<structure id>' (Day's own, ``day_reference``), with a SMILES that gives exp-6 charges
-    (``usable_smiles``)."""
+    'day:<stem CIF>:<structure id>' (Day's own, ``day_reference``), with its farthest heavy atom made unique
+    (``untied``) and a SMILES that gives exp-6 charges (``usable_smiles``)."""
     from eval.day_bench.csd_roundtrip import p1_cell
     smiles = family_smiles(reader, refcode)
     if conformer == 'csd':
-        return usable_smiles(make_reference(split_molecules(p1_cell(refcode, reader)[0])[0], smiles=smiles))
+        return usable_smiles(untied(make_reference(split_molecules(p1_cell(refcode, reader)[0])[0], smiles=smiles),
+                                    refcode))
     kind, rest = conformer.split(':', 1)  # the CIF path may itself hold a drive colon
     cif, structure_id = rest.rsplit(':', 1)
     assert kind == 'day', f'unknown conformer {conformer!r}'
-    return usable_smiles(day_reference(cif, structure_id, smiles))
+    return usable_smiles(untied(day_reference(cif, structure_id, smiles), refcode))
 
 
 #: kJ/mol: a correction whose committee uncertainty is above this is dropped (the structure keeps its FIT+DMA energy
