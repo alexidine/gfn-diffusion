@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "PAHYON_z2",
+   "smiles": "O=C1CNC(=O)N1",
+   "copies": 2,
+   "samples": 142
+  }
+ ]
+}

@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "NICREW_z4",
+   "smiles": "C1CC21C=CC=C2",
+   "copies": 4,
+   "samples": 328
+  }
+ ]
+}

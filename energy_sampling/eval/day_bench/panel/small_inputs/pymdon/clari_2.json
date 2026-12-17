@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "PYMDON_z2",
+   "smiles": "O=C1NC=CC=N1",
+   "copies": 2,
+   "samples": 142
+  }
+ ]
+}

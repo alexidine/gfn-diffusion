@@ -1,0 +1,12 @@
+{
+ "refcode": "ZZZSAE",
+ "conformer": "day:D:/crystal_datasets/day1000_fitdma/FIT-DMA_Landscapes\\zzzsae\\zzzsae.cif:zzzsae-QR-33-10985-3",
+ "smiles": "C1=CC=CC=CC=C1",
+ "n": 500,
+ "seed": 0,
+ "z": {
+  "2": 142,
+  "4": 328,
+  "8": 30
+ }
+}

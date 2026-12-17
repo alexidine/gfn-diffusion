@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "ETHLEN_z2",
+   "smiles": "C=C",
+   "copies": 2,
+   "samples": 142
+  }
+ ]
+}

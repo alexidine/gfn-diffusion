@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "CIMNUH_z2",
+   "smiles": "O=C1C=CC(=O)C1=O",
+   "copies": 2,
+   "samples": 142
+  }
+ ]
+}

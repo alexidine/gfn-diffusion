@@ -1,0 +1,12 @@
+{
+ "refcode": "CYCHEX",
+ "conformer": "day:D:/crystal_datasets/day1000_fitdma/FIT-DMA_Landscapes\\cychex\\cychex.cif:cychex-QR-61-7245-3",
+ "smiles": "C1CCCCC1",
+ "n": 500,
+ "seed": 0,
+ "z": {
+  "2": 142,
+  "4": 328,
+  "8": 30
+ }
+}

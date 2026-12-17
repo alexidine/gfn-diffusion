@@ -1,0 +1,12 @@
+{
+ "refcode": "GESNIB",
+ "conformer": "day:D:/crystal_datasets/day1000_fitdma/FIT-DMA_Landscapes\\gesnib\\gesnib.cif:gesnib-QR-19-3404-3",
+ "smiles": "C1c2ccccc12",
+ "n": 500,
+ "seed": 0,
+ "z": {
+  "2": 142,
+  "4": 328,
+  "8": 30
+ }
+}

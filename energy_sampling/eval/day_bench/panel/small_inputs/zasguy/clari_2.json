@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "ZASGUY_z2",
+   "smiles": "O=C1NC=CNC1=O",
+   "copies": 2,
+   "samples": 142
+  }
+ ]
+}

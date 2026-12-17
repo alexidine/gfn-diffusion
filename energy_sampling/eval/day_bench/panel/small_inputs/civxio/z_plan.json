@@ -1,0 +1,12 @@
+{
+ "refcode": "CIVXIO",
+ "conformer": "day:D:/crystal_datasets/day1000_fitdma/FIT-DMA_Landscapes\\civxio\\civxio.cif:civxio-QR-14-10871-3",
+ "smiles": "C1COC1",
+ "n": 500,
+ "seed": 0,
+ "z": {
+  "2": 142,
+  "4": 328,
+  "8": 30
+ }
+}

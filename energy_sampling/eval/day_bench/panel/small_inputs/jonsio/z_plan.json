@@ -1,0 +1,12 @@
+{
+ "refcode": "JONSIO",
+ "conformer": "day:D:/crystal_datasets/day1000_fitdma/FIT-DMA_Landscapes\\jonsio\\jonsio.cif:jonsio-QR-14-12173-3",
+ "smiles": "FC(F)=N",
+ "n": 500,
+ "seed": 0,
+ "z": {
+  "2": 142,
+  "4": 328,
+  "8": 30
+ }
+}

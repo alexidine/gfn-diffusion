@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "JEDVET_z4",
+   "smiles": "O=C1NC2CCCC12",
+   "copies": 4,
+   "samples": 328
+  }
+ ]
+}

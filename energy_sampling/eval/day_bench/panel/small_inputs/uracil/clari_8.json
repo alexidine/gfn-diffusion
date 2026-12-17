@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "URACIL_z8",
+   "smiles": "O=C1NC=CC(=O)N1",
+   "copies": 8,
+   "samples": 30
+  }
+ ]
+}

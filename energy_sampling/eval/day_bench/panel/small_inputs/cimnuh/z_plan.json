@@ -1,0 +1,12 @@
+{
+ "refcode": "CIMNUH",
+ "conformer": "day:D:/crystal_datasets/day1000_fitdma/FIT-DMA_Landscapes\\cimnuh\\cimnuh.cif:cimnuh-QR-76-9784-3",
+ "smiles": "O=C1C=CC(=O)C1=O",
+ "n": 500,
+ "seed": 0,
+ "z": {
+  "2": 142,
+  "4": 328,
+  "8": 30
+ }
+}

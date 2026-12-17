@@ -1,0 +1,12 @@
+{
+ "refcode": "FURANE",
+ "conformer": "day:D:/crystal_datasets/day1000_fitdma/FIT-DMA_Landscapes\\furane\\furane.cif:furane-QR-19-5796-3",
+ "smiles": "O1C=CC=C1",
+ "n": 500,
+ "seed": 0,
+ "z": {
+  "2": 142,
+  "4": 328,
+  "8": 30
+ }
+}

@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "BOXGEA_z4",
+   "smiles": "C1CN2N=CC=C2N1",
+   "copies": 4,
+   "samples": 328
+  }
+ ]
+}

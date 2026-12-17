@@ -1,0 +1,12 @@
+{
+ "refcode": "GLUTIM",
+ "conformer": "day:D:/crystal_datasets/day1000_fitdma/FIT-DMA_Landscapes\\glutim\\glutim.cif:glutim-QR-14-729-3",
+ "smiles": "O=C1CCCC(=O)N1",
+ "n": 500,
+ "seed": 0,
+ "z": {
+  "2": 142,
+  "4": 328,
+  "8": 30
+ }
+}

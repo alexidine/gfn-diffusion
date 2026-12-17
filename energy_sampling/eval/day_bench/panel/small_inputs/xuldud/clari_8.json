@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "XULDUD_z8",
+   "smiles": "C1CC2=COC=C12",
+   "copies": 8,
+   "samples": 30
+  }
+ ]
+}

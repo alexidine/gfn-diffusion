@@ -1,0 +1,12 @@
+{
+ "refcode": "ETHLEN",
+ "conformer": "day:D:/crystal_datasets/day1000_fitdma/FIT-DMA_Landscapes\\ethlen\\ethlen.cif:ethlen-QR-19-7166-3",
+ "smiles": "C=C",
+ "n": 500,
+ "seed": 0,
+ "z": {
+  "2": 142,
+  "4": 328,
+  "8": 30
+ }
+}

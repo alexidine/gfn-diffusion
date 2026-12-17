@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "GLUTIM_z8",
+   "smiles": "O=C1CCCC(=O)N1",
+   "copies": 8,
+   "samples": 30
+  }
+ ]
+}

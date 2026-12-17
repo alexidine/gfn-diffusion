@@ -1,0 +1,12 @@
+{
+ "refcode": "CYHEXO",
+ "conformer": "day:D:/crystal_datasets/day1000_fitdma/FIT-DMA_Landscapes\\cyhexo\\cyhexo.cif:cyhexo-QR-14-1539-3",
+ "smiles": "O=C1CCC(=O)CC1",
+ "n": 500,
+ "seed": 0,
+ "z": {
+  "2": 142,
+  "4": 328,
+  "8": 30
+ }
+}

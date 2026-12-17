@@ -1,0 +1,12 @@
+{
+ "refcode": "ZASGUY",
+ "conformer": "day:D:/crystal_datasets/day1000_fitdma/FIT-DMA_Landscapes\\zasguy\\zasguy.cif:zasguy-QR-2-5814-3",
+ "smiles": "O=C1NC=CNC1=O",
+ "n": 500,
+ "seed": 0,
+ "z": {
+  "2": 142,
+  "4": 328,
+  "8": 30
+ }
+}

@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "MEOXAL_z4",
+   "smiles": "O=C1OCOC1=O",
+   "copies": 4,
+   "samples": 328
+  }
+ ]
+}

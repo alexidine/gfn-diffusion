@@ -1,0 +1,12 @@
+{
+ "refcode": "VOBJEB",
+ "conformer": "day:D:/crystal_datasets/day1000_fitdma/FIT-DMA_Landscapes\\vobjeb\\vobjeb.cif:vobjeb-QR-14-1031-3",
+ "smiles": "c1ccnnc1",
+ "n": 500,
+ "seed": 0,
+ "z": {
+  "2": 142,
+  "4": 328,
+  "8": 30
+ }
+}

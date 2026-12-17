@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "JONSIO_z2",
+   "smiles": "FC(F)=N",
+   "copies": 2,
+   "samples": 142
+  }
+ ]
+}

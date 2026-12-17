@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "BENZEN_z2",
+   "smiles": "c1ccccc1",
+   "copies": 2,
+   "samples": 142
+  }
+ ]
+}

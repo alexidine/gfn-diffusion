@@ -1,0 +1,12 @@
+{
+ "refcode": "IMAZOL",
+ "conformer": "day:D:/crystal_datasets/day1000_fitdma/FIT-DMA_Landscapes\\imazol\\imazol.cif:imazol-QR-14-11616-3",
+ "smiles": "N1C=CN=C1",
+ "n": 500,
+ "seed": 0,
+ "z": {
+  "2": 142,
+  "4": 328,
+  "8": 30
+ }
+}

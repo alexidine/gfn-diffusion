@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "VOBJEB_z8",
+   "smiles": "c1ccnnc1",
+   "copies": 8,
+   "samples": 30
+  }
+ ]
+}

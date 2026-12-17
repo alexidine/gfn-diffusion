@@ -1,0 +1,12 @@
+{
+ "refcode": "PYMDON",
+ "conformer": "day:D:/crystal_datasets/day1000_fitdma/FIT-DMA_Landscapes\\pymdon\\pymdon.cif:pymdon-QR-14-10102-3",
+ "smiles": "O=C1NC=CC=N1",
+ "n": 500,
+ "seed": 0,
+ "z": {
+  "2": 142,
+  "4": 328,
+  "8": 30
+ }
+}

@@ -1,0 +1,12 @@
+{
+ "refcode": "YAPMEI",
+ "conformer": "day:D:/crystal_datasets/day1000_fitdma/FIT-DMA_Landscapes\\yapmei\\yapmei.cif:yapmei-QR-33-7067-3",
+ "smiles": "C=C1C2(CC2)C21CC2",
+ "n": 500,
+ "seed": 0,
+ "z": {
+  "2": 142,
+  "4": 328,
+  "8": 30
+ }
+}

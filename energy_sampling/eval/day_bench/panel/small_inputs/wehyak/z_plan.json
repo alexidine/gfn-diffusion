@@ -1,0 +1,12 @@
+{
+ "refcode": "WEHYAK",
+ "conformer": "day:D:/crystal_datasets/day1000_fitdma/FIT-DMA_Landscapes\\wehyak\\wehyak.cif:wehyak-QR-14-9728-3",
+ "smiles": "O=C1COC(=O)CN1",
+ "n": 500,
+ "seed": 0,
+ "z": {
+  "2": 142,
+  "4": 328,
+  "8": 30
+ }
+}

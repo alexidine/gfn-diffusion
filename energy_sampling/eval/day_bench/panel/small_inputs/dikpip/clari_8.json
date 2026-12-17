@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "DIKPIP_z8",
+   "smiles": "O=C1CNC(=O)CN1",
+   "copies": 8,
+   "samples": 30
+  }
+ ]
+}

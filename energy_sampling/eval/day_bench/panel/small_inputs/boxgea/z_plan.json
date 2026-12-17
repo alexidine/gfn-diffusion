@@ -1,0 +1,12 @@
+{
+ "refcode": "BOXGEA",
+ "conformer": "day:D:/crystal_datasets/day1000_fitdma/FIT-DMA_Landscapes\\boxgea\\boxgea.cif:boxgea-QR-19-642-3",
+ "smiles": "C1CN2N=CC=C2N1",
+ "n": 500,
+ "seed": 0,
+ "z": {
+  "2": 142,
+  "4": 328,
+  "8": 30
+ }
+}

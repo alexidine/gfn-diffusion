@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "YAPMEI_z2",
+   "smiles": "C=C1C2(CC2)C21CC2",
+   "copies": 2,
+   "samples": 142
+  }
+ ]
+}

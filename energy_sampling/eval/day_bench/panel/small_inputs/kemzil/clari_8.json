@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "KEMZIL_z8",
+   "smiles": "[2H]C([2H])=O",
+   "copies": 8,
+   "samples": 30
+  }
+ ]
+}

@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "IMAZOL_z2",
+   "smiles": "N1C=CN=C1",
+   "copies": 2,
+   "samples": 142
+  }
+ ]
+}

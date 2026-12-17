@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "DHURAC_z2",
+   "smiles": "O=C1CCNC(=O)N1",
+   "copies": 2,
+   "samples": 142
+  }
+ ]
+}

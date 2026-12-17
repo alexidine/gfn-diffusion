@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "BNZQUI_z2",
+   "smiles": "O=C1C=CC(=O)C=C1",
+   "copies": 2,
+   "samples": 142
+  }
+ ]
+}

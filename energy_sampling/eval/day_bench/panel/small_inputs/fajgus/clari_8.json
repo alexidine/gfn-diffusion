@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "FAJGUS_z8",
+   "smiles": "C1C2C=CC1C=C2",
+   "copies": 8,
+   "samples": 30
+  }
+ ]
+}

@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "FURANE_z2",
+   "smiles": "O1C=CC=C1",
+   "copies": 2,
+   "samples": 142
+  }
+ ]
+}

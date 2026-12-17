@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "PINXAL_z2",
+   "smiles": "[O-][n+]1ccno1",
+   "copies": 2,
+   "samples": 142
+  }
+ ]
+}

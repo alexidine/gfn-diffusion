@@ -1,0 +1,12 @@
+{
+ "refcode": "DUFBOV",
+ "conformer": "day:D:/crystal_datasets/day1000_fitdma/FIT-DMA_Landscapes\\dufbov\\dufbov.cif:dufbov-QR-4-9173-3",
+ "smiles": "C1CO1",
+ "n": 500,
+ "seed": 0,
+ "z": {
+  "2": 142,
+  "4": 328,
+  "8": 30
+ }
+}

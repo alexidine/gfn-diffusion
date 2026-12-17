@@ -1,0 +1,12 @@
+{
+ "refcode": "TRIZIN",
+ "conformer": "day:D:/crystal_datasets/day1000_fitdma/FIT-DMA_Landscapes\\trizin\\trizin.cif:trizin-QR-2-9282-3",
+ "smiles": "c1ncncn1",
+ "n": 500,
+ "seed": 0,
+ "z": {
+  "2": 142,
+  "4": 328,
+  "8": 30
+ }
+}

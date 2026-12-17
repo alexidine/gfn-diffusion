@@ -1,0 +1,12 @@
+{
+ "refcode": "DHURAC",
+ "conformer": "day:D:/crystal_datasets/day1000_fitdma/FIT-DMA_Landscapes\\dhurac\\dhurac.cif:dhurac-QR-14-3514-3",
+ "smiles": "O=C1CCNC(=O)N1",
+ "n": 500,
+ "seed": 0,
+ "z": {
+  "2": 142,
+  "4": 328,
+  "8": 30
+ }
+}

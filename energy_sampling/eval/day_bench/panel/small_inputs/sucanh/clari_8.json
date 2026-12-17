@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "SUCANH_z8",
+   "smiles": "O=C1CCC(=O)O1",
+   "copies": 8,
+   "samples": 30
+  }
+ ]
+}

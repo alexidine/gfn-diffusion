@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "TRIZIN_z8",
+   "smiles": "c1ncncn1",
+   "copies": 8,
+   "samples": 30
+  }
+ ]
+}

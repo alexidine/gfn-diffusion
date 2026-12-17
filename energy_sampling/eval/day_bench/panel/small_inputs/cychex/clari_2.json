@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "CYCHEX_z2",
+   "smiles": "C1CCCCC1",
+   "copies": 2,
+   "samples": 142
+  }
+ ]
+}

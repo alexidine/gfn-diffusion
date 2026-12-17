@@ -1,0 +1,12 @@
+{
+ "refcode": "FAJGUS",
+ "conformer": "day:D:/crystal_datasets/day1000_fitdma/FIT-DMA_Landscapes\\fajgus\\fajgus.cif:fajgus-QR-14-7976-3",
+ "smiles": "C1C2C=CC1C=C2",
+ "n": 500,
+ "seed": 0,
+ "z": {
+  "2": 142,
+  "4": 328,
+  "8": 30
+ }
+}

@@ -1,0 +1,12 @@
+{
+ "refcode": "TETZOL",
+ "conformer": "day:D:/crystal_datasets/day1000_fitdma/FIT-DMA_Landscapes\\tetzol\\tetzol.cif:tetzol-QR-1-2200-3",
+ "smiles": "N1C=NN=N1",
+ "n": 500,
+ "seed": 0,
+ "z": {
+  "2": 142,
+  "4": 328,
+  "8": 30
+ }
+}

@@ -1,0 +1,10 @@
+{
+ "requests": [
+  {
+   "id": "TETZOL_z2",
+   "smiles": "N1C=NN=N1",
+   "copies": 2,
+   "samples": 142
+  }
+ ]
+}

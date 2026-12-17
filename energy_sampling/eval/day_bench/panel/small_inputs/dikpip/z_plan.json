@@ -1,0 +1,12 @@
+{
+ "refcode": "DIKPIP",
+ "conformer": "day:D:/crystal_datasets/day1000_fitdma/FIT-DMA_Landscapes\\dikpip\\dikpip.cif:dikpip-QR-14-404-3",
+ "smiles": "O=C1CNC(=O)CN1",
+ "n": 500,
+ "seed": 0,
+ "z": {
+  "2": 142,
+  "4": 328,
+  "8": 30
+ }
+}

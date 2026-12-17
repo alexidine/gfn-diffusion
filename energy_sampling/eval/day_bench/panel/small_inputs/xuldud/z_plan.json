@@ -1,0 +1,12 @@
+{
+ "refcode": "XULDUD",
+ "conformer": "day:D:/crystal_datasets/day1000_fitdma/FIT-DMA_Landscapes\\xuldud\\xuldud.cif:xuldud-QR-14-3989-3",
+ "smiles": "C1CC2=COC=C12",
+ "n": 500,
+ "seed": 0,
+ "z": {
+  "2": 142,
+  "4": 328,
+  "8": 30
+ }
+}
