@@ -514,6 +514,20 @@ CAPMLE_R3_ARMS = {
     'capmle_lr2e-4': ({}, 2e-4),
 }
 
+#: the capacity MLE leg's schedule-free arms (--cap-mle-sf, owner 2026-12-17): capmle_lr1e-4's recipe and model with
+#: optimizer schedule_free (schedulefree_adamw.AdamWScheduleFree on the policy; evaluations and checkpoints read its
+#: average x) in place of Adam and the weight average (ema_decay null), at the held MLE LR (absolute) reached by the same
+#: ramp; read against capmle_lr1e-4 and capmle_lr2e-4
+CAPMLE_SF_ARMS = {'capmle_sf1e-4': 1e-4, 'capmle_sf2e-4': 2e-4}
+
+
+def capmle_sf_arm(store, smiles, name, lr):
+    cfg = capmle_arm(store, smiles, name, {}, lr=lr)
+    assert cfg['optimizer'] == 'adam' and cfg['ema_decay'] == 0.999, (cfg['optimizer'], cfg['ema_decay'])
+    cfg['optimizer'] = 'schedule_free'
+    cfg['ema_decay'] = None
+    return cfg
+
 
 #: the capacity MLE continuations (--cap-mle-more, owner 2026-12-17: run the bottleneck arms and their control on until
 #: the held-out gap shows, past ~100k steps): a FULL load of each arm's own running checkpoint (weights, optimiser, weight
@@ -702,8 +716,16 @@ if __name__ == '__main__':
                    'CAPMLE_R2_ARMS (submit_exp6_dec11_capmle_r2.sbatch, wall CAPMLE_WALL), fresh MLE from scratch')
     p.add_argument('--cap-mle-r3', action='store_true', help='cluster: write the capacity MLE leg\'s third round '
                    'CAPMLE_R3_ARMS (submit_exp6_dec11_capmle_r3.sbatch, wall CAPMLE_WALL), fresh MLE from scratch')
+    p.add_argument('--cap-mle-sf', action='store_true', help='cluster: write the capacity MLE leg\'s schedule-free arms '
+                   'CAPMLE_SF_ARMS (submit_exp6_dec11_capmle_sf.sbatch, wall CAPMLE_WALL), fresh MLE from scratch')
     a = p.parse_args()
-    if a.cap_mle_r3:
+    if a.cap_mle_sf:
+        for name, lr in CAPMLE_SF_ARMS.items():
+            write(capmle_sf_arm(STORE, SMILES, name, lr), name=name)
+        (HERE / f'submit_{TAG}_capmle_sf.sbatch').write_text(walled(sbatch(list(CAPMLE_SF_ARMS)), CAPMLE_WALL, RAM_GB),
+                                                              encoding='utf-8', newline='\n')
+        print(f'{", ".join(CAPMLE_SF_ARMS)} and submit_{TAG}_capmle_sf.sbatch in {HERE}')
+    elif a.cap_mle_r3:
         for name, (over, lr) in CAPMLE_R3_ARMS.items():
             write(capmle_arm(STORE, SMILES, name, over, lr=lr), name=name)
         (HERE / f'submit_{TAG}_capmle_r3.sbatch').write_text(walled(sbatch(list(CAPMLE_R3_ARMS)), CAPMLE_WALL, RAM_GB),
