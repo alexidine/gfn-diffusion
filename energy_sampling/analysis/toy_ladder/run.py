@@ -454,6 +454,20 @@ DEFAULTS = dict(
     #                    new row, from the same minimum by the store's kick law with tb_kick_hi replaced by this value,
     #                    on their own generator (training draws unchanged). Probes are never stored or trained on; one
     #                    energy call each (fs_probe_calls, in neither calls nor stored_calls, like twin_calls). 0 = off
+    fresh_probe_ray2=0,  # 1 (needs fresh_sense; not with fresh_probe_hi): the sensor reads two-ray probes instead
+    #                    (owner 2026-12-17): per new row (per new pair under tb_kick_law curv) one probe group from the
+    #                    same minimum on the probe generator: a two-point ray along a uniform direction u (trial at
+    #                    sigma x 10^U(log10 tb_kick_lo, log10 fresh_ray_hi), second at r2 = sqrt(2 eps / kappa), eps ~
+    #                    chi2_N / 2, kappa the trial's curvature with the minimum's slope removed, cap fresh_ray_cap x
+    #                    sigma x fresh_ray_hi), then a second ray along one dimer rotation of u, v = u - (u.Hu / |Hu|^2) Hu,
+    #                    Hu from the trial's force difference. The sensor reads d = log R - log q at the two SECOND
+    #                    points (thermal energy along each ray), and per ray the curvature ratio lambda = kappa_E /
+    #                    kappa_q (kappa_q the same read on -log q; free model evals): per-basin average of ln lambda
+    #                    ('fresh_lam' in store_diag.jsonl; < 0 = q narrower than the energy along the rays). Four energy
+    #                    calls per group (fs_probe_calls); probes never stored or trained on
+    fresh_ray_hi=7.746,  # fresh_probe_ray2: the trial range's top (sigma units); the store's own tb_kick_hi does not apply
+    fresh_ray_cap=30.0,  # fresh_probe_ray2: the second point's cap in units of sigma x fresh_ray_hi (toy CURV_CAP is 3:
+    #                    rays along soft directions need more; the toy flow_fill_dec17 battery)
     level_kappa=0.0,  # center 'exact': L(c) = exact log Z(c) + level_kappa (nats)
     head_nf=0,         # > 0: the level head's regression target uses only the first head_nf draws per condition
     knee_mad=0.0,      # > 0 (own-level pooled loss only): each side's knee = knee_mad x its residual scale this step,
@@ -1716,6 +1730,12 @@ class Arm:
             j_ = torch.searchsorted(fk, bk).clamp_max(fk.numel() - 1)
             fresh_d = torch.where(fk[j_] == bk, D_[j_], fresh_d)
             out.update(sd_rho_fresh=self._spear(jm(-fresh_d), lqp), sd_drained_pct_fresh=pct(-fresh_d))
+        fresh_lam = torch.full((B,), math.nan, dtype=torch.float64, device=self.dev)
+        if getattr(self, '_fs', None) is not None and int(self.cfg.get('fresh_probe_ray2', 0)):
+            fresh_lam = torch.where(fk[j_] == bk, self._fs['lam'][j_], fresh_lam)
+            out.update(sd_rho_lam_ttrue=self._spear(jm(fresh_lam), t_true), sd_rho_lam_lqp=self._spear(jm(fresh_lam), lqp),
+                       sd_lam_med=(float(fresh_lam[torch.isfinite(fresh_lam)].median())
+                                   if bool(torch.isfinite(fresh_lam).any()) else None))
         f = getattr(self, 'sd_file', None)
         if f is not None:
             rl = lambda v: [None if not math.isfinite(x) else float(f'{x:.4g}') for x in v.double().tolist()]
@@ -1726,7 +1746,7 @@ class Arm:
                                 'p_share': rl(p_share), 'lqp_vor': rl(lqp_vor), 'harm_share_ray': rl(hs_ray),
                                 'd_mass_ray': rl(d_mass_ray), 't_eq_p': rl(t_eq_p), 'harm_pd': rl(bmed(pd.double(), binv)),
                                 'ovf': rl(ovf), 'a_rel': rl(a_rel), 'n_draw': cnt.long().tolist(),
-                                'e_gap': rl(e_gap), 'fresh_d': rl(fresh_d)}) + '\n')
+                                'e_gap': rl(e_gap), 'fresh_d': rl(fresh_d), 'fresh_lam': rl(fresh_lam)}) + '\n')
         return out
 
     @torch.no_grad()
@@ -2322,6 +2342,13 @@ class Arm:
             bad.append(f'fresh_probe_hi {fph}: 0 (off) or > 0 with fresh_sense 1')
         if fph > 0.0 and not fph > float(c['tb_kick_lo']):
             bad.append(f"fresh_probe_hi {fph}: must exceed tb_kick_lo {c['tb_kick_lo']}")
+        fr2 = int(c.get('fresh_probe_ray2', 0))
+        if fr2 not in (0, 1) or (fr2 and not fsk) or (fr2 and fph > 0.0):
+            bad.append(f'fresh_probe_ray2 {fr2}: 0 or 1, with fresh_sense 1 and without fresh_probe_hi')
+        if fr2 and not (float(c.get('fresh_ray_hi', 7.746)) > float(c['tb_kick_lo']) and float(c.get('fresh_ray_cap', 30.0)) > 0):
+            bad.append('fresh_probe_ray2: fresh_ray_hi must exceed tb_kick_lo and fresh_ray_cap be > 0')
+        if not fr2 and (float(c.get('fresh_ray_hi', 7.746)), float(c.get('fresh_ray_cap', 30.0))) != (7.746, 30.0):
+            bad.append('fresh_ray_hi / fresh_ray_cap act only with fresh_probe_ray2 1')
         skw = str(c.get('tb_copies_skew', '')).strip()
         if skw:
             try:
@@ -2498,12 +2525,14 @@ class Arm:
             # row's minimum, so its condition and mode; the key set never changes)
             key = self._st['cid'][:n].long() * SD_STRIDE + self._st['mode'][:n].long()
             self._fs = {'keys': torch.unique(key), 'reads': 0, 'boost_calls': 0, 'probe_calls': 0}
-            if float(self.cfg.get('fresh_probe_hi', 0.0)) > 0:   # probes on their own generator: training unchanged
+            if float(self.cfg.get('fresh_probe_hi', 0.0)) > 0 or int(self.cfg.get('fresh_probe_ray2', 0)):   # probes on
+                # their own generator: training unchanged
                 self._fs['gen'] = torch.Generator(device=self.dev).manual_seed(43_000 + max(self.cfg['tb_seed'], 0))
             B = self._fs['keys'].numel()
             self._fs['avg'] = torch.full((B,), math.nan, dtype=torch.float64, device=self.dev)
             self._fs['n'] = torch.zeros(B, dtype=torch.long, device=self.dev)
             self._fs['bcid'] = (self._fs['keys'] // SD_STRIDE).long()
+            self._fs['lam'] = torch.full((B,), math.nan, dtype=torch.float64, device=self.dev)   # fresh_probe_ray2
 
     def _fs_basin(self, cid, mode):
         """Index into the fresh sensor's basin table of rows with condition cid and mode."""
@@ -2529,6 +2558,62 @@ class Arm:
                                 fs['avg'])
         fs['n'] += cnt.long()
         fs['reads'] += int(ok.sum())
+
+    def _ray2_probe(self, ctr, cid, gen):
+        """fresh_probe_ray2: per minimum ctr [k, N] (float64) a two-ray probe group (DEFAULTS fresh_probe_ray2). Returns
+        (second points [2k, N]: ray A's k then ray B's k, ln lambda [2k] (NaN where either curvature is not positive))."""
+        t, c = self.t, self.cfg
+        k, N = ctr.shape
+        C = self.C[cid]
+        lo, hi = math.log10(float(c['tb_kick_lo'])), math.log10(float(c['fresh_ray_hi']))
+        cap = float(c['fresh_ray_cap']) * t.sigma * float(c['fresh_ray_hi'])
+
+        def grads(x):
+            xx = x.clone().requires_grad_(True)
+            with torch.enable_grad():
+                lr = t.log_r(xx, C).double()
+                gr, = torch.autograd.grad(lr.sum(), xx)
+                xf = x.float().clone().requires_grad_(True)
+                lq = self.flow.log_prob(xf, C.float())
+                gq, = torch.autograd.grad(lq.sum(), xf)
+            return lr.detach(), gr.detach().double(), lq.detach().double(), gq.detach().double()
+
+        lr0, gr0, lq0, gq0 = grads(ctr)
+
+        def ray(u):
+            r1 = t.sigma * 10.0 ** (lo + (hi - lo) * torch.rand(k, dtype=torch.float64, generator=gen, device=self.dev))
+            x1 = t.fold(ctr + r1[:, None] * u)
+            lr1, gr1, lq1, _ = grads(x1)
+            kE = 2.0 * (-lr1 + lr0 + r1 * (gr0 * u).sum(1)) / r1 ** 2          # E = -log R; its slope = -gr0 . u
+            kQ = 2.0 * (-lq1 + lq0 + r1 * (gq0 * u).sum(1)) / r1 ** 2
+            eps = 0.5 * (torch.randn(k, N, dtype=torch.float64, generator=gen, device=self.dev) ** 2).sum(1)
+            r2 = torch.sqrt(2.0 * eps / kE.clamp_min(1e-300)).clamp(max=cap)
+            x2 = t.fold(torch.where((kE > 0)[:, None], ctr + r2[:, None] * u, ctr - r1[:, None] * u))
+            lam = torch.where((kE > 0) & (kQ > 0), torch.log(kE.clamp_min(1e-300) / kQ.clamp_min(1e-300)),
+                              torch.full_like(kE, math.nan))
+            return x2, lam, -(gr1 - gr0) / r1[:, None]
+        u = torch.randn(k, N, dtype=torch.float64, generator=gen, device=self.dev)
+        u = u / u.norm(dim=1, keepdim=True)
+        xa, la, Hu = ray(u)
+        v = u - ((u * Hu).sum(1) / (Hu * Hu).sum(1).clamp_min(1e-300))[:, None] * Hu
+        nv = v.norm(dim=1, keepdim=True)
+        v = torch.where(torch.isfinite(v).all(1, keepdim=True) & (nv > 0), v / nv.clamp_min(1e-300), u)
+        xb, lb, _ = ray(v)
+        return torch.cat([xa, xb]), torch.cat([la, lb])
+
+    @torch.no_grad()
+    def _fs_lam(self, lam, cid, mode):
+        """fresh_probe_ray2: each basin's average ln lambda moves toward the mean of its rays here by fresh_rate."""
+        fs, ok = self._fs, torch.isfinite(lam)
+        if not bool(ok.any()):
+            return
+        b = self._fs_basin(cid[ok], mode[ok])
+        B = fs['keys'].numel()
+        cnt = torch.zeros(B, dtype=torch.float64, device=self.dev).index_add_(0, b, torch.ones_like(lam[ok]))
+        sm = torch.zeros(B, dtype=torch.float64, device=self.dev).index_add_(0, b, lam[ok])
+        hit, mean, a = cnt > 0, sm / cnt.clamp_min(1.0), float(self.cfg['fresh_rate'])
+        fs['lam'] = torch.where(hit, torch.where(torch.isnan(fs['lam']), mean, fs['lam'] + a * (mean - fs['lam'])),
+                                fs['lam'])
 
     def _fs_deficit(self):
         """Per basin D = average fresh shortfall minus its condition's median over the basins read (NaN: unread)."""
@@ -2610,7 +2695,15 @@ class Arm:
         st['ctr'][dst], st['mode'][dst], st['cid'][dst] = ctr, mode, cid
         st['uses'][dst] = 0
         st['last'][dst] = -1
-        if getattr(self, '_fs', None) is not None:   # fresh_sense: each new row read once, before training on it
+        if getattr(self, '_fs', None) is not None and int(self.cfg.get('fresh_probe_ray2', 0)):   # two-ray probes:
+            # one group per new row (per new pair under curv), the sensor reads their second points
+            sel = torch.arange(0, e.numel(), 2 if law == 'curv' else 1, device=self.dev)
+            xs, lam = self._ray2_probe(ctr[sel].double(), cid[sel], self._fs['gen'])
+            self._fs['probe_calls'] += 4 * sel.numel()
+            cc, mm = cid[sel].repeat(2), mode[sel].repeat(2)
+            self._fs_read(xs.float(), cc, mm)
+            self._fs_lam(lam, cc, mm)
+        elif getattr(self, '_fs', None) is not None:   # fresh_sense: each new row read once, before training on it
             if 'gen' in self._fs:   # fresh_probe_hi: read probe rows of the same minima at the probe width instead
                 ph = float(self.cfg['fresh_probe_hi']) * float(self.cfg['tb_reach_mult'])
                 new = self.kick_rows(ctr.double(), law, noise, lo, ph, self._fs['gen'], modes=mode,

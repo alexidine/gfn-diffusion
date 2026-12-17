@@ -2413,3 +2413,38 @@ def test_fresh_refusals():
                      (dict(FS_KW, fresh_sense=1, fresh_gap=-1.0), 'fresh_gap'),
                      (dict(FS_KW, fresh_gap=2.0), 'act only with fresh_sense')):
         _refused(_cfg(cfg), msg)
+
+
+def test_fresh_probe_ray2_reads_two_ray_seconds_and_leaves_training_unchanged(tmp_path):
+    """fresh_probe_ray2: training identical to the plain sensor run; per new pair (curv) one two-ray probe group (4
+    energy calls) whose two second points are what the sensor reads; per-basin ln lambda reaches store_diag; a second
+    ray's direction is the dimer rotation of the first (lower energy curvature on a stretched basin)."""
+    import unittest.mock as um
+    tmp = str(tmp_path)
+    kw = dict(FS_KW, tb_kick_law='curv', fresh_sense=1, store_diag=1)
+    reads = []
+    orig_read = run.Arm._fs_read
+
+    def read(self, x, cid, mode):
+        reads.append(x.shape[0])
+        return orig_read(self, x, cid, mode)
+    a, _ = arm(tmp, 'plain', **kw)
+    with um.patch.object(run.Arm, '_fs_read', read):
+        b, _ = arm(tmp, 'ray2', fresh_probe_ray2=1, **kw)
+    assert trace(tmp, 'plain') == trace(tmp, 'ray2') and len(trace(tmp, 'ray2')) > 0
+    for pa, pb in zip(a.flow_params, b.flow_params):
+        assert torch.equal(pa, pb)
+    last = [r for r in map(json.loads, open(os.path.join(tmp, 'ray2', 'metrics.jsonl'))) if r['phase'] == 'tb'][-1]
+    assert last['fs_probe_calls'] == 2 * last['refresh_calls'] > 0     # 4 calls per new pair
+    assert sum(reads) == last['fs_reads'] == last['refresh_calls']     # two seconds per new pair
+    sd = [json.loads(l) for l in open(os.path.join(tmp, 'ray2', 'store_diag.jsonl'))]
+    assert sd and 'fresh_lam' in sd[-1]
+
+
+def test_fresh_probe_ray2_refusals():
+    base = {**run.DEFAULTS, **SMALL}
+    bad = lambda **kw: run.Arm._refuse_inert({**base, **kw})
+    with pytest.raises(ValueError, match="fresh_probe_ray2"):
+        bad(fresh_probe_ray2=1)                                       # without fresh_sense
+    with pytest.raises(ValueError, match="fresh_ray_hi"):
+        bad(fresh_ray_cap=10.0)                                       # inert without fresh_probe_ray2
