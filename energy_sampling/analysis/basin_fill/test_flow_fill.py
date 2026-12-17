@@ -187,3 +187,21 @@ def test_dimer_rotation_lowers_curvature_and_is_inherited(start, aniso_start):
     f0.init_store()
     f0.round(); f0.round()
     assert f0.dimer_used == 0 and f0.dimer_rays > 0
+
+
+def test_rayoracle_reads_thermal_angles_and_ritz_runs(aniso_start):
+    """The exact-width ray reads ~1 on the angular readout (its second points are thermal draws on a harmonic basin);
+    the Ritz kernel builds lineage pair buffers and uses them once it has ritz_min pairs."""
+    f = fill(aniso_start, kernel='rayoracle', duty=1.0, budget=64, checkpoints='64')
+    f.init_store()
+    f.eval_setup()
+    for _ in range(16):
+        f.round()
+    basin = f.t.resp(f.X, f.cond(f.X.shape[0])).argmax(-1)
+    a = f.angular(basin)
+    assert 0.6 < a['ang_soft3'] < 1.6
+    g = fill(aniso_start, kernel='ritz', duty=1.0, ritz_min=2)
+    g.init_store()
+    for _ in range(4):
+        g.round()
+    assert all(len(v) > 0 for v in g.ritz.values()) and g.ritz_used > 0

@@ -61,7 +61,7 @@ from energies.ar_transformer import CausalTransformerConditioner  # noqa: E402
 from energies.prior_flow import _wrap  # noqa: E402
 from models.spline_flow import _pin, invert_block_cached  # noqa: E402
 
-KERNELS = ('prod', 'mala', 'lat', 'lgrad', 'lgrad2', 'dimer')
+KERNELS = ('prod', 'mala', 'lat', 'lgrad', 'lgrad2', 'dimer', 'ritz', 'rayoracle')
 FITS = ('mle', 'tb')
 GRAD_MIN = 0.1        # lgrad: |g| l below this (nats along the step) -> random direction
 ACC_LAT, ACC_GRAD, ACC_MALA = 0.234, 0.85, 0.574   # random latent walk; gradient-directed rays; MALA
@@ -71,7 +71,7 @@ DEFAULTS = dict(kernel='prod', fit='mle', seed=0, device='cuda', start='', out='
                 init_copies=64, window=25.0, per_round=4, budget=256, fit_steps=25, fit_lr=1e-4, fit_batch=1024,
                 tb0_steps=500, l0=0.05, mala0=1.0, adapt_pow=0.6, ref_n=256, eval_n=4096,
                 model_draws=32768, checkpoints='0,16,32,64,128,256', duty=0.5,
-                dimer_p=1.0, dimer_parent=0)
+                dimer_p=1.0, dimer_parent=0, ritz_k=48, ritz_min=4, ritz_random=0.1)
 
 # the start's settings: the target, the flow and the MLE phase (taken from the base config)
 START_EXTRA = ('mle_live', 'mle_max', 'mle_min', 'mle_lr', 'mle_ramp', 'mle_patience', 'mle_batch', 'mle_ema',
@@ -124,7 +124,7 @@ class FlowFill:
             raise ValueError(f"kernel {c['kernel']!r}: one of {KERNELS}")
         if c['fit'] not in FITS:
             raise ValueError(f"fit {c['fit']!r}: one of {FITS}")
-        if c['kernel'] in ('prod', 'lgrad2', 'dimer') and int(c['per_round']) % 2:
+        if c['kernel'] in ('prod', 'lgrad2', 'dimer', 'ritz', 'rayoracle') and int(c['per_round']) % 2:
             raise ValueError(f"kernel {c['kernel']}: per_round must be even (children come in pairs on a ray)")
         acfg = arm_cfg(c['base_config'], c['seed'], c['device'])
         acfg['init_from'] = c['start']
@@ -354,6 +354,98 @@ class FlowFill:
                               'kapE': float(kapE[i]), 'kapQ': float(kapQ[i]), 'lam': float(lam[i])})
         self.adapt(lin, alpha, ACC_GRAD, STEP_BOUNDS['lat'])
 
+    def _ray(self, x, u):
+        """The production two-point ray (toy run.curv_kick's rule) from rows x [n, N] along unit directions u [n, N]: the
+        trial at r1 = sigma x 10^U(log10 tb_kick_lo, log10 tb_kick_hi), the second at r2 = sqrt(2 eps / kappa) with kappa
+        the trial's curvature (the parent's slope removed) and eps ~ chi2_N / 2, capped at CURV_CAP x sigma x tb_kick_hi;
+        kappa <= 0: the mirror. Returns (x1, x2, Hu [n, N] ~ (grad E(x1) - grad E(x)) / r1, the trial's force
+        difference, kT units)."""
+        a, n = self.arm, x.shape[0]
+        lo, hi = math.log10(float(a.cfg['tb_kick_lo'])), math.log10(float(a.cfg['tb_kick_hi']))
+        r1 = self.t.sigma * 10.0 ** (lo + (hi - lo) * torch.rand(n, dtype=torch.float64, generator=self.gen,
+                                                                    device=self.dev))
+        x1 = self.t.fold(x + r1[:, None] * u)
+        lr0, g0 = self.grad_log_r(x)
+        lr1, g1 = self.grad_log_r(x1)
+        kap = 2.0 * (-lr1 + lr0 + (g0 * u).sum(1) * r1) / r1 ** 2
+        eps = 0.5 * (torch.randn(n, self.N, dtype=torch.float64, generator=self.gen, device=self.dev) ** 2).sum(1)
+        cap = toy.CURV_CAP * self.t.sigma * float(a.cfg['tb_kick_hi'])
+        r2 = torch.sqrt(2.0 * eps / kap.clamp_min(1e-300)).clamp(max=cap)
+        x2 = self.t.fold(torch.where((kap > 0)[:, None], x + r2[:, None] * u, x - r1[:, None] * u))
+        return x1, x2, -(g1 - g0) / r1[:, None]
+
+    def _unit(self, n):
+        u = torch.randn(n, self.N, dtype=torch.float64, generator=self.gen, device=self.dev)
+        return u / u.norm(dim=1, keepdim=True)
+
+    def round_rayoracle(self):
+        """Reference: the two-point ray along directions shaped by the parent basin's exact widths (and frame),
+        u ~ H^-1/2 g with g Gaussian, so on a harmonic basin the second point is an exact thermal draw (whitened
+        direction isotropic, energy eps). An oracle production does not have: the ceiling for any direction rule."""
+        idx, lin = self.parents(int(self.c['per_round']) // 2)
+        x = self.X[idx]
+        m = self.t.resp(x, self.cond(x.shape[0])).argmax(-1)
+        cc = self.cond(x.shape[0])
+        z = self.t.sig_of(m, cc).double() * torch.randn(x.shape, dtype=torch.float64, generator=self.gen, device=self.dev)
+        if getattr(self.t, 'rot', False):
+            z = torch.einsum('nde,ne->nd', self.t.R_of(cc, m).double(), z)
+        u = z / z.norm(dim=1, keepdim=True)
+        x1, x2, _ = self._ray(x, u)
+        self.add(torch.cat([x1, x2]), torch.cat([lin, lin]))
+
+    def round_ritz(self):
+        """Lanczos-style directions (Rayleigh-Ritz on the lineage's own secant pairs): every ray adds (u, Hu) from its
+        trial's force difference to its lineage's last ritz_k pairs. With ritz_min or more, the span S of the stored u
+        is given an orthonormal basis Q (SVD), H is projected by least squares, T = sym(Q^T Y S^+ Q) (Y = H S from the
+        pairs), and T's
+        eigenpairs (theta, W) are the Ritz curvatures and directions. A new ray direction is u ~ H_est^-1/2 g, g
+        Gaussian: inside the span each Ritz direction scaled by theta^-1/2 (theta floored at 1% of the largest), outside
+        it by the median theta^-1/2 (unprobed). With probability ritz_random a uniform direction instead (keeps probing
+        new directions). On a harmonic basin with H_est = H the second point is an exact thermal draw."""
+        k = int(self.c['per_round'])
+        idx, lin = self.parents(k // 2)
+        x = self.X[idx]
+        n = x.shape[0]
+        u = self._unit(n)
+        if not hasattr(self, 'ritz'):
+            self.ritz = {m: [] for m in range(self.M)}
+            self.ritz_used = self.ritz_rays = 0
+        g = torch.randn(n, self.N, dtype=torch.float64, generator=self.gen, device=self.dev)
+        rnd = torch.rand(n, dtype=torch.float64, generator=self.gen, device=self.dev) < float(self.c['ritz_random'])
+        cache = {}
+        for i in range(n):
+            m = int(lin[i])
+            pairs = self.ritz[m]
+            if rnd[i] or len(pairs) < int(self.c['ritz_min']):
+                continue
+            if m not in cache:
+                S = torch.stack([p[0] for p in pairs], 1)                # [N, k]
+                Y = torch.stack([p[1] for p in pairs], 1)
+                U, sv, _ = torch.linalg.svd(S, full_matrices=False)
+                Q = U[:, sv > 1e-8 * sv.max()]                          # orthonormal basis of span(S)
+                T = Q.T @ (Y @ torch.linalg.pinv(S)) @ Q                 # H projected on the span (least squares)
+                T = 0.5 * (T + T.T)
+                th, W = torch.linalg.eigh(T)
+                th = th.clamp_min(0.01 * float(th.max().clamp_min(1e-12)))
+                cache[m] = (Q @ W, th, float(th.median()))
+            V, th, thc = cache[m]
+            c = V.T @ g[i]
+            inside = V @ (c / th.sqrt())
+            outside = (g[i] - V @ c) / math.sqrt(thc)
+            d = inside + outside
+            if torch.isfinite(d).all() and d.norm() > 0:
+                u[i] = d / d.norm()
+                self.ritz_used += 1
+        x1, x2, Hu = self._ray(x, u)
+        K = int(self.c['ritz_k'])
+        for i in range(n):
+            if torch.isfinite(Hu[i]).all():
+                self.ritz[int(lin[i])].append((u[i].clone(), Hu[i].clone()))
+                if len(self.ritz[int(lin[i])]) > K:
+                    self.ritz[int(lin[i])].pop(0)
+        self.ritz_rays += n
+        self.add(torch.cat([x1, x2]), torch.cat([lin, lin]))
+
     def round_dimer(self):
         """The production two-point ray (toy run.curv_kick's rule, the parent's force giving its slope) along a direction
         handed down by dimer rotation (Henkelman & Jonsson 1999): a parent that carries a direction v uses it with
@@ -400,6 +492,10 @@ class FlowFill:
             self.round_prod()
         elif k == 'dimer':
             self.round_dimer()
+        elif k == 'ritz':
+            self.round_ritz()
+        elif k == 'rayoracle':
+            self.round_rayoracle()
         elif k == 'mala':
             self.round_mala()
         else:
@@ -531,7 +627,9 @@ class FlowFill:
                     'rows': int(self.X.shape[0]), **{f'cov_q{b + 1}': float(pooled[b]) for b in range(4)},
                     **{f'cov_q{b + 1}_med': float(cov_m[:, b].median()) for b in range(4)}, **ang,
                     **({'dimer_used_share': self.dimer_used / max(self.dimer_rays, 1)}
-                       if getattr(self, 'dimer_rays', 0) else {})}
+                       if getattr(self, 'dimer_rays', 0) else {}),
+                    **({'ritz_used_share': self.ritz_used / max(self.ritz_rays, 1)}
+                       if getattr(self, 'ritz_rays', 0) else {})}
         xs = []
         for i in range(0, nd, 8192):
             xs.append(self.flow.sample(min(8192, nd - i), self.cond(min(8192, nd - i)).float()).double())
