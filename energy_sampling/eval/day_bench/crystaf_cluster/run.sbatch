@@ -38,8 +38,8 @@ INPUTS=${INPUTS:-${REPO}/energy_sampling/eval/day_bench/panel/small_inputs}
 SET=${REPO}/energy_sampling/eval/day_bench/panel/small_random_set.csv
 DATA=/scratch/mk8347/data/crystal_datasets/day_bench/crystaf
 PY=${BASE}/venv/bin/python
-export CLARI_MED_CKPT=${GEN}/ckpt/clari-med.ckpt
-export CRYSTAF_CKPT=${GEN}/ckpt/crystaf-uma-rl-seed929-epoch6.pt
+CKPT_CLARI=${GEN}/ckpt/clari-med.ckpt                             # exported as CLARI_MED_CKPT below, after the
+CKPT_CRYSTAF=${GEN}/ckpt/crystaf-uma-rl-seed929-epoch6.pt          # CRYSTAF_*/MEANFLOW_* clear (it would wipe CRYSTAF_CKPT)
 PER_TASK=${PER_TASK:-10}   # molecules per array task (~1-2 min of GPU each); 38 molecules -> --array=0-3
 N_EXPECT=38                # the frozen small tier (small_random_set.csv, sha256 7d7c81a0)
 Z_TIMEOUT=1800             # seconds per driver call (local: ~30-60 s per call incl. model load); bounds a hang
@@ -72,12 +72,13 @@ fi
 [ "${DRY}" = 1 ] && MOLS=("${MOLS[0]}")
 
 [ -f ${BASE}/setup.done ] || die "${BASE}/setup.done missing -- run setup.sh first"
-for f in ${CLARI_MED_CKPT} ${CRYSTAF_CKPT} ${KIT}/crystaf_run_linux.py ${REPO}/energy_sampling/eval/day_bench/generators/crystaf_run.py; do
+for f in ${CKPT_CLARI} ${CKPT_CRYSTAF} ${KIT}/crystaf_run_linux.py ${REPO}/energy_sampling/eval/day_bench/generators/crystaf_run.py; do
     [ -f ${f} ] || die "${f} missing"
 done
 
 unset PYTHONPATH PYTHONHOME HF_HUB_CACHE HUGGINGFACE_HUB_CACHE LAYERNORM_TYPE
 for v in $(env | grep -o '^\(CRYSTAF\|MEANFLOW\)_[A-Z_]*'); do unset ${v}; done   # driver sets MEANFLOW_*; rho via setdefault
+export CLARI_MED_CKPT=${CKPT_CLARI} CRYSTAF_CKPT=${CKPT_CRYSTAF}   # read by crystaf_run_linux.py; set after the clear
 export HF_HOME=${BASE}/hf_home HF_HUB_OFFLINE=1   # checkpoints are passed as paths; nothing is fetched
 export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2        # as crystaf.sh
 export WANDB_MODE=disabled
@@ -113,7 +114,7 @@ for m in "${MOLS[@]}"; do
     WALL=$(( $(date +%s) - T0 ))
     [ "${DRY}" = 1 ] && { echo "+ (check.txt for ${m}: see the python block below)"; continue; }
 
-    ${PY} - ${D} ${WALL} ${CLARI_MED_CKPT} <<'PY' > ${D}/check.txt
+    ${PY} - ${D} ${WALL} ${CKPT_CLARI} <<'PY' > ${D}/check.txt
 import glob, json, os, re, sys
 import gemmi
 import numpy as np
