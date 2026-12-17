@@ -508,6 +508,12 @@ CAPMLE_R2_ARMS = {
     'capmle_nb4': ({'n_blocks': 4, 'block_orders': f'id,rev,{CAPMLE_P1},rev'}, None),
 }
 
+#: the capacity MLE leg's third round (owner 2026-12-17): capmle_lr1e-4 sat at the top of the bracket twice (dec13 and
+#: the capacity leg), so the held MLE LR goes one step higher, same recipe, ramp and wall; read against capmle_lr1e-4
+CAPMLE_R3_ARMS = {
+    'capmle_lr2e-4': ({}, 2e-4),
+}
+
 
 #: the capacity MLE continuations (--cap-mle-more, owner 2026-12-17: run the bottleneck arms and their control on until
 #: the held-out gap shows, past ~100k steps): a FULL load of each arm's own running checkpoint (weights, optimiser, weight
@@ -694,8 +700,16 @@ if __name__ == '__main__':
                    'of its arm\'s running checkpoint')
     p.add_argument('--cap-mle-r2', action='store_true', help='cluster: write the capacity MLE leg\'s second round '
                    'CAPMLE_R2_ARMS (submit_exp6_dec11_capmle_r2.sbatch, wall CAPMLE_WALL), fresh MLE from scratch')
+    p.add_argument('--cap-mle-r3', action='store_true', help='cluster: write the capacity MLE leg\'s third round '
+                   'CAPMLE_R3_ARMS (submit_exp6_dec11_capmle_r3.sbatch, wall CAPMLE_WALL), fresh MLE from scratch')
     a = p.parse_args()
-    if a.cap_mle_r2:
+    if a.cap_mle_r3:
+        for name, (over, lr) in CAPMLE_R3_ARMS.items():
+            write(capmle_arm(STORE, SMILES, name, over, lr=lr), name=name)
+        (HERE / f'submit_{TAG}_capmle_r3.sbatch').write_text(walled(sbatch(list(CAPMLE_R3_ARMS)), CAPMLE_WALL, RAM_GB),
+                                                              encoding='utf-8', newline='\n')
+        print(f'{", ".join(CAPMLE_R3_ARMS)} and submit_{TAG}_capmle_r3.sbatch in {HERE}')
+    elif a.cap_mle_r2:
         for name, (over, lr) in CAPMLE_R2_ARMS.items():
             write(capmle_arm(STORE, SMILES, name, over, lr=lr), name=name)
         (HERE / f'submit_{TAG}_capmle_r2.sbatch').write_text(walled(sbatch(list(CAPMLE_R2_ARMS)), CAPMLE_WALL, RAM_GB),
