@@ -25,7 +25,7 @@
 #   p1gen/raw_crystaf/z{2,4,8}/{cifs/sample_*.cif, predictions.parquet, config.json}   Clari's own export
 #   logs/crystaf_z{2,4,8}.log, logs/status.txt          driver log per Z; exit code per Z
 #   check.txt                                           first line PASS or FAIL, then a labelled table
-# OUT/gpu_<job>_<task>.csv: GPU utilisation and memory every 10 s. A molecule whose check.txt says PASS is not rerun;
+# OUT/gpu_<job>_<task>.csv: GPU utilisation and memory every 10 s; the log ends with their mean. A molecule whose check.txt says PASS is not rerun;
 # an unfinished earlier output is moved aside to <mol>.stale_<epoch>. The job exits 0 only if every molecule passes.
 module purge 2>/dev/null
 
@@ -179,6 +179,11 @@ PY
     [ ${CHECK} -eq 0 ] || FAILS=$(( FAILS + 1 ))
 done
 
-[ -n "${SMI:-}" ] && kill ${SMI} 2>/dev/null
+if [ -n "${SMI:-}" ]; then   # mean of the 10 s samples; the scheduler judges a trailing ~2 h average (task is shorter)
+    kill ${SMI} 2>/dev/null
+    awk -F', *' 'NR > 1 && $2 ~ /^[0-9]/ {s += $2 + 0; n++}
+        END {if (n) printf "GPU utilisation over the task: mean %.0f %% from %d samples every 10 s (%s)\n", s / n, n, FILENAME;
+             else print "GPU utilisation over the task: no samples in " FILENAME}' ${OUT}/gpu_${TAG}.csv
+fi
 echo "end $(date -Is): ${#MOLS[@]} molecules, ${FAILS} failed"
 [ "${DRY}" = 1 ] || [ ${FAILS} -eq 0 ]

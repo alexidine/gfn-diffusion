@@ -36,22 +36,38 @@ cd /scratch/mk8347/projects/gfn_cond/gfn-diffusion && git pull && bash energy_sa
 
 The first job is the smoke (20 clusters per molecule). The second, the panel (500 clusters per molecule, the benchmark's draw count; a six-task array, one molecule per task with its own output folder and a 3 h limit, so a timeout costs one molecule), starts only if the smoke exits 0, which it does only when `check.txt` starts with `PASS`. If the smoke fails, the panel is cancelled (`--kill-on-invalid-dep`). If the setup fails, it prints `FATAL ...` and nothing is submitted. Job logs: `/scratch/mk8347/logs/oxtal_smoke-<jobid>.out` and `oxtal_panel-<jobid>.out`; verdicts: the first line of `check.txt` in each output folder.
 
-## 38-molecule small set (added 2026-12-17)
+## 38-molecule small set (added 2026-12-17; stacked processes the same day)
 
-The environment was installed on Dec 16 and the six-molecule panel ran clean, so this skips setup and the smoke. On a login node:
+The environment was installed on Dec 16 and the six-molecule panel ran clean, so this skips setup. One OXtal process alone kept the A100 busy only 36–41% of the time on the Dec 16 panel (`gpu.csv`: 8–10 s per 30-copy cluster, mostly launch overhead), and Torch cancels jobs whose GPU utilisation over the last ~2 h averages below ~54%. So each array task now runs 4 OXtal processes on its one GPU, and a short stacked smoke runs first. On a login node:
 
 ```bash
-cd /scratch/mk8347/projects/gfn_cond/gfn-diffusion && git pull && sbatch --array=0-37%8 --time=03:00:00 --job-name=oxtal_small --export=ALL,PANEL=small,N_SEEDS=500 energy_sampling/eval/day_bench/oxtal/smoke.sbatch
+cd /scratch/mk8347/projects/gfn_cond/gfn-diffusion && git pull && J=$(MOLS=uracil,yapmei sbatch --parsable --time=00:30:00 --cpus-per-task=16 --mem=64G --job-name=oxtal_small_smoke --export=ALL,PANEL=small,N_SEEDS=40,PROC_TIMEOUT=1200,OUT=/scratch/mk8347/data/crystal_datasets/day_bench/oxtal/small_smoke_dec17 energy_sampling/eval/day_bench/oxtal/smoke.sbatch) && sbatch --dependency=afterok:$J --kill-on-invalid-dep=yes --array=0-37%8 --time=02:00:00 --cpus-per-task=16 --mem=64G --job-name=oxtal_small --export=ALL,PANEL=small,N_SEEDS=500 energy_sampling/eval/day_bench/oxtal/smoke.sbatch
 ```
 
-What `PANEL=small` changes in `smoke.sbatch` (everything else, including the run without `PANEL`, is as before):
-- The molecule comes from `energy_sampling/eval/day_bench/panel/small_inputs/molecules.txt`: array index = line number − 1. Its SMILES is the first line of `small_inputs/<mol>/smiles.txt`, the same stereo-free SMILES every other generator gets. It is used both for `panel.json` and for the heavy-atom count in `check.txt`.
-- Output goes to `/scratch/mk8347/data/crystal_datasets/day_bench/oxtal/small_dec17/<mol>/`, with the same files as the panel run.
-- The job stops with `FATAL` if `molecules.txt` is missing, if the array index runs past its last line, or if a molecule has no `smiles.txt`. Without an array, `MOLS=<comma list>` must name the molecules; the script never runs all 38 in one job.
-- Rerunning the same line skips molecules whose `check.txt` starts with `PASS` and moves unfinished outputs aside. So after a timeout or failure, resubmit just those indices (`--array=<i>,<j>`).
-- `DRY=1` writes `panel.json`, prints the inference command and exits. It skips the setup and commit checks and needs no GPU. Point it at a test tree with `INPUTS=<dir> OUT=<dir>`, and `DRY_PY=<python>` if `python` is not on the path.
+`MOLS` is set in front of `sbatch` because `--export` splits its value at commas. The array starts only if the smoke exits 0 (`check.txt` starts with `PASS`); otherwise it is cancelled.
 
-Cost: 38 tasks × ~1.4 h (8–10 s per 30-copy cluster on an A100, measured on the Dec 16 panel), about 53 GPU-hours. With 8 tasks at once that is about 7 h of wall time, plus queue time. The 3 h limit gives about 2× headroom. Success criterion: per molecule, `check.txt` starts with `PASS` (500 complete clusters, no `ERR` file). Job logs: `/scratch/mk8347/logs/oxtal_small-<jobid>.out`.
+What `PANEL=small` changes in `smoke.sbatch` (everything else, including the run without `PANEL`, is as before):
+- The molecule comes from `energy_sampling/eval/day_bench/panel/small_inputs/molecules.txt`: array index = line number − 1, one molecule per task. Its SMILES is the first line of `small_inputs/<mol>/smiles.txt`, the same stereo-free SMILES every other generator gets. It is used both for `panel.json` and for the heavy-atom count in `check.txt`.
+- **Stacking.** The task's seeds 0–499 are cut into `PROCS` (default 4) contiguous blocks (0–124, 125–249, 250–374, 375–499), and each block runs as its own `runner/inference.py` process on the same GPU, writing into the same folder. Every seed is drawn once, with the same settings, one sample per seed, so the draws are those of a single process. Each process gets:
+  - its own `MASTER_PORT`: OXtal's Fabric DDP strategy opens a TCP store, and Lightning's SLURM default port is one per job, so stacked processes would otherwise collide;
+  - `SLURM_CPUS_PER_TASK / PROCS` CPU threads (4 with `--cpus-per-task=16`);
+  - a timeout, `PROC_TIMEOUT` (default 5400 s, under the 2 h limit), so the task always reaches its check.
+- **GPU sharing.** The job tries to start MPS inside itself without root (`nvidia-cuda-mps-control -d`, with pipe and log directories under `$TMPDIR`). It counts MPS as running only if a test CUDA client starts and the daemon lists a server. Under MPS each process is capped at `VRAM_CAP` (default 8G; measured peak per process 1.8–2.4 GB on the Dec 16 panel). Otherwise the processes share the GPU by time-slicing, uncapped. The job log prints which mode ran. `MPS=0` skips MPS. If the GPU is in Exclusive_Process mode and MPS did not start, the job stops with `FATAL` (rerun with `PROCS=1`).
+- Output goes to `/scratch/mk8347/data/crystal_datasets/day_bench/oxtal/small_dec17/<mol>/`, with the same files as the panel run. `inference.log` joins the processes' logs, each headed `### process j of 4: seeds a..b, exit rc`. `run_s<j>/` and `hydra_s<j>/` replace `run/` and `hydra/`. Two files are new:
+  - `concurrency.txt`: the sharing mode; mean GPU utilisation over the whole run and while all processes were drawing; peak GPU memory; seconds per draw for each process and for the task;
+  - `mps_probe.log`.
+- The job stops with `FATAL` if `molecules.txt` is missing, if the array index runs past its last line, or if a molecule has no `smiles.txt`. Without an array, `MOLS=<comma list>` must name the molecules; the script never runs all 38 in one job. The smoke uses this path: 2 molecules × 40 seeds over 4 processes, 20 draws per process.
+- Rerunning the same line skips molecules whose `check.txt` starts with `PASS` and moves unfinished outputs aside. So after a timeout or failure, resubmit just those indices (`--array=<i>,<j>`).
+- `DRY=1` writes `panel.json`, prints the 4 per-process commands and exits. It skips the setup and commit checks and needs no GPU. Point it at a test tree with `INPUTS=<dir> OUT=<dir>`, and `DRY_PY=<python>` if `python` is not on the path.
+
+**Cost (estimate, unverified until the smoke).**
+- Before stacking: 38 tasks × ~1.3 h ≈ 50 GPU-hours, at ~37% utilisation.
+- One process keeps the GPU busy ~37% of the time, so 4 processes ask for ~150% and the GPU saturates. The task's throughput is then ~2–2.5× one process: ~14–18 s per draw per process, ~32–40 min for 125 draws, plus ~2–3 min of model loading. That gives ~0.55–0.7 h per task and 38 × that ≈ 21–27 GPU-hours, at an expected 75–90% utilisation over the task.
+- If time-slicing costs more than expected (1.5× throughput), the figures are ~0.9 h per task and ~34 GPU-hours, still under the 1.5 h and 2 h marks.
+- Wall time with 8 tasks at once: 5 rounds, about 3–4.5 h plus queue time. The smoke costs ~10 min.
+- `concurrency.txt` from the smoke gives the measured seconds per draw and utilisation; if they fall outside these ranges, `PROCS` is the knob.
+
+Success criterion: per molecule, `check.txt` starts with `PASS` (500 complete clusters, no `ERR` file). Its "s per cluster" figure is now the task's wall time / 500, which includes 4-way sharing. Job logs: `/scratch/mk8347/logs/oxtal_small-<jobid>.out` and `oxtal_small_smoke-<jobid>.out`.
 
 ## Settings used in the smoke run
 

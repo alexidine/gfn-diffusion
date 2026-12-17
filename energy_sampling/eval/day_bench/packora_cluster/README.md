@@ -18,9 +18,22 @@ draws come back by Globus, then are collected, relaxed and scored locally as bef
 2. **The three Windows fixes in `packora_run.py` are dropped.** The no-Triton shim, the SDF temp-file fix and the
    openbabel drop are not needed on Linux. The Packora-L config sets `use_triton` false, so the code path is the
    local one, and the driver still asserts this on the first draw.
-3. **Several worker processes share the GPU.** The default is `NPROC=4`, each with 2 CPU threads and a 0.2 cap on
-   the GPU allocator. Each worker takes a contiguous block of the molecule's (Z, seed) list. Every draw is seeded on
-   its own inside the call, so splitting the list changes no draw.
+3. **Ten worker processes are stacked on the GPU.** One Packora call draws one sample and keeps the GPU busy only
+   part of the time (launch-bound, 6–9 s per draw locally), so a lone process would leave an A100 mostly idle, and
+   Torch cancels jobs whose GPU utilisation stays below about 54 %. The default is `NPROC=10`, each worker with
+   1 CPU thread and a 0.07 cap on the GPU allocator (2.8 GB on a 40 GB A100; local peak 1.1 GB per process, flat in
+   Z). Each worker takes a contiguous block of 50 of the molecule's (Z, seed) list. Every draw is seeded on its own
+   inside the call, so splitting the list changes no draw. Batch size is unchanged (one sample per call).
+   - The job first starts its own MPS daemon (`nvidia-cuda-mps-control -d`, pipe and log under `$TMPDIR`, no root)
+     and probes it with one CUDA allocation. MPS lets the workers' kernels run side by side.
+   - If that fails, it quits the daemon and runs the workers as plain concurrent processes; the GPU then time-slices
+     between them, which still fills each worker's idle gaps. `MPS=0` skips the attempt.
+   - If the GPU is in an exclusive compute mode and MPS failed, only one process may use it, so the job runs one
+     worker and says so.
+   - The log line `GPU sharing mode: ...` and the last line of `check.txt` say which mode ran.
+   - Why stack within a molecule rather than run several molecules per task: the existing per-molecule split already
+     is the stacking mechanism, so outputs, `check.txt` and the skip/rerun rule stay one molecule per task. GPU
+     overlap depends on how many processes are stacked, not on which molecule they draw for.
 4. **CUDA 12.8 builds of torch 2.10.0** (local: +cu130). OXtal's environment proves CUDA 12.8 runs on these A100
    nodes; nothing here shows the drivers support CUDA 13.
 5. Seeds, draw counts, file names and folder layout are the local ones. The draws will not be bit-identical to what
@@ -82,9 +95,10 @@ cd /scratch/mk8347/projects/gfn_cond/gfn-diffusion && git pull && bash energy_sa
      local version. What was dropped or added, and why, is listed in step 3 of the script.
    - Only `antlr4-python3-runtime` and `pandarallel` come as sdists. Both are pure Python (`py3-none-any` locally),
      so the login node's missing gcc does not matter.
-2. **Smoke job:** molecule 0, the first 4 seeds of each Z, 12 draws, written to
-   `/scratch/mk8347/data/crystal_datasets/day_bench/packora/smoke_dec17/`.
-3. **Array:** 38 tasks, one molecule per task, at most 8 at once, written to
+2. **Smoke job:** molecule 0, the first 20 seeds of each Z, 60 draws over the same 10 stacked workers (6 each),
+   written to `/scratch/mk8347/data/crystal_datasets/day_bench/packora/smoke_dec17/`. Its last `check.txt` line
+   gives the stacked throughput, mean GPU utilisation and sharing mode before the array starts.
+3. **Array:** 38 tasks, one molecule per task (10 stacked workers each), at most 8 at once, written to
    `/scratch/mk8347/data/crystal_datasets/day_bench/packora/small_dec17/<mol>/`. It starts only if the smoke exits 0.
    If the smoke fails, the array is cancelled.
 4. **Logs:** `/scratch/mk8347/logs/packora_smoke-<job>_*.out` and `packora_small-<job>_<task>.out`.
@@ -105,7 +119,8 @@ The table in `check.txt` also reports two figures:
 - median volume per molecule (Å^3), a quick check that cells are packed;
 - median wall time per draw.
 
-The last line gives throughput (draws/h) and mean GPU utilisation from `gpu.csv`. The job exits 0 only if every
+The last line gives throughput (draws/h), mean GPU utilisation and peak GPU memory from `gpu.csv`, and the sharing
+mode (`mps` or `shared`). The job exits 0 only if every
 worker exited 0 and the check passed.
 
 Tested locally: the check passes on the six-molecule run's 500 mexcup draws, and fails when one CIF is removed.
@@ -115,7 +130,7 @@ Tested locally: the check passes on the six-molecule run's 500 mexcup draws, and
 Each molecule's folder `<mol>/` holds:
 - `p1gen/raw_packora/z{2,4,8}/` with `cifs/`, `json/` and `timing.json` (the per-worker `timing_w<k>_seed<s>.json`
   merged in seed order), the layout of the local runs;
-- `logs/worker<k>.log`;
+- `logs/worker<k>.log`, and `logs/mps_probe.log` when MPS was tried;
 - `gpu.csv`;
 - `check.txt`.
 
@@ -129,10 +144,17 @@ A molecule whose `check.txt` starts with `PASS` is skipped on resubmission. An u
 
 - **Local reference:** one process took 6–9 s per draw on a shared RTX 5080 (peak 1.1 GB VRAM per process). That is
   about 1.1 h per molecule. The time barely depends on Z, which suggests the run is limited by kernel launches.
-- **Per task:** about 15 min if 4 workers scale linearly, about 1.1 h if they gain nothing.
-  - The time limit is 2 h 30 min.
-  - Each worker is killed after 2 h 20 min, so the check still runs.
-- **Array:** 5 waves of 8, so 1.5–5.5 h of wall time plus queueing. That is at most about 40 A100-hours.
+- **GPU work per draw:** if one process keeps the GPU busy about a third of the time, a draw needs about 2.7 s of
+  GPU time. Stacked workers can at best fill the GPU, so 500 draws need about 22 min without MPS (less if MPS runs
+  small kernels side by side), plus 2–3 min to load the model and check.
+- **Per task:** about 25 min expected; 10–45 min is the plausible range (GPU busy fraction per process 0.15–0.6).
+  Mean GPU utilisation should sit near 80–90 % over the task (the model load and the check are the idle part).
+  - The time limit is 1 h 30 min.
+  - Each worker is killed after 80 min, so the check still runs.
+- **Array:** 5 waves of 8, so about 2–4 h of wall time plus queueing.
+- **GPU-hours** (tasks × task wall): about 38 × 0.42 h ≈ 16 A100-hours, plausible range 8–28. One process per
+  molecule would be 38 × 1.1 h ≈ 42 GPU-hours at about a third utilisation; the previous 4-worker default was
+  estimated at 10–42.
 - **Setup:** 15–30 min on a login node, mostly the torch and NVIDIA wheels. The venv takes about 6–8 GB.
 - **Outputs:** about 16 MB and 1,000 files per molecule (from the local mexcup run), so about 0.6 GB and 38k files
   in total.
@@ -141,11 +163,16 @@ A molecule whose `check.txt` starts with `PASS` is skipped on resubmission. An u
 
 - **Sampling path:** never run with the cache patch on a GPU; no GPU was used in preparing this. The smoke is the
   test.
-- **GPU-utilisation reaper.** The cluster cancels jobs whose trailing ~2 h mean utilisation is below about 54 %. A
-  launch-bound single process could sit below that. Four workers should raise it, and most tasks should end before
-  2 h. `gpu.csv` and the throughput line will show it. If tasks die this way, resubmit with `NPROC=6`
-  (`--export=ALL,NPROC=6,THREADS=1`), or start MPS inside the job. Whether Torch allows users to start MPS is
-  unknown.
+- **GPU-utilisation reaper.** The cluster cancels jobs whose trailing ~2 h mean utilisation is below about 54 %.
+  Tasks should end well before 2 h, and 10 stacked workers should keep utilisation high. The GPU busy fraction of
+  one Packora process on an A100 is an estimate, not a measurement: the smoke's last `check.txt` line measures it.
+- **MPS.** Whether Torch lets a user start an MPS daemon inside a job is unknown; the job falls back without it.
+  Under MPS, a worker that hits a fatal GPU error can take the other workers on that GPU down with it; the check
+  then fails and the molecule reruns.
+- **Host memory.** Ten workers load the 2.26 GB checkpoint at the same time. `--mem=96G` allows about 9 GB each;
+  never measured on Linux.
+- **Exclusive compute mode** (if Torch sets it) without MPS drops to one worker, about 1.1 h per molecule, close to
+  the 80-min worker limit.
 - **Install commands not run on Linux:** `uv python install 3.11.9` and `uv pip sync` with the cu128 extra index.
   The lock was resolved on Windows for the Linux target with uv 0.13.16, but it has not been installed anywhere.
 - **Clone check through git:** `git rev-parse` reads the commit. The byte check uses the digest, not `git diff`,

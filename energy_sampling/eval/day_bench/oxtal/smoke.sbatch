@@ -17,10 +17,18 @@
 #   sbatch energy_sampling/eval/day_bench/oxtal/smoke.sbatch                      (smoke: 20 clusters per molecule)
 #   sbatch --time=08:00:00 --job-name=oxtal_panel --export=ALL,N_SEEDS=500,OUT=<dir> energy_sampling/eval/day_bench/oxtal/smoke.sbatch
 #                                                                                (panel: 500 clusters per molecule)
-#   sbatch --array=0-37%8 --time=03:00:00 --job-name=oxtal_small --export=ALL,PANEL=small,N_SEEDS=500 energy_sampling/eval/day_bench/oxtal/smoke.sbatch
+#   sbatch --array=0-37%8 --time=02:00:00 --cpus-per-task=16 --mem=64G --job-name=oxtal_small --export=ALL,PANEL=small,N_SEEDS=500 energy_sampling/eval/day_bench/oxtal/smoke.sbatch
 #                                                                                (small set: the 38 molecules of
 #   panel/small_inputs/molecules.txt, array index = line - 1, SMILES from <mol>/smiles.txt, OUT default small_dec17/<mol>)
-# DRY=1 (with PANEL=small) writes panel.json for the selected molecule(s), prints the inference command and stops: no
+# PANEL=small stacks PROCS (default 4) inference processes on the one GPU: the seeds 0..N_SEEDS-1 are cut into PROCS
+# contiguous blocks, one process each, all writing the same OUT (cifs/ names carry the seed, so nothing collides). Every
+# seed is drawn once with the same settings, so the draws are those of one process. Each process gets its own MASTER_PORT
+# (OXtal's Fabric DDP opens a TCP store; Lightning's SLURM default port is per job, so stacked processes would collide),
+# SLURM_CPUS_PER_TASK/PROCS CPU threads, and a PROC_TIMEOUT (default 5400 s) after which it is killed. MPS is started
+# inside the job when the user may (MPS=0 skips it), with a per-process VRAM cap VRAM_CAP (default 8G); otherwise the
+# processes share the GPU by time-slicing, uncapped. The mode, per-process draw times and the GPU utilisation are written
+# to concurrency.txt. PROCS=1 runs one process as before.
+# DRY=1 (with PANEL=small) writes panel.json for the selected molecule(s), prints the inference command(s) and stops: no
 # setup/commit checks, no GPU; set REPO or INPUTS and OUT to point it at a test tree.
 # Outputs in OUT: panel.json (input), cifs/<name>_seed<s>_sample_0.cif (one heavy-atom cluster each, mmCIF, one chain
 # per molecule copy), ERR/ (per-input failures), inference.log, gpu.csv (utilisation/memory every 10 s), check.txt
@@ -94,6 +102,28 @@ json.dump(rows, open(sys.argv[1], "w"), indent=2)
 PY
 
 SEEDS="[$(seq -s, 0 $(( N_SEEDS - 1 )))]"
+if [ "${PANEL:-}" = "small" ]; then   # stacked processes: process j draws seeds LO[j]..HI[j] (contiguous blocks)
+    PROCS=${PROCS:-4}; PROC_TIMEOUT=${PROC_TIMEOUT:-5400}; VRAM_CAP=${VRAM_CAP:-8G}
+    [[ "${PROCS}" =~ ^[1-9][0-9]*$ ]] && [ ${PROCS} -le ${N_SEEDS} ] || { echo "FATAL: PROCS=${PROCS} must be 1..N_SEEDS (${N_SEEDS})"; exit 1; }
+    THR=$(( ${SLURM_CPUS_PER_TASK:-8} / PROCS )); [ ${THR} -ge 1 ] || THR=1
+    LO=(); HI=()
+    for (( j = 0; j < PROCS; j++ )); do LO[j]=$(( j * N_SEEDS / PROCS )); HI[j]=$(( (j + 1) * N_SEEDS / PROCS - 1 )); done
+    small_args() {   # sets SA = the inference.py overrides of process $1 (run from ${OX}); $2 = the seeds value
+        SA=(input_json_path=${OUT}/panel.json sample_diffusion.N_sample=1 "seeds=$2" dump_dir=${OUT}
+            use_deepspeed_evo_attention=false logger=csv paths.base_dir=${OUT}/run_s$1 hydra.run.dir=${OUT}/hydra_s$1)
+    }
+fi
+if [ -n "${DRY:-}" ] && [ "${PANEL:-}" = "small" ]; then
+    echo "DRY: MOLS=${MOLS} OUT=${OUT} N_SEEDS=${N_SEEDS} count=${COUNT} PROCS=${PROCS} threads/process=${THR}" \
+         "timeout/process=${PROC_TIMEOUT} s VRAM cap (MPS only)=${VRAM_CAP}"
+    cat ${OUT}/panel.json; echo
+    for (( j = 0; j < PROCS; j++ )); do
+        small_args $j "[${LO[$j]}..${HI[$j]}]"
+        echo "DRY[$j]: cd ${OX} && MASTER_PORT=<free port $j> OMP_NUM_THREADS=${THR} timeout -k 60 ${PROC_TIMEOUT}" \
+             "${PY} -u runner/inference.py ${SA[*]} > ${OUT}/inference_s$j.log"
+    done
+    exit 0
+fi
 if [ -n "${DRY:-}" ]; then
     echo "DRY: MOLS=${MOLS} OUT=${OUT} N_SEEDS=${N_SEEDS} seeds=${SEEDS:0:20}...${SEEDS: -12} count=${COUNT}"
     cat ${OUT}/panel.json; echo
@@ -106,7 +136,58 @@ fi
 echo "OXtal ${OXTAL_COMMIT}  seeds=${SEEDS}  count=${COUNT}  start=$(date -Is)"
 nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used --format=csv -l 10 > ${OUT}/gpu.csv 2>&1 &
 SMI=$!
+if [ "${PANEL:-}" = "small" ]; then   # GPU sharing mode for the stacked processes: MPS if the user may start it
+    MODE=plain; MPS_ENV=()
+    CMODE=$(nvidia-smi --query-gpu=compute_mode --format=csv,noheader 2>/dev/null | head -n 1)
+    if [ ${PROCS} -gt 1 ] && [ "${MPS:-1}" = "1" ] && command -v nvidia-cuda-mps-control > /dev/null 2>&1; then
+        _MD=${TMPDIR:-/tmp}; [ ${#_MD} -le 60 ] || _MD=/tmp   # the pipe directory holds a unix socket (path <= 108 chars)
+        export CUDA_MPS_PIPE_DIRECTORY=${_MD}/mps_pipe_${SLURM_JOB_ID:-$$} CUDA_MPS_LOG_DIRECTORY=${_MD}/mps_log_${SLURM_JOB_ID:-$$}
+        mkdir -p ${CUDA_MPS_PIPE_DIRECTORY} ${CUDA_MPS_LOG_DIRECTORY}
+        # MPS counts only if a CUDA client starts under it and the control daemon then lists a server
+        if nvidia-cuda-mps-control -d > /dev/null 2>&1 && \
+           CUDA_MPS_PINNED_DEVICE_MEM_LIMIT=0=${VRAM_CAP} timeout 300 ${PY} - > ${OUT}/mps_probe.log 2>&1 <<'PY'
+import subprocess, sys, torch
+x = torch.ones(1 << 20, device="cuda"); torch.cuda.synchronize()
+servers = subprocess.run(["nvidia-cuda-mps-control"], input="get_server_list\n", capture_output=True, text=True,
+                         timeout=60).stdout.split()
+print("MPS probe: CUDA client ok, servers", servers)
+sys.exit(0 if servers else 1)
+PY
+        then MODE=mps; MPS_ENV=(CUDA_MPS_PINNED_DEVICE_MEM_LIMIT=0=${VRAM_CAP})
+        else echo quit | timeout 30 nvidia-cuda-mps-control > /dev/null 2>&1; unset CUDA_MPS_PIPE_DIRECTORY CUDA_MPS_LOG_DIRECTORY
+        fi
+    fi
+    trap 'kill ${SMI} 2>/dev/null; [ "${MODE}" = mps ] && echo quit | timeout 30 nvidia-cuda-mps-control > /dev/null 2>&1' EXIT
+    if [ ${MODE} = plain ] && [ ${PROCS} -gt 1 ] && [[ "${CMODE}" == *Exclusive* ]]; then
+        echo "FATAL: GPU compute mode ${CMODE} admits one process and MPS did not start (${OUT}/mps_probe.log); rerun with PROCS=1"
+        exit 1
+    fi
+    PORTS=($(${PY} - ${PROCS} <<'PY'
+import socket, sys
+socks = [socket.socket() for _ in range(int(sys.argv[1]))]
+for s in socks: s.bind(("", 0))   # held open together, so the ports are distinct
+print(" ".join(str(s.getsockname()[1]) for s in socks))
+PY
+))
+    [ ${#PORTS[@]} -eq ${PROCS} ] || { echo "FATAL: could not pick ${PROCS} free ports"; exit 1; }
+    echo "stacked: PROCS=${PROCS} mode=${MODE} (compute mode ${CMODE}; VRAM cap per process ${VRAM_CAP} under MPS, none" \
+         "when plain) threads/process=${THR} timeout/process=${PROC_TIMEOUT} s ports=${PORTS[*]}"
+fi
 T0=$(date +%s)
+if [ "${PANEL:-}" = "small" ]; then   # PROCS processes on the one GPU, each its own seed block, log and port
+    PIDS=()
+    for (( j = 0; j < PROCS; j++ )); do
+        small_args $j "[$(seq -s, ${LO[$j]} ${HI[$j]})]"
+        ( cd ${OX} && exec env "${MPS_ENV[@]}" MASTER_PORT=${PORTS[$j]} OMP_NUM_THREADS=${THR} MKL_NUM_THREADS=${THR} \
+            timeout -k 60 ${PROC_TIMEOUT} ${PY} -u runner/inference.py "${SA[@]}" ) > ${OUT}/inference_s$j.log 2>&1 &
+        PIDS[j]=$!
+        echo "process $j: pid ${PIDS[$j]} seeds ${LO[$j]}..${HI[$j]} port ${PORTS[$j]}"
+    done
+    RC=0; RCS=()
+    for (( j = 0; j < PROCS; j++ )); do   # bounded: each process is killed by its own timeout
+        wait ${PIDS[$j]}; RCS[j]=$?; [ ${RCS[$j]} -eq 0 ] || RC=${RCS[$j]}
+    done
+else
 ( cd ${OX} && ${PY} -u runner/inference.py \
     input_json_path=${OUT}/panel.json \
     sample_diffusion.N_sample=1 \
@@ -117,8 +198,52 @@ T0=$(date +%s)
     paths.base_dir=${OUT}/run \
     hydra.run.dir=${OUT}/hydra ) > ${OUT}/inference.log 2>&1
 RC=$?
+fi
 WALL=$(( $(date +%s) - T0 ))
 kill ${SMI} 2>/dev/null
+if [ "${PANEL:-}" = "small" ]; then
+    echo "inference status per process (124 = timed out): ${RCS[*]}"
+    # GPU use and draw times of the stacked run -> concurrency.txt, before the per-process logs are merged
+    ${PY} - ${OUT} ${PROCS} ${MODE} ${WALL} <<'PY' | tee ${OUT}/concurrency.txt
+import re, statistics, sys
+from datetime import datetime
+out, procs, mode, wall = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+done = []   # per process: times (s since epoch) of each "succeeded." line
+for j in range(procs):
+    t = []
+    for line in open(f"{out}/inference_s{j}.log", errors="replace"):
+        m = re.match(r"\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),(\d+)\].* succeeded\.", line)
+        if m:
+            t.append(datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").timestamp() + int(m.group(2)) / 1e3)
+    done.append(t)
+gpu = []   # (time, utilisation %, memory MiB)
+for line in open(f"{out}/gpu.csv", errors="replace"):
+    f = [x.strip() for x in line.split(",")]
+    if len(f) == 3 and f[1].endswith("%"):
+        gpu.append((datetime.strptime(f[0].split(".")[0], "%Y/%m/%d %H:%M:%S").timestamp(),
+                    float(f[1].rstrip(" %")), float(f[2].rstrip(" MiB"))))
+lo = max((t[0] for t in done if t), default=None)    # every process past its first draw
+hi = min((t[-1] for t in done if t), default=None)   # before the first process finishes
+mean = lambda v: sum(v) / len(v) if v else float("nan")
+steady = [u for (t, u, _) in gpu if lo is not None and lo <= t <= hi]
+n = sum(len(t) for t in done)
+print(f"Stacked OXtal run, mode {mode}, {procs} processes, wall {wall} s, {n} draws.")
+print(f"GPU utilisation (nvidia-smi, every 10 s): mean over the whole run {mean([u for _, u, _ in gpu]):.0f}% "
+      f"({len(gpu)} samples); mean while all processes were drawing {mean(steady):.0f}% ({len(steady)} samples); "
+      f"peak GPU memory {max((m for *_, m in gpu), default=0):.0f} MiB. Reference: one process alone averaged "
+      f"36-41% on the Dec 16 panel; the cluster cancels jobs below ~54% over 2 h.")
+print(f"Seconds per draw: one row per process, median gap between successive finished draws; the last row is the "
+      f"whole task, wall / draws. Reference: one process alone took 8.3-10.3 s per draw (Dec 16 panel, A100).")
+print(f"{'process':>8s} {'draws':>6s} {'s per draw':>11s}")
+for j, t in enumerate(done):
+    gaps = [b - a for a, b in zip(t, t[1:])]
+    print(f"{j:8d} {len(t):6d} {statistics.median(gaps) if gaps else float('nan'):11.1f}")
+print(f"{'task':>8s} {n:6d} {wall / max(n, 1):11.1f}")
+PY
+    for (( j = 0; j < PROCS; j++ )); do   # one inference.log, as for a single process
+        echo "### process $j of ${PROCS}: seeds ${LO[$j]}..${HI[$j]}, exit ${RCS[$j]}"; cat ${OUT}/inference_s$j.log
+    done > ${OUT}/inference.log && rm -f ${OUT}/inference_s*.log
+fi
 echo "inference status=${RC} wall=${WALL} s"
 tail -n 25 ${OUT}/inference.log
 

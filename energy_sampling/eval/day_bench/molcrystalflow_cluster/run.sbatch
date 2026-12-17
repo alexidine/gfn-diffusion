@@ -1,8 +1,8 @@
 #!/bin/bash
 #SBATCH --time=01:30:00
 #SBATCH --gres=gpu:a100:1
-#SBATCH --mem=16G
-#SBATCH --cpus-per-task=4
+#SBATCH --mem=40G
+#SBATCH --cpus-per-task=16
 #SBATCH --tasks-per-node=1
 #SBATCH --mail-user=mjakilgour@gmail.com
 #SBATCH --mail-type=FAIL
@@ -14,15 +14,23 @@
 # as the local panel run (generators/runs_dec15/gpu.sh): packing_gen --axis_flip --z_values Z --num_samples N
 # --seed Z*1000 --formula mol --device cuda, omc25-mcf checkpoint, Day's rigid conformer, Z:N = 2:142, 4:328, 8:30.
 # Needs setup.sh to have finished (setup.done). Fitting, relaxation and scoring happen locally after the Globus pull.
-#   sbatch run.sbatch                          smoke: benzen and uracil, 8 draws per Z, into OUT_ROOT=.../smoke_dec17
-#   sbatch --array=0-9%8 --job-name=mcf_small --export=ALL,SMOKE=0 run.sbatch
-#                                              array: task t runs molecules.txt lines 4t+1 .. 4t+4 at full counts
-#   sbatch --job-name=mcf_rerun --export=ALL,SMOKE=0,MOLS=kemzil,ethlen run.sbatch     (rerun of named molecules)
-#   DRY=1 bash run.sbatch                      print the commands for the first molecule of this task; runs nothing
+# STACKING: a task runs its K molecules CONCURRENTLY on its one GPU, one process chain per molecule (its three packing_gen
+# calls in turn), each process with OMP/MKL threads 2 and a GPU allocator cap of 0.9/K of the card. One draw per call, as
+# locally, is latency-bound (GPU ~25-35% busy for one process), so K=8 side by side fill the GPU. Sharing mode, logged:
+# MPS if the daemon starts without root, else plain concurrent processes, else (GPU in Exclusive_Process mode and no MPS)
+# one molecule at a time. Seeds, counts and every packing_gen flag are unchanged, so the draws are the same distribution.
+#   sbatch run.sbatch                          smoke: 8 molecules concurrently, 32 draws per Z, into .../smoke_dec17
+#   sbatch --array=0-4%8 --job-name=mcf_small --export=ALL,SMOKE=0 run.sbatch
+#                                              array: task t runs molecules.txt lines 8t+1 .. 8t+8 at full counts
+#   MOLS=kemzil,ethlen sbatch --job-name=mcf_rerun --export=ALL,SMOKE=0 run.sbatch     (rerun of named molecules)
+#   DRY=1 bash run.sbatch                      print this task's concurrent commands; runs nothing (for an array task
+#                                              locally: DRY=1 SMOKE=0 SLURM_ARRAY_TASK_ID=4 SLURM_ARRAY_TASK_MAX=4 IN=... bash run.sbatch)
 # Outputs, per molecule, in OUT_ROOT/<mol>/ (the local raw layout protocol_p1gen collect reads):
 #   p1gen/raw_mcf/z<Z>/mol/generated/crystals_z<Z>.xyz  (+ pred_combined.xyz, z<Z>/mol/molecule.xyz, as packing_gen writes)
 #   logs/mcf_z<Z>.log, check.txt (first line PASS or FAIL). A molecule whose check.txt says PASS is not rerun; any
 #   other earlier output for it is moved aside to <mol>.stale_<epoch> first. The task exits 0 only if all its molecules PASS.
+# Per task, in OUT_ROOT/logs/: gpu_<jobid>.csv (utilisation and memory every 10 s) and gpu_apps_<jobid>.csv (memory per
+# GPU process every 30 s); the job log ends with the task's mean GPU utilisation and peak memory.
 module purge 2>/dev/null
 
 REPO=${REPO:-/scratch/mk8347/projects/gfn_cond/gfn-diffusion}
@@ -38,12 +46,17 @@ IN=${IN:-${REPO}/energy_sampling/eval/day_bench/panel/small_inputs}       # <mol
 SET=${SET:-${REPO}/energy_sampling/eval/day_bench/panel/small_random_set.csv}
 DATA=/scratch/mk8347/data/crystal_datasets/day_bench/molcrystalflow
 ZN="2:142 4:328 8:30"                  # Z:draws, exactly the list in runs_dec15/gpu.sh; z_plan.json must agree (checked)
-MOLS_PER_TASK=${MOLS_PER_TASK:-4}      # ~10 min of GPU per molecule locally, so 4 per task (~40 min; --time 2x)
-CALL_TIMEOUT=${CALL_TIMEOUT:-1800}     # s; bound on one packing_gen call (local: <= 6 min for Z=4, 328 draws)
+K=${K:-8}                              # molecules per task, run concurrently (--cpus-per-task = 2K, --mem ~5 GB x K)
+CALL_TIMEOUT=${CALL_TIMEOUT:-1800}     # s; bound on one packing_gen call (local, alone: <= 6 min for Z=4, 328 draws)
+CHECK_TIMEOUT=600                      # s; bound on one molecule's check
+VRAM_FRAC=$(awk -v k=${K} 'BEGIN { printf "%.4f", 0.9 / k }')   # per-process cap on torch's GPU allocator (of the card)
+# the packing_gen module run as `python -m` does, after capping torch's allocator for this process
+CAPPED="import os, runpy, torch; torch.cuda.set_per_process_memory_fraction(float(os.environ['MCF_VRAM_FRAC'])); runpy.run_module('molcrystalflow_gen.packing_gen', run_name='__main__', alter_sys=True)"
 
 if [ -n "${SLURM_ARRAY_TASK_ID:-}" ]; then SMOKE=${SMOKE:-0}; else SMOKE=${SMOKE:-1}; fi
 if [ "${SMOKE}" = 1 ]; then
-    OUT_ROOT=${OUT_ROOT:-${DATA}/smoke_dec17}; N_PER_Z=${N_PER_Z:-8}; MOLS=${MOLS:-benzen,uracil}
+    OUT_ROOT=${OUT_ROOT:-${DATA}/smoke_dec17}; N_PER_Z=${N_PER_Z:-32}
+    MOLS=${MOLS:-benzen,uracil,bnzqui,cimnuh,furane,imazol,pymdon,zasguy}   # K=8 ordinary ones, run as one stacked task
 else
     OUT_ROOT=${OUT_ROOT:-${DATA}/small_dec17}; N_PER_Z=${N_PER_Z:-}
 fi
@@ -55,27 +68,36 @@ elif [ -n "${SLURM_ARRAY_TASK_ID:-}" ]; then
     [ -f ${IN}/molecules.txt ] || { echo "FATAL: ${IN}/molecules.txt missing (git pull?)"; exit 1; }
     NMOL=$(grep -c . ${IN}/molecules.txt)
     T=${SLURM_ARRAY_TASK_ID}
-    if [ -n "${SLURM_ARRAY_TASK_MAX:-}" ] && [ $(( (SLURM_ARRAY_TASK_MAX + 1) * MOLS_PER_TASK )) -lt ${NMOL} ]; then
-        echo "FATAL: array 0-${SLURM_ARRAY_TASK_MAX} x ${MOLS_PER_TASK} molecules per task does not cover ${NMOL} molecules"; exit 1
+    if [ -n "${SLURM_ARRAY_TASK_MAX:-}" ] && [ $(( (SLURM_ARRAY_TASK_MAX + 1) * K )) -lt ${NMOL} ]; then
+        echo "FATAL: array 0-${SLURM_ARRAY_TASK_MAX} x ${K} molecules per task does not cover ${NMOL} molecules"; exit 1
     fi
-    MOL_LIST=$(grep . ${IN}/molecules.txt | tr -d '\r' | sed -n "$(( T * MOLS_PER_TASK + 1 )),$(( T * MOLS_PER_TASK + MOLS_PER_TASK ))p" | tr '\n' ' ')
-    [ -n "${MOL_LIST// /}" ] || { echo "FATAL: array task ${T} has no molecule (${NMOL} molecules, ${MOLS_PER_TASK} per task)"; exit 1; }
+    MOL_LIST=$(grep . ${IN}/molecules.txt | tr -d '\r' | sed -n "$(( T * K + 1 )),$(( T * K + K ))p" | tr '\n' ' ')
+    [ -n "${MOL_LIST// /}" ] || { echo "FATAL: array task ${T} has no molecule (${NMOL} molecules, ${K} per task)"; exit 1; }
 else
     echo "FATAL: no MOLS and not an array task"; exit 1
 fi
 
-gen_cmd() {  # $1 molecule, $2 Z, $3 draws, $4 output dir -> the packing_gen command line, as gpu.sh runs it
-    echo "cd ${MCFDIR} && PATH=${VENV}/bin:\$PATH timeout ${CALL_TIMEOUT} ${PY} -m molcrystalflow_gen.packing_gen" \
+MOL_ARR=(${MOL_LIST}); NM=${#MOL_ARR[@]}
+LANES=$(( NM < K ? NM : K ))           # concurrent processes; molecule i runs in lane i mod LANES (lowered to 1 below if
+                                       # the GPU is Exclusive_Process and MPS cannot start)
+
+gen_cmd() {  # $1 molecule, $2 Z, $3 draws, $4 output dir -> the packing_gen command line, as gpu.sh runs it (plus the cap)
+    echo "cd ${MCFDIR} && PATH=${VENV}/bin:\$PATH MCF_VRAM_FRAC=${VRAM_FRAC} timeout ${CALL_TIMEOUT} ${PY} -c \"${CAPPED}\"" \
          "--xyz ${IN}/$1/conformer.xyz --ckpt_path ${CKPT} --z_values $2 --num_samples $3 --axis_flip" \
          "--seed $(( $2 * 1000 )) --output_dir $4/p1gen/raw_mcf/z$2 --formula mol --device cuda"
 }
 
-echo "MolCrystalFlow ${MCF_COMMIT:0:8}  smoke=${SMOKE}  out=${OUT_ROOT}  molecules: ${MOL_LIST}  draws per Z: ${N_PER_Z:-${ZN}}"
+echo "MolCrystalFlow ${MCF_COMMIT:0:8}  smoke=${SMOKE}  out=${OUT_ROOT}  molecules (${NM}): ${MOL_LIST}  draws per Z: ${N_PER_Z:-${ZN}}"
+echo "stacking: ${LANES} concurrent processes (K=${K}), allocator cap ${VRAM_FRAC} of the GPU each, OMP/MKL threads 2 each"
 if [ "${DRY:-0}" = 1 ]; then
-    m=${MOL_LIST%% *}; D=${OUT_ROOT}/${m}
-    echo "DRY: commands for ${m} (stdout+stderr of each to ${D}/logs/mcf_z<Z>.log)"
-    for zn in ${ZN}; do z=${zn%:*}; n=${N_PER_Z:-${zn#*:}}; echo "  ( $(gen_cmd ${m} ${z} ${n} ${D}) )"; done
-    echo "  then the check below on ${D} -> ${D}/check.txt"
+    for (( l = 0; l < LANES; l++ )); do
+        for (( i = l; i < NM; i += LANES )); do
+            m=${MOL_ARR[$i]}; D=${OUT_ROOT}/${m}
+            echo "DRY lane ${l}: ${m} (in background; stdout+stderr of each call to ${D}/logs/mcf_z<Z>.log, then the check -> ${D}/check.txt)"
+            for zn in ${ZN}; do z=${zn%:*}; n=${N_PER_Z:-${zn#*:}}; echo "  ( $(gen_cmd ${m} ${z} ${n} ${D}) )"; done
+        done
+    done
+    echo "DRY: then wait for all ${LANES} lanes"
     exit 0
 fi
 
@@ -99,11 +121,41 @@ assert set(mine) <= set(mols), f"molecules not in the set: {set(mine) - set(mols
 print(f"inputs OK: {len(mols)} molecules, conformer.xyz and z_plan.json for each")
 PY
 
-{ hostname; nvidia-smi -L; nvidia-smi --query-gpu=driver_version,memory.total --format=csv,noheader; } 2>&1
+{ hostname; nvidia-smi -L; nvidia-smi --query-gpu=driver_version,memory.total,compute_mode --format=csv,noheader; } 2>&1
+[ "${SLURM_CPUS_PER_TASK:-$(( 2 * LANES ))}" -ge $(( 2 * LANES )) ] || echo "WARNING: ${SLURM_CPUS_PER_TASK} CPUs for ${LANES} processes x 2 threads"
 mkdir -p ${OUT_ROOT}/logs
-nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used --format=csv -l 10 > ${OUT_ROOT}/logs/gpu_${SLURM_JOB_ID:-local}.csv 2>&1 &
+GPUCSV=${OUT_ROOT}/logs/gpu_${SLURM_JOB_ID:-local}.csv; APPCSV=${OUT_ROOT}/logs/gpu_apps_${SLURM_JOB_ID:-local}.csv
+nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used --format=csv,nounits -l 10 > ${GPUCSV} 2>&1 &
 SMI=$!
-trap 'kill ${SMI} 2>/dev/null' EXIT
+nvidia-smi --query-compute-apps=pid,used_memory --format=csv,nounits -l 30 > ${APPCSV} 2>&1 &
+SMI2=$!
+MPS=0
+cleanup() {
+    kill ${SMI} ${SMI2} 2>/dev/null
+    [ ${MPS} = 1 ] && echo quit | timeout 30 nvidia-cuda-mps-control >/dev/null 2>&1
+}
+trap cleanup EXIT
+
+# sharing mode: MPS if a user-level daemon starts and a CUDA client connects through it; otherwise plain sharing
+MODE=plain
+if [ "${NO_MPS:-0}" != 1 ] && [ ${LANES} -gt 1 ] && command -v nvidia-cuda-mps-control >/dev/null 2>&1; then
+    export CUDA_MPS_PIPE_DIRECTORY=${TMPDIR:-/tmp}/mcf_mps_${SLURM_JOB_ID:-$$}/pipe CUDA_MPS_LOG_DIRECTORY=${TMPDIR:-/tmp}/mcf_mps_${SLURM_JOB_ID:-$$}/log
+    mkdir -p ${CUDA_MPS_PIPE_DIRECTORY} ${CUDA_MPS_LOG_DIRECTORY}
+    if nvidia-cuda-mps-control -d >/dev/null 2>&1; then
+        MPS=1
+        if timeout 120 ${PY} -c "import torch; torch.zeros(1, device='cuda'); torch.cuda.synchronize()" >/dev/null 2>&1; then
+            MODE=mps
+        else
+            echo quit | timeout 30 nvidia-cuda-mps-control >/dev/null 2>&1; MPS=0; sleep 2
+        fi
+    fi
+    [ ${MODE} = mps ] || unset CUDA_MPS_PIPE_DIRECTORY CUDA_MPS_LOG_DIRECTORY
+fi
+if [ ${MODE} = plain ] && nvidia-smi --query-gpu=compute_mode --format=csv,noheader | grep -qi exclusive; then
+    echo "FATAL: GPU in exclusive-process mode and MPS did not start: stacked molecules cannot share it (serial would overrun --time)"; exit 1
+fi
+export SHARE_INFO="${MODE}, ${LANES} concurrent processes on the GPU"
+echo "sharing mode: ${SHARE_INFO}"
 
 run_mol() {  # $1 molecule: three packing_gen calls, then the check; returns the check's status
     local m=$1 D=${OUT_ROOT}/$1 zn z n rc t0 calls=""
@@ -118,7 +170,7 @@ run_mol() {  # $1 molecule: three packing_gen calls, then the check; returns the
         calls="${calls} ${z}:${n}:${rc}:$(( $(date +%s) - t0 ))"
         echo "[$(date '+%H:%M:%S')] ${m} Z=${z}: ${n} draws asked, exit ${rc}"
     done
-    ${PY} - ${D} ${m} ${IN}/${m}/conformer.xyz ${IN}/${m}/z_plan.json "${ZN}" ${calls} <<'PY' | tee ${D}/check.txt
+    timeout ${CHECK_TIMEOUT} ${PY} - ${D} ${m} ${IN}/${m}/conformer.xyz ${IN}/${m}/z_plan.json "${ZN}" ${calls} <<'PY' > ${D}/check.txt
 import hashlib, json, os, re, sys
 import numpy as np
 from ase.io import read
@@ -154,12 +206,29 @@ print(f"{'Z':>3s} {'draws asked':>12s} {'draws written':>14s} {'complete':>9s} {
       f"{'heavy-atom feature':>19s} {'wall (s)':>9s} {'verdict':>8s}")
 for r in rows:
     print(f"{r[0]:3d} {r[1]:12d} {r[2]:14d} {r[3]:9d} {r[4]:10d} {r[5]:>7s} {r[6]:>19s} {r[7]:9d} {r[8]:>8s}")
+print(f"GPU sharing during these calls: {os.environ.get('SHARE_INFO', '-')}; wall (s) includes waiting on the shared GPU.")
 sys.exit(0 if ok_all else 1)
 PY
-    return ${PIPESTATUS[0]}
+    local rc=$?
+    echo "[$(date '+%H:%M:%S')] ${m}: $(head -1 ${D}/check.txt 2>/dev/null || echo 'FAIL: no check.txt')"
+    return ${rc}
 }
 
-T0=$(date +%s); FAILED=""
-for m in ${MOL_LIST}; do run_mol ${m} || FAILED="${FAILED} ${m}"; done
-echo "end=$(date -Is) wall=$(( $(date +%s) - T0 )) s  molecules: ${MOL_LIST}  failed:${FAILED:- none}"
+# K molecules at once: lane l runs molecules l, l+LANES, ... in turn; every call and check inside is bounded by a timeout,
+# so each lane ends; Slurm's --time bounds the whole task
+T0=$(date +%s); L0=$(wc -l < ${GPUCSV}); PIDS=""
+for (( l = 0; l < LANES; l++ )); do
+    ( for (( i = l; i < NM; i += LANES )); do run_mol ${MOL_ARR[$i]}; done ) &
+    PIDS="${PIDS} $!"
+    sleep 5                               # stagger the checkpoint loads a little
+done
+wait ${PIDS}
+FAILED=""
+for m in ${MOL_LIST}; do grep -q '^PASS' ${OUT_ROOT}/${m}/check.txt 2>/dev/null || FAILED="${FAILED} ${m}"; done
+kill ${SMI} ${SMI2} 2>/dev/null; sleep 1
+echo "end=$(date -Is) wall=$(( $(date +%s) - T0 )) s  sharing: ${SHARE_INFO}  molecules: ${MOL_LIST}  failed:${FAILED:- none}"
+awk -F', *' -v l0=${L0} 'NR > 1 && $2 ~ /^[0-9]+$/ { a += $2; n++; if (NR > l0) { g += $2; m++ }; if ($3 > p) p = $3 }
+    END { if (n) printf "GPU utilisation (nvidia-smi, every 10 s): mean %.0f %% over the job (%d samples), %.0f %% during generation (%d samples); peak memory used %d MiB\n", a / n, n, (m ? g / m : 0), m, p
+          else print "GPU utilisation: no samples" }' ${GPUCSV}
+awk -F', *' 'NR > 1 && $2 ~ /^[0-9]+$/ { if ($2 > p[$1]) p[$1] = $2 } END { for (k in p) { n++; s = s " " p[k] }; printf "peak GPU memory per process (MiB, %d processes seen):%s\n", n, s }' ${APPCSV}
 [ -z "${FAILED}" ]

@@ -90,7 +90,7 @@ Per molecule, `/scratch/mk8347/data/crystal_datasets/day_bench/crystaf/small_dec
 - `logs/crystaf_z{2,4,8}.log`, `logs/status.txt`: the driver log and exit code for each Z;
 - `check.txt`.
 
-`gpu_<job>_<task>.csv` sits one level up, one file per task.
+`gpu_<job>_<task>.csv` sits one level up, one file per task: GPU utilisation and memory every 10 s. The job log ends with the task's mean utilisation.
 
 Back on the PC, per molecule (as in crystaf.sh):
 1. `protocol_p1gen collect clari <R>/z2,<R>/z4,<R>/z8 $D/crystaf`, with `<R>` = the transferred `p1gen/raw_crystaf`;
