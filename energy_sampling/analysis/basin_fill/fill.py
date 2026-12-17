@@ -41,7 +41,7 @@ from model import decode, fit, latent_ctx, make
 STEPS = ('iso', 'curv', 'qdraw', 'pcn', 'pcnl', 'drift', 'lang', 'mala', 'svgd', 'hess', 'exact')
 DEFAULTS = dict(shape='crystal', d=12, seed=0, ratio=40.0, model='gmm', step='pcn', parents='uniform', gamma=0.5,
                 budget=1024, round=64, n0=16, fit0=200, fit_steps=500, lr=2e-3, r_lo=0.05, r_hi=1.3, b_lo=0.1, b_hi=0.7,
-                eta=0.5, lam=1.0, kappa=0.0, init='min', init_n=256, bend=1.0, fit='mle', mh=1, window=10.0, n_eval=4096, n_qs=2048, fwd=64, clip=15.0, layers=4, hidden=32, K=4, out='')
+                eta=0.5, lam=1.0, kappa=0.0, score_w=1.0, init='min', init_n=256, bend=1.0, fit='mle', mh=1, window=10.0, n_eval=4096, n_qs=2048, fwd=64, clip=15.0, layers=4, hidden=32, K=4, out='')
 
 
 def unit(n, d, gen):
@@ -56,6 +56,8 @@ class Fill:
             raise ValueError(f"step {c['step']!r}: one of {STEPS}")
         if c['parents'] not in ('uniform', 'w', 'delta'):
             raise ValueError(f"parents {c['parents']!r}: uniform, w or delta")
+        if c['fit'] not in ('mle', 'tb', 'tbs', 'tbsw'):
+            raise ValueError(f"fit {c['fit']!r}: mle, tb, tbs or tbsw")
         if c['init'] not in ('min', 'half', 'narrow'):
             raise ValueError(f"init {c['init']!r}: min, half or narrow")
         self.L = Landscape(c['shape'], c['d'], c['seed'], c['ratio'], c['bend'])
@@ -376,7 +378,13 @@ class Fill:
         C = self.L.e_floor + self.c['clip']
         e = self.E[ok]
         lr_ = -torch.where(e > C, C + torch.log1p((e - C).clamp_min(0)), e)
-        self.opt, loss = fit(self.model, self.X[ok], lr_, steps, self.gen, lr=self.c['lr'], opt=self.opt)
+        kw = {}
+        if self.c['fit'] in ('tbs', 'tbsw'):   # plus score matching on the rows' forces (free with their energies), on rows
+            # below the compression; 'tbsw' measures the score error in q's own spread per direction (S^1/2), so the
+            # stiff directions (largest forces) do not dominate the loss
+            kw = dict(grad_r=self.L.grad_log_r(self.X[ok]), score_mask=e <= C, score_w=self.c['score_w'],
+                      metric=self._cov_q()[1] if self.c['fit'] == 'tbsw' else None)
+        self.opt, loss = fit(self.model, self.X[ok], lr_, steps, self.gen, lr=self.c['lr'], opt=self.opt, **kw)
         return loss
 
     @torch.no_grad()

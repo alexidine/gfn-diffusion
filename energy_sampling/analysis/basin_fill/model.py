@@ -184,10 +184,12 @@ def make(kind, d, seed, x0, layers=8, hidden=64, K=4):
     raise ValueError(kind)
 
 
-def fit(model, x, log_r, steps, gen, lr=2e-3, batch=1024, opt=None):
+def fit(model, x, log_r, steps, gen, lr=2e-3, batch=1024, opt=None, grad_r=None, score_mask=None, metric=None,
+        score_w=1.0):
     """Fit q to the rows. log_r given: the log-variance fit of log q to log R (TB-like). log_r None: maximum
-    likelihood on the rows (q = a density model of the store, no energies). Returns the optimizer (kept across rounds)
-    and the last loss."""
+    likelihood on the rows (q = a density model of the store, no energies). grad_r given (with log_r): add score
+    matching, score_w x mean over rows (score_mask) of |(grad log q - grad log R) M|^2, M = metric ([d, d]; None = I).
+    Returns the optimizer (kept across rounds) and the last loss."""
     opt = opt or torch.optim.Adam(model.parameters(), lr=lr)
     n = x.shape[0]
     loss = None
@@ -195,9 +197,21 @@ def fit(model, x, log_r, steps, gen, lr=2e-3, batch=1024, opt=None):
         i = torch.randint(0, n, (min(batch, n),), generator=gen) if n > batch else torch.arange(n)
         if log_r is None:
             loss = -model.log_q(x[i]).mean()
-        else:
+        elif grad_r is None:
             r = model.log_q(x[i]) - log_r[i]
             loss = ((r - r.mean()) ** 2).mean()
+        else:
+            xi = x[i].detach().clone().requires_grad_(True)
+            lq = model.log_q(xi)
+            r = lq - log_r[i]
+            loss = ((r - r.mean()) ** 2).mean()
+            gq, = torch.autograd.grad(lq.sum(), xi, create_graph=True)
+            dif = gq - grad_r[i]
+            if metric is not None:
+                dif = dif @ metric
+            m = score_mask[i] if score_mask is not None else torch.ones_like(r, dtype=torch.bool)
+            if bool(m.any()):
+                loss = loss + score_w * (dif[m] ** 2).sum(1).mean()
         opt.zero_grad()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 10.0)
