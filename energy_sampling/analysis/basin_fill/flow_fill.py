@@ -71,7 +71,7 @@ DEFAULTS = dict(kernel='prod', fit='mle', seed=0, device='cuda', start='', out='
                 init_copies=64, window=25.0, per_round=4, budget=256, fit_steps=25, fit_lr=1e-4, fit_batch=1024,
                 tb0_steps=500, l0=0.05, mala0=1.0, adapt_pow=0.6, ref_n=256, eval_n=4096,
                 model_draws=32768, checkpoints='0,16,32,64,128,256', duty=0.5,
-                dimer_p=1.0)
+                dimer_p=1.0, dimer_parent=0)
 
 # the start's settings: the target, the flow and the MLE phase (taken from the base config)
 START_EXTRA = ('mle_live', 'mle_max', 'mle_min', 'mle_lr', 'mle_ramp', 'mle_patience', 'mle_batch', 'mle_ema',
@@ -359,7 +359,8 @@ class FlowFill:
         handed down by dimer rotation (Henkelman & Jonsson 1999): a parent that carries a direction v uses it with
         probability dimer_p, else a uniform direction. The trial's force (free with its call) gives Hu ~ (grad E(x1) -
         grad E(x)) / r1, and one rotation step v' = u - (u.Hu / |Hu|^2) Hu (the Barzilai-Borwein short step; v' is
-        H-conjugate to u) turns the ray away from its stiff part; both children carry v' for their own future rays."""
+        H-conjugate to u) turns the ray away from its stiff part; both children carry v' for their own future rays
+        (dimer_parent 1: the parent too, so a re-drawn parent's rays rotate step by step)."""
         a, k = self.arm, int(self.c['per_round'])
         idx, lin = self.parents(k // 2)
         x = self.X[idx]
@@ -388,6 +389,8 @@ class FlowFill:
         v = torch.where(torch.isfinite(v).all(1, keepdim=True) & (v.norm(dim=1, keepdim=True) > 0),
                         v / v.norm(dim=1, keepdim=True).clamp_min(1e-300), u)
         self.add(torch.cat([x1, x2]), torch.cat([lin, lin]), v=torch.cat([v, v]))
+        if int(self.c['dimer_parent']):   # the parent keeps the rotated direction for its own next ray too
+            self.V[idx] = v
         self.dimer_used = getattr(self, 'dimer_used', 0) + int(use.sum())
         self.dimer_rays = getattr(self, 'dimer_rays', 0) + n
 
