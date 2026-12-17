@@ -70,7 +70,7 @@ STEP_BOUNDS = {'lat': (1e-4, 1.0), 'mala': (1e-5, 0.5)}   # latent l (base units
 DEFAULTS = dict(kernel='prod', fit='mle', seed=0, device='cuda', start='', out='', base_config='', make_start=0, calib=0,
                 init_copies=64, window=25.0, per_round=4, budget=256, fit_steps=25, fit_lr=1e-4, fit_batch=1024,
                 tb0_steps=500, l0=0.05, mala0=1.0, adapt_pow=0.6, ref_n=256, eval_n=4096,
-                model_draws=32768, checkpoints='0,16,32,64,128,256')
+                model_draws=32768, checkpoints='0,16,32,64,128,256', duty=0.5)
 
 # the start's settings: the target, the flow and the MLE phase (taken from the base config)
 START_EXTRA = ('mle_live', 'mle_max', 'mle_min', 'mle_lr', 'mle_ramp', 'mle_patience', 'mle_batch', 'mle_ema',
@@ -484,6 +484,15 @@ class FlowFill:
         return rec
 
     # ------------------------------------------------------------------ run
+    def pace(self, busy):
+        """GPU duty cap (2026-12-17: the machine hard-froze during an unpaced grid): after `busy` seconds of work,
+        sleep so that work is at most `duty` of wall time (duty >= 1: no pacing)."""
+        d = float(self.c['duty'])
+        if self.dev.type == 'cuda':
+            torch.cuda.synchronize(self.dev)
+        if 0 < d < 1:
+            time.sleep(busy * (1.0 / d - 1.0))
+
     def run(self):
         c = self.c
         os.makedirs(c['out'], exist_ok=True)
@@ -502,8 +511,10 @@ class FlowFill:
             f.write(json.dumps({**self.readout(0), 'wall_s': round(time.time() - t0, 1)}) + '\n')
         loss = None
         for r in range(1, rounds + 1):
+            tb = time.time()
             self.round()
             loss = self.fit_steps(int(c['fit_steps']))
+            self.pace(time.time() - tb)
             if r * per in cps:
                 f.write(json.dumps({**self.readout(r * per), 'loss': loss, 'wall_s': round(time.time() - t0, 1)}) + '\n')
         f.close()
