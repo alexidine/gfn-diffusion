@@ -12775,7 +12775,7 @@ class Modeller:
                               **self._reward_ramp_kwargs(cid))
 
     @torch.no_grad()
-    def log_xcond_metrics(self, eval_discretizer, sample_batch):
+    def log_xcond_metrics(self, eval_discretizer, sample_batch, test_batch=None):
         """
         Cross-conditional sharpening: are the per-condition distributions annealing into
         their own shapes, or settling into one shared basin wearing C labels?
@@ -12793,6 +12793,12 @@ class Modeller:
         A policy with an exact density (log_density; the NF) scores each cell once with
         eval/xcond.py::cross_condition_delta_exact and ignores k, which may be null; the
         SDE policy needs an even k and raises on k null.
+
+        THE MIXED MATRIX. Under an exact density, with test_batch (log_test_metrics' draws on the
+        held-out molecules) holding xcond_eval.heldout_conditions (default 16; 0 is off) distinct
+        molecules, one condition of each (space groups spread) joins the C training columns in one matrix: every draw, training and
+        held-out, scored under every column. xcond/* still reads the training sub-block (the matrix
+        it always read); eval/xcond.py::mixed_xcond_metrics adds xcond/mixed_* and the capture shares.
 
         Runs on evaluations whose step is a multiple of xcond_eval.every_n_evals eval
         periods (eval_cadence_fires); null or 0 is off.
@@ -12817,7 +12823,8 @@ class Modeller:
                                   getattr(self.args, 'eval_period', None)):
             return {}
 
-        from eval.xcond import cross_condition_delta, cross_condition_delta_exact, xcond_metrics
+        from eval.xcond import (cross_condition_delta, cross_condition_delta_exact, delta_exact_columns,
+                                mixed_xcond_metrics, spread_columns, xcond_metrics)
         C = int(getattr(cfg, 'conditions', 20))
         n = int(getattr(cfg, 'per_condition', 4))
         batch = sample_batch.to(self.device)
@@ -12834,26 +12841,61 @@ class Modeller:
         if len(first) < C:
             return {'xcond/skipped': 1.0}
         pick = torch.tensor(sorted(first.values())[:C], device=self.device)
+        # the mixed matrix (exact density only): H held-out conditions (test_molecules_path; one row of each of H
+        # distinct molecules of test_batch, space groups spread: eval/xcond.py::spread_columns) join the C training
+        # ones in one matrix. The training sub-block is the matrix the xcond/ keys above always read, so they keep
+        # their meaning; eval/xcond.py::mixed_xcond_metrics reads the split. Fewer than H distinct held-out molecules,
+        # or a held-out latent width unlike the training one: no mixed keys (a diagnostic never stops the run)
+        H = int(getattr(cfg, 'heldout_conditions', 16) or 0)
+        tcols = None
+        if exact and H > 0 and test_batch is not None and getattr(test_batch, 'condition_id', None) is not None:
+            tb = test_batch.to(self.device)
+            tcid = tb.condition_id.reshape(-1).cpu()
+            tmol = getattr(tb, 'mol_id', None)
+            tsg = getattr(tb, 'sg_ind', None)
+            tpick = spread_columns(tcid if tmol is None else torch.as_tensor(tmol).reshape(-1).cpu(),
+                                   torch.zeros_like(tcid) if tsg is None else torch.as_tensor(tsg).reshape(-1).cpu(),
+                                   H)
+            if tpick is not None:   # H distinct held-out MOLECULES, space groups spread (eval/xcond.py::spread_columns)
+                tcols = tb.subsample_new_batch(torch.tensor(tpick, device=self.device))
+
+        def draw(cb, m):
+            tile = torch.arange(m, device=self.device).repeat_interleave(n)
+            states, *_ = self.gfn_model.get_traj_fwd(
+                get_gfn_init_state(m * n, dim, self.device), eval_discretizer, None,
+                cb.conditions[tile], cb.subsample_new_batch(tile))
+            return states[:, -1]
 
         with torch.no_grad():
             cols = batch.subsample_new_batch(pick)
             cond_vec = cols.conditions
             dim = self._batch_latents(cols).shape[1]
-            tile = torch.arange(C, device=self.device).repeat_interleave(n)
-            states, *_ = self.gfn_model.get_traj_fwd(
-                get_gfn_init_state(C * n, dim, self.device), eval_discretizer, None,
-                cond_vec[tile], cols.subsample_new_batch(tile))
+            x = draw(cols, C)
             chunk_rows = int(getattr(cfg, 'chunk_rows', 2560))
-            if exact:
+            mixed = None
+            if tcols is not None and self._batch_latents(tcols).shape[1] != dim:
+                print(f'xcond: held-out conditions on latent width {self._batch_latents(tcols).shape[1]}, not {dim}: '
+                      f'no mixed matrix this evaluation', flush=True)
+                tcols = None
+            if exact and tcols is not None:
+                xs = torch.cat([x, draw(tcols, H)])
+                full = torch.cat([delta_exact_columns(self.gfn_model, cols, cond_vec, xs, chunk_rows=chunk_rows),
+                                  delta_exact_columns(self.gfn_model, tcols, tcols.conditions, xs,
+                                                      chunk_rows=chunk_rows)], dim=1)
+                delta = rep_a = rep_b = full[:C * n, :C]
+                mixed = mixed_xcond_metrics(full, C)
+            elif exact:
                 delta, rep_a, rep_b = cross_condition_delta_exact(
-                    self.gfn_model, cols, cond_vec, states[:, -1], chunk_rows=chunk_rows)
+                    self.gfn_model, cols, cond_vec, x, chunk_rows=chunk_rows)
             else:
                 delta, rep_a, rep_b = cross_condition_delta(
-                    self.gfn_model, cols, cond_vec, states[:, -1], eval_discretizer, int(k),
+                    self.gfn_model, cols, cond_vec, x, eval_discretizer, int(k),
                     chunk_rows=chunk_rows)
         out = xcond_metrics(delta, rep_a, rep_b,
                             worst_quantile=float(self.args.conditional_worst_quantile))
         out['xcond/skipped'] = 0.0
+        if mixed is not None:
+            out.update(mixed)
         return out
 
     #: per panel: (dataset attribute, metric prefix, seed offset)
@@ -12971,6 +13013,7 @@ class Modeller:
                                                         dataset=self.test_mol_dataset,
                                                         side_effects=False,
                                                         **({} if panel is None else {'panel': panel}))
+        self._xcond_test_batch = test_batch   # the mixed xcond matrix's held-out columns (_eval_readouts clears it)
         test_m = self._eval_conditional_stats(test_stats, self.args.fwd_loss_coeffs)
 
         metrics = {f'eval_test/{k}': v for k, v in test_m.items()}
@@ -14445,12 +14488,15 @@ class Modeller:
         self._merge_metrics(metrics, self.log_metrics(fwd_stats, bwd_stats, sample_batch),
                             'log_metrics')
         self._merge_metrics(metrics, self.bwd_heldout_readouts(eval_discretizer), 'bwd_heldout_readouts')
+        self._xcond_test_batch = None   # log_test_metrics' held-out draw batch: the mixed xcond matrix's columns
         if getattr(self, 'test_mol_dataset', None) is not None:
             self._merge_metrics(metrics, self.log_test_metrics(eval_discretizer, fwd_stats),
                                 'log_test_metrics')
         self._merge_metrics(metrics,
-                            self.log_xcond_metrics(eval_discretizer, sample_batch),
+                            self.log_xcond_metrics(eval_discretizer, sample_batch,
+                                                   test_batch=self._xcond_test_batch),
                             'log_xcond_metrics')
+        self._xcond_test_batch = None
         self._merge_metrics(metrics, self.log_zsg_panels(eval_discretizer), 'log_zsg_panels')
 
         self.times['eval_figs_start'] = time()

@@ -17,7 +17,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from eval.xcond import cross_condition_delta, cross_condition_delta_exact, xcond_metrics  # noqa: E402
+from eval.xcond import (cross_condition_delta, cross_condition_delta_exact, mixed_xcond_metrics,  # noqa: E402
+                        spread_columns, xcond_metrics)
 from models.gfn import GFN  # noqa: E402
 from test_nf_policy import flow_policy, gfn_config  # noqa: E402
 from train import Modeller  # noqa: E402
@@ -72,9 +73,9 @@ def test_exact_matrix_is_the_k_rollout_estimate_at_log_pb_zero():
         assert abs(m_got[key] - m_ref[key]) < 1e-4 * max(1.0, abs(m_ref[key])), key   # the matrices' rtol
 
 
-def _modeller(policy, k, step_ind=0, every_n_evals=1):
+def _modeller(policy, k, step_ind=0, every_n_evals=1, heldout=16):
     xc = SimpleNamespace(enabled=True, every_n_evals=every_n_evals, conditions=C, per_condition=PER, k=k,
-                         chunk_rows=7)
+                         chunk_rows=7, heldout_conditions=heldout)
     args = SimpleNamespace(xcond_eval=xc, eval_period=250, vector_conditioning=True,
                            conditional_worst_quantile=0.9)
     return SimpleNamespace(args=args, step_ind=step_ind, device='cpu', gfn_model=policy,
@@ -133,3 +134,77 @@ def test_fewer_distinct_conditions_than_columns_still_skips():
     batch = _Batch(torch.randn(C, COND_DIM)[order], order)
     assert Modeller.log_xcond_metrics(_modeller(flow_policy(True), None), lambda b: None, batch) == {
         'xcond/skipped': 1.0}
+
+
+@pytest.mark.parametrize('lift_t, lift_h', [(30.0, 30.0), (30.0, 12.0), (5.0, 25.0)])
+def test_mixed_lifts_recover_planted_group_lifts(lift_t, lift_h):
+    """mixed_xcond_metrics solves the two group lifts exactly from a matrix of row and column main effects plus a
+    lift on each row's own column, whatever the main effects; with equal lifts it is xcond_metrics' de-shrink."""
+    n_t, n_h, per = 5, 3, 4
+    Cm = n_t + n_h
+    g = torch.Generator().manual_seed(0)
+    own = torch.arange(Cm).repeat_interleave(per)
+    delta = (torch.randn(Cm * per, 1, generator=g, dtype=torch.float64) * 7
+             + torch.randn(1, Cm, generator=g, dtype=torch.float64) * 5)
+    delta[torch.arange(Cm * per), own] += torch.where(own < n_t, lift_t, lift_h).double()
+    m = mixed_xcond_metrics(delta, n_t)
+    assert abs(m['xcond/mixed_lift_train'] - lift_t) < 1e-9 and abs(m['xcond/mixed_lift_heldout'] - lift_h) < 1e-9
+    if lift_t == lift_h:
+        assert abs(xcond_metrics(delta, delta, delta)['xcond/diag_lift_nats'] - lift_t) < 1e-9
+    assert m['xcond/n_heldout_conditions'] == n_h
+
+
+def test_capture_counts_held_out_draws_read_as_training_conditions():
+    n_t, n_h, per = 2, 2, 1
+    delta = torch.zeros(4, 4, dtype=torch.float64)
+    delta[0, 0] = delta[1, 1] = 5.0          # training draws: own column wins
+    delta[2, 0] = 5.0                        # held-out draw 0: a training column wins
+    delta[3, 3] = 5.0                        # held-out draw 1: own column wins
+    m = mixed_xcond_metrics(delta, n_t)
+    assert m['xcond/heldout_captured_by_train'] == 0.5 and m['xcond/train_captured_by_heldout'] == 0.0
+    assert m['xcond/mixed_top1_train'] == 1.0 and m['xcond/mixed_top1_heldout'] == 0.5
+
+
+def test_held_out_conditions_join_the_matrix_and_leave_the_training_keys_alone():
+    """With test_batch holding enough distinct held-out conditions, log_xcond_metrics adds the mixed keys; the xcond/
+    keys still read the training sub-block (the same draws: the training columns are drawn first)."""
+    H = 2
+    pol = flow_policy(True, dead=(9,))
+    g = torch.Generator().manual_seed(3)
+    with torch.no_grad():
+        for p in pol.parameters():
+            p.add_(0.3 * torch.randn(p.shape, generator=g))
+    torch.manual_seed(5)
+    test = _Batch(torch.randn(H, COND_DIM), torch.arange(100, 100 + H))
+    torch.manual_seed(2)
+    base = Modeller.log_xcond_metrics(_modeller(pol, None, heldout=H), lambda b: None, _cols())
+    torch.manual_seed(2)
+    mixed = Modeller.log_xcond_metrics(_modeller(pol, None, heldout=H), lambda b: None, _cols(), test_batch=test)
+    new = set(mixed) - set(base)
+    assert new == {'xcond/mixed_lift_train', 'xcond/mixed_lift_heldout', 'xcond/mixed_lift_train_se',
+                   'xcond/mixed_lift_heldout_se', 'xcond/mixed_top1_train', 'xcond/mixed_top1_heldout',
+                   'xcond/heldout_captured_by_train', 'xcond/train_captured_by_heldout', 'xcond/n_heldout_conditions',
+                   'xcond/mixed_top1_chance', 'xcond/heldout_captured_chance'}
+    for key in base:
+        assert abs(mixed[key] - base[key]) < 1e-4 * max(1.0, abs(base[key])), key
+    # too few distinct held-out conditions, or the switch off: no mixed keys
+    torch.manual_seed(2)
+    assert set(Modeller.log_xcond_metrics(_modeller(pol, None, heldout=H + 1), lambda b: None, _cols(),
+                                          test_batch=test)) == set(base)
+    torch.manual_seed(2)
+    assert set(Modeller.log_xcond_metrics(_modeller(pol, None, heldout=0), lambda b: None, _cols(),
+                                          test_batch=test)) == set(base)
+
+
+def test_held_out_columns_spread_over_molecules_and_space_groups():
+    """The store route's held-out panel lists each molecule in every space group in turn, twice
+    (train.py::Modeller._store_heldout_panel): its first 16 distinct conditions would be 4 molecules. spread_columns
+    takes 16 distinct molecules, their space groups balanced; too few molecules -> None."""
+    n_mol, groups = 20, (0, 1, 2, 3)
+    mol = torch.arange(n_mol).repeat_interleave(2 * len(groups))
+    sg = torch.tensor(groups).repeat_interleave(2).repeat(n_mol)
+    pick = spread_columns(mol, sg, 16)
+    assert len({int(mol[i]) for i in pick}) == 16
+    counts = torch.bincount(sg[pick], minlength=4).tolist()
+    assert counts == [4, 4, 4, 4], counts
+    assert spread_columns(mol, sg, n_mol + 1) is None

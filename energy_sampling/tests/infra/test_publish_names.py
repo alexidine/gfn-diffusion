@@ -232,3 +232,15 @@ def test_config_diff_lists_only_the_settings_that_differ(tmp_path):
     run = tmp_path / 'run.yaml'
     run.write_text(text.replace(line, 'eval_period: 123', 1), encoding='utf-8')
     assert config_diff(run, canon) == {'eval_period': 123}
+
+
+def test_mixed_xcond_keys():
+    for k in ('xcond/mixed_lift_train', 'xcond/mixed_lift_heldout', 'xcond/mixed_top1_train',
+              'xcond/mixed_top1_heldout', 'xcond/heldout_captured_by_train'):
+        assert P.published_name(k) == k
+        assert P.publish({k: 1.0}) == {k: 1.0}
+    for k in ('xcond/mixed_lift_heldout_se', 'xcond/train_captured_by_heldout'):
+        assert P.publish({k: 1.0}) == {} and P.publish({k: 1.0}, detail=True) == {k: 1.0}
+    assert 'xcond/n_heldout_conditions' in P.CONFIG_KEYS and P.publish({'xcond/n_heldout_conditions': 16.0}) == {}
+    for k in ('xcond/mixed_top1_chance', 'xcond/heldout_captured_chance'):
+        assert k in P.CONFIG_KEYS and P.publish({k: 0.5}) == {}

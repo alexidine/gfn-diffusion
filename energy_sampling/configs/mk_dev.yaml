@@ -354,6 +354,7 @@ xcond_eval:                   # cross-conditional density matrix; fires inside e
   enabled: true               # inert unless one of {embedding,molecule,vector}_conditioning is set
   every_n_evals: 10           # runs on evals at steps that are multiples of every_n_evals * eval_period; null/0 = off
   conditions: 20              # matrix side C; needs C distinct condition_id in the eval batch or the pass skips
+  heldout_conditions: 16      # exact density + test_molecules_path: one condition each of this many held-out molecules joins the matrix (xcond/mixed_*); 0 = off
   per_condition: 4            # terminals rolled forward per condition; diagonal is averaged over C*per_condition cells
   k: 4                        # backward rollouts per cell, split into two replicates; must be even. SDE only; under model.kind nf one exact pass (k unread)
   chunk_rows: 2560            # rows per batched get_traj_bwd call over the C^2*per_condition*k grid

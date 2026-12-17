@@ -487,6 +487,65 @@ def capmle_arm(store, smiles, name, nf_over, steps=CAPMLE_STEPS):
     return cfg
 
 
+#: the capacity MLE continuations (--cap-mle-more, owner 2026-12-17: run the bottleneck arms and their control on until
+#: the held-out gap shows, past ~100k steps): a FULL load of each arm's own running checkpoint (weights, optimiser, weight
+#: average, step count and the stage clock, so the LR stays at its held 2.5e-5: no jump and no ramp) under the run name
+#: <arm>_more, the MLE stage cap raised to CAPMLE_MORE_STEPS, and the held-out molecules' stored crystals added
+#: (test_crystals_path: eval_bwd_test_random/ and eval_bwd_test_scaffold/, the scaffold split being the gap that opened
+#: by 100-135k steps in the dec13 study). fresh_on_switch: MLE reads file anchors only (as mle_more). Archives every
+#: LONG_RESUME_ARCHIVE steps (full checkpoints: /scratch is tight). Each arm also gets <arm>_more_resume.yaml
+#: (resume_of: a full load of the continuation's OWN running checkpoint) for a requeue after a wall cut or crash; the
+#: first sbatch refuses an arm whose continuation already has a running checkpoint (rerunning it from the source would
+#: overwrite that progress) and neither sbatch requeues itself.
+CAPMLE_MORE = ('capmle_ctl', 'capmle_bn8', 'capmle_bn32')
+CAPMLE_MORE_STEPS = 200000
+CAPMLE_MORE_WALL = '36:00:00'
+HELDOUT_STORE = f'{STORE}/store_heldout.pt'
+#: the continuation sbatch's extra preflight: the mixed xcond code, the held-out store file, and a source that is no
+#: longer being written (a running checkpoint is saved every 50 steps; one touched in the last 10 minutes is a live run)
+CAPMLE_MORE_PREFLIGHT = """if ! grep -q 'def mixed_xcond_metrics' ${WORKDIR}/eval/xcond.py; then
+    echo "FATAL: ${WORKDIR} lacks the mixed xcond matrix -- git pull gfn-diffusion" >&2; exit 1
+fi
+if [ ! -s @HELDOUT@ ]; then
+    echo "FATAL: no held-out store file @HELDOUT@ (test_crystals_path)" >&2; exit 1
+fi
+for ARM in ${GROUP}; do
+    SRC=$(awk '/^checkpoint_name:/{print $2}' ${ARMS}/${ARM}.yaml)
+@OWN_GUARD@    if [ -n "$(find ${CKDIR}/${SRC} -mmin -10 2>/dev/null)" ]; then
+        echo "FATAL: ${ARM}'s source ${CKDIR}/${SRC} was written in the last 10 minutes: its run is still going -- submit after it ends" >&2; exit 1
+    fi
+    echo "${ARM} source: $(ls -l --time-style=+%Y-%m-%dT%H:%M ${CKDIR}/${SRC} 2>/dev/null)"
+done
+"""
+
+
+def capmle_more(store, smiles, arm, steps=CAPMLE_MORE_STEPS):
+    cfg = capmle_arm(store, smiles, arm, CAPMLE_ARMS[arm], steps=steps)
+    first = cfg['protocols'][cfg['protocol']]['stages'][0]
+    assert first['max_steps'] == steps, first['max_steps']
+    assert cfg['test_crystals_path'] is None and cfg['test_molecules_path'], cfg['test_molecules_path']
+    cfg.update(run_name=f'{arm}_more', continue_from_checkpoint=False, load_weights_only=False,
+               checkpoint_name=running_name(HERE / f'{arm}.yaml'), warm_start_ignore_problem_keys=None,
+               test_crystals_path=HELDOUT_STORE)
+    cfg['buffers']['fresh_on_switch'] = True
+    cfg['archive_period'] = LONG_RESUME_ARCHIVE
+    return cfg
+
+
+#: the first continuation sbatch's guard: a continuation that already has its own running checkpoint is requeued with
+#: the resume sbatch, never rerun from the source
+CAPMLE_MORE_OWN_GUARD = """    RUN=$(awk '/^run_name:/{print $2}' ${ARMS}/${ARM}.yaml)
+    if ls ${CKDIR}/@TAG@_${RUN}_exp6-*_running.pt > /dev/null 2>&1; then
+        echo "FATAL: ${ARM} would restart run @TAG@_${RUN} from its source, but ${CKDIR} already holds its running checkpoint -- requeue with submit_@TAG@_capmle_more_resume.sbatch" >&2; exit 1
+    fi
+"""
+
+
+def no_requeue(text):
+    line = next(l for l in text.splitlines() if l.startswith('#SBATCH --array='))
+    return text.replace(line, line + '\n#SBATCH --no-requeue', 1)
+
+
 def resume_of(cfg, running):
     """The requeue twin of an arm: a full load of this run's own running checkpoint `running`, named, so a missing
     file raises at load (continue_from_checkpoint without a name starts fresh when no matching file is found)."""
@@ -606,8 +665,24 @@ if __name__ == '__main__':
                    'submit_exp6_dec11_<group>.sbatch per FORK_GROUPS), loading capall\'s start CAP_SOURCE')
     p.add_argument('--cap-mle', action='store_true', help='cluster: write the capacity MLE leg CAPMLE_ARMS '
                    '(capmle_*.yaml, submit_exp6_dec11_capmle.sbatch, wall CAPMLE_WALL), fresh MLE from scratch')
+    p.add_argument('--cap-mle-more', action='store_true', help='cluster: write the capacity MLE continuations CAPMLE_MORE '
+                   '(<arm>_more.yaml, submit_exp6_dec11_capmle_more.sbatch, wall CAPMLE_MORE_WALL), each a full load '
+                   'of its arm\'s running checkpoint')
     a = p.parse_args()
-    if a.cap_mle:
+    if a.cap_mle_more:
+        names = [f'{arm}_more' for arm in CAPMLE_MORE]
+        for arm in CAPMLE_MORE:
+            cfg = capmle_more(STORE, SMILES, arm)
+            write(cfg, name=f'{arm}_more')
+            write(resume_of(cfg, running_name(HERE / f'{arm}_more.yaml')), name=f'{arm}_more_resume')
+        pre = CAPMLE_MORE_PREFLIGHT.replace('@HELDOUT@', HELDOUT_STORE)
+        for suffix, arms, guard in (('', names, CAPMLE_MORE_OWN_GUARD.replace('@TAG@', TAG)),
+                                    ('_resume', [f'{n}_resume' for n in names], '')):
+            (HERE / f'submit_{TAG}_capmle_more{suffix}.sbatch').write_text(
+                no_requeue(walled(sbatch(arms, pre.replace('@OWN_GUARD@', guard)), CAPMLE_MORE_WALL, RAM_GB)),
+                encoding='utf-8', newline='\n')
+        print(f'{", ".join(names)} (+ _resume) and submit_{TAG}_capmle_more[_resume].sbatch in {HERE}')
+    elif a.cap_mle:
         for name, over in CAPMLE_ARMS.items():
             write(capmle_arm(STORE, SMILES, name, over), name=name)
         assert sorted(sum(CAPMLE_GROUPS.values(), [])) == sorted(CAPMLE_ARMS), CAPMLE_GROUPS

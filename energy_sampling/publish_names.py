@@ -153,11 +153,15 @@ RULES = (
     (r'eval/pool_(.+)', DETAIL, r'store/eval_pool_\1'),
     (r'live_kernel/(.+)', DETAIL, r'store/live_kernel_\1'),
     # ---- level 3: cross-condition scoring (xcond/)
-    (r'xcond/(accuracy_chance|logpost_chance|n_conditions|n_per_condition|skipped)', DROP, None),   # CONFIG_KEYS
+    (r'xcond/(accuracy_chance|logpost_chance|n_conditions|n_per_condition|n_heldout_conditions|mixed_top1_chance|heldout_captured_chance|skipped)', DROP, None),   # CONFIG_KEYS
     (r'xcond/accuracy', RENAME, 'xcond/own_cond_top1'),
     (r'xcond/diag_lift_nats', RENAME, 'xcond/own_cond_lift'),
     (r'xcond/diag_lift_(se|worst)', RENAME, r'xcond/own_cond_lift_\1'),
     (r'xcond/interaction_frac', RENAME, 'xcond/cond_dependence_frac'),
+    # the mixed training + held-out matrix (eval/xcond.py::mixed_xcond_metrics); its _se and the train-side capture
+    # share fall to the detail switch below
+    (r'xcond/mixed_(lift|top1)_(train|heldout)', RENAME, r'xcond/mixed_\1_\2'),
+    (r'xcond/heldout_captured_by_train', RENAME, 'xcond/heldout_captured_by_train'),
     (r'xcond/(.+)', DETAIL, r'xcond/\1'),
     # ---- level 3: figures that repeat another or are not read
     (r'(Forward|Backward) TB Residual vs R|(Forward|Backward) VG Error|Sample Scatter|Crystal Log Temperature'
@@ -207,7 +211,8 @@ _COMPILED = tuple((re.compile(p + r'\Z'), action, target) for p, action, target 
 #: readout settings that cannot move within a run (owner, 2026-12-15): Modeller._log_metrics writes them to the run
 #: config when their value changes, and they are not published as series (RULES drops them)
 CONFIG_KEYS = frozenset({'xcond/accuracy_chance', 'xcond/logpost_chance', 'xcond/n_conditions',
-                         'xcond/n_per_condition', 'xcond/skipped'})
+                         'xcond/n_per_condition', 'xcond/n_heldout_conditions',
+                         'xcond/mixed_top1_chance', 'xcond/heldout_captured_chance', 'xcond/skipped'})
 
 #: the topline section (owner, 2026-12-14): top/<name> is a copy of the first of its writer keys the report holds (each
 #: also published in its own section); train.py::eval_gaps writes top/fwd_z_gap and top/J_b_minus_J_f itself

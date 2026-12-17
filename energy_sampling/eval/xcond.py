@@ -89,9 +89,19 @@ def cross_condition_delta_exact(model, cond_batch, cond_vectors, latents, chunk_
 
     Arguments and layout as cross_condition_delta.
     """
-    dev = latents.device
     N, C = latents.shape[0], cond_vectors.shape[0]
     assert N % C == 0, f'{N} terminals is not a whole number of blocks of {C} conditions'
+    delta = delta_exact_columns(model, cond_batch, cond_vectors, latents, chunk_rows=chunk_rows)
+    return delta, delta, delta
+
+
+@torch.no_grad()
+def delta_exact_columns(model, cond_batch, cond_vectors, latents, chunk_rows: int = 1024):
+    """[N, C] float64 log q(x_i | c_j) of any N terminals under the C columns of cond_batch, one exact pass per cell
+    (cross_condition_delta_exact's grid without its square-matrix layout: the terminals need not have been drawn
+    under these columns). log_xcond_metrics' mixed matrix calls it once per column set."""
+    dev = latents.device
+    N, C = latents.shape[0], cond_vectors.shape[0]
 
     # flat grid of (terminal, column)
     t_idx = torch.arange(N, device=dev).repeat_interleave(C)
@@ -104,8 +114,71 @@ def cross_condition_delta_exact(model, cond_batch, cond_vectors, latents, chunk_
         cols = c_idx[s:e]
         log_q[s:e] = model.log_density(latents[t_idx[s:e]], cond_vectors[cols],
                                        cond_batch.subsample_new_batch(cols)).reshape(-1)
-    delta = log_q.view(N, C).double()
-    return delta, delta, delta
+    return log_q.view(N, C).double()
+
+
+def spread_columns(mol, sg, k: int):
+    """Row indices of k columns over k DISTINCT molecules (first appearance order), each taking the row of its molecule
+    whose space group is the least used so far among the picks (ties to the earlier row); fewer than k distinct
+    molecules -> None. The store route's held-out panel lists each molecule in every space group in turn
+    (train.py::Modeller._store_heldout_panel), so its first k distinct conditions are k / n_sg molecules: this spreads the
+    held-out columns over molecules as the training columns (random molecules, uniform space group) already are."""
+    mol, sg = [int(v) for v in mol], [int(v) for v in sg]
+    rows_of = {}
+    for i, m in enumerate(mol):
+        rows_of.setdefault(m, []).append(i)
+    if len(rows_of) < k:
+        return None
+    used, pick = {}, []
+    for m in list(rows_of)[:k]:
+        i = min(rows_of[m], key=lambda r: (used.get(sg[r], 0), r))
+        used[sg[i]] = used.get(sg[i], 0) + 1
+        pick.append(i)
+    return pick
+
+
+def mixed_xcond_metrics(delta, n_train: int):
+    """The mixed matrix's split readouts. delta [N, C] condition-major (N = C * per_cond): its first n_train columns
+    are training conditions and the rest held-out ones (molecules never trained on), each row a draw under its own
+    column, every draw scored under every column, so both groups' lifts are read against one pool of competitors.
+
+    LIFT PER GROUP, EXACT UNDER A PLANTED LIFT. Model the matrix as main effects plus a lift L_g on the diagonal of
+    the rows of group g (train t, held-out h). Removing the row and column means leaves, on a group-g diagonal cell,
+    I_g = L_g (1 - 2/C) + (C_t L_t + C_h L_h) / C^2. The two group means of the diagonal interaction give two linear
+    equations in (L_t, L_h), solved here; with L_t = L_h this is xcond_metrics' de-shrink by 1 / (1 - 1/C). The
+    standard errors take that de-shrink alone (the cross term moves the mean, not the row-to-row spread).
+
+    CAPTURE. The share of held-out draws whose highest-scoring column is a TRAINING condition: the model reading a
+    new molecule as one it trained on. Its comparator is the train draws' share captured by a held-out column."""
+    N, C = delta.shape
+    per = N // C
+    n_h = C - n_train
+    assert n_train >= 1 and n_h >= 1 and per * C == N, (N, C, n_train)
+    own = torch.arange(C, device=delta.device).repeat_interleave(per)
+    rows = torch.arange(N, device=delta.device)
+    gm = delta.mean()
+    inter = delta - delta.mean(1, keepdim=True) - delta.mean(0, keepdim=True) + gm
+    diag = inter[rows, own]
+    is_t = own < n_train
+    i_t, i_h = diag[is_t].mean(), diag[~is_t].mean()
+    a, b_t, b_h = 1.0 - 2.0 / C, n_train / C ** 2, n_h / C ** 2
+    det = (a + b_t) * (a + b_h) - b_t * b_h
+    lift_t = ((a + b_h) * i_t - b_h * i_h) / det
+    lift_h = ((a + b_t) * i_h - b_t * i_t) / det
+    deshrink = 1.0 / (1.0 - 1.0 / C)
+    pred = delta.argmax(1)
+    out = {'xcond/mixed_lift_train': lift_t.item(), 'xcond/mixed_lift_heldout': lift_h.item()}
+    for name, m in (('train', is_t), ('heldout', ~is_t)):
+        out[f'xcond/mixed_lift_{name}_se'] = (diag[m].std() * deshrink / max(int(m.sum()) ** 0.5, 1.0)).item()
+        out[f'xcond/mixed_top1_{name}'] = (pred[m] == own[m]).double().mean().item()
+    out['xcond/heldout_captured_by_train'] = (pred[~is_t] < n_train).double().mean().item()
+    out['xcond/train_captured_by_heldout'] = (pred[is_t] >= n_train).double().mean().item()
+    out['xcond/n_heldout_conditions'] = float(n_h)
+    # chance levels (run constants, so CONFIG_KEYS): top1 over all C columns; a held-out draw's best column falls in the
+    # training group by chance n_train / C, a training draw's in the held-out group by n_h / C
+    out['xcond/mixed_top1_chance'] = 1.0 / C
+    out['xcond/heldout_captured_chance'] = n_train / C
+    return out
 
 
 def xcond_metrics(delta, rep_a, rep_b, worst_quantile: float = 0.9):
