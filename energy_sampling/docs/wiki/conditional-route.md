@@ -69,7 +69,7 @@ In the canonical config's `conditional_vargrad` protocol, `var_conditioning` put
 
 ## Owner choices
 
-*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
+- Priorities, 2026-12-17, owner: fitting the training molecules is the sine qua non; held-out molecule performance can be addressed by other means. The fit on held-out crystals of training molecules (`gap/nll_unseen_crystals_minus_train`, the `eval_bwd_heldout/` set) is read as generalising the per-condition distributions correctly over the condition set. Reason given: each condition is sparsely populated.
 
 ## Config keys
 
