@@ -5805,7 +5805,10 @@ class Modeller:
         with (wandb.init(project="GFN Energy",
                          config=flatten_wandb_params(self.args),
                          name=self.run_name,
-                         tags=[self.args.tag] + (['smoke'] if getattr(self.args, 'smoke', False) else []))):
+                         tags=[self.args.tag] + (['smoke'] if getattr(self.args, 'smoke', False) else []),
+                         # wandb's default start-up timeout is 90 s; cluster jobs timed out there on 2026-12-16
+                         # (wandb 'ingestion delayed'). WANDB_INIT_TIMEOUT (seconds) overrides
+                         settings=wandb.Settings(init_timeout=float(os.environ.get('WANDB_INIT_TIMEOUT', 600))))):
             self.times['initialization_start'] = time()
             if type(self) is Modeller:
                 self._publish_config_diff()
