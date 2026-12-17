@@ -21,7 +21,8 @@ free here as for an MLIP, and marked where used):
 On-policy rows: each round fwd draws from q are scored and trained on (TB's forward rollouts; without them a
 log-variance fit on stored rows alone can park q's mass off the rows), the same count in every arm, counted apart from
 the kick budget (calls_fwd); they are never parents.
-Parents: 'uniform' over in-window store rows, or 'w' with probability proportional to w^gamma (w = R / q now).
+Parents: 'uniform' over in-window store rows, or 'w' with probability proportional to w^gamma (w = R / q now; with
+fit 'mle' that favours rows where the store is thin relative to R).
 Every child is stored; children above the window (floor + window kT) or non-finite are stored but never parents and
 never trained on (production stores them undrawn).
 Termination: every loop is bounded by the call budget; each round spends at least one call."""
@@ -79,6 +80,13 @@ class Fill:
         lr_g = self.L.log_p(self.xw) - g_.log_prob(self.xw)
         self.ng = lr_g > float(torch.quantile(lr_g, 0.75))
         self.pool = pool[self.L.energy(pool) <= self.top]
+        # absolute island readout: fixed radii from an exact in-window store of the full budget's size, so a small
+        # early store cannot pass by being compared with an equally small exact store
+        ewf = self.xw @ self.W
+        pf = torch.cdist(ewf, self.pool[:c['budget']] @ self.W).min(1).values
+        self.r_abs, self.r_abs_t = pf.median(), pf[self.tail].median()
+        self.isl_ref = float((pf <= self.r_abs).double().mean())
+        self.isl_ref_t = float((pf[self.tail] <= self.r_abs_t).double().mean())
         self.p_lobe = float(self.in_lobe(self.xe).double().mean()) if len(self.L.comps) > 1 else None
         self.r_th = float(torch.sqrt((self.L.s ** 2).sum()))   # the basin's thermal radius scale (kick radii unit)
         self.calls = 0
@@ -278,13 +286,15 @@ class Fill:
         cov_tail = float((dn[self.tail] <= rt).double().mean() / (pn[self.tail] <= rt).double().mean()) if hp >= 30 \
             else float('nan')
         cov = float((dn <= pn.median()).double().mean() / 0.5)
+        island = float((dn <= self.r_abs).double().mean()) / self.isl_ref          # 1 = a full-budget exact store
+        island_t = float((dn[self.tail] <= self.r_abs_t).double().mean()) / self.isl_ref_t
         rg = pn[self.ng].median()
         hg = int((pn[self.ng] <= rg).sum())
         cov_ng = float((dn[self.ng] <= rg).double().mean() / (pn[self.ng] <= rg).double().mean()) if hg >= 30 \
             else float('nan')
         xs = self.model.sample(c['n_qs'], self.gen)
         es = self.L.energy(xs)
-        rec = dict(calls=self.calls, calls_fwd=self.calls_fwd, rows=n, kept=int(Xk.shape[0]), acc=getattr(self, 'n_acc', None), kl=kl, cov=cov, cov90=cov90, cov_tail=cov_tail, cov_ng=cov_ng, waste=self.wasted / max(self.calls, 1),
+        rec = dict(calls=self.calls, calls_fwd=self.calls_fwd, rows=n, kept=int(Xk.shape[0]), acc=getattr(self, 'n_acc', None), kl=kl, cov=cov, cov90=cov90, cov_tail=cov_tail, cov_ng=cov_ng, island=island, island_t=island_t, waste=self.wasted / max(self.calls, 1),
                    qwin=float((es <= self.top).double().mean()), pwin=self.pwin, loss=loss)
         if self.p_lobe is not None:
             rec['q_lobe'] = float(self.in_lobe(xs).double().mean())
@@ -310,7 +320,9 @@ class Fill:
             loss = self.refit(c['fit_steps'])
             self.read(loss)
         thr = lambda t: next((r['calls'] for r in self.recs if r['kl'] <= t), None)
-        summ = dict(cfg=c, final=self.recs[-1], calls_kl1=thr(1.0), calls_kl03=thr(0.3), wall_s=round(time.time() - t0, 1),
+        isl = lambda t: next((r['calls'] for r in self.recs if r['island'] >= t and r['island_t'] >= t), None)
+        summ = dict(cfg=c, final=self.recs[-1], calls_kl1=thr(1.0), calls_kl03=thr(0.3), calls_island05=isl(0.5),
+                    calls_island08=isl(0.8), wall_s=round(time.time() - t0, 1),
                     log_z=self.L.log_z, e_floor=self.L.e_floor)
         if c['out']:
             os.makedirs(os.path.dirname(c['out']) or '.', exist_ok=True)
