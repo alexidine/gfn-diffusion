@@ -94,8 +94,12 @@ so the kick sizes each direction from its measured curvature without any metric.
 
 **Why MALA failed here when it won in the single-basin toy.** It is working as designed: its step settled at 1.3-1.5
 sigma_min with 59% acceptance. That step is set by the stiffest axes, about 1 sigma_min wide, while the widest axes are
-up to 25 sigma_min. A diffusive walk over 64 generations covers about sqrt(64) x 1.4, or roughly 11 sigma_min, along a
-25-sigma_min axis. The single-basin MALA was a different arm:
+up to 25 sigma_min. MALA also gets very few successive steps. Parents are drawn uniformly from a growing store that
+starts with 65 rows per basin, so a row's expected depth (steps from the starting store) is about
+ln((65 + 256) / 65), roughly 1.6, not 64. (Correction 2026-12-17, from an outside review: the first version of this note
+assumed 64 generations. The depth estimate is analytic; parent links are not logged.) A diffusive kernel can make only
+one or two steps from the core. A kernel that reaches the thermal shell in one jump can fill it, and prod's second
+point does exactly that. The single-basin MALA was a different arm:
 - its step shape was q's covariance, i.e. preconditioned;
 - its basins were milder, about 6:1 in width.
 
