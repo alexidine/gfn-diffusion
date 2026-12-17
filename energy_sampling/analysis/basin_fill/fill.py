@@ -1,4 +1,5 @@
-"""Basin-fill loop (owner 2026-12-16): start from one anchor at the basin minimum, fit an exact-density model to the
+"""Basin-fill loop (owner 2026-12-16; fit 'mle' per owner the same day: q is a maximum-likelihood density model of
+the store, "update the model with MLE only", so q says where the store already is and R where it should be): start from one anchor at the basin minimum, fit an exact-density model to the
 store, draw children from a subsample of anchors with one MC step type, score them (one energy call each), add them to
 the store, promote every in-window child to an anchor, refit, repeat until the call budget is spent. Readouts against
 the landscape's exact truth after every round.
@@ -39,7 +40,7 @@ from model import decode, fit, latent_ctx, make
 STEPS = ('iso', 'curv', 'qdraw', 'pcn', 'pcnl', 'drift', 'hess', 'exact')
 DEFAULTS = dict(shape='crystal', d=12, seed=0, ratio=40.0, model='gmm', step='pcn', parents='uniform', gamma=0.5,
                 budget=1024, round=64, n0=16, fit0=200, fit_steps=500, lr=2e-3, r_lo=0.05, r_hi=1.3, b_lo=0.1, b_hi=0.7,
-                eta=0.5, bend=1.0, window=10.0, n_eval=4096, n_qs=2048, fwd=64, clip=15.0, layers=4, hidden=32, K=4, out='')
+                eta=0.5, bend=1.0, fit='mle', mh=1, window=10.0, n_eval=4096, n_qs=2048, fwd=64, clip=15.0, layers=4, hidden=32, K=4, out='')
 
 
 def unit(n, d, gen):
@@ -86,6 +87,7 @@ class Fill:
         x0 = torch.zeros(1, c['d'], dtype=DT)
         self.X, self.E = x0, self.L.energy(x0)
         self.fwd_row = torch.zeros(1, dtype=torch.bool)   # on-policy rows: trained on, never parents
+        self.no_parent = torch.zeros(1, dtype=torch.bool)  # walker proposals the accept test refused: stored, never parents
         self.calls_anchor0 = 0                                                       # the starting minimum is given
         self.opt = None
         self.model = None
@@ -105,12 +107,13 @@ class Fill:
             self.wasted += int((~torch.isfinite(e) | (e > self.top)).sum())
             self.calls += x.shape[0]
         self.fwd_row = torch.cat([self.fwd_row, torch.full((x.shape[0],), fwd)])
+        self.no_parent = torch.cat([self.no_parent, torch.zeros(x.shape[0], dtype=torch.bool)])
         self.X = torch.cat([self.X, x])
         self.E = torch.cat([self.E, torch.where(torch.isfinite(e), e, torch.full_like(e, float('inf')))])
         return e
 
     def eligible(self):
-        return (torch.isfinite(self.E) & (self.E <= self.top) & ~self.fwd_row).nonzero().flatten()
+        return (torch.isfinite(self.E) & (self.E <= self.top) & ~self.fwd_row & ~self.no_parent).nonzero().flatten()
 
     def parents(self, n):
         el = self.eligible()
@@ -215,15 +218,30 @@ class Fill:
         if s == 'qdraw':
             self.add(self.model.sample(k, self.gen))
             return k
-        a = self.X[self.parents(k)]
+        pi = self.parents(k)
+        a = self.X[pi]
         x = {'iso': lambda: self.kick_iso(a), 'pcn': lambda: self.latent_step(a, False),
              'pcnl': lambda: self.latent_step(a, True), 'drift': lambda: self.drift_step(a),
              'hess': lambda: self.hess_step(a)}[s]()
-        self.add(x)
+        n0 = self.X.shape[0]
+        e = self.add(x)
+        if s in ('pcn', 'pcnl') and self.c['mh']:   # Metropolis on w = R / q: pCN keeps q, so accepting with
+            # min(1, w' / w) targets q w = R; every proposal is stored (one call each), only accepted ones become parents
+            with torch.no_grad():
+                lw_new = -e - self.model.log_q(x)
+                lw_old = -self.E[pi] - self.model.log_q(a)
+            acc = torch.log(torch.rand(k, dtype=DT, generator=self.gen)) < (lw_new - lw_old)
+            self.no_parent[n0:] = ~acc
+            self.n_acc = getattr(self, 'n_acc', 0) + int(acc.sum())
         return k
 
     # ------------------------------------------------------------------ fit and read
     def refit(self, steps):
+        if self.c['fit'] == 'mle':   # owner 2026-12-16: q is a maximum-likelihood density model of the store's
+            # in-window rows only (no energies, no on-policy rows): it says where the store already is
+            ok = torch.isfinite(self.E) & (self.E <= self.top) & ~self.fwd_row
+            self.opt, loss = fit(self.model, self.X[ok], None, steps, self.gen, lr=self.c['lr'], opt=self.opt)
+            return loss
         # stored children above the window are stored undrawn (as production); on-policy rows are always trained on,
         # energies above floor + clip log-compressed (C + log(1 + E - C): still rising, so q is pushed off high ground;
         # a flat clip made a plateau that the log-variance fit filled)
@@ -266,7 +284,7 @@ class Fill:
             else float('nan')
         xs = self.model.sample(c['n_qs'], self.gen)
         es = self.L.energy(xs)
-        rec = dict(calls=self.calls, calls_fwd=self.calls_fwd, rows=n, kept=int(Xk.shape[0]), kl=kl, cov=cov, cov90=cov90, cov_tail=cov_tail, cov_ng=cov_ng, waste=self.wasted / max(self.calls, 1),
+        rec = dict(calls=self.calls, calls_fwd=self.calls_fwd, rows=n, kept=int(Xk.shape[0]), acc=getattr(self, 'n_acc', None), kl=kl, cov=cov, cov90=cov90, cov_tail=cov_tail, cov_ng=cov_ng, waste=self.wasted / max(self.calls, 1),
                    qwin=float((es <= self.top).double().mean()), pwin=self.pwin, loss=loss)
         if self.p_lobe is not None:
             rec['q_lobe'] = float(self.in_lobe(xs).double().mean())
@@ -286,7 +304,7 @@ class Fill:
         self.read(loss)
         rounds = -(-(c['budget'] - c['n0']) // c['round'])
         for _ in range(rounds):   # a fixed round count for every arm (curv's rays may spend a few calls less)
-            if c['fwd'] > 0:   # on-policy draws, as TB's forward rollouts: same count in every arm, own call count
+            if c['fwd'] > 0 and c['fit'] != 'mle':   # on-policy draws, as TB's forward rollouts: same count in every arm, own call count
                 self.add(self.model.sample(c['fwd'], self.gen), fwd=True)
             self.spend(max(1, min(c['round'], c['budget'] - self.calls)))
             loss = self.refit(c['fit_steps'])

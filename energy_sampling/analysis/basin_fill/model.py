@@ -122,14 +122,17 @@ class GMM(nn.Module):
         self.off = nn.Parameter(torch.zeros(K, d, d, dtype=DT))
         self.logit = nn.Parameter(torch.zeros(K, dtype=DT))
 
+    sd_min = 1e-2   # a floor on each component's diagonal scale (MLE on clustered rows must not collapse a component)
+
     def Ls(self):
-        return torch.tril(self.off, -1) + torch.diag_embed(torch.exp(self.log_diag))
+        return torch.tril(self.off, -1) + torch.diag_embed(torch.exp(self.log_diag).clamp_min(self.sd_min))
 
     def comp_logp(self, x):
         L = self.Ls()
         diff = (x[:, None, :] - self.mu[None]).unsqueeze(-1)                       # [n, K, d, 1]
         z = torch.linalg.solve_triangular(L[None].expand(x.shape[0], -1, -1, -1), diff, upper=False).squeeze(-1)
-        return (-0.5 * (z * z).sum(-1) - 0.5 * self.d * math.log(2 * math.pi) - self.log_diag.sum(-1)[None]
+        return (-0.5 * (z * z).sum(-1) - 0.5 * self.d * math.log(2 * math.pi)
+                - torch.log(torch.diagonal(L, dim1=-2, dim2=-1)).sum(-1)[None]
                 + torch.log_softmax(self.logit, 0)[None]), z
 
     def log_q(self, x):
@@ -182,15 +185,19 @@ def make(kind, d, seed, x0, layers=8, hidden=64, K=4):
 
 
 def fit(model, x, log_r, steps, gen, lr=2e-3, batch=1024, opt=None):
-    """Log-variance fit of log q to log R on the rows (x, log_r). Returns the optimizer (kept across rounds) and the
-    last loss."""
+    """Fit q to the rows. log_r given: the log-variance fit of log q to log R (TB-like). log_r None: maximum
+    likelihood on the rows (q = a density model of the store, no energies). Returns the optimizer (kept across rounds)
+    and the last loss."""
     opt = opt or torch.optim.Adam(model.parameters(), lr=lr)
     n = x.shape[0]
     loss = None
     for _ in range(steps):
         i = torch.randint(0, n, (min(batch, n),), generator=gen) if n > batch else torch.arange(n)
-        r = model.log_q(x[i]) - log_r[i]
-        loss = ((r - r.mean()) ** 2).mean()
+        if log_r is None:
+            loss = -model.log_q(x[i]).mean()
+        else:
+            r = model.log_q(x[i]) - log_r[i]
+            loss = ((r - r.mean()) ** 2).mean()
         opt.zero_grad()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 10.0)

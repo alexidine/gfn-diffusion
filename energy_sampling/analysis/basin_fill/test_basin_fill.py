@@ -53,9 +53,9 @@ def test_budget_accounting_and_parents(step):
     f = Fill(dict(d=4, step=step, budget=48, round=16, n0=8, fit0=50, fit_steps=20, fwd=8, n_eval=256, n_qs=256))
     s = f.run()
     assert 48 - 3 <= f.calls <= 48 + 3   # curv: whole rays of 2-3 calls
-    assert f.calls_fwd == 8 * (len(f.recs) - 1)
+    assert f.calls_fwd == 0   # default fit 'mle': q is fit to the store alone, no on-policy draws
     el = f.eligible()
-    assert not bool(f.fwd_row[el].any()) and bool((f.E[el] <= f.top).all())
+    assert not bool(f.fwd_row[el].any()) and not bool(f.no_parent[el].any()) and bool((f.E[el] <= f.top).all())
     assert s['final']['calls'] == f.calls and len(f.recs) >= 3
 
 
@@ -89,3 +89,17 @@ def test_kick_parity_with_production():
     assert torch.allclose(kp.thermal_eps(torch.full((3,), 12.0), torch.tensor([1.0, 5.0, 9.0]), g1)[0],
                           pk.thermal_eps(torch.full((3,), 12.0), torch.tensor([1.0, 5.0, 9.0]), g2)[0])
     assert (kp.CURV_CAP, kp.CURV_MIN_ROOM) == (pk.CURV_CAP, pk.CURV_MIN_ROOM)
+
+
+def test_tb_fit_counts_on_policy_draws_apart():
+    f = Fill(dict(d=4, step='iso', fit='tb', budget=48, round=16, n0=8, fit0=50, fit_steps=20, fwd=8, n_eval=256,
+                  n_qs=256))
+    f.run()
+    assert f.calls_fwd == 8 * (len(f.recs) - 1) and 45 <= f.calls <= 51
+
+
+def test_mh_refused_proposals_are_stored_but_never_parents():
+    f = Fill(dict(d=4, step='pcn', budget=80, round=16, n0=8, fit0=50, fit_steps=20, n_eval=256, n_qs=256))
+    f.run()
+    assert f.calls == 80 and 0 < f.n_acc < 72
+    assert int(f.no_parent.sum()) == 72 - f.n_acc
