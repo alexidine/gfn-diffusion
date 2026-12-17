@@ -78,6 +78,7 @@ max_lr: null                 # hard ceiling on every group's rate, applied AFTER
 weight_decay: 1.0e-4
 use_weight_decay: false
 weight_decay_kind: l2        # l2: Adam, weight_decay x w added to the gradient (Z head included); decoupled: AdamW on the policy, w shrinks by lr x weight_decay per step, Z head none
+optimizer: adam              # adam: torch Adam/AdamW on every optimizer; soap: soap_optim.SOAP on the policy optimizers (fwd/bwd/replay/fused), settings in a `soap` block; schedule_free: schedulefree_adamw.AdamWScheduleFree on the policy optimizers, evaluations and checkpoints read its average x, bwd stages and model.kind nf only, ema_decay null. The Z head's flow optimizer stays torch Adam
 # ============================================================================
 # CONVERGENCE / EXIT CRITERION -- rate of improvement, not slope.
 # PUBLISHED AND NOT CONSUMED unless a stage names `gates/progress_done` in its

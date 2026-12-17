@@ -92,7 +92,7 @@ from mxtaltools.common.training_utils import flatten_wandb_params
 from mxtaltools.dataset_utils.utils import collate_data_list
 from utils import get_train_args, get_gfn_init_state, set_seed, \
     update_ema, keeps_ema_copy, get_problem_definition, problem_hash, problem_slug, quantile_any_size, \
-    weight_average_decay, WeightAverage
+    weight_average_decay, WeightAverage, schedule_free_optimizers, schedule_free_at_average
 
 # bulky per-sample analysis artifacts (fingerprints, RDFs -- huge tensors) that
 # can ride in on loaded datasets or analyzed batches; never read off any buffer
@@ -602,6 +602,28 @@ def energy_function_kwargs(args, device):
     }
     energy_config.update(args.energy_config.__dict__)
     return energy_config
+
+
+def eval_average_kind(m):
+    """What evaluations read in place of the training weights: 'ema_decay' (the weight average, utils.WeightAverage),
+    'schedule_free' (optimizer schedule_free: the optimizer's average x, utils.schedule_free_at_average), or None (the
+    training weights themselves). A module function, so stub modellers in tests reach it."""
+    if getattr(m, 'weight_avg', None) is not None:
+        return 'ema_decay'
+    if getattr(getattr(m, 'args', None), 'optimizer', 'adam') == 'schedule_free':
+        return 'schedule_free'
+    return None
+
+
+def eval_weights(m):
+    """Context: the weights evaluations read (eval_average_kind) in m.gfn_model's parameters, the training weights back
+    on exit (a raise included)."""
+    wa = getattr(m, 'weight_avg', None)
+    if wa is not None:
+        return wa.swapped(m.gfn_model)
+    if getattr(getattr(m, 'args', None), 'optimizer', 'adam') == 'schedule_free':
+        return schedule_free_at_average(m)
+    return contextlib.nullcontext()
 
 
 class Modeller:
@@ -4676,6 +4698,13 @@ class Modeller:
 
             return plist
 
+        # optimizer schedule_free: the outgoing optimizers' average x becomes the live weights (see below)
+        outgoing = schedule_free_optimizers(self)
+        if any('z' in st for o in outgoing for st in o.state.values()):
+            for o in outgoing:
+                o.eval()
+            print("optimizers: rebuild under schedule_free -- the live weights are now the outgoing average x",
+                  flush=True)
         self.optimizers = {}
         weight_decay = self.args.weight_decay if self.args.use_weight_decay else 0
         # weight_decay_kind: 'l2' adds weight_decay x w to the gradient inside Adam (torch Adam), so its strength is
@@ -4712,16 +4741,43 @@ class Modeller:
         # (config_invariants.soap_settings, defaults = the toy ladder's recipe). The fused optimizer's Z head group
         # stays torch Adam inside it (precondition False: same group, same state, the LR controller's last-group
         # pin unchanged), and optimizers['flow'] stays torch Adam.
+        # 'schedule_free' puts the same policy groups on schedulefree_adamw.AdamWScheduleFree (upstream defaults:
+        # betas (0.9, 0.999), eps 1e-8, warmup_steps 0 -- the ramp is the LR schedule's --, weight_lr_power 2, r 0);
+        # the parameters hold its training point y and evaluations / checkpoints read its average x
+        # (utils.schedule_free_at_average). Before a rebuild (a stage transition) the outgoing optimizers' x becomes
+        # the live weights, so the next stage starts where its evaluations and exit snapshot stood.
         from config_invariants import OPTIMIZER_KINDS, soap_settings
         opt_kind = getattr(self.args, 'optimizer', 'adam')
         if opt_kind not in OPTIMIZER_KINDS:
             raise ValueError(f"optimizer must be one of {OPTIMIZER_KINDS}, got {opt_kind!r}")
         soap_kw = soap_settings(getattr(self.args, 'soap', None))
+        if opt_kind != 'soap' and soap_kw != soap_settings(None):
+            raise ValueError(f'a soap block set away from its defaults under optimizer {opt_kind} is read by nothing')
         head_group = {}
         if opt_kind == 'adam':
-            if soap_kw != soap_settings(None):
-                raise ValueError('a soap block set away from its defaults under optimizer adam is read by nothing')
             print(f'optimizers: {PolicyAdam.__name__} fused={fused_ok} weight_decay={weight_decay} ({wd_kind})')
+        elif opt_kind == 'schedule_free':
+            if keeps_ema_copy(self):
+                raise ValueError('optimizer schedule_free is not ported to the conformer route')
+            if self.args.use_weight_decay and wd_kind == 'l2':
+                raise ValueError("optimizer schedule_free has no L2 weight decay: use weight_decay_kind decoupled or "
+                                 "use_weight_decay false")
+            if getattr(self.args, 'ema_decay', None) is not None:
+                raise ValueError("optimizer schedule_free with ema_decay: evaluations read the optimizer's own average "
+                                 "x; set ema_decay null")
+            pol = getattr(self.args, 'policy', None)
+            if (getattr(pol, 'kind', 'sde') if pol is not None else 'sde') != 'nf':
+                raise ValueError('optimizer schedule_free is wired for model.kind nf only')
+            from schedulefree_adamw import AdamWScheduleFree
+
+            def PolicyAdam(groups, lr, weight_decay=0.0, **_):
+                opt = AdamWScheduleFree(groups, lr=lr, weight_decay=weight_decay)
+                opt.train()   # upstream constructs in eval mode; step() refuses it
+                return opt
+            print(f"optimizers: AdamWScheduleFree on the policy groups of fwd/bwd/replay/fused (betas (0.9, 0.999), "
+                  f"weight_lr_power 2, warmup from the LR schedule, weight_decay={weight_decay} ({wd_kind})); only "
+                  f"bwd stages step it; evaluations and checkpoints read its average x; torch Adam on the Z head "
+                  f"(flow) fused={fused_ok}")
         else:
             if keeps_ema_copy(self):
                 raise ValueError('optimizer soap is not ported to the conformer route')
@@ -6547,8 +6603,18 @@ class Modeller:
     # transition (protocol.StageProtocol.advance, after the on_enter actions), and the on_enter action start_from_ema
     # first makes the live weights the outgoing stage's average.
 
+    def eval_average_kind(self):
+        return eval_average_kind(self)
+
+    def eval_weights(self):
+        return eval_weights(self)
+
     def _announce_weight_average(self):
         wa = getattr(self, 'weight_avg', None)
+        if getattr(self.args, 'optimizer', 'adam') == 'schedule_free':
+            print("optimizer schedule_free: evaluations and checkpoints read the optimizer's average x, training "
+                  "steps at y; the weight average (ema_decay) is off", flush=True)
+            return
         if wa is None:
             if not keeps_ema_copy(self):
                 print("weight average (ema_decay): off -- evaluations read the raw weights", flush=True)
@@ -7910,6 +7976,9 @@ class Modeller:
     def step_loss(self, step_type, loss, do_step: bool = True, aux_scale: float = 1.0):
         """aux_scale: the factor the caller scaled `loss` by (fused gradient accumulation), applied to the pathwise
         terms' gradients at a coefficient dose (_apply_pathwise_grads)."""
+        if step_type != 'bwd' and getattr(self.args, 'optimizer', 'adam') == 'schedule_free':
+            # config_invariants.optimizer_is_well_formed refuses a fused stage at load; this is the runtime backstop
+            raise ValueError(f"optimizer schedule_free supports bwd stages only, got a '{step_type}' step")
         aux = getattr(self.gfn_model, '_aux_terms', None)
         if aux:
             self.gfn_model._aux_terms = None
@@ -9023,7 +9092,7 @@ class Modeller:
             reason = 'head'
         elif getattr(self.args, 'temperature_conditioning', False):
             reason = 'temperature'
-        elif getattr(self, 'weight_avg', None) is not None:   # the eval drew from the averaged weights
+        elif eval_average_kind(self) is not None:   # the eval drew from averaged weights
             reason = 'weight_average'
         if reason is not None:
             rep[f'z_fill/eval_refused_{reason}'] = rep.get(f'z_fill/eval_refused_{reason}', 0) + 1
@@ -10779,8 +10848,9 @@ class Modeller:
             return 'weighted_condition_sampling (rollouts draw conditions by fit error, the eval draws them uniformly)'
         if getattr(self, 'drift_force', None) is not None:
             return 'drift_force (its readout scores the eval draw)'
-        if getattr(self, 'weight_avg', None) is not None:
-            return 'ema_decay (the eval reads the averaged weights, the rollouts drew from the raw ones)'
+        if eval_average_kind(self) is not None:
+            return (f'{eval_average_kind(self)} (the eval reads the averaged weights, the rollouts drew from the '
+                    f'raw ones)')
         cfg = getattr(self.args, 'z_calibration', None)
         if str(getattr(cfg, 'fill_from_eval', 'off') or 'off') != 'off' and self._z_fill_head_is_fillable():
             return 'z_calibration.fill_from_eval on a fillable head (it reads the eval rows as the current policy)'
@@ -14452,8 +14522,7 @@ class Modeller:
         transition, the admissions, the buffer upkeep). Under the weight average (model.kind nf, ema_decay;
         utils.WeightAverage) the readouts read the averaged weights, swapped into gfn_model around _eval_readouts only;
         the raw weights are back (a raise included) before the wrap-up acts on training state or a transition saves."""
-        wa = getattr(self, 'weight_avg', None)
-        with (wa.swapped(self.gfn_model) if wa is not None else contextlib.nullcontext()):
+        with eval_weights(self):   # optimizer schedule_free: its average x (utils.schedule_free_at_average)
             readouts = self._eval_readouts(override_do_figs)
         return self._eval_wrapup(*readouts)
 
@@ -16394,7 +16463,7 @@ class Modeller:
         and are never trained on (as in the toy ladder): the store writes them undrawn and non-durable in every stage,
         and the replay buffer does not take them.
         """
-        averaged = getattr(self, 'weight_avg', None) is not None
+        averaged = eval_average_kind(self) is not None   # ema_decay, or optimizer schedule_free's x
         if getattr(self, 'row_store', None) is not None:
             drawable = bool(drawable) and not averaged
             self.harvest_scored_rows(fwd_stats, sample_batch, ORIGIN_EVAL)

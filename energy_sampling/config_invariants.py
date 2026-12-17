@@ -3367,10 +3367,11 @@ def weight_decay_is_well_formed(cfg: dict) -> list[Violation]:
     return out
 
 
-#: The `optimizer` values: 'adam' (the code default; torch Adam / AdamW on every optimizer) or 'soap'
+#: The `optimizer` values: 'adam' (the code default; torch Adam / AdamW on every optimizer), 'soap'
 #: (soap_optim.SOAP on the policy groups of optimizers fwd / bwd / replay / fused, torch Adam on the fused optimizer's
-#: Z head group and on optimizers['flow']); read by train.py::Modeller.init_schedulers_optimizers.
-OPTIMIZER_KINDS = ('adam', 'soap')
+#: Z head group and on optimizers['flow']) or 'schedule_free' (schedulefree_adamw.AdamWScheduleFree on those policy
+#: optimizers, torch Adam on optimizers['flow']; bwd stages only); read by train.py::Modeller.init_schedulers_optimizers.
+OPTIMIZER_KINDS = ('adam', 'soap', 'schedule_free')
 
 #: The `soap` block's keys and code defaults: the toy ladder's recipe (analysis/toy_ladder/run.py tb_opt soap with
 #: soap_freq 50, soap_refresh qr, soap_1d 0, soap_b1 / soap_b2 0.95, adam_eps 1e-8, SOAP's max_precond_dim 2048).
@@ -3418,7 +3419,11 @@ def optimizer_is_well_formed(cfg: dict) -> list[Violation]:
     use_weight_decay true and weight_decay_kind l2 (SOAP has no L2 term; its decay is the decoupled one, so
     weight_decay_kind decoupled is accepted); optimizer soap on the conformer route (not ported:
     train_conformer.py builds its own Adam optimizers, and ConformerModeller would take the crystal factory).
-    Modeller.init_schedulers_optimizers raises on the same conditions."""
+    optimizer schedule_free (schedulefree_adamw.AdamWScheduleFree) is refused with the same L2 combination (its decay
+    is added to the normalised step, the decoupled form), on the conformer route, off model.kind nf, with a non-null
+    ema_decay (evaluations read the optimizer's own average), and with any active stage whose train_mode is fused (only
+    bwd stages are supported: they step optimizers bwd and flow, and the Z head's flow stays torch Adam).
+    Modeller.init_schedulers_optimizers (and step_loss, for a fused step) raises on the same conditions."""
     kind = _get(cfg, 'optimizer', 'adam')
     if kind not in OPTIMIZER_KINDS:
         return [Violation(ERROR, 'optimizer_is_well_formed', f"optimizer {kind!r} is not one of {OPTIMIZER_KINDS}")]
@@ -3428,9 +3433,9 @@ def optimizer_is_well_formed(cfg: dict) -> list[Violation]:
     except ValueError as e:
         return [Violation(ERROR, 'optimizer_is_well_formed', str(e))]
     out = []
-    if kind == 'adam' and s != soap_settings(None):
+    if kind != 'soap' and s != soap_settings(None):
         out.append(Violation(ERROR, 'optimizer_is_well_formed',
-                             'a soap block set away from its defaults under optimizer adam is read by nothing'))
+                             f'a soap block set away from its defaults under optimizer {kind} is read by nothing'))
     if kind == 'soap':
         if _get(cfg, 'use_weight_decay', False) is True and _get(cfg, 'weight_decay_kind', 'l2') == 'l2':
             out.append(Violation(ERROR, 'optimizer_is_well_formed',
@@ -3439,6 +3444,21 @@ def optimizer_is_well_formed(cfg: dict) -> list[Violation]:
         if _get(cfg, 'energy_function') in _CONFORMER_ENERGY_FUNCTIONS:
             out.append(Violation(ERROR, 'optimizer_is_well_formed',
                                  'optimizer soap is not ported to the conformer route'))
+    if kind == 'schedule_free':
+        def bad(msg):
+            out.append(Violation(ERROR, 'optimizer_is_well_formed', f'optimizer schedule_free: {msg}'))
+        if _get(cfg, 'use_weight_decay', False) is True and _get(cfg, 'weight_decay_kind', 'l2') == 'l2':
+            bad('no L2 weight decay; use weight_decay_kind decoupled or use_weight_decay false')
+        if _get(cfg, 'energy_function') in _CONFORMER_ENERGY_FUNCTIONS:
+            bad('not ported to the conformer route')
+        elif _get(canonical_model_section(cfg), 'policy.kind', 'sde') != 'nf':
+            bad('wired for model.kind nf only')
+        if _get(cfg, 'ema_decay') is not None:
+            bad('ema_decay must be null (evaluations read the optimizer\'s own average x)')
+        fused = [st.get('name') for st in active_stages(cfg) or []
+                 if isinstance(st, dict) and st.get('train_mode', 'fused') != 'bwd']
+        if fused:
+            bad(f'supports bwd stages only; stages {fused} have train_mode fused')
     return out
 
 

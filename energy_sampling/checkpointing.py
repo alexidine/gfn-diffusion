@@ -13,7 +13,8 @@ from energy_sampling import noised_prior
 from energy_sampling.config_invariants import row_store_settings
 from energy_sampling.protocol import fresh_stage_ctrl
 from energy_sampling.utils import (atomic_save, keeps_ema_copy, normalize_problem_def, trajectory_T,
-                                   weight_average_decay, WeightAverage)
+                                   weight_average_decay, WeightAverage, schedule_free_at_average,
+                                   schedule_free_optimizers, schedule_free_train)
 from models import GFN
 from models.nf_policy import (FRAME_ONLY_KEYS, GROWN_FEATURE_KEYS, LOSS_ONLY_KEYS, PRECISION_ONLY_KEYS,
                               resolve_policy_entry)
@@ -834,6 +835,13 @@ class Checkpointer:
         """
         if self.read_only:
             return
+        # optimizer schedule_free: written at the optimizer's average x, its state in eval mode (upstream's rule for
+        # checkpoints), so model_train is the evaluated point for every reader; the loads that restore the optimizer
+        # state move the weights back to y (load_optimizer_state -> schedule_free_train)
+        with schedule_free_at_average(self.modeller):
+            self._save(tag, with_buffers)
+
+    def _save(self, tag: str, with_buffers: bool):
         m = self.modeller
         checkpoint = {
             'tag': tag,
@@ -1492,9 +1500,19 @@ class Checkpointer:
             saved = saved_optimizers[key]
             # a SOAP state (soap_optim.SOAP: its groups carry `precondition`) into a torch Adam loads without error
             # and fails at the first step; refused here like any other mismatch (SOAP itself refuses an Adam state)
+            # likewise a schedule-free state (its groups carry `train_mode`) and any other optimizer
+            saved_sf = any('train_mode' in g for g in saved.get('param_groups', ()))
+            run_sf = any('train_mode' in g for g in opt.param_groups)
+            msg = None
             if (any('precondition' in g for g in saved.get('param_groups', ()))
                     and not any('precondition' in g for g in opt.param_groups)):
                 msg = f"optimizer '{key}': the checkpoint holds SOAP state and this run's optimizer is Adam"
+            elif saved_sf != run_sf:
+                msg = (f"optimizer '{key}': the checkpoint holds schedule-free state and this run's optimizer is "
+                       f"{type(opt).__name__}" if saved_sf else
+                       f"optimizer '{key}': the checkpoint holds non-schedule-free state and this run's optimizer is "
+                       f"AdamWScheduleFree")
+            if msg is not None:
                 if strict:
                     raise RuntimeError(f"could not restore optimizer state for '{key}': {msg}. Starting it fresh "
                                        f"would reset Adam's step counter.")
@@ -1515,6 +1533,9 @@ class Checkpointer:
                         f"could not restore optimizer state for '{key}': {e}. Starting "
                         f"it fresh would reset Adam's step counter.") from e
                 print(f"Could not restore optimizer state for '{key}' ({e}) - starting it fresh")
+        # optimizer schedule_free: the checkpoint holds x and its optimizers were saved in eval mode; back to y (a
+        # fresh-started optimizer has no average state and train() leaves its parameters where they are)
+        schedule_free_train(m)
 
     def _install_ema(self, checkpoint, path):
         """ema_model, after gfn_model has loaded. On the conformer route (utils.keeps_ema_copy)
@@ -1569,6 +1590,10 @@ class Checkpointer:
 
     def load_model_only(self, path, load_optimizers: bool = False):
         m = self.modeller
+        if not load_optimizers and schedule_free_optimizers(m):
+            # the file holds x; without its optimizer state the live optimizers' z would be read against it
+            raise ValueError("optimizer schedule_free: load_model_only restores the weights with their optimizer "
+                             "state only (load_optimizers=True)")
         checkpoint = torch.load(path, map_location=m.device, weights_only=False)
         self._load_state(m.gfn_model, checkpoint['model_train'], f'{path} (model_train)', in_place=True)
         if m.ema_model is not m.gfn_model:

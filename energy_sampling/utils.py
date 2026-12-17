@@ -1391,6 +1391,65 @@ class WeightAverage:
         self.average, self.steps = avg, int(saved['steps'])
 
 
+# -- optimizer schedule_free (schedulefree_adamw.AdamWScheduleFree) ----------------------------------------------------
+# The optimizer keeps two points: y, which sits in the parameters while training (gradients are taken there), and the
+# average x, which evaluations and checkpoints read. Per parameter, x = (y - (1 - b1) z) / b1, z the optimizer's state
+# 'z' and b1 its betas[0]; .eval() writes x into the parameters and .train() writes y back.
+
+def schedule_free_optimizers(modeller) -> list:
+    """The AdamWScheduleFree optimizers among modeller.optimizers (optimizer schedule_free), in key order. Matched by
+    class name, so the module's import path (schedulefree_adamw or energy_sampling.schedulefree_adamw) does not
+    matter."""
+    return [o for o in (getattr(modeller, 'optimizers', None) or {}).values()
+            if type(o).__name__ == 'AdamWScheduleFree']
+
+
+def _schedule_free_check(opts):
+    """Raise when one parameter carries state 'z' in two optimizers: each .eval() would move it again."""
+    seen = set()
+    for opt in opts:
+        for p, st in opt.state.items():
+            if 'z' in st:
+                if id(p) in seen:
+                    raise RuntimeError("optimizer schedule_free: a parameter has averaging state in two optimizers; "
+                                       "its average is not defined (only bwd stages are supported)")
+                seen.add(id(p))
+
+
+@contextlib.contextmanager
+def schedule_free_at_average(modeller):
+    """Context: every schedule_free optimizer in eval mode (the parameters hold x); on exit (a raise included) the
+    parameters hold exactly the y they held on entry, copied back rather than recomputed, and the optimizers are in
+    train mode again. Optimizers already in eval mode on entry (a nested use) are left as they are. A no-op without a
+    schedule_free optimizer."""
+    opts = [o for o in schedule_free_optimizers(modeller) if o.param_groups[0]['train_mode']]
+    if not opts:
+        yield
+        return
+    _schedule_free_check(opts)
+    raw = [(p, p.detach().clone()) for o in opts for g in o.param_groups for p in g['params'] if 'z' in o.state[p]]
+    for o in opts:
+        o.eval()
+    try:
+        yield
+    finally:
+        with torch.no_grad():
+            for p, r in raw:
+                p.copy_(r)
+        for o in opts:
+            for g in o.param_groups:
+                g['train_mode'] = True
+
+
+def schedule_free_train(modeller):
+    """Put every schedule_free optimizer in train mode (the parameters move from x to y): after a load that restored
+    an optimizer state saved in eval mode, with the parameters at the saved x."""
+    opts = schedule_free_optimizers(modeller)
+    _schedule_free_check(opts)
+    for o in opts:
+        o.train()
+
+
 def manual_batch_to_data_list(batch):
     ptr = batch.ptr
     num_graphs = batch.num_graphs
