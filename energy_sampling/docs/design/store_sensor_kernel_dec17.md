@@ -167,7 +167,11 @@ The owner is wary of energy calls spent on sensing (2026-12-17). Ways the cost c
 - **One stored force per anchor turns every child into a free curvature read.** With the anchor's slope known, a single
   child along u gives the curvature along u from two energies (anchor and child). This needs forces trustworthy enough;
   the 2026-12-14 no-force decision was made under the hard-cutoff exp-6 energy, and the exp-6 envelope now being adopted
-  may change that measurement.
+  may change that measurement. Owner (2026-12-17): "there is a real world version of this where we have physical grads
+  on all anchors". With an anchor force the ray also needs no mirror point (the two-point form), so the free kick
+  direction can be chosen purely as a good kick.
+- **Caveat on "the rays are the kicks"** (owner, 2026-12-17): it holds only "to the extent that the ray states are also
+  good kicks". The mirror point is forced to the opposite side of the anchor, so near a wall it is the likely waste.
 - **Adaptive step sizing from children's energies alone**, as in adaptive MCMC (Haario et al. 2001; Andrieu and Thoms
   2008): per anchor, raise or lower the latent step until children land in a target energy band above the anchor.
   No extra calls, but it adapts one length per anchor, not per direction.
