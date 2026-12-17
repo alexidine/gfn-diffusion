@@ -71,7 +71,8 @@ DEFAULTS = dict(kernel='prod', fit='mle', seed=0, device='cuda', start='', out='
                 init_copies=64, window=25.0, per_round=4, budget=256, fit_steps=25, fit_lr=1e-4, fit_batch=1024,
                 tb0_steps=500, l0=0.05, mala0=1.0, adapt_pow=0.6, ref_n=256, eval_n=4096,
                 model_draws=32768, checkpoints='0,16,32,64,128,256', duty=0.5,
-                dimer_p=1.0, dimer_parent=0, ritz_k=48, ritz_min=4, ritz_random=0.1)
+                dimer_p=1.0, dimer_parent=0, ritz_k=48, ritz_min=4, ritz_random=0.1,
+                ray_cap=3.0)   # second-point cap in units of sigma x tb_kick_hi (toy.CURV_CAP = 3, production)
 
 # the start's settings: the target, the flow and the MLE phase (taken from the base config)
 START_EXTRA = ('mle_live', 'mle_max', 'mle_min', 'mle_lr', 'mle_ramp', 'mle_patience', 'mle_batch', 'mle_ema',
@@ -369,8 +370,11 @@ class FlowFill:
         lr1, g1 = self.grad_log_r(x1)
         kap = 2.0 * (-lr1 + lr0 + (g0 * u).sum(1) * r1) / r1 ** 2
         eps = 0.5 * (torch.randn(n, self.N, dtype=torch.float64, generator=self.gen, device=self.dev) ** 2).sum(1)
-        cap = toy.CURV_CAP * self.t.sigma * float(a.cfg['tb_kick_hi'])
-        r2 = torch.sqrt(2.0 * eps / kap.clamp_min(1e-300)).clamp(max=cap)
+        cap = float(self.c['ray_cap']) * self.t.sigma * float(a.cfg['tb_kick_hi'])
+        r2 = torch.sqrt(2.0 * eps / kap.clamp_min(1e-300))
+        self.ray_capped = getattr(self, 'ray_capped', 0) + int(((kap > 0) & (r2 > cap)).sum())
+        self.ray_n = getattr(self, 'ray_n', 0) + n
+        r2 = r2.clamp(max=cap)
         x2 = self.t.fold(torch.where((kap > 0)[:, None], x + r2[:, None] * u, x - r1[:, None] * u))
         return x1, x2, -(g1 - g0) / r1[:, None]
 
@@ -463,20 +467,7 @@ class FlowFill:
         use = torch.isfinite(vp).all(1) & (torch.rand(n, dtype=torch.float64, generator=self.gen, device=self.dev)
                                            < float(self.c['dimer_p']))
         u = torch.where(use[:, None], vp / vp.norm(dim=1, keepdim=True).clamp_min(1e-300), u)
-        lo, hi = math.log10(float(a.cfg['tb_kick_lo'])), math.log10(float(a.cfg['tb_kick_hi']))
-        r1 = self.t.sigma * 10.0 ** (lo + (hi - lo) * torch.rand(n, dtype=torch.float64, generator=self.gen,
-                                                                    device=self.dev))
-        x1 = self.t.fold(x + r1[:, None] * u)
-        lr0, g0 = self.grad_log_r(x)                                    # grad log R = -grad E (kT units)
-        lr1, g1 = self.grad_log_r(x1)
-        e0, e1 = -lr0, -lr1
-        slope = -(g0 * u).sum(1)
-        kap = 2.0 * (e1 - e0 - slope * r1) / r1 ** 2
-        eps = 0.5 * (torch.randn(n, self.N, dtype=torch.float64, generator=self.gen, device=self.dev) ** 2).sum(1)
-        cap = toy.CURV_CAP * self.t.sigma * float(a.cfg['tb_kick_hi'])
-        r2 = torch.sqrt(2.0 * eps / kap.clamp_min(1e-300)).clamp(max=cap)
-        x2 = self.t.fold(torch.where((kap > 0)[:, None], x + r2[:, None] * u, x - r1[:, None] * u))
-        Hu = -(g1 - g0) / r1[:, None]                                   # grad E difference / r1
+        x1, x2, Hu = self._ray(x, u)
         v = u - ((u * Hu).sum(1) / (Hu * Hu).sum(1).clamp_min(1e-300))[:, None] * Hu
         v = torch.where(torch.isfinite(v).all(1, keepdim=True) & (v.norm(dim=1, keepdim=True) > 0),
                         v / v.norm(dim=1, keepdim=True).clamp_min(1e-300), u)
@@ -629,7 +620,8 @@ class FlowFill:
                     **({'dimer_used_share': self.dimer_used / max(self.dimer_rays, 1)}
                        if getattr(self, 'dimer_rays', 0) else {}),
                     **({'ritz_used_share': self.ritz_used / max(self.ritz_rays, 1)}
-                       if getattr(self, 'ritz_rays', 0) else {})}
+                       if getattr(self, 'ritz_rays', 0) else {}),
+                    **({'ray_capped_share': self.ray_capped / max(self.ray_n, 1)} if getattr(self, 'ray_n', 0) else {})}
         xs = []
         for i in range(0, nd, 8192):
             xs.append(self.flow.sample(min(8192, nd - i), self.cond(min(8192, nd - i)).float()).double())
