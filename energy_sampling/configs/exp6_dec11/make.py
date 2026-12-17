@@ -476,15 +476,37 @@ CAPMLE_STEPS = 75000
 CAPMLE_WALL = '12:00:00'
 
 
-def capmle_arm(store, smiles, name, nf_over, steps=CAPMLE_STEPS):
+def capmle_arm(store, smiles, name, nf_over, steps=CAPMLE_STEPS, lr=None):
+    """`lr` (absolute): the MLE stage's held LR in place of the schedule's 0.2 x seed_lr, reached by the same ramp
+    (200 steps at 0.05 x seed_lr, then geometric over 1,000 steps)."""
     cfg = mle(store, smiles, mle_steps=steps)
     nf = cfg['model']['nf']
-    assert (nf['tf_width'], nf['tf_layers'], nf['tf_heads']) == (512, 8, 8), nf
+    assert (nf['tf_width'], nf['tf_layers'], nf['tf_heads'], nf['n_blocks']) == (512, 8, 8, 3), nf
     assert not nf.get('cond_bottleneck'), nf.get('cond_bottleneck')
     assert nf['block_orders'] == 'auto', nf['block_orders']
     nf.update(nf_over)
+    if lr is not None:
+        sched = cfg['protocols'][cfg['protocol']]['stages'][0]['lr_schedule']
+        assert [g['to'] for g in sched] == [0.05, 0.2, 0.2], sched
+        mult = lr / float(cfg['lr_control']['seed_lr'])
+        sched[1]['to'] = sched[2]['to'] = mult
     cfg['run_name'] = name
     return cfg
+
+
+#: the capacity MLE leg's second round (owner 2026-12-17; arms A-E of the pitch): same recipe, 12 h wall, read against
+#: capmle_ctl at matched steps and matched wall. (nf override, held MLE LR or None = the control's 2.5e-5)
+#: nb6 / nb4: explicit orders so only block 0 is in the chart's own order (typed_blocks: only id blocks read the
+#: prefix features, at ~0.1 s a step each); the permutations are fixed lists of the 12 FD slot rows (P1, P2, P1 reversed)
+CAPMLE_P1, CAPMLE_P2 = '6.5.7.0.8.2.10.3.9.11.4.1', '1.6.7.11.10.0.9.3.4.8.5.2'
+CAPMLE_P1R = '.'.join(reversed(CAPMLE_P1.split('.')))
+CAPMLE_R2_ARMS = {
+    'capmle_lr1e-4': ({}, 1e-4),
+    'capmle_w768_lr1e-4': ({'tf_width': 768, 'tf_heads': 12}, 1e-4),
+    'capmle_w1024l6': ({'tf_width': 1024, 'tf_layers': 6, 'tf_heads': 16}, None),
+    'capmle_nb6': ({'n_blocks': 6, 'block_orders': f'id,rev,{CAPMLE_P1},{CAPMLE_P2},rev,{CAPMLE_P1R}'}, None),
+    'capmle_nb4': ({'n_blocks': 4, 'block_orders': f'id,rev,{CAPMLE_P1},rev'}, None),
+}
 
 
 #: the capacity MLE continuations (--cap-mle-more, owner 2026-12-17: run the bottleneck arms and their control on until
@@ -497,7 +519,9 @@ def capmle_arm(store, smiles, name, nf_over, steps=CAPMLE_STEPS):
 #: (resume_of: a full load of the continuation's OWN running checkpoint) for a requeue after a wall cut or crash; the
 #: first sbatch refuses an arm whose continuation already has a running checkpoint (rerunning it from the source would
 #: overwrite that progress) and neither sbatch requeues itself.
-CAPMLE_MORE = ('capmle_ctl', 'capmle_bn8', 'capmle_bn32')
+#: capmle_w768 (owner 2026-12-17, arm F): the leg's wall-time winner, run on to the same cap; appended last so the
+#: array indices of the three submitted first are unchanged
+CAPMLE_MORE = ('capmle_ctl', 'capmle_bn8', 'capmle_bn32', 'capmle_w768')
 CAPMLE_MORE_STEPS = 200000
 CAPMLE_MORE_WALL = '36:00:00'
 HELDOUT_STORE = f'{STORE}/store_heldout.pt'
@@ -668,8 +692,16 @@ if __name__ == '__main__':
     p.add_argument('--cap-mle-more', action='store_true', help='cluster: write the capacity MLE continuations CAPMLE_MORE '
                    '(<arm>_more.yaml, submit_exp6_dec11_capmle_more.sbatch, wall CAPMLE_MORE_WALL), each a full load '
                    'of its arm\'s running checkpoint')
+    p.add_argument('--cap-mle-r2', action='store_true', help='cluster: write the capacity MLE leg\'s second round '
+                   'CAPMLE_R2_ARMS (submit_exp6_dec11_capmle_r2.sbatch, wall CAPMLE_WALL), fresh MLE from scratch')
     a = p.parse_args()
-    if a.cap_mle_more:
+    if a.cap_mle_r2:
+        for name, (over, lr) in CAPMLE_R2_ARMS.items():
+            write(capmle_arm(STORE, SMILES, name, over, lr=lr), name=name)
+        (HERE / f'submit_{TAG}_capmle_r2.sbatch').write_text(walled(sbatch(list(CAPMLE_R2_ARMS)), CAPMLE_WALL, RAM_GB),
+                                                              encoding='utf-8', newline='\n')
+        print(f'{", ".join(CAPMLE_R2_ARMS)} and submit_{TAG}_capmle_r2.sbatch in {HERE}')
+    elif a.cap_mle_more:
         names = [f'{arm}_more' for arm in CAPMLE_MORE]
         for arm in CAPMLE_MORE:
             cfg = capmle_more(STORE, SMILES, arm)
