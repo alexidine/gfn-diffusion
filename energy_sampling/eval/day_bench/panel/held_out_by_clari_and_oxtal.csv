@@ -1,0 +1,28 @@
+refcode,n_heavy,elements,mw,smiles,chirality,n_win8_consensus,share_win8_consensus_our4,s3_refcodes,s3_sgs,s3_ranks,s3_primary_sg_in_our4,designed_holdout,seen_packflow,nnp_list,n_ref10_union,est_ref_refine_cpu_min
+sacbaa,3.0,CO,44.01,O=C=O,non-chiral,158,0.228,SACBAA02,205,0,False,,False,training,255,3.6
+imazol,5.0,CHN,68.08,c1c[nH]cn1,non-chiral,69,0.246,IMAZOL03;IMAZOL22,14;41,0;24,True,OXtal target (all OXtal- and Clari-line),True,extrapolated,249,3.5
+benzen,6.0,CH,78.11,c1ccccc1,non-chiral,53,0.377,BENZEN;BENZEN03,61;14,0;4,True,Clari Teaching Subset (Clari line only),False,extrapolated,188,2.6
+hobbop,7.0,CH,94.16,C1=CC2CCC1C2,chiral,1571,0.351,HOBBOP,14,0,True,,True,training,3431,48.2
+pahyon,7.0,CHNO,100.08,O=C1CNC(=O)N1,non-chiral,37,0.541,PAHYON,15,1,False,OXtal target (all OXtal- and Clari-line),True,training,188,2.6
+xuldud,7.0,CHO,94.11,c1occ2c1CC2,non-chiral,397,0.365,XULDUD,61,3,True,OXtal target (all OXtal- and Clari-line),False,extrapolated,922,13.0
+uracil,8.0,CHNO,112.09,O=c1cc[nH]c(=O)[nH]1,non-chiral,170,0.371,URACIL,14,18,True,OXtal target (all OXtal- and Clari-line),False,training,354,5.0
+obequj,9.0,CHNO,120.11,N#[N+]c1ccccc1[O-],non-chiral,320,0.45,OBEQUJ,61,19,True,OXtal target (all OXtal- and Clari-line),False,training,819,11.5
+wexrey,9.0,CHN,119.13,c1cnc2nc[nH]c2c1,non-chiral,19,0.579,WEXREY,33,0,False,OXtal target (all OXtal- and Clari-line),True,training,111,1.6
+capryl,10.0,CHNO,141.21,O=C1CCCCCCCN1,non-chiral,159,0.434,CAPRYL,9,0,False,OXtal target (all OXtal- and Clari-line),True,training,361,5.1
+povzuw,10.0,CH,138.25,C1CCC2CCCCC2C1,non-chiral,865,0.465,POVZUW,14,0,True,,False,training,1632,22.9
+udaliv,10.0,CHN,144.18,C1NNCN2CNNCN12,non-chiral,4,0.25,UDALIV,14,0,True,,False,training,14,0.2
+admntb,11.0,CHO,150.22,O=C1C2CC3CC(C2)CC1C3,non-chiral,185,0.438,ADMNTB03,36,0,False,,False,training,474,6.7
+boqqut,11.0,CHNO,153.18,O=C1NC(=O)C2CCCC1C2,chiral,108,0.593,BOQQUT;BOQQUT03,14;14,3;3,True,OXtal target (all OXtal- and Clari-line),True,training,229,3.2
+fadxoa,11.0,CHNO,145.16,[O-][n+]1cccc2ccccc21,non-chiral,287,0.557,FADXOA,7,193,False,,False,training,817,11.5
+gacgau,11.0,CHO,152.15,C1=CC2C(O1)OC1OC=CC12,chiral,19,0.632,GACGAU,61,4,True,OXtal target (all OXtal- and Clari-line),True,training,99,1.4
+ihepug,11.0,CHNO,153.18,O=C1NC(=O)C2CCCCC12,chiral,116,0.603,IHEPUG;IHEPUG02,92;19,39;unmatched,False,OXtal target (all OXtal- and Clari-line),True,training,220,3.1
+rohbul,11.0,CHNO,156.15,O=C1NC2CC(N1)NC(=O)N2,non-chiral,7,0.571,ROHBUL,61,0,True,OXtal target (all OXtal- and Clari-line),True,extrapolated,7,0.1
+cumjoj,12.0,CHNO,168.2,O=C1CCC2CCNC(=O)C2N1,chiral,44,0.545,CUMJOJ,114,0,False,OXtal target (all OXtal- and Clari-line),False,training,99,1.4
+qopyok,12.0,CHNO,168.2,O=C1NC(=O)C2(CCCCC2)N1,non-chiral,16,0.688,QOPYOK,14,3,True,,True,training,117,1.6
+umimio,12.0,CHOF,164.13,O=c1ccoc2ccc(F)cc12,non-chiral,1,1.0,UMIMIO,1,0,False,OXtal target (all OXtal- and Clari-line),True,training,337,4.7
+dezduh,14.0,CHF,216.12,FC1(F)CC2C3CC(F)(F)C2(F)C31F,chiral,419,0.52,DEZDUH,33,14,False,OXtal target (all OXtal- and Clari-line),False,extrapolated,1355,19.1
+golhib,14.0,CHNO,186.21,O=C1c2ccccc2C2CC3CN3N12,chiral,43,0.698,GOLHIB,9,0,False,OXtal target (all OXtal- and Clari-line),True,training,271,3.8
+huryuq,14.0,CHO,194.23,C=C1CC2COCC3CC(=O)OC23C1,chiral,203,0.709,HURYUQ,1,3,False,OXtal target (all OXtal- and Clari-line),True,extrapolated,442,6.2
+leczol,15.0,CHO,198.18,c1cc2c(o1)c1ccoc1c1ccoc21,non-chiral,102,0.314,LECZOL,170,2,False,OXtal target (all OXtal- and Clari-line),False,training,284,4.0
+qibcek,15.0,CHNO,196.21,O=c1[nH]ncc2c1ccc1ccccc12,non-chiral,148,0.635,QIBCEK,15,unmatched,False,,False,none,269,3.8
+qibcio,15.0,CHNO,196.21,O=c1[nH]ncc2ccc3ccccc3c12,non-chiral,12,0.667,QIBCIO,15,0,False,,True,training,67,0.9

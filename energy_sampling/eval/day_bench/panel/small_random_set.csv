@@ -1,0 +1,39 @@
+refcode,n_heavy,n_win8_consensus,share_win8_consensus_our4,leak_stratum,designed_holdout,deltaml_coverage,s3_best_rank,s3_primary_sg,est_ref_refine_cpu_min,smiles,stratum,trained_clari_line,trained_oxtal,trained_packflow,trained_sala,trained_molcrystalflow,trained_ours
+benzen,6.0,53,0.377,unseen by both,Clari Teaching Subset (Clari line only),1.0,0.0,61,2.6,c1ccccc1,unseen,no,no,no,unknown,unknown,no
+bnzqui,8.0,247,0.211,unseen by Clari only,Clari Teaching Subset (Clari line only),0.795,23.0,14,5.4,O=C1C=CC(=O)C=C1,unseen,no,yes,no,unknown,unknown,no
+cimnuh,8.0,23,0.304,unseen by Clari only,Clari Teaching Subset (Clari line only),0.995,0.0,92,0.9,O=c1ccc(=O)c1=O,unseen,no,yes,no,unknown,unknown,no
+civxio,4.0,470,0.249,unseen by Clari only,Clari Teaching Subset (Clari line only),0.989,0.0,62,10.7,C1COC1,unseen,no,yes,no,unknown,unknown,no
+cukciu,6.0,325,0.369,unseen by Clari only,Clari Teaching Subset (Clari line only),1.0,0.0,14,8.8,C1COCCO1,unseen,no,yes,no,unknown,unknown,no
+cychex,6.0,434,0.24,unseen by Clari only,Clari Teaching Subset (Clari line only),0.981,3.0,15,9.7,C1CCCCC1,unseen,no,yes,no,unknown,unknown,no
+cyhexo,8.0,210,0.51,unseen by Clari only,Clari Teaching Subset (Clari line only),0.997,6.0,4,7.0,O=C1CCC(=O)CC1,unseen,no,yes,yes,unknown,unknown,no
+ethlen,2.0,498,0.122,unseen by Clari only,Clari Teaching Subset (Clari line only),1.0,5.0,14,7.2,C=C,unseen,no,yes,no,unknown,unknown,no
+facfaq,7.0,316,0.405,unseen by Clari only,Clari Teaching Subset (Clari line only),0.996,0.0,96,16.0,Fc1ccccc1,unseen,no,yes,no,unknown,unknown,no
+furane,5.0,310,0.323,unseen by Clari only,Clari Teaching Subset (Clari line only),0.99,198.0,92,10.6,c1ccoc1,unseen,no,yes,no,unknown,unknown,no
+imazol,5.0,69,0.246,unseen by both,OXtal target (all OXtal- and Clari-line),0.999,0.0,14,3.5,c1c[nH]cn1,unseen,no,no,yes,unknown,unknown,no
+jonsio,4.0,166,0.078,unseen by OXtal only,,0.967,2.0,14,3.1,N=C(F)F,unseen,yes,no,yes,unknown,unknown,no
+meoxal,7.0,54,0.407,unseen by OXtal only,,0.996,40.0,76,2.9,O=C1OCOC1=O,unseen,yes,no,no,unknown,unknown,no
+pahyon,7.0,37,0.541,unseen by both,OXtal target (all OXtal- and Clari-line),0.969,1.0,15,2.6,O=C1CNC(=O)N1,unseen,no,no,yes,unknown,unknown,no
+pinxal,6.0,452,0.292,unseen by OXtal only,,0.994,43.0,14,10.3,[O-][n+]1ccno1,unseen,yes,no,no,unknown,unknown,no
+trizin,6.0,145,0.317,unseen by OXtal only,,0.963,0.0,15,3.8,c1ncncn1,unseen,yes,no,no,unknown,unknown,no
+uracil,8.0,170,0.371,unseen by both,OXtal target (all OXtal- and Clari-line),0.99,18.0,14,5.0,O=c1cc[nH]c(=O)[nH]1,unseen,no,no,no,unknown,unknown,no
+xuldud,7.0,397,0.365,unseen by both,OXtal target (all OXtal- and Clari-line),1.0,3.0,61,13.0,c1occ2c1CC2,unseen,no,no,no,unknown,unknown,no
+zzzsae,8.0,74,0.365,unseen by Clari only,Clari Teaching Subset (Clari line only),0.95,0.0,41,4.7,C1=CC=CC=CC=C1,unseen,no,yes,no,unknown,unknown,no
+boxgea,8.0,78,0.474,seen by Clari and OXtal,,0.999,0.0,19,4.3,c1cc2n(n1)CCN2,seen,yes,yes,no,unknown,unknown,no
+dhurac,8.0,72,0.472,seen by Clari and OXtal,,0.999,0.0,14,1.8,O=C1CCNC(=O)N1,seen,yes,yes,yes,unknown,unknown,no
+dikpip,8.0,47,0.489,seen by Clari and OXtal,,0.978,0.0,14,2.2,O=C1CNC(=O)CN1,seen,yes,yes,no,unknown,unknown,no
+dufbov,3.0,471,0.178,seen by Clari and OXtal,,0.988,6.0,14,9.0,C1CO1,seen,yes,yes,yes,unknown,unknown,no
+fajgus,7.0,470,0.404,seen by Clari and OXtal,,0.994,0.0,14,18.5,C1=CC2C=CC1C2,seen,yes,yes,yes,unknown,unknown,no
+gesnib,7.0,486,0.395,seen by Clari and OXtal,,0.997,0.0,19,17.9,c1ccc2c(c1)C2,seen,yes,yes,no,unknown,unknown,no
+glutim,8.0,172,0.419,seen by Clari and OXtal,,0.999,0.0,14,4.7,O=C1CCCC(=O)N1,seen,yes,yes,no,unknown,unknown,no
+hiqjoj,7.0,332,0.494,seen by Clari and OXtal,,0.871,4.0,14,10.2,O=C1CCCCN1,seen,yes,yes,no,unknown,unknown,no
+jedvet,8.0,285,0.533,seen by Clari and OXtal,,0.845,5.0,14,9.7,O=C1NC2CCCC12,seen,yes,yes,no,unknown,unknown,no
+kemzil,2.0,402,0.122,seen by Clari and OXtal,,0.764,190.0,114,5.8,C=O,seen,yes,yes,no,unknown,unknown,no
+nicrew,7.0,194,0.464,seen by Clari and OXtal,,1.0,0.0,110,8.7,C1=CC2(C=C1)CC2,seen,yes,yes,no,unknown,unknown,no
+pymdon,7.0,96,0.469,seen by Clari and OXtal,,0.99,134.0,92,2.8,O=c1nccc[nH]1,seen,yes,yes,no,unknown,unknown,no
+sucanh,7.0,28,0.321,seen by Clari and OXtal,,0.997,0.0,19,0.9,O=C1CCC(=O)O1,seen,yes,yes,yes,unknown,unknown,no
+tetraz,6.0,56,0.482,seen by Clari and OXtal,,0.943,1.0,14,3.2,c1nncnn1,seen,yes,yes,no,unknown,unknown,no
+tetzol,5.0,320,0.263,seen by Clari and OXtal,,0.981,0.0,1,7.1,c1nnn[nH]1,seen,yes,yes,yes,unknown,unknown,no
+vobjeb,6.0,273,0.238,seen by Clari and OXtal,,0.987,4.0,14,6.0,c1ccnnc1,seen,yes,yes,yes,unknown,unknown,no
+wehyak,8.0,67,0.716,seen by Clari and OXtal,,1.0,1.0,14,3.4,O=C1COC(=O)CN1,seen,yes,yes,yes,unknown,unknown,no
+yapmei,8.0,298,0.49,seen by Clari and OXtal,,0.987,0.0,33,14.7,C=C1C2(CC2)C12CC2,seen,yes,yes,no,unknown,unknown,no
+zasguy,8.0,99,0.424,seen by Clari and OXtal,,0.979,2.0,14,3.4,O=c1[nH]cc[nH]c1=O,seen,yes,yes,yes,unknown,unknown,no
