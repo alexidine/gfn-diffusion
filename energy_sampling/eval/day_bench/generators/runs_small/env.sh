@@ -14,5 +14,5 @@ CK=D:/crystal_datasets/cluster_pull_dec15/exp6_dec11_long_f30_exp6-store_train_f
 CFG=configs/exp6_dec11/long_f30.yaml
 G=2,14,19,61
 REFINE="--depths 0,10,30,100,300,500 --energy exp6_tuned --f_tol 1.93 --device cpu"
-MOLS=$(tail -n +2 $SET | cut -d, -f1 | tr '\n' ' ')
+MOLS=${MOLS:-$(tail -n +2 $SET | cut -d, -f1 | tr '\n' ' ')}  # MOLS=... in the environment overrides (a rerun of a few)
 stamp() { echo "[$(date '+%a %H:%M:%S')] $*"; }

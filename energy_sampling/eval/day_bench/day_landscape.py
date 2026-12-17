@@ -115,17 +115,46 @@ def family_smiles(reader, refcode):
     raise KeyError(f'no CSD entry for {refcode} or its numbered family members')
 
 
+def usable_smiles(ref):
+    """``ref`` with a SMILES that gives exp-6 charges on its own geometry: the CSD one when it does, else the one RDKit
+    perceives from the geometry (net charge 0). The CSD drops the charge separation of some N-oxides (PINXAL is
+    '[O]N1=CC=NO1', a four-valent neutral N that RDKit refuses), and the exp-6 charges, the generators' inputs and
+    the scoring all read this SMILES."""
+    import sys
+    import torch
+    from rdkit import Chem
+    from rdkit.Chem import rdDetermineBonds
+    from mxtaltools.analysis.exp6_ff import rdkit_charges
+    z, pos = torch.as_tensor(ref.mol.z).long(), torch.as_tensor(ref.mol.pos).double()
+    try:
+        rdkit_charges(z, pos, 'mmff', smiles=ref.smiles)
+        return ref
+    except ValueError:
+        pass
+    pt = Chem.GetPeriodicTable()
+    mol = Chem.MolFromXYZBlock('\n'.join([str(len(z)), ''] + [f'{pt.GetElementSymbol(int(a))} {p[0]:.6f} {p[1]:.6f} '
+                                                               f'{p[2]:.6f}' for a, p in zip(z.tolist(), pos.tolist())]))
+    rdDetermineBonds.DetermineBonds(mol, charge=0)
+    smiles = Chem.MolToSmiles(Chem.RemoveHs(mol))
+    rdkit_charges(z, pos, 'mmff', smiles=smiles)  # raises if even the perceived one fails
+    print(f'load_reference: CSD SMILES {ref.smiles!r} gives no exp-6 charges on this geometry; using the '
+          f'geometry-perceived {smiles!r}', file=sys.stderr, flush=True)
+    ref.smiles = smiles
+    return ref
+
+
 def load_reference(refcode, conformer, reader):
     """The rigid reference conformer named by ``conformer``: 'csd' (the refcode's deposited molecule) or
-    'day:<stem CIF>:<structure id>' (Day's own, ``day_reference``)."""
+    'day:<stem CIF>:<structure id>' (Day's own, ``day_reference``), with a SMILES that gives exp-6 charges
+    (``usable_smiles``)."""
     from eval.day_bench.csd_roundtrip import p1_cell
     smiles = family_smiles(reader, refcode)
     if conformer == 'csd':
-        return make_reference(split_molecules(p1_cell(refcode, reader)[0])[0], smiles=smiles)
+        return usable_smiles(make_reference(split_molecules(p1_cell(refcode, reader)[0])[0], smiles=smiles))
     kind, rest = conformer.split(':', 1)  # the CIF path may itself hold a drive colon
     cif, structure_id = rest.rsplit(':', 1)
     assert kind == 'day', f'unknown conformer {conformer!r}'
-    return day_reference(cif, structure_id, smiles)
+    return usable_smiles(day_reference(cif, structure_id, smiles))
 
 
 #: kJ/mol: a correction whose committee uncertainty is above this is dropped (the structure keeps its FIT+DMA energy
