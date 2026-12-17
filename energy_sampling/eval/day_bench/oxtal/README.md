@@ -36,6 +36,23 @@ cd /scratch/mk8347/projects/gfn_cond/gfn-diffusion && git pull && bash energy_sa
 
 The first job is the smoke (20 clusters per molecule). The second, the panel (500 clusters per molecule, the benchmark's draw count; a six-task array, one molecule per task with its own output folder and a 3 h limit, so a timeout costs one molecule), starts only if the smoke exits 0, which it does only when `check.txt` starts with `PASS`. If the smoke fails, the panel is cancelled (`--kill-on-invalid-dep`). If the setup fails, it prints `FATAL ...` and nothing is submitted. Job logs: `/scratch/mk8347/logs/oxtal_smoke-<jobid>.out` and `oxtal_panel-<jobid>.out`; verdicts: the first line of `check.txt` in each output folder.
 
+## 38-molecule small set (added 2026-12-17)
+
+The environment was installed on Dec 16 and the six-molecule panel ran clean, so this skips setup and the smoke. On a login node:
+
+```bash
+cd /scratch/mk8347/projects/gfn_cond/gfn-diffusion && git pull && sbatch --array=0-37%8 --time=03:00:00 --job-name=oxtal_small --export=ALL,PANEL=small,N_SEEDS=500 energy_sampling/eval/day_bench/oxtal/smoke.sbatch
+```
+
+What `PANEL=small` changes in `smoke.sbatch` (everything else, including the run without `PANEL`, is as before):
+- The molecule comes from `energy_sampling/eval/day_bench/panel/small_inputs/molecules.txt`: array index = line number − 1. Its SMILES is the first line of `small_inputs/<mol>/smiles.txt`, the same stereo-free SMILES every other generator gets. It is used both for `panel.json` and for the heavy-atom count in `check.txt`.
+- Output goes to `/scratch/mk8347/data/crystal_datasets/day_bench/oxtal/small_dec17/<mol>/`, with the same files as the panel run.
+- The job stops with `FATAL` if `molecules.txt` is missing, if the array index runs past its last line, or if a molecule has no `smiles.txt`. Without an array, `MOLS=<comma list>` must name the molecules; the script never runs all 38 in one job.
+- Rerunning the same line skips molecules whose `check.txt` starts with `PASS` and moves unfinished outputs aside. So after a timeout or failure, resubmit just those indices (`--array=<i>,<j>`).
+- `DRY=1` writes `panel.json`, prints the inference command and exits. It skips the setup and commit checks and needs no GPU. Point it at a test tree with `INPUTS=<dir> OUT=<dir>`, and `DRY_PY=<python>` if `python` is not on the path.
+
+Cost: 38 tasks × ~1.4 h (8–10 s per 30-copy cluster on an A100, measured on the Dec 16 panel), about 53 GPU-hours. With 8 tasks at once that is about 7 h of wall time, plus queue time. The 3 h limit gives about 2× headroom. Success criterion: per molecule, `check.txt` starts with `PASS` (500 complete clusters, no `ERR` file). Job logs: `/scratch/mk8347/logs/oxtal_small-<jobid>.out`.
+
 ## Settings used in the smoke run
 
 | setting | value | source |
