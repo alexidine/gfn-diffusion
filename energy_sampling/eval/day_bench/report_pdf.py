@@ -468,8 +468,10 @@ def fig_kernel_draws(out, kern, samplers, widths=('1.0', '3.0')):
 
 
 def fig_map_density(out, land_dir, run, interim, mol, names):
-    """UMAP of one molecule's structures: the reference as a grey density (window minima, each weighted by its 300 K
-    Boltzmann factor), each sampler's draws as dots; one column per sampler, raw (top) and relaxed (bottom)"""
+    """UMAP of one molecule's structures. Reference drawn sharp: every Day minimum (relaxed in our FF) as a point, window
+    minima coloured by energy above the landscape minimum (Day's corrected energy, FIT+DMA where none; darker = lower)
+    and sized by 300 K Boltzmann weight, over a narrow-bandwidth weighted density; minima outside the window as faint
+    points. The sampler's draws underneath as small coloured dots. One column per sampler, raw (top) and relaxed (bottom)."""
     from scipy.stats import gaussian_kde
     from eval.day_bench.protocol_report import KT, mode_table, modes
     plt = mpl()
@@ -478,43 +480,57 @@ def fig_map_density(out, land_dir, run, interim, mol, names):
     cal = {r['level']: r for r in read(os.path.join(interim, mol, 'calibration', 'compack_calibration.csv'))}
     tol = float(cal['15/20']['tolerance'])
     lab_of = modes(z['D_ref'], tol)
-    win_modes = np.nonzero(mode_table(z, lab_of, 8.0)['in_window'])[0]
+    win_modes = set(np.nonzero(mode_table(z, lab_of, 8.0)['in_window'])[0].tolist())
     e = np.where(np.isfinite(z['ref_corrected_rel']), z['ref_corrected_rel'], z['ref_fitdma_rel'])
-    w_of = {f: (np.exp(-ei / KT) if lab_of[i] in win_modes else 0.0)
-            for i, (f, ei) in enumerate(zip(z['ref_file'].astype(str), e))}
+    info = {f: (ei, lab_of[i] in win_modes) for i, (f, ei) in enumerate(zip(z['ref_file'].astype(str), e))}
     kind, label, fname, xy = M['kind'].astype(str), M['label'].astype(str), M['fname'].astype(str), M['xy']
     ri = np.where(kind == 'ref')[0]
-    rw = np.array([w_of.get(f, 0.0) for f in fname[ri]])
-    keep = rw > 0
-    kde = gaussian_kde(xy[ri][keep].T, weights=rw[keep] / rw[keep].sum(), bw_method=0.12)
+    re_ = np.array([info.get(f, (np.nan, False))[0] for f in fname[ri]])
+    rin = np.array([info.get(f, (np.nan, False))[1] for f in fname[ri]])
+    w = np.where(rin, np.exp(-(re_ - np.nanmin(re_[rin])) / KT), 0.0)
+    kde = gaussian_kde(xy[ri][rin].T, weights=w[rin] / w[rin].sum(), bw_method=0.035)
     lo, hi = xy.min(0), xy.max(0)
     pad = 0.04 * (hi - lo)
-    gx, gy = np.meshgrid(np.linspace(lo[0] - pad[0], hi[0] + pad[0], 160), np.linspace(lo[1] - pad[1], hi[1] + pad[1], 160))
+    gx, gy = np.meshgrid(np.linspace(lo[0] - pad[0], hi[0] + pad[0], 260), np.linspace(lo[1] - pad[1], hi[1] + pad[1], 260))
     dens = kde(np.vstack([gx.ravel(), gy.ravel()])).reshape(gx.shape)
     dens /= dens.max()
+    order = np.argsort(-re_[rin])  # low energy drawn last (on top)
+    pin, ein, win_ = xy[ri][rin][order], re_[rin][order], w[rin][order]
+    size = 3 + 60 * np.sqrt(win_ / win_.max())
     keys = [k for k in names if np.any(label == k)]
-    fig, axes = plt.subplots(2, len(keys), figsize=(7.0, 3.7), squeeze=False)
+    fig = plt.figure(figsize=(7.0, 3.5))
+    gs = fig.add_gridspec(2, len(keys) + 2, width_ratios=[2.0] + [1.0] * len(keys) + [0.06], wspace=0.06, hspace=0.06)
+    box = lambda ax: (ax.set_xticks([]), ax.set_yticks([]), ax.set_xlim(gx.min(), gx.max()),  # noqa: E731
+                      ax.set_ylim(gy.min(), gy.max()), [sp.set_color('#cccccc') for sp in ax.spines.values()],
+                      [sp.set_visible(True) for sp in ax.spines.values()])
+    ax = fig.add_subplot(gs[:, 0])
+    ax.contourf(gx, gy, dens, levels=[0.01, 0.05, 0.2, 1.01], colors=['#f4f4f4', '#e8e8e8', '#d8d8d8'], zorder=0)
+    ax.scatter(xy[ri][~rin, 0], xy[ri][~rin, 1], s=1.5, c='#cfcfcf', lw=0, zorder=1)
+    sc = ax.scatter(pin[:, 0], pin[:, 1], s=size, c=ein, cmap='Greys_r', vmin=0, vmax=10, edgecolors='white',
+                    linewidths=0.3, zorder=2)
+    box(ax)
+    ax.set_title('Reference: window minima', fontsize=8, fontweight='bold')
     for j, k in enumerate(keys):
         s = names[k]
         c = STYLE.get(s, ('#000000', 'o'))[0]
         for i, stage in enumerate(('raw', 'relaxed')):
-            ax = axes[i, j]
-            ax.contourf(gx, gy, dens, levels=[0.02, 0.1, 0.25, 0.5, 1.01], colors=['#efefef', '#d6d6d6', '#b5b5b5',
-                                                                                   '#8a8a8a'], zorder=1)
+            ax = fig.add_subplot(gs[i, j + 1])
+            ax.contourf(gx, gy, dens, levels=[0.01, 0.05, 0.2, 1.01], colors=['#f4f4f4', '#e8e8e8', '#d8d8d8'],
+                        zorder=0)
             sel = (label == k) & (kind == stage)
-            ax.scatter(xy[sel, 0], xy[sel, 1], s=1.6, c=c, alpha=0.55, lw=0, zorder=2)
-            ax.set_xticks([]), ax.set_yticks([])
-            ax.set_xlim(gx.min(), gx.max())
-            ax.set_ylim(gy.min(), gy.max())
-            for sp in ax.spines.values():
-                sp.set_visible(True)
-                sp.set_color('#cccccc')
+            ax.scatter(xy[sel, 0], xy[sel, 1], s=1.6, c=c, alpha=0.6, lw=0, zorder=1)
+            ax.scatter(pin[:, 0], pin[:, 1], s=4, facecolors='none', edgecolors='#000000', linewidths=0.35, zorder=2)
+            box(ax)
             if i == 0:
-                ax.set_title(SHORT.get(s, s), fontsize=8, fontweight='bold')
+                ax.set_title({'random search, four groups': 'random, 4 groups',
+                              'random search, all groups': 'random, all'}.get(s, s), fontsize=7.5, fontweight='bold')
             if j == 0:
-                ax.set_ylabel('raw draws' if stage == 'raw' else 'after relaxation', fontsize=8)
-    fig.tight_layout()
-    return save(fig, out, f'fig_mapdens_{mol}.svg'), int(keep.sum())
+                ax.set_ylabel('raw' if stage == 'raw' else 'relaxed', fontsize=7.5)
+    cax = fig.add_subplot(gs[:, -1])
+    cb = fig.colorbar(sc, cax=cax)
+    cb.set_label('window minimum energy (kJ/mol)', fontsize=7)
+    cb.ax.tick_params(labelsize=6.5)
+    return save(fig, out, f'fig_mapdens_{mol}.svg'), int(rin.sum())
 
 
 def svg(path):
@@ -766,9 +782,11 @@ figure svg { max-width: 100%; height: auto; display: block; margin: 0 auto; }
     maps_html = ''.join(
         f'<div class="blk"><figure>{svg(f)}</figure>'
         + cap(f'Structure map of {m}, raw and after relaxation.',
-              'UMAP of RDF features (Manhattan distance between features equals the benchmark RDF distance). Grey: '
-              f'density of the {nw} window minima, each weighted by its 300 K Boltzmann factor (darker = more '
-              'weight). Dots: the sampler&rsquo;s draws. One column per sampler.') + '</div>'
+              'UMAP of RDF features (Manhattan distance between features equals the benchmark RDF distance). '
+              f'Left: the {nw} window minima, shade by energy above the landscape minimum (Day&rsquo;s &Delta;-ML, '
+              'FIT+DMA where none), area by 300 K Boltzmann weight, over their weighted density; light points: minima '
+              'outside the window. Right: each sampler&rsquo;s draws (filled dots), raw and relaxed, with the same '
+              'window minima as black rings over their density.') + '</div>'
         for m, (f, nw) in maps)
     tcaps += [tcap('Samplers.', 'P1 cells of 2/4/8 molecules: 142/328/30 draws per molecule, no symmetry imposed. '
                    f'Four space groups: {SG4}.'), tcap('Molecules not in this draft.', '')]
