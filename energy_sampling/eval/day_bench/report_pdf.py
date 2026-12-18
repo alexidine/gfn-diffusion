@@ -411,6 +411,112 @@ def fig_map_family(out, land_dir, run, interim, mol, names, R=3.0):
     return save(fig, out, f'fig_mapfam_{mol}.svg'), len(win), nf
 
 
+def kmean(kern, s, stage, width, N, col):
+    v = [num(x[col]) for x in kern if x['sampler'] == s and x['stage'] == stage and x['width'] == width
+         and x['N'] == N]
+    return np.mean(v) if v else np.nan
+
+
+def fig_kernel_width(out, kern, samplers):
+    """kernel coverage against kernel width, all draws; columns raw / relaxed, rows Boltzmann-weighted / uniform"""
+    plt = mpl()
+    widths = sorted({float(x['width']) for x in kern})
+    fig, axes = plt.subplots(2, 2, figsize=(7.0, 4.4), sharex=True, sharey=True)
+    for i, (col, lab) in enumerate((('boltzmann', 'Boltzmann-weighted'), ('uniform', 'every minimum equal'))):
+        for j, (stage, st) in enumerate((('raw', 'Raw draws'), ('relaxed', 'After relaxation'))):
+            ax = axes[i, j]
+            for s in samplers:
+                c, mk = STYLE.get(s, ('#000000', 'o'))
+                ax.plot(widths, [kmean(kern, s, stage, f'{w:g}' if w != int(w) else f'{w:.1f}', '500', col)
+                                 for w in widths], color=c, lw=2, label=SHORT.get(s, s))
+            ax.axvline(1.0, color='#888888', lw=0.8, ls=':')
+            ax.set_title(f'{st}, {lab}', loc='left', fontsize=8.5)
+            ax.set_xlim(0, 6)
+            ax.set_ylim(0, 100)
+            ax.grid(True)
+            ax.set_axisbelow(True)
+            if i == 1:
+                ax.set_xlabel('kernel width (identity tolerances)')
+            if j == 0:
+                ax.set_ylabel('landscape covered (%)')
+    axes[0, 0].legend(fontsize=7.2, loc='lower right', handletextpad=0.3)
+    fig.tight_layout()
+    return save(fig, out, 'fig_kernel_width.svg')
+
+
+def fig_kernel_draws(out, kern, samplers, widths=('1.0', '3.0')):
+    """Boltzmann-weighted kernel coverage against draws N, relaxed, at a short and a long kernel width"""
+    plt = mpl()
+    Ns = sorted({int(x['N']) for x in kern})
+    fig, axes = plt.subplots(1, len(widths), figsize=(7.0, 2.5), sharey=True)
+    for ax, wd in zip(axes, widths):
+        for s in samplers:
+            c, mk = STYLE.get(s, ('#000000', 'o'))
+            ax.plot(Ns, [kmean(kern, s, 'relaxed', wd, str(n), 'boltzmann') for n in Ns], color=c, lw=2, marker=mk,
+                    ms=3.5, label=SHORT.get(s, s))
+        ax.set_title(f'Kernel width {float(wd):g} tolerance{"s" if wd != "1.0" else ""}, after relaxation', loc='left',
+                     fontsize=8.5)
+        ax.set_xlim(0, 510)
+        ax.set_ylim(0, 100)
+        ax.set_xlabel('draws N')
+        ax.grid(True)
+        ax.set_axisbelow(True)
+    axes[0].set_ylabel('landscape covered (%)')
+    axes[0].legend(fontsize=7.2, loc='lower right', handletextpad=0.3)
+    fig.tight_layout()
+    return save(fig, out, 'fig_kernel_draws.svg')
+
+
+def fig_map_density(out, land_dir, run, interim, mol, names):
+    """UMAP of one molecule's structures: the reference as a grey density (window minima, each weighted by its 300 K
+    Boltzmann factor), each sampler's draws as dots; one column per sampler, raw (top) and relaxed (bottom)"""
+    from scipy.stats import gaussian_kde
+    from eval.day_bench.protocol_report import KT, mode_table, modes
+    plt = mpl()
+    M = {k: v for k, v in np.load(os.path.join(land_dir, f'{mol}_map.npz')).items()}
+    z = {k: v for k, v in np.load(os.path.join(run, mol, 'score_all.npz')).items()}
+    cal = {r['level']: r for r in read(os.path.join(interim, mol, 'calibration', 'compack_calibration.csv'))}
+    tol = float(cal['15/20']['tolerance'])
+    lab_of = modes(z['D_ref'], tol)
+    win_modes = np.nonzero(mode_table(z, lab_of, 8.0)['in_window'])[0]
+    e = np.where(np.isfinite(z['ref_corrected_rel']), z['ref_corrected_rel'], z['ref_fitdma_rel'])
+    w_of = {f: (np.exp(-ei / KT) if lab_of[i] in win_modes else 0.0)
+            for i, (f, ei) in enumerate(zip(z['ref_file'].astype(str), e))}
+    kind, label, fname, xy = M['kind'].astype(str), M['label'].astype(str), M['fname'].astype(str), M['xy']
+    ri = np.where(kind == 'ref')[0]
+    rw = np.array([w_of.get(f, 0.0) for f in fname[ri]])
+    keep = rw > 0
+    kde = gaussian_kde(xy[ri][keep].T, weights=rw[keep] / rw[keep].sum(), bw_method=0.12)
+    lo, hi = xy.min(0), xy.max(0)
+    pad = 0.04 * (hi - lo)
+    gx, gy = np.meshgrid(np.linspace(lo[0] - pad[0], hi[0] + pad[0], 160), np.linspace(lo[1] - pad[1], hi[1] + pad[1], 160))
+    dens = kde(np.vstack([gx.ravel(), gy.ravel()])).reshape(gx.shape)
+    dens /= dens.max()
+    keys = [k for k in names if np.any(label == k)]
+    fig, axes = plt.subplots(2, len(keys), figsize=(7.0, 3.7), squeeze=False)
+    for j, k in enumerate(keys):
+        s = names[k]
+        c = STYLE.get(s, ('#000000', 'o'))[0]
+        for i, stage in enumerate(('raw', 'relaxed')):
+            ax = axes[i, j]
+            ax.contourf(gx, gy, dens, levels=[0.02, 0.1, 0.25, 0.5, 1.01], colors=['#efefef', '#d6d6d6', '#b5b5b5',
+                                                                                   '#8a8a8a'], zorder=1)
+            sel = (label == k) & (kind == stage)
+            ax.scatter(xy[sel, 0], xy[sel, 1], s=1.6, c=c, alpha=0.55, lw=0, zorder=2)
+            ax.set_xticks([]), ax.set_yticks([])
+            ax.set_xlim(gx.min(), gx.max())
+            ax.set_ylim(gy.min(), gy.max())
+            for sp in ax.spines.values():
+                sp.set_visible(True)
+                sp.set_color('#cccccc')
+            if i == 0:
+                ax.set_title(SHORT.get(s, s), fontsize=8, fontweight='bold')
+            if j == 0:
+                ax.set_ylabel('raw draws' if stage == 'raw' else 'after relaxation', fontsize=8)
+    fig.tight_layout()
+    return save(fig, out, f'fig_mapdens_{mol}.svg'), int(keep.sum())
+
+
 def svg(path):
     with open(path, encoding='utf-8') as fh:
         s = fh.read()
@@ -529,9 +635,6 @@ def main():
     cube = D('cube.csv')
     f_axes = fig_axes(a.out, cube, samplers)
     f_EN = fig_EN(a.out, cube, samplers)
-    f_rm = fig_radius_grid(a.out, cube, samplers, 'modes', 'fig_radius_modes.svg', 'window modes found (%)')
-    f_rb = fig_radius_grid(a.out, cube, samplers, 'boltzmann', 'fig_radius_boltz.svg',
-                           'window weight found (%)')
     f_eff = fig_effort(a.out, effort, samplers)
     f_split = fig_dots(a.out, 'fig_split.svg', [
         ('All window modes', per(ig, lambda r: r['window'] == 'all', 'reach_all_draws', igk), 'reach (%)', 70),
@@ -547,8 +650,11 @@ def main():
     f_modes = fig_modes(a.out, reach, mols, samplers)
     f_en = fig_energy(a.out, energy, samplers)
     land = os.path.join(interim, 'landscape')
-    maps = [(m, fig_map_family(a.out, land, a.run, interim, m, KEYNAME)) for m in a.maps.split(',')
-            if os.path.exists(os.path.join(land, f'map_{m}.csv'))]
+    maps = [(m, fig_map_density(a.out, land, a.run, interim, m, KEYNAME)) for m in a.maps.split(',')
+            if os.path.exists(os.path.join(land, f'{m}_map.npz'))]
+    kern = D('kernel.csv')
+    f_kw = fig_kernel_width(a.out, kern, samplers)
+    f_kn = fig_kernel_draws(a.out, kern, samplers)
     n_out = np.mean([num(r['window_modes']) for r in ig if r['window'] == 'all_outside' and r['sampler'] == 'long_f30'])
     n_all = np.mean([num(r['window_modes']) for r in ig if r['window'] == 'all' and r['sampler'] == 'long_f30'])
 
@@ -631,11 +737,10 @@ figure svg { max-width: 100%; height: auto; display: block; margin: 0 auto; }
             f'Mean over {n_mol} molecules; per molecule, the expected share over random subsets of the draws. {B}.'),
         cap('Window modes found against relaxation steps, one line per number of draws, identity radius.',
             f'Mean over {n_mol} molecules; lighter lines: fewer draws (N = 50, 100, 200, 500).'),
-        cap('Window modes found within 1, 2 and 3 tolerances, raw and after relaxation, all space groups.',
-            f'All 500 draws per sampler. Mean over {n_mol} molecules; bars: 95% t-interval over molecules.'),
-        cap('Boltzmann weight of the window found within 1, 2 and 3 tolerances, raw and after relaxation.',
-            f'As the previous figure, each window mode weighted by its 300 K Boltzmann factor on Day&rsquo;s energy '
-            f'(&Delta;-ML, FIT+DMA where none), normalised over the window.'),
+        cap('Landscape covered against kernel width, raw and after relaxation, all space groups.',
+            f'All 500 draws per sampler; mean over {n_mol} molecules. Dotted line: one identity tolerance.'),
+        cap('Landscape covered against draws, after relaxation, Boltzmann-weighted.',
+            f'Mean over {n_mol} molecules; per molecule, the mean over 50 random subsets of N draws.'),
         cap('Window modes found against energy calls, after relaxation, identity radius, all space groups.',
             f'Median over {n_mol} molecules; at each call count, the relaxation depth (0&ndash;500 steps) with the '
             'highest coverage. Curves end at the calls the sampler spent on all 500 draws.'),
@@ -660,13 +765,11 @@ figure svg { max-width: 100%; height: auto; display: block; margin: 0 auto; }
              'molecules.')]
     maps_html = ''.join(
         f'<div class="blk"><figure>{svg(f)}</figure>'
-        + cap(f'Structure map of {m}: {nw} window modes in {nf} families.',
-              'UMAP of RDF features (Manhattan distance between features equals the benchmark RDF distance) of '
-              'Day&rsquo;s minima and every draw. Families: window modes merged by complete linkage at 3 tolerances, '
-              'drawn at their heaviest mode, area by share of the window&rsquo;s 300 K Boltzmann weight. One column per '
-              'sampler; top row raw draws, bottom row relaxed draws. Black: a draw of that row within 1 tolerance of a '
-              'member (relaxed: free of severe overlap); grey: within 3 tolerances.') + '</div>'
-        for m, (f, nw, nf) in maps)
+        + cap(f'Structure map of {m}, raw and after relaxation.',
+              'UMAP of RDF features (Manhattan distance between features equals the benchmark RDF distance). Grey: '
+              f'density of the {nw} window minima, each weighted by its 300 K Boltzmann factor (darker = more '
+              'weight). Dots: the sampler&rsquo;s draws. One column per sampler.') + '</div>'
+        for m, (f, nw) in maps)
     tcaps += [tcap('Samplers.', 'P1 cells of 2/4/8 molecules: 142/328/30 draws per molecule, no symmetry imposed. '
                    f'Four space groups: {SG4}.'), tcap('Molecules not in this draft.', '')]
     body = f"""
@@ -693,20 +796,22 @@ least 0.9. Fitted on about 170 structure&ndash;minimum pairs spread over RDF dis
 the landscape minimum under FIT+DMA and under &Delta;-ML (FIT+DMA alone where &Delta;-ML does not cover it).</dd>
 <dt>Reach</dt><dd>Percentage of window modes within the identity tolerance of at least one relaxed draw free of severe
 van der Waals overlap.</dd>
-<dt>Radius</dt><dd>A mode is found within r tolerances when a draw lies within r &times; tolerance of one of its
-members; r = 1 is identity (reach).</dd>
+<dt>Landscape covered</dt><dd>Kernel coverage with no discrete modes: &Sigma;<sub>i</sub> w<sub>i</sub>
+exp(&minus;d<sub>i</sub><sup>2</sup> / 2s<sup>2</sup>) over the Day minima i in window modes, with d<sub>i</sub> the RDF
+distance from minimum i to its nearest draw and s the kernel width, both in tolerances. w<sub>i</sub>: 300 K Boltzmann
+factor on Day&rsquo;s energy (&Delta;-ML, FIT+DMA where none), normalised; or 1 / (number of minima).</dd>
 <dt>Inside / outside</dt><dd>A window mode is inside the four groups when one of its members is in {SG4}, the groups
 MXtalGFlow and the four-group random search draw in.</dd>
 </dl>
 
-<h2>Coverage: draws, relaxation and radius</h2>
+<h2>Coverage</h2>
 <div class="blk"><figure>{svg(f_axes)}</figure>
 {caps[0]}</div>
 <div class="blk"><figure>{svg(f_EN)}</figure>
 {caps[1]}</div>
-<div class="blk"><figure>{svg(f_rm)}</figure>
+<div class="blk"><figure>{svg(f_kw)}</figure>
 {caps[2]}</div>
-<div class="blk"><figure>{svg(f_rb)}</figure>
+<div class="blk"><figure>{svg(f_kn)}</figure>
 {caps[3]}</div>
 <div class="blk"><figure>{svg(f_eff)}</figure>
 {caps[4]}</div>
