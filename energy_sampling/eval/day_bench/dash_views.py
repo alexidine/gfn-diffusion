@@ -146,7 +146,7 @@ def main():
     keys = {'source': 'sampler', 'molecules': 'molecules', 'mean reach (%)': 'mean', 'median reach (%)': 'median',
             'ours on the same molecules, mean reach (%)': 'ours_same',
             'ours minus this, mean reach (points)': 'diff', '95% t-interval over molecules': 'interval',
-            'molecules ours higher / tied / lower': 'wtl', 'molecule-level p (exact sign-flip)': 'p_sign',
+            'molecules ours higher / tied / lower': 'wtl', 'molecule-level p (sign-flip)': 'p_sign', 'sign-flip method': 'p_method',
             'molecule-level p, Holm-adjusted': 'p_holm', 'modes only ours found': 'only_ours',
             'modes only this found': 'only_this', 'mode-level p (McNemar; these molecules and draws only)': 'p_mode'}
     hl = [{keys[k]: (name(v) if k == 'source' else v) for k, v in r.items() if k in keys}
