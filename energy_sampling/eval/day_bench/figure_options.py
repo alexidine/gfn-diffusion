@@ -33,16 +33,18 @@ def main(interim, out):
     fig, axes = plt.subplots(len(RADII), len(samplers), figsize=(7.0, 5.4), sharex=True, sharey=True)
     for i, r in enumerate(RADII):
         for j, s in enumerate(samplers):
-            Z = np.array([[mean.get((s, e, n, r), np.nan) for n in Ns] for e in Es])
+            NL = [n for n in Ns if n % 25 == 0]
+            Z = np.array([[mean.get((s, e, n, r), np.nan) for n in NL] for e in Es])
             ax = axes[i, j]
-            im = ax.imshow(Z, origin='lower', aspect='auto', cmap='Blues', vmin=0, vmax=100)
-            ax.set_xticks(range(len(Ns)))
-            ax.set_xticklabels([str(n) if n in (1, 10, 100, 500) else '' for n in Ns], fontsize=6.5)
+            im = ax.pcolormesh(np.r_[0, np.array(NL) + 12.5], np.arange(len(Es) + 1) - 0.5, Z, cmap='Blues', vmin=0,
+                               vmax=100, shading='flat')
+            ax.set_xticks([0, 250, 500])
+            ax.set_xlim(0, 512.5)
             ax.set_yticks(range(len(Es)))
             ax.set_yticklabels([str(e) for e in Es], fontsize=6.5)
-            for (a, b), v in np.ndenumerate(Z):
-                if b % 2 == 0 or b == len(Ns) - 1:
-                    ax.text(b, a, f'{v:.0f}', ha='center', va='center', fontsize=5.5,
+            for (a_, b_), v in np.ndenumerate(Z):
+                if NL[b_] in (100, 300, 500):
+                    ax.text(NL[b_], a_, f'{v:.0f}', ha='center', va='center', fontsize=5.5,
                             color='white' if v > 55 else '#222222')
             if i == 0:
                 ax.set_title(SHORT.get(s, s), fontsize=8)
@@ -90,8 +92,8 @@ def main(interim, out):
 
     body = (f'<h2>Option A. Coverage over relaxation steps E and draws N, per sampler and radius</h2><figure>{svg(fa)}'
             '</figure><p class="cap">Mean over 26 molecules of the share of window modes found (%). Rows: match radius '
-            '(1, 2, 3 tolerances); columns: samplers; within a panel, rows E = 0 (raw) to 500 steps, columns N = 1 '
-            'to 500 draws.</p>'
+            '(1, 2, 3 tolerances); columns: samplers; within a panel, rows E = 0 (raw) to 500 steps, columns N = 25 '
+            'to 500 draws in steps of 25 (linear); numbers at N = 100, 300, 500.</p>'
             f'<h2>Option B. Coverage against energy calls, every (E, N) pair, per radius</h2><figure>{svg(fb)}</figure>'
             '<p class="cap">Each point: one (E, N) pair, at N draws &times; mean calls per draw to depth E, and the '
             'share of window modes found; mean over 26 molecules. Line: the best coverage reachable at or below '

@@ -342,6 +342,75 @@ def fig_map(out, land_dir, mol, names):
     return save(fig, out, f'fig_map_{mol}.svg')
 
 
+def fig_map_family(out, land_dir, run, interim, mol, names, R=3.0):
+    """UMAP of one molecule's structures, with window modes merged into families (complete linkage at R tolerances):
+    one circle per family at its heaviest mode's position, area by the family's share of the window's 300 K Boltzmann
+    weight; black when a draw of that row lies within 1 tolerance of a member (relaxed row: non-severe draws, as reach),
+    grey when one lies within R tolerances, open otherwise. One column per sampler; top row raw, bottom row relaxed."""
+    from eval.day_bench.multiscale import clusters, mode_distances
+    from eval.day_bench.protocol_report import found_matrices, mode_table, modes
+    plt = mpl()
+    rows = read(os.path.join(land_dir, f'map_{mol}.csv'))
+    z = {k: v for k, v in np.load(os.path.join(run, mol, 'score_all.npz')).items()}
+    for k in ('label', 'folder', 'fname'):
+        z[k] = z[k].astype(str)
+    cal = {r['level']: r for r in read(os.path.join(interim, mol, 'calibration', 'compack_calibration.csv'))}
+    tol = float(cal['15/20']['tolerance'])
+    lab_of = modes(z['D_ref'], tol)
+    mt = mode_table(z, lab_of, 8.0)
+    win = np.nonzero(mt['in_window'])[0]
+    wgt = mt['weight'][win] / mt['weight'][win].sum()
+    _, complete = mode_distances(z['D_ref'], lab_of)
+    fam = clusters(complete[np.ix_(win, win)], R * tol, 'complete')
+    refs = [r for r in rows if r['kind'] == 'ref']
+    pos = {}
+    for r in refs:
+        pos.setdefault(int(r['mode']), []).append((num(r['x']), num(r['y'])))
+    nf = fam.max() + 1
+    fw = np.bincount(fam, weights=wgt, minlength=nf)
+    fxy = np.zeros((nf, 2))
+    for f in range(nf):
+        heavy = win[fam == f][np.argmax(wgt[fam == f])]
+        fxy[f] = np.mean(pos.get(int(heavy), [(np.nan, np.nan)]), 0)
+    size = 6 + 260 * np.sqrt(fw / fw.max())
+    keys = [k for k in names if any(r['sampler'] == k for r in rows)]
+    depths = sorted(set(int(k) for k in z['depth']))
+    rx, ry = np.array([num(r['x']) for r in refs]), np.array([num(r['y']) for r in refs])
+    fig, axes = plt.subplots(2, len(keys), figsize=(7.0, 3.8), squeeze=False)
+    for j, k in enumerate(keys):
+        s = names[k]
+        c = STYLE.get(s, ('#000000', 'o'))[0]
+        recs = read(os.path.join(interim, mol, f'{k}_refined', 'refine_exp6_tuned.csv'))
+        for i, (stage, depth, clash) in enumerate((('raw', 0, -1.0), ('relaxed', depths[-1], 0.75))):
+            ax = axes[i, j]
+            hit = {}
+            for rad in (1.0, R):
+                F, _ = found_matrices(z, recs, [f'{k}_refined'] * len(recs), k, rad * tol, lab_of, clash, [depth])
+                hm = F[depth][:, win].any(0)
+                hit[rad] = np.bincount(fam, weights=hm.astype(float), minlength=nf) > 0
+            ax.scatter(rx, ry, s=3, c='#e3e3e3', marker='s', lw=0, zorder=1)
+            pts = [r for r in rows if r['sampler'] == k and r['kind'] == stage]
+            ax.scatter([num(r['x']) for r in pts], [num(r['y']) for r in pts], s=1.2, c=c, alpha=0.35, lw=0, zorder=2)
+            face = np.where(hit[1.0], '#1a1a1a', np.where(hit[R], '#a8a8a8', 'white'))
+            ax.scatter(fxy[:, 0], fxy[:, 1], s=size, c=face, edgecolors='#1a1a1a', lw=0.6, zorder=3, alpha=0.9)
+            ax.set_xticks([]), ax.set_yticks([])
+            for sp in ax.spines.values():
+                sp.set_visible(True)
+                sp.set_color('#cccccc')
+            if i == 0:
+                ax.set_title(SHORT.get(s, s), fontsize=8, fontweight='bold')
+            if j == 0:
+                ax.set_ylabel('raw draws' if stage == 'raw' else 'after relaxation', fontsize=8)
+    hs = [plt.Line2D([], [], ls='', marker='s', color='#e3e3e3', ms=4, label='Day minimum'),
+          plt.Line2D([], [], ls='', marker='o', mfc='white', mec='#1a1a1a', ms=6, label='family, no draw near'),
+          plt.Line2D([], [], ls='', marker='o', mfc='#a8a8a8', mec='#1a1a1a', ms=6, label=f'draw within {R:g} tol.'),
+          plt.Line2D([], [], ls='', marker='o', mfc='#1a1a1a', mec='#1a1a1a', ms=6, label='draw within 1 tol.'),
+          plt.Line2D([], [], ls='', marker='o', color='#888888', ms=2.5, label='draw')]
+    fig.legend(handles=hs, loc='lower center', ncol=5, bbox_to_anchor=(0.5, -0.04), fontsize=7.2)
+    fig.tight_layout(rect=(0, 0.03, 1, 1))
+    return save(fig, out, f'fig_mapfam_{mol}.svg'), len(win), nf
+
+
 def svg(path):
     with open(path, encoding='utf-8') as fh:
         s = fh.read()
@@ -424,6 +493,7 @@ def main():
     ap.add_argument('out')
     ap.add_argument('--date', default='18 Dec 2026')
     ap.add_argument('--maps', default='dikpip,xuldud', help='molecules with a structure map in INTERIM/landscape')
+    ap.add_argument('--run', default='artifacts/generator_scouting_oct19/small_dec17', help='run folder (score_all.npz)')
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     interim = os.path.dirname(os.path.abspath(a.dash))
@@ -477,7 +547,7 @@ def main():
     f_modes = fig_modes(a.out, reach, mols, samplers)
     f_en = fig_energy(a.out, energy, samplers)
     land = os.path.join(interim, 'landscape')
-    maps = [(m, fig_map(a.out, land, m, KEYNAME)) for m in a.maps.split(',')
+    maps = [(m, fig_map_family(a.out, land, a.run, interim, m, KEYNAME)) for m in a.maps.split(',')
             if os.path.exists(os.path.join(land, f'map_{m}.csv'))]
     n_out = np.mean([num(r['window_modes']) for r in ig if r['window'] == 'all_outside' and r['sampler'] == 'long_f30'])
     n_all = np.mean([num(r['window_modes']) for r in ig if r['window'] == 'all' and r['sampler'] == 'long_f30'])
@@ -590,11 +660,13 @@ figure svg { max-width: 100%; height: auto; display: block; margin: 0 auto; }
              'molecules.')]
     maps_html = ''.join(
         f'<div class="blk"><figure>{svg(f)}</figure>'
-        + cap(f'Structure map of {m} ({mols[m]["window_modes"]} window modes).',
+        + cap(f'Structure map of {m}: {nw} window modes in {nf} families.',
               'UMAP of RDF features (Manhattan distance between features equals the benchmark RDF distance) of '
-              'Day&rsquo;s minima and every draw. One column per sampler; top row raw draws, bottom row relaxed draws. '
-              'A window mode is filled when a draw of that row is within the identity tolerance of it.') + '</div>'
-        for m, f in maps)
+              'Day&rsquo;s minima and every draw. Families: window modes merged by complete linkage at 3 tolerances, '
+              'drawn at their heaviest mode, area by share of the window&rsquo;s 300 K Boltzmann weight. One column per '
+              'sampler; top row raw draws, bottom row relaxed draws. Black: a draw of that row within 1 tolerance of a '
+              'member (relaxed: free of severe overlap); grey: within 3 tolerances.') + '</div>'
+        for m, (f, nw, nf) in maps)
     tcaps += [tcap('Samplers.', 'P1 cells of 2/4/8 molecules: 142/328/30 draws per molecule, no symmetry imposed. '
                    f'Four space groups: {SG4}.'), tcap('Molecules not in this draft.', '')]
     body = f"""
