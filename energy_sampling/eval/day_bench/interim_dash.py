@@ -47,7 +47,7 @@ EXCLUDED = {'ethlen': 'excluded: fewer than 3 heavy atoms, crystal frame undefin
             'kemzil': 'excluded: fewer than 3 heavy atoms, crystal frame undefined (owner decision pending)',
             'cychex': 'pending: rerun after the tied-farthest-atom fix (no usable identity tolerance either)',
             'trizin': 'pending: rerun after the tied-farthest-atom fix'}
-NAMES = dict(PANEL_NAMES, random_all='random search, all groups', random='random search, four groups', oxtal='OXtal')
+NAMES = dict(PANEL_NAMES, long_f30='MXtalGFlow', random_all='random search, all groups', random='random search, four groups', oxtal='OXtal')
 KIND = {'long_f30': 'ours', 'random': 'baseline', 'random_all': 'baseline'}   # every other sampler: published
 
 
