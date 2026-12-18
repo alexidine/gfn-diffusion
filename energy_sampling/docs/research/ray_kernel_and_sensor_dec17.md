@@ -155,6 +155,19 @@ Predictions, written before the runs:
   > +0.5).
 - **Healthy store:** median ln(lambda) is near 0.
 
+**Result (read Dec 18; seed 0; per-basin Spearman over 72 basins, TB steps 5,000-12,000; mis-weighted run stopped
+at its time bound at step 7,000):**
+- **The level works, and it holds its sign where the old readings flipped.** Mis-weighted store: +0.67 to +0.76.
+  Narrow-kick store: +0.40 to +0.82. On that same store the stored-row level reads -0.22 to -0.33 and the
+  single-ray level -0.27 to -0.54.
+- **Lambda carries no information.** Against narrowness on the narrow-kick store it reads -0.30 to +0.16 (target
+  > +0.5). The median ln(lambda) is -0.41 to -0.49 in all three stores, the healthy one included, so it is a
+  measurement offset rather than a signal.
+- **A store-level alarm appears:** the 90th percentile of the level ends at 2.3-2.6 on the healthy store and 3.9-4.4
+  on both failure stores. This is one seed.
+- **Cost:** probe calls were twice the store-refresh calls. The probes were a readout only; their points were not
+  stored as rows.
+
 ## 6. Housekeeping
 
 - **The machine hard-froze at about 13:50 and rebooted at 14:04** during an unpaced GPU grid; the unclean shutdown was
