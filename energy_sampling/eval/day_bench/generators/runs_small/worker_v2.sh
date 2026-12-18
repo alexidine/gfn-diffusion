@@ -1,6 +1,7 @@
 #!/bin/bash
 # One CPU worker of three, for reruns after worker.sh's live run (owner cap: 3 processes x 3 threads).
-# usage: [MOLS="a b"] [PASSES="1 2 3 f"] [DRY=1] bash worker_v2.sh K   (K = 0, 1 or 2)
+# usage: [MOLS="a b"] [PASSES="1 2 3 f"] [NW=3] [DRY=1] bash worker_v2.sh K   (K = 0 .. NW-1)
+# NW (default 3) = the number of workers sharing MOLS: worker K takes molecules K, K+NW, K+2NW, ... of MOLS.
 # Worker K takes every third molecule of MOLS (env.sh's frozen list unless MOLS is set), so a rerun of N molecules
 # needs workers 0..min(N,3)-1. Steps and passes as worker.sh: pass 1 = reference, random search (four groups and all
 # groups), ours, PackFlow, refines, then scoring and the COMPACK tolerance calibration; pass 2 = Clari-M; pass 3 =
@@ -18,9 +19,11 @@
 # - DRY=1 prints each command (with its log) and the stamps, and runs and writes nothing.
 source "$(dirname "$0")/env.sh"
 K=$1
+NW=${NW:-3}
+[ "$K" -ge 0 ] 2>/dev/null && [ "$K" -lt "$NW" ] || { echo "worker_v2: K=$K must be in 0..$((NW - 1))"; exit 2; }
 PASSES=${PASSES:-1 2 3 f}
-mine=$(echo $MOLS | tr ' ' '\n' | awk -v k=$K '(NR - 1) % 3 == k')
-stamp "worker $K (v2, passes $PASSES${DRY:+, DRY}) molecules: $(echo $mine)"
+mine=$(echo $MOLS | tr ' ' '\n' | awk -v k=$K -v nw=$NW '(NR - 1) % nw == k')
+stamp "worker $K of $NW (v2, passes $PASSES${DRY:+, DRY}) molecules: $(echo $mine)"
 
 run() {  # $1 log file, rest: the command; DRY prints it instead
     local log=$1; shift
