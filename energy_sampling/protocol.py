@@ -194,8 +194,9 @@ ROLLOUT_GROUP_UNIFORM_FRAC = 0.1
 STAGE_GRAD_CLIPS = ('guard', 'static', 'none')
 #: stage `replay_tether` (null = off): the replay-gap tether of the row store (overfit_control.py,
 #: train.py::Modeller._rollout_period). floor 0 = readings only; floor < 0 (nats) = the controller moves the rollout
-#: period in [1, fwd_rollout_every]; floor_rel >= 0 widens the floor to -max(|floor|, floor_rel x fresh misfit)
-REPLAY_TETHER_DEFAULTS = {'floor': 0.0, 'floor_rel': 0.0}
+#: period in [1, fwd_rollout_every]; floor_rel >= 0 widens the floor to -max(|floor|, floor_rel x fresh misfit);
+#: ceiling > 0 (nats) caps that widened size at ceiling (0 = no cap; needs floor_rel > 0 and ceiling > |floor|)
+REPLAY_TETHER_DEFAULTS = {'floor': 0.0, 'floor_rel': 0.0, 'ceiling': 0.0}
 #: stage `twin_readout` (null = off): the held-out-twin overfit readout of the row store (overfit_control.py,
 #: train.py::Modeller._twin_panel). rows: (condition, anchor) pairs drawn at the stage's first step, each kicked twice
 #: (one stored child, one held-out twin); at least TWIN_READOUT_MIN_ROWS
@@ -657,6 +658,11 @@ class Stage:
             if rel < 0 or (rel > 0 and not floor < 0):
                 raise ValueError(f"stage '{self.name}': replay_tether.floor_rel={rel:g} scales the floor: needs "
                                  f"floor_rel >= 0 and, when > 0, floor < 0 (its smallest size)")
+            cap = tether['ceiling']
+            if cap < 0 or (cap > 0 and (not rel > 0 or cap <= abs(floor))):
+                raise ValueError(f"stage '{self.name}': replay_tether.ceiling={cap:g} caps the scaled floor's size: "
+                                 f"needs ceiling >= 0 and, when > 0, floor_rel > 0 and ceiling > |floor| "
+                                 f"({abs(floor):g})")
             if floor < 0 and self.fwd_rollout_every < 2:
                 raise ValueError(f"stage '{self.name}': replay_tether.floor < 0 with fwd_rollout_every "
                                  f"{self.fwd_rollout_every}: the rollout period would be pinned at 1")

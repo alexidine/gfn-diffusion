@@ -19,7 +19,7 @@ and Modeller._overfit_controller_updates (both updates, once per evaluation).
                       anchor; n moved at each evaluation by the twin readout's o against the target tau (nats).
 
 The tether's floor may scale with the interval's fresh misfit m (median |resid| of the rollouts' own rows):
-floor_t = -max(|floor|, floor_rel m).
+floor_t = -max(|floor|, floor_rel m), capped in size by ceiling > 0: floor_t = -min(ceiling, max(|floor|, floor_rel m)).
 """
 import math
 
@@ -37,10 +37,12 @@ def _finite(v):
     return v is not None and isinstance(v, (int, float)) and math.isfinite(v)
 
 
-def tether_floor(floor, floor_rel, m):
-    """The floor at this evaluation: -max(|floor|, floor_rel x m) when floor_rel > 0 and m is finite, else floor."""
+def tether_floor(floor, floor_rel, m, ceiling=0.0):
+    """The floor at this evaluation: -max(|floor|, floor_rel x m) when floor_rel > 0 and m is finite, else floor.
+    ceiling > 0 (nats) caps the scaled size: -min(ceiling, max(|floor|, floor_rel x m)); 0 = no cap."""
     if floor_rel > 0 and _finite(m):
-        return -max(abs(floor), floor_rel * m)
+        size = max(abs(floor), floor_rel * m)
+        return -min(ceiling, size) if ceiling > 0 else -size
     return floor
 
 

@@ -269,6 +269,16 @@ def test_the_update_moves_the_tether_and_holds_without_a_reading(monkeypatch):
     assert out['tether/act'] == 0 and out['tether/k_eff'] == pytest.approx(20 / 1.3) and 'replay/gap_nats' not in out
 
 
+def test_the_ceiling_caps_the_floor_the_update_uses(monkeypatch):
+    # misfit 10 x floor_rel 0.1 = 1.0, capped at 0.5: a gap of -0.8 tightens under the cap (it would hold without it)
+    m = modeller(monkeypatch)
+    m.protocol.stage = stage(tether=dict(floor=-0.1, floor_rel=0.1, ceiling=0.5), twin={'rows': 64})
+    m._ovf_acc = {'m': [10.0], 'gap': [-0.8], 'ef': [10.0], 'er': [9.2], 'cf': [0.0], 'cr': [0.0], 'sd': [0.5],
+                  'sa': [10.0]}
+    out = m._overfit_controller_updates()
+    assert out['replay/gap_floor_nats'] == pytest.approx(-0.5) and out['tether/act'] == 1
+
+
 def test_controller_state_restarts_on_another_stage(monkeypatch):
     m = modeller(monkeypatch)
     m.protocol.stage = stage(tether=dict(floor=-0.1, floor_rel=0.0))

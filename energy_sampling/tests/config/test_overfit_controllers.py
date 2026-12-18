@@ -41,6 +41,12 @@ def test_the_clean_stage_parses_and_passes():
     assert not [v for v in ci.check(_cfg()) if v.rule == 'overfit_controllers_are_well_formed']
 
 
+def test_the_ceiling_parses_and_defaults_off():
+    assert Stage(_stage(), 0).replay_tether['ceiling'] == 0.0
+    st = Stage(_stage(replay_tether={'floor': -0.1, 'floor_rel': 0.15, 'ceiling': 0.5}), 0)
+    assert st.replay_tether == {'floor': -0.1, 'floor_rel': 0.15, 'ceiling': 0.5}
+
+
 def test_absent_or_null_blocks_are_off():
     st = Stage(_stage(replay_tether=None, twin_readout=None), 0)
     assert st.replay_tether is None and st.twin_readout is None
@@ -73,6 +79,10 @@ def test_store_refresh_keys_of_the_earlier_version_are_refused_by_name(old):
     ({'replay_tether': {'floor': 0.0, 'floor_rel': 0.1}}, 'floor_rel'),
     ({'replay_tether': {'floor': -0.1, 'floor_rel': -0.1}}, 'floor_rel'),
     ({'replay_tether': {'floor': -0.1, 'gap': 1}}, 'unknown keys'),
+    ({'replay_tether': {'floor': -0.1, 'floor_rel': 0.15, 'ceiling': -0.5}}, 'ceiling'),
+    ({'replay_tether': {'floor': -0.1, 'floor_rel': 0.0, 'ceiling': 0.5}}, 'ceiling'),
+    ({'replay_tether': {'floor': -0.6, 'floor_rel': 0.15, 'ceiling': 0.5}}, 'ceiling'),
+    ({'replay_tether': {'floor': -0.5, 'floor_rel': 0.15, 'ceiling': 0.5}}, 'ceiling'),
     ({'replay_tether': {'floor': True}}, 'finite number'),
     ({'replay_tether': [-0.1]}, 'mapping'),
     ({'replay_tether': TETHER, 'fwd_rollout_every': 1}, 'pinned at 1'),
