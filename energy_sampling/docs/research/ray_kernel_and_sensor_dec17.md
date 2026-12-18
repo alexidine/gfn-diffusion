@@ -167,6 +167,19 @@ at its time bound at step 7,000):**
   on both failure stores. This is one seed.
 - **Cost:** probe calls were twice the store-refresh calls. The probes were a readout only; their points were not
   stored as rows.
+- **Correction:** the narrow-kick store never produced narrow models. TB restored every basin to within about 15% of
+  thermal width, so the lambda null there says nothing about islands.
+
+**Island test (Dec 18, `D:/crystal_datasets/local_runs/toy_ladder_island_dec18`):** widths and masses were planted
+per basin, independently, by an MLE fine-tune on a planted mixture. Absolute widths came out mostly too wide, so this
+is a relative-width test: about 20% of basins ended narrower than thermal. Spearman over 72 basins at fine-tune
+steps 1,500 and 3,000:
+- **The slope ranks narrowness and ignores mass.** Slope = shell shortfall minus centre shortfall. Against narrowness
+  it reads +0.84 and +0.87; against mass, +0.21 and +0.16.
+- **The centre reading alone nearly matches it at no extra energy call** (the minimum's energy is known): +0.84 and
+  +0.86 against narrowness, +0.30 and +0.24 against mass.
+- **The shell level alone loses its mass signal** when large width errors are present: +0.32 and +0.27.
+- **Lambda sees width here**: +0.73 and +0.81, with the right sign. Its null in the two-ray battery is unexplained.
 
 ## 6. Housekeeping
 
