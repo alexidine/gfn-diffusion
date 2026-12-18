@@ -57,6 +57,12 @@ groups and run hot, so raw energies are high and relaxations long. That is accep
 | Identity (D4) | Add our FD metric where possible: only where the space group is enforced, so perhaps in few places. | FD distance as an extra column for same-group comparisons. |
 | Conformer (D2) | Open: perhaps build several placements and see what happens; arguments run both ways. | Built: `protocol_late` and `protocol_placement` (early, late, and a control that substitutes first and then relaxes like late). Our models and MolCrystalFlow take Day's conformer as input and need none. First check below. |
 
+## Owner decisions, 2026-12-18
+
+| decision | owner's answer (2026-12-18) | what changes |
+|---|---|---|
+| D1b window and modes | Day's energies remain the oracle for the window, because the mode set must not change when the relaxing energy changes (exp-6 now, an MLIP later). | The consensus window (≤ 8 kJ/mol under FIT+DMA and Delta-ML, FIT+DMA alone where no correction exists) is decided, no longer a working assumption. |
+
 **Placement check, imidazole, 2026-11-30 (RUN; observation, one molecule).** 50 Clari-M samples, all through three
 paths: early (substitute Day's conformer, then 500 rigid exp-6 steps); late (relax as generated under MACE-CSP-25.2
 large + D3(BJ) with ASE BFGS, cell free, fmax 0.02 eV/Å, median 193 steps; then substitute and 500 rigid exp-6 steps);

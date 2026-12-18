@@ -70,29 +70,30 @@ def save(fig, out, name):
     return p
 
 
-def fig_reach(out, reach, samplers, mols):
-    """per-molecule reach, both views; rows grouped by stratum, sorted by our reach"""
+def fig_reach(out, panels, trained, samplers, mols, name='fig_reach.svg'):
+    """per-molecule values, one panel per (title, {(sampler, molecule): value}); rows grouped by stratum, sorted by
+    MXtalGFlow's value in the first panel; hollow marker: the sampler trained on the molecule"""
     plt = mpl()
-    by = {(r['sampler'], r['molecule']): r for r in reach}
+    first = panels[0][1]
     order = []
     for st in ('unseen', 'seen'):
         ms = [m for m in mols if mols[m]['stratum'] == st]
-        order += sorted(ms, key=lambda m: -num(by[(OURS, m)]['reach']))
+        order += sorted(ms, key=lambda m: -num(first.get((OURS, m))))
     n_un = sum(mols[m]['stratum'] == 'unseen' for m in order)
     y = {m: i + (1 if i >= n_un else 0) for i, m in enumerate(order)}  # one blank row between strata
-    fig, axes = plt.subplots(1, 2, figsize=(7.0, 4.9), sharey=True)
-    for ax, col, title in zip(axes, ('reach', 'reach_4g'), ('All space groups', 'Four space groups')):
+    fig, axes = plt.subplots(1, len(panels), figsize=(7.0, 4.9), sharey=True)
+    for ax, (title, vals) in zip(axes, panels):
         for m in order:
             ax.axhline(y[m], color='#f0f0f0', lw=0.6, zorder=0)
         for s in samplers:
             c, mk = STYLE.get(s, ('#000000', 'o'))
             for m in order:
-                r = by.get((s, m))
-                if r is None:
+                v = vals.get((s, m))
+                if v is None or not np.isfinite(num(v)):
                     continue
-                trained = r['trained'] == 'yes'
-                ax.scatter(num(r[col]), y[m], s=22, marker=mk, zorder=3, linewidths=0.9,
-                           facecolors='white' if trained else c, edgecolors=c)
+                hollow = trained.get((s, m)) == 'yes'
+                ax.scatter(num(v), y[m], s=22, marker=mk, zorder=3, linewidths=0.9,
+                           facecolors='white' if hollow else c, edgecolors=c)
         ax.set_xlim(-2, 102)
         ax.set_xlabel('reach (% of window modes)')
         ax.set_title(title, loc='left')
@@ -112,7 +113,7 @@ def fig_reach(out, reach, samplers, mols):
     hs.append(plt.Line2D([], [], ls='', marker='o', mfc='white', mec='#666666', ms=5,
                          label='hollow: sampler trained on this molecule'))
     fig.legend(handles=hs, loc='lower center', ncol=3, bbox_to_anchor=(0.5, -0.06), fontsize=7.5, handletextpad=0.3)
-    return save(fig, out, 'fig_reach.svg')
+    return save(fig, out, name)
 
 
 def fig_effort(out, effort, samplers):
@@ -173,30 +174,67 @@ def fig_energy(out, energy, samplers):
     return save(fig, out, 'fig_energy.svg')
 
 
-def fig_mean(out, reach, samplers):
-    """mean reach per sampler with a 95% t-interval over molecules, both views"""
+def fig_dots(out, name, panels, samplers, ncols=2):
+    """per panel (title, {sampler: per-molecule values}, x label, x max): mean over molecules with a 95% t-interval"""
     from scipy import stats
     plt = mpl()
-    fig, axes = plt.subplots(1, 2, figsize=(7.0, 0.42 * len(samplers) + 0.7), sharey=True)
-    for ax, col, title in zip(axes, ('reach', 'reach_4g'), ('All space groups', 'Four space groups')):
+    nrows = int(np.ceil(len(panels) / ncols))
+    fig, axes = plt.subplots(nrows, ncols, figsize=(7.0, nrows * (0.36 * len(samplers) + 0.75)), sharey=True,
+                             squeeze=False)
+    for ax in axes.flat[len(panels):]:
+        ax.set_visible(False)
+    for ax, (title, vals, xlabel, xmax) in zip(axes.flat, panels):
         for i, s in enumerate(samplers):
-            v = np.array([num(r[col]) for r in reach if r['sampler'] == s])
+            v = np.array([num(x) for x in vals.get(s, [])])
             v = v[np.isfinite(v)]
-            m, h = v.mean(), stats.t.ppf(0.975, len(v) - 1) * v.std(ddof=1) / np.sqrt(len(v))
+            if not len(v):
+                continue
+            m = v.mean()
+            h = stats.t.ppf(0.975, len(v) - 1) * v.std(ddof=1) / np.sqrt(len(v)) if len(v) > 1 else 0.0
             c, mk = STYLE.get(s, ('#000000', 'o'))
             ax.plot([m - h, m + h], [i, i], color=c, lw=2, solid_capstyle='butt')
-            ax.plot(m, i, marker=mk, color=c, ms=7, mec='white', mew=1.2)
-            ax.text(m + h + 1.2, i, f'{m:.1f}', va='center', fontsize=7.5, color='#222222')
-        ax.set_xlim(0, 70)
-        ax.set_xlabel('mean reach over molecules (%)')
-        ax.set_title(title, loc='left')
+            ax.plot(m, i, marker=mk, color=c, ms=6.5, mec='white', mew=1.1)
+            ax.text(m + h + xmax / 70, i, f'{m:.1f}', va='center', fontsize=7.2, color='#222222')
+        ax.set_xlim(0, xmax)
+        ax.set_xlabel(xlabel)
+        ax.set_title(title, loc='left', fontsize=8.5)
         ax.grid(axis='x')
         ax.set_axisbelow(True)
-    axes[0].set_yticks(range(len(samplers)))
-    axes[0].set_yticklabels([SHORT.get(s, s) for s in samplers])
-    axes[0].set_ylim(len(samplers) - 0.5, -0.6)
-    axes[0].tick_params(axis='y', length=0)
-    return save(fig, out, 'fig_mean.svg')
+        ax.tick_params(axis='y', length=0)
+    for row in axes:
+        row[0].set_yticks(range(len(samplers)))
+        row[0].set_yticklabels([SHORT.get(s, s) for s in samplers])
+        row[0].set_ylim(len(samplers) - 0.5, -0.6)
+    fig.tight_layout()
+    return save(fig, out, name)
+
+
+def fig_axes(out, surface, samplers):
+    """the two topline axes: coverage against draws N (each relaxed up to 500 steps) and against relaxation steps E
+    (all 500 draws), mean over molecules, all-groups window"""
+    plt = mpl()
+    rows = [r for r in surface if r['view'] == 'allgroups' and r['measure'] == 'window modes (median over orders)']
+    fig, axes = plt.subplots(1, 2, figsize=(7.0, 2.5), sharey=True)
+    for s in samplers:
+        c, mk = STYLE.get(s, ('#000000', 'o'))
+        a = sorted((num(r['N']), num(r['mean'])) for r in rows if r['sampler'] == s and r['E'] == '500')
+        b = sorted((num(r['E']), num(r['mean'])) for r in rows if r['sampler'] == s and r['N'] == '500')
+        axes[0].plot(*zip(*a), color=c, lw=2, marker=mk, ms=4, label=SHORT.get(s, s))
+        axes[1].plot(*zip(*b), color=c, lw=2, marker=mk, ms=4)
+    axes[0].set_xscale('log')
+    axes[0].set_xticks([1, 10, 100, 500])
+    axes[0].set_xticklabels(['1', '10', '100', '500'])
+    axes[0].set_xlabel('draws N (each relaxed up to 500 steps)')
+    axes[1].set_xlabel('relaxation steps E (all 500 draws)')
+    axes[0].set_ylabel('window modes found (%)')
+    axes[0].set_title('Coverage against draws', loc='left')
+    axes[1].set_title('Coverage against relaxation steps', loc='left')
+    axes[0].set_ylim(0, None)
+    for ax in axes:
+        ax.grid(True)
+        ax.set_axisbelow(True)
+    axes[0].legend(fontsize=7.5, loc='upper left', handletextpad=0.3)
+    return save(fig, out, 'fig_axes.svg')
 
 
 def fig_map(out, land_dir, mol, names):
@@ -338,38 +376,83 @@ def main():
     n_mol = len(mols)
     n_in = sum(r['status'] == 'in draft' for r in smp)
     steps = steps_of(interim, mols)
+    ms, ig, landing, surface = D('multiscale.csv'), D('ingroup.csv'), D('landing.csv'), D('surface.csv')
+    trained = {(r['sampler'], r['molecule']): r['trained'] for r in reach}
 
-    f_mean = fig_mean(a.out, reach, samplers)
-    f_mol = fig_reach(a.out, reach, samplers, mols)
-    f_modes = fig_modes(a.out, reach, mols, samplers)
+    def per(rows_, cond, key='value', name_of=lambda r: r['sampler']):
+        out = {}
+        for r in rows_:
+            if cond(r):
+                out.setdefault(name_of(r), []).append(num(r[key]))
+        return out
+
+    def msv(measure, scale):  # multiscale, relaxed, per sampler
+        return per(ms, lambda r: r['stage'] == 'relaxed' and r['measure'] == measure and r['scale'] == scale)
+
+    igk = lambda r: KEYNAME.get(r['sampler'], r['sampler'])  # noqa: E731
+    # equal in-group budget: molecules where every sampler has at least N draws landing in the four groups
+    N_EQ = 100
+    inside = [r for r in ig if r['window'] == 'all_inside']
+    eq_mols = {m for m in mols if all(r['reach_at_%d' % N_EQ] != '' for r in inside if r['molecule'] == m)}
+    f_axes = fig_axes(a.out, surface, samplers)
+    f_scales = fig_dots(a.out, 'fig_scales.svg', [
+        ('Identity (1 tolerance)', msv('hard_modes', '1'), 'window modes found (%)', 100),
+        ('Family (2 tolerances)', msv('family_modes', '2'), 'window-mode families found (%)', 100),
+        ('Family (3 tolerances)', msv('family_modes', '3'), 'window-mode families found (%)', 100),
+        ('Identity, Boltzmann', msv('hard_boltzmann', '1'), 'Boltzmann weight found (%)', 100),
+        ('Family (2 tol.), Boltzmann', msv('family_boltzmann', '2'), 'Boltzmann weight found (%)', 100),
+        ('Family (3 tol.), Boltzmann', msv('family_boltzmann', '3'), 'Boltzmann weight found (%)', 100)],
+        samplers, ncols=3)
     f_eff = fig_effort(a.out, effort, samplers)
+    f_split = fig_dots(a.out, 'fig_split.svg', [
+        ('All window modes', per(ig, lambda r: r['window'] == 'all', 'reach_all_draws', igk), 'reach (%)', 70),
+        ('Modes inside the four groups', per(inside, lambda r: True, 'reach_all_draws', igk), 'reach (%)', 70),
+        ('Modes outside the four groups', per(ig, lambda r: r['window'] == 'all_outside', 'reach_all_draws', igk),
+         'reach (%)', 70),
+        (f'Inside, {N_EQ} draws landing in the four groups',
+         per(inside, lambda r: r['molecule'] in eq_mols, f'reach_at_{N_EQ}', igk), 'reach (%)', 70)],
+        samplers, ncols=2)
+    val = lambda w: {(igk(r), r['molecule']): r['reach_all_draws'] for r in ig if r['window'] == w}  # noqa: E731
+    f_mol = fig_reach(a.out, [('Modes inside the four groups', val('all_inside')),
+                              ('Modes outside the four groups', val('all_outside'))], trained, samplers, mols)
+    f_modes = fig_modes(a.out, reach, mols, samplers)
     f_rad = fig_radius(a.out, rr, samplers)
     f_en = fig_energy(a.out, energy, samplers)
     land = os.path.join(interim, 'landscape')
     maps = [(m, fig_map(a.out, land, m, KEYNAME)) for m in a.maps.split(',')
             if os.path.exists(os.path.join(land, f'map_{m}.csv'))]
+    n_out = np.mean([num(r['window_modes']) for r in ig if r['window'] == 'all_outside' and r['sampler'] == 'long_f30'])
+    n_all = np.mean([num(r['window_modes']) for r in ig if r['window'] == 'all' and r['sampler'] == 'long_f30'])
 
-    # Table 1: draw quality and relaxation effort
+    # Table 1: where draws start and land
+    rows = []
+    for s in samplers:
+        L = [r for r in landing if KEYNAME.get(r['sampler']) == s]
+        pc = lambda k: f"{np.mean([100 * num(r[k]) / max(1, num(r['rebuilt'])) for r in L]):.1f}"  # noqa: E731
+        rows.append([esc(SHORT.get(s, s)), pc('start_in_4g'), pc('relaxed_in_4g'), pc('relaxed_p1'),
+                     pc('relaxed_other')])
+    t_land = table(['<tr><th>Sampler</th><th>Drawn in the four groups (%)</th><th>Relaxed, in the four groups (%)</th>'
+                    '<th>Relaxed, in P1 (%)</th><th>Relaxed, in another group (%)</th></tr>'], rows, 'num')
+
+    # Table 2: draws and relaxation
     led = {}
     for r in ledger:
         d = led.setdefault(r['sampler'], [0, 0, {}])
         d[0] += int(r['draws'])
         d[1] += int(r['rebuilt'])
         d[2][r['molecule']] = int(r['rebuilt'])
-    scd, s4 = {r['sampler']: r for r in sc}, {r['sampler']: r for r in sc4}
+    scd = {r['sampler']: r for r in sc}
     rows = []
     for s in samplers:
         r, d, st = scd[s], led[s], steps.get(s, np.array([np.nan]))
         low = min(d[2], key=d[2].get)
         rows.append([esc(SHORT.get(s, s)), f'{100 * d[1] / d[0]:.1f}', f'{d[2][low]} ({low})', r['severe_raw'],
-                     f'{np.median(st):.0f}', f'{100 * np.mean(st < 500):.1f}', r['boltzmann_mass'],
-                     s4[s]['boltzmann_mass'], r['effective_modes']])
-    t1 = table(['<tr><th>Sampler</th><th>Draws scored (%)</th><th>Fewest scored on one molecule</th>'
-                '<th>Severe overlap, raw draws (% of scored)</th><th>Median FIRE steps</th>'
-                '<th>Converged before 500 steps (%)</th><th>Boltzmann mass found, all groups (%)</th>'
-                '<th>Boltzmann mass found, four groups (%)</th><th>Effective modes among hits</th></tr>'], rows, 'num')
+                     f'{np.median(st):.0f}', f'{100 * np.mean(st < 500):.1f}'])
+    t_draws = table(['<tr><th>Sampler</th><th>Draws scored (%)</th><th>Fewest scored on one molecule</th>'
+                     '<th>Severe overlap, raw draws (% of scored, median over molecules)</th><th>Median FIRE steps</th>'
+                     '<th>Converged before 500 steps (%)</th></tr>'], rows, 'num')
 
-    # Table 2: samplers
+    # Table 3: samplers
     rows = []
     for r in smp:
         st = {'in draft': 'in this draft'}.get(r['status'], r['status'].replace(
@@ -378,16 +461,17 @@ def main():
             'drawn on the cluster; scoring route still to build', 'drawn; scoring route to build'))
         kind = {'ours': 'this work'}.get(r['kind'], r['kind'])
         rows.append([esc(SHORT.get(r['sampler'], r['sampler'])), kind, esc(r['draws from']), st])
-    t2 = table(['<tr><th>Sampler</th><th>Type</th><th>Draws (500 per molecule)</th><th>Status</th></tr>'], rows, 'txt')
+    t_smp = table(['<tr><th>Sampler</th><th>Type</th><th>Draws (500 per molecule)</th><th>Status</th></tr>'], rows,
+                  'txt')
 
-    # Table 3: molecules not in this draft
+    # Table 4: molecules not in this draft
     why = lambda s: ('first pass running' if s.startswith('pending: first pass') else  # noqa: E731
                      'fewer than 3 heavy atoms (crystal frame undefined)' if s.startswith('excluded') else
                      'rerun pending after a frame-construction fix' if s.startswith('pending: rerun') else
                      'no identity tolerance (9 calibration pairs pass, 10 needed)' if s.startswith('no usable') else s)
     rows = [[esc(r['molecule']), r['stratum'], r['heavy_atoms'], why(r['status'])]
             for r in mols_all if r['status'] != 'in draft']
-    t3 = table(['<tr><th>Molecule</th><th>Stratum</th><th>Heavy atoms</th><th>Reason</th></tr>'], rows, 'txt')
+    t_mol = table(['<tr><th>Molecule</th><th>Stratum</th><th>Heavy atoms</th><th>Reason</th></tr>'], rows, 'txt')
 
     css = """
 @page { size: Letter; margin: 15mm 15mm 15mm 15mm; }
@@ -395,7 +479,7 @@ body { font-family: Arial, Helvetica, sans-serif; font-size: 9.3pt; color: #1a1a
 h1 { font-size: 16pt; margin: 0 0 2pt 0; }
 .sub { color: #555; font-size: 9pt; margin-bottom: 8pt; }
 h2 { font-size: 11pt; margin: 12pt 0 4pt 0; border-bottom: 0.6pt solid #bbb; padding-bottom: 2pt; }
-dl { margin: 0; display: grid; grid-template-columns: 7.2em 1fr; column-gap: 8pt; row-gap: 3pt; font-size: 8.8pt; }
+dl { margin: 0; display: grid; grid-template-columns: 8.2em 1fr; column-gap: 8pt; row-gap: 3pt; font-size: 8.8pt; }
 dt { font-weight: bold; } dd { margin: 0; }
 table { border-collapse: collapse; width: 100%; font-size: 8.2pt; margin: 4pt 0 2pt 0; }
 th, td { padding: 2.5pt 5pt; border-bottom: 0.5pt solid #ddd; vertical-align: top; }
@@ -409,23 +493,43 @@ figure { margin: 6pt 0 0 0; break-inside: avoid; }
 figure svg { max-width: 100%; height: auto; display: block; margin: 0 auto; }
 .blk { break-inside: avoid; } .pb { break-before: page; }
 """
-    fig_n = iter(range(1, 20))
+    fig_n = iter(range(1, 30))
+    tab_n = iter(range(1, 30))
     cap = lambda title, text: f'<div class="cap"><b>Figure {next(fig_n)}. {title}</b> {text}</div>'  # noqa: E731
-    caps = [cap('Mean reach per sampler, after relaxation.', f'{n_mol} molecules. Bars: 95% t-interval over molecules.'),
-            cap('Reach per molecule, after relaxation.', 'Left: all space groups; right: four space groups. Rows sorted '
-                'by MXtalGFlow reach within each stratum. Hollow marker: the sampler&rsquo;s training set contains that '
-                'molecule&rsquo;s experimental crystal.'),
-            cap('Reach against the number of window modes, after relaxation, all space groups.',
-                f'One point per sampler and molecule ({n_mol} molecules).'),
-            cap('Window modes found against energy calls, after relaxation, all space groups.',
-                f'Median over {n_mol} molecules; at each call count, the relaxation depth (0&ndash;500 steps) with the '
-                'highest coverage. Curves end at the calls the sampler spent on all 500 draws.'),
-            cap('Window modes with a draw within a radius of RDF distance, raw and after relaxation, all space groups.',
-                f'Mean over {n_mol} molecules. Radius in units of each molecule&rsquo;s identity tolerance; 1 tolerance '
-                'after relaxation is reach. No severe-overlap filter.'),
-            cap('Energy of draws above the lowest reference minimum, raw and after relaxation.', 'All molecules '
-                'pooled. Box: 25th&ndash;75th percentile; line: median; whiskers: 5th&ndash;95th percentile. Raw panel '
-                'on a log scale.')]
+    tcap = lambda title, text: f'<div class="cap"><b>Table {next(tab_n)}. {title}</b> {text}</div>'  # noqa: E731
+    B = '500 draws per sampler and molecule'
+    caps = [
+        cap('Window modes found against draws and against relaxation steps, all space groups.',
+            f'Mean over {n_mol} molecules of the share of window modes found; each per-molecule value is a median over '
+            f'200 random orders of the draws. {B}.'),
+        cap('Coverage at identity and family scales, after relaxation, all space groups.', f'Mean over {n_mol} '
+            'molecules; bars: 95% t-interval over molecules. Top: share of window modes, or of window-mode families, '
+            'found. Bottom: share of the landscape&rsquo;s 300 K Boltzmann weight in the modes or families found.'),
+        cap('Window modes found against energy calls, after relaxation, all space groups.',
+            f'Median over {n_mol} molecules; at each call count, the relaxation depth (0&ndash;500 steps) with the '
+            'highest coverage. Curves end at the calls the sampler spent on all 500 draws.'),
+        cap('Reach on the all-groups window, split by space group, after relaxation.', f'Mean over {n_mol} molecules; '
+            f'bars: 95% t-interval. Per molecule, {n_all:.0f} window modes on average, {n_out:.0f} of them outside the '
+            f'four groups. Bottom right: {N_EQ} draws per sampler drawn at random from those whose relaxed structure '
+            f'lands in the four groups (median over 200 orders), on the {len(eq_mols)} molecules where every sampler '
+            f'has {N_EQ} such draws.'),
+        cap('Reach per molecule inside and outside the four groups, after relaxation.', 'Rows sorted by MXtalGFlow '
+            'reach inside the four groups within each stratum. Hollow marker: the sampler&rsquo;s training set '
+            'contains that molecule&rsquo;s experimental crystal.'),
+        cap('Reach against the number of window modes, after relaxation, all space groups.',
+            f'One point per sampler and molecule ({n_mol} molecules).'),
+        cap('Window modes with a draw within a radius of RDF distance, raw and after relaxation, all space groups.',
+            f'Mean over {n_mol} molecules. Radius in units of each molecule&rsquo;s identity tolerance; 1 tolerance '
+            'after relaxation is reach. No severe-overlap filter.'),
+        cap('Energy of draws above the lowest reference minimum, raw and after relaxation.', 'All molecules '
+            'pooled. Box: 25th&ndash;75th percentile; line: median; whiskers: 5th&ndash;95th percentile. Raw panel '
+            'on a log scale.')]
+    tcaps = [
+        tcap('Space group of draws.', f'Mean over {n_mol} molecules, % of scored draws. Drawn: the group the sampler '
+             'generated in (PackFlow: P1 cells). Relaxed: spglib at 0.5 &Aring; on the relaxed structure.'),
+        tcap('Draws and relaxation.', 'Scored: draws that parse to a valid crystal and rebuild with Day&rsquo;s '
+             'conformer; unscored draws count as misses. FIRE steps and convergence pooled over scored draws of all '
+             'molecules.')]
     maps_html = ''.join(
         f'<div class="blk"><figure>{svg(f)}</figure>'
         + cap(f'Structure map of {m} ({mols[m]["window_modes"]} window modes).',
@@ -433,23 +537,15 @@ figure svg { max-width: 100%; height: auto; display: block; margin: 0 auto; }
               'Day&rsquo;s minima and every draw. One column per sampler; top row raw draws, bottom row relaxed draws. '
               'A window mode is filled when a draw of that row is within the identity tolerance of it.') + '</div>'
         for m, f in maps)
+    tcaps += [tcap('Samplers.', 'P1 cells of 2/4/8 molecules: 142/328/30 draws per molecule, no symmetry imposed. '
+                   f'Four space groups: {SG4}.'), tcap('Molecules not in this draft.', '')]
     body = f"""
 <h1>CSP generators on Day&rsquo;s landscapes: small tier, interim</h1>
-<div class="sub">{a.date} &middot; {n_mol} of 38 molecules &middot; {n_in} of {len(smp)} samplers &middot;
-relaxation and scoring energy: exp-6 (tuned_v2)</div>
+<div class="sub">{a.date} &middot; {n_mol} of 38 molecules &middot; {n_in} of {len(smp)} samplers &middot; {B}
+&middot; relaxation and scoring energy: exp-6 (tuned_v2)</div>
 
 <h2>Definitions</h2>
 <dl>
-<dt>Molecules</dt><dd>38 from Day&rsquo;s 1,007 rigid-molecule CSP landscapes: 19 <i>unseen</i> (absent from the
-training data of the Clari line or of OXtal) and 19 <i>seen</i>, drawn at random.</dd>
-<dt>Raw draw</dt><dd>A sampler&rsquo;s crystal with Day&rsquo;s rigid conformer fitted into its cell; no relaxation.
-500 per sampler and molecule.</dd>
-<dt>Relaxed draw</dt><dd>A raw draw after FIRE relaxation under exp-6: rigid molecules; cell lengths and angles,
-molecule positions and orientations free; up to 500 steps, stopping once every force is at most 1.93 kJ/mol per
-&Aring; (per radian for rotations and cell angles).</dd>
-<dt>FIRE</dt><dd>Fast Inertial Relaxation Engine (Bitzek et al., 2006): damped-dynamics minimiser. Moves along the
-force with inertia and steers the velocity toward the force; lengthens the step while motion stays aligned with the
-force, and stops and halves the step when it turns against it.</dd>
 <dt>exp-6 (tuned_v2)</dt><dd>Energy for all relaxation and scoring here. Buckingham pairs A&nbsp;e<sup>&minus;Br</sup>
 &minus; C/r<sup>6</sup> on FIT atom types (switched off over 9&ndash;10 &Aring;, with a long-range dispersion tail)
 plus shifted-force Coulomb between MMFF94 charges scaled by 0.849. Parameters refitted to MACE-CSP + D3(BJ) energies
@@ -465,46 +561,46 @@ distance, calibrated against COMPACK at 15 of 20 molecules). A mode is in the wi
 the landscape minimum under FIT+DMA and under &Delta;-ML (FIT+DMA alone where &Delta;-ML does not cover it).</dd>
 <dt>Reach</dt><dd>Percentage of window modes within the identity tolerance of at least one relaxed draw free of severe
 van der Waals overlap.</dd>
-<dt>Views</dt><dd><i>All space groups</i>: every window mode. <i>Four space groups</i>: window modes in {SG4} only,
-the groups MXtalGFlow and the four-group random search draw in.</dd>
+<dt>Family</dt><dd>Window modes merged by complete linkage at 2 or 3 identity tolerances (every pair of modes in a
+family within that distance). Found when one of its modes is found.</dd>
+<dt>Inside / outside</dt><dd>A window mode is inside the four groups when one of its members is in {SG4}, the groups
+MXtalGFlow and the four-group random search draw in.</dd>
 </dl>
 
 <h2>Coverage after relaxation</h2>
-<figure>{svg(f_mean)}</figure>
-{caps[0]}
-
-<figure class="pb">{svg(f_mol)}</figure>
-{caps[1]}
-
-<div class="blk"><figure>{svg(f_modes)}</figure>
+<div class="blk"><figure>{svg(f_axes)}</figure>
+{caps[0]}</div>
+<div class="blk"><figure>{svg(f_scales)}</figure>
+{caps[1]}</div>
+<div class="blk"><figure>{svg(f_eff)}</figure>
 {caps[2]}</div>
 
-<div class="blk"><figure>{svg(f_eff)}</figure>
+<h2 class="pb">Space groups</h2>
+<div class="blk"><figure>{svg(f_split)}</figure>
 {caps[3]}</div>
+<div class="blk">{t_land}
+{tcaps[0]}</div>
+<div class="blk"><figure>{svg(f_mol)}</figure>
+{caps[4]}</div>
+<div class="blk"><figure>{svg(f_modes)}</figure>
+{caps[5]}</div>
 
 <h2>Raw and relaxed draws</h2>
 <div class="blk"><figure>{svg(f_rad)}</figure>
-{caps[4]}</div>
-
+{caps[6]}</div>
 <div class="blk"><figure>{svg(f_en)}</figure>
-{caps[5]}</div>
-
-<div class="blk">{t1}
-<div class="cap"><b>Table 1. Draws, relaxation and quality.</b> Scored: draws that parse to a valid crystal and
-rebuild with Day&rsquo;s conformer; unscored draws count as misses. FIRE steps and convergence pooled over scored
-draws of all molecules; other columns are medians over molecules. Boltzmann mass: share of the window&rsquo;s 300 K
-Boltzmann weight in modes found after relaxation. Effective modes: 1 / &Sigma; (share of hits per mode)<sup>2</sup>.
-</div></div>
+{caps[7]}</div>
+<div class="blk">{t_draws}
+{tcaps[1]}</div>
 
 <h2 class="pb">Structure maps</h2>
 {maps_html}
 
 <h2>Coverage of this draft</h2>
-<div class="blk">{t2}
-<div class="cap"><b>Table 2. Samplers.</b> P1 cells of 2/4/8 molecules: 142/328/30 draws per molecule, no symmetry
-imposed. Four space groups: {SG4}.</div></div>
-<div class="blk">{t3}
-<div class="cap"><b>Table 3. Molecules not in this draft.</b></div></div>
+<div class="blk">{t_smp}
+{tcaps[2]}</div>
+<div class="blk">{t_mol}
+{tcaps[3]}</div>
 """
     hp = os.path.join(a.out, 'report.html')
     with open(hp, 'w', encoding='utf-8') as fh:
