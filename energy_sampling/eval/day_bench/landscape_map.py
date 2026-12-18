@@ -26,7 +26,7 @@ benchmark's headline view, owner 2026-12-16; ``2,14,19,61`` = the four groups ou
 usage:
     python -m eval.day_bench.landscape_map features PILOT MOL OUT_DIR [--device cuda] [--energy exp6_tuned]
     python -m eval.day_bench.landscape_map report PILOT OUT_DIR [--mols ...] [--groups all|2,14,19,61] [--symprec 0.5]
-        [--map_dir DIR]
+        [--map_dir DIR] [--cal_root DIR]
 """
 import argparse
 import csv
@@ -168,7 +168,7 @@ def report(a):
         z = {k: v for k, v in np.load(os.path.join(a.pilot, mol, 'score_all.npz')).items()}
         for k in ('label', 'folder', 'fname'):
             z[k] = z[k].astype(str)
-        cal = {r['level']: r for r in csv.DictReader(open(os.path.join(a.pilot, mol, 'calibration',
+        cal = {r['level']: r for r in csv.DictReader(open(os.path.join(a.cal_root or a.pilot, mol, 'calibration',
                                                                        'compack_calibration.csv')))}
         tol = float(cal['15/20']['tolerance'])
         keep = np.ones(len(z['ref_sg']), dtype=bool) if ref_groups is None else np.isin(z['ref_sg'], ref_groups)
@@ -378,6 +378,8 @@ def main():
     r.add_argument('--mols', default='dihixl,dunven,fowbau,lijfug,mexcup,xdhurc')
     r.add_argument('--groups', default='all'), r.add_argument('--symprec', type=float, default=0.5)
     r.add_argument('--map_dir', default=None)
+    r.add_argument('--cal_root', default=None, help='folder holding <mol>/calibration/compack_calibration.csv '
+                   '(default: PILOT), e.g. a refit made outside the run folder')
     r.add_argument('--energy', default='exp6_tuned')
     a = ap.parse_args()
     features(a) if a.cmd == 'features' else report(a)
