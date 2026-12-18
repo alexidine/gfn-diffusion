@@ -73,3 +73,15 @@ The planted rows were drawn unrotated (mu + s sig z), but H3-24 basins are rotat
 ratio 8-30; `target.py` hier layout sets rot True). So the plant missed its intended widths, and most basins came
 out too wide. The sensor-versus-truth correlations stand, because they compare each sensor with the width the
 model actually has.
+
+## Numerical checks (Dec 18, later; `D:/crystal_datasets/local_runs/sm_bias_dec18/README.md`)
+
+- **The bias holds at full toy scale.** On the H3-24 MLE start (24 dims, 3 blocks, 32 bins, tied 2), along random
+  parameter directions, finite differences of today's force loss came out 0.8 to 60 times autograd, with sign flips.
+  The NLL control agreed to within 0.99-1.07.
+- **The jump penalty fixes force matching in 1-D.** The penalty is the closed-form knot jumps of each spline, squared.
+  With it, force matching at weight 1 was stable on 3 of 3 seeds, with score error 0.05-0.07 against MLE's 0.26-0.31
+  and unchanged NLL. Without it, 1 of 3 seeds blew up. The finite-difference force term alone was bad on 1 of 3 seeds.
+- **Pathwise gradients are heavy-tailed at the MLE start.** Draws whose path crosses a near-flat stretch of spline
+  (f' <= e^-5, about 1% of draws) have per-draw gradient norms of about 7.5e5 at the median and up to 3.2e10, against
+  about 6e3 for typical draws. The inverse map is steep there.
