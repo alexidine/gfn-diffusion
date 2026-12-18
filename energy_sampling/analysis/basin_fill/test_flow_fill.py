@@ -205,3 +205,10 @@ def test_rayoracle_reads_thermal_angles_and_ritz_runs(aniso_start):
     for _ in range(4):
         g.round()
     assert all(len(v) > 0 for v in g.ritz.values()) and g.ritz_used > 0
+
+
+def test_rayflow_runs_and_counts_calls(start):
+    """rayflow: two calls per ray, children stored, directions finite."""
+    f = fill(start, kernel='rayflow', duty=1.0)
+    s = f.run()
+    assert s['calls'] == 8 * f.M

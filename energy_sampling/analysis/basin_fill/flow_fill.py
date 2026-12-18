@@ -61,7 +61,7 @@ from energies.ar_transformer import CausalTransformerConditioner  # noqa: E402
 from energies.prior_flow import _wrap  # noqa: E402
 from models.spline_flow import _pin, invert_block_cached  # noqa: E402
 
-KERNELS = ('prod', 'mala', 'lat', 'lgrad', 'lgrad2', 'dimer', 'ritz', 'rayoracle')
+KERNELS = ('prod', 'mala', 'lat', 'lgrad', 'lgrad2', 'dimer', 'ritz', 'rayoracle', 'rayflow')
 FITS = ('mle', 'tb')
 GRAD_MIN = 0.1        # lgrad: |g| l below this (nats along the step) -> random direction
 ACC_LAT, ACC_GRAD, ACC_MALA = 0.234, 0.85, 0.574   # random latent walk; gradient-directed rays; MALA
@@ -125,7 +125,7 @@ class FlowFill:
             raise ValueError(f"kernel {c['kernel']!r}: one of {KERNELS}")
         if c['fit'] not in FITS:
             raise ValueError(f"fit {c['fit']!r}: one of {FITS}")
-        if c['kernel'] in ('prod', 'lgrad2', 'dimer', 'ritz', 'rayoracle') and int(c['per_round']) % 2:
+        if c['kernel'] in ('prod', 'lgrad2', 'dimer', 'ritz', 'rayoracle', 'rayflow') and int(c['per_round']) % 2:
             raise ValueError(f"kernel {c['kernel']}: per_round must be even (children come in pairs on a ray)")
         acfg = arm_cfg(c['base_config'], c['seed'], c['device'])
         acfg['init_from'] = c['start']
@@ -397,6 +397,22 @@ class FlowFill:
         x1, x2, _ = self._ray(x, u)
         self.add(torch.cat([x1, x2]), torch.cat([lin, lin]))
 
+    def round_rayflow(self):
+        """The two-point ray along a direction drawn from the flow's local shape (owner 2026-12-17): a Gaussian latent
+        step xi pushed through the flow's Jacobian at the parent, u = (dz/dx)^-1 xi / |.|, so directions follow q's
+        local covariance J J^T; the ray measures its own length as always (a wrong q costs efficiency, not energy).
+        If q matches the basin locally this is the exact-width (rayoracle) direction law."""
+        idx, lin = self.parents(int(self.c['per_round']) // 2)
+        x = self.X[idx]
+        _, A = self.to_base_jac(x)
+        xi = torch.randn(x.shape, dtype=torch.float64, generator=self.gen, device=self.dev)
+        u = torch.linalg.solve(A, xi.unsqueeze(-1)).squeeze(-1)
+        nu = u.norm(dim=1, keepdim=True)
+        ok = torch.isfinite(u).all(1, keepdim=True) & (nu > 0)
+        u = torch.where(ok, u / nu.clamp_min(1e-300), self._unit(x.shape[0]))
+        x1, x2, _ = self._ray(x, u)
+        self.add(torch.cat([x1, x2]), torch.cat([lin, lin]))
+
     def round_ritz(self):
         """Lanczos-style directions (Rayleigh-Ritz on the lineage's own secant pairs): every ray adds (u, Hu) from its
         trial's force difference to its lineage's last ritz_k pairs. With ritz_min or more, the span S of the stored u
@@ -487,6 +503,8 @@ class FlowFill:
             self.round_ritz()
         elif k == 'rayoracle':
             self.round_rayoracle()
+        elif k == 'rayflow':
+            self.round_rayflow()
         elif k == 'mala':
             self.round_mala()
         else:
