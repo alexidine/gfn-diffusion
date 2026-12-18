@@ -34,6 +34,7 @@ mode's mass under q against p (soft assignment by p's responsibilities), split b
 mode. Written to <out>/metrics.jsonl (one line per eval) and <out>/summary.json; out defaults to
 D:/crystal_datasets/local_runs/toy_ladder/<battery>/<name>/. No checkpoints."""
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -69,6 +70,7 @@ if 'models' not in sys.modules:
     _pkg.__path__ = [os.path.join(ES, 'models')]
     sys.modules['models'] = _pkg
 from models.spline_flow import ConditionalLatentFlow  # noqa: E402
+import energies.prior_flow as _PF  # noqa: E402  (knot-jump penalty / readouts)
 
 
 def _lift(path, names, env):
@@ -306,6 +308,11 @@ DEFAULTS = dict(
     # relative to the force), 'huber' e = Huber(|r| / sqrt N, knee 1) (each row's pull clipped); force_anneal: the
     # weight over its phase, 'const', 'down' (linear 1 -> 0) or 'up' (0 -> 1)
     force_w_mle=0.0, force_w_tb=0.0, force_norm='none', force_anneal='const', force_rows='fresh', force_n=64,
+    # knot-jump penalty (owner 2026-12-18): + jump_w x sigma^2 x the mean over rows of the per-dim mean squared jump of
+    # the spline score d/dx log f' at the knots of every spline the rows evaluate (energies/prior_flow.py::knot_jump_sq,
+    # closed form in the spline parameters; 0 where f is C2). MLE: on the MLE batch's own forward; TB: one extra forward
+    # on jump_n of the step's fresh draws. Costs no energy calls.
+    jump_w=0.0, jump_n=256,
     # TB
     loss='pooled', center='mean', beta=10.0, tb_steps=3000, tb_lr=3e-4, tb_ramp=500, tb_decay_steps=0,
     tb_lr_end=0.1, conds_per_step=16, fwd_per_cond=16, bwd_per_cond=4, head_lr=3e-3, switch='fresh', tween_steps=500,
@@ -1857,6 +1864,38 @@ class Arm:
         el = (e * wts).sum() if wts is not None else e.mean()
         return el, float((r2.detach() / N).sqrt().mean())
 
+    def _jump_pen(self, jl):
+        """jump_w's penalty from a collect_knot_jumps list (one [B] per spline call: sum over dims of the mean squared
+        knot jump): sigma^2 x the mean over rows of the summed calls, per data dim."""
+        if not jl:
+            return torch.zeros((), device=self.dev)
+        return float(self.t.sigma) ** 2 * torch.stack(jl).sum(0).mean() / self.t.N
+
+    @torch.no_grad()
+    def smooth_stats(self, n=1024):
+        """Readouts on every run: jump_rms = sqrt(_jump_pen) on n exact draws of p (0 = the flow's score is continuous
+        at every knot; the scale of score_err, basin widths); flat_frac = the share of n draws of q whose path meets a
+        spline with log f' < -5 (a near-flat stretch: steep inverse map, heavy pathwise gradients); minlf_p01 = the 1%
+        quantile of that per-draw minimum log f'."""
+        t, C = self.t, self.C
+        ci = torch.randint(0, C.shape[0], (n,), device=self.dev, generator=torch.Generator(device=self.dev).manual_seed(7))
+        x, _ = t.sample(C[ci], gen=torch.Generator(device=self.dev).manual_seed(8))
+        with _PF.collect_knot_jumps() as jl:
+            self.flow.log_prob(x.float(), C[ci].float())
+        out = {'jump_rms': float(self._jump_pen(jl).sqrt())}
+        # q's draws use the global RNG: fork it, so this readout leaves every later training draw unchanged
+        with torch.random.fork_rng(devices=[self.dev] if self.dev.type == 'cuda' else []):
+            xq = self._sample_q(C[ci].float())
+        with _PF.collect_min_logdet() as ml:
+            self.flow.log_prob(xq.float(), C[ci].float())
+        if ml:
+            m = torch.stack(ml).amin(0)
+            m = m[torch.isfinite(m)]
+            if m.numel():
+                out['flat_frac'] = float((m < -5.0).float().mean())
+                out['minlf_p01'] = float(torch.quantile(m.double(), 0.01))
+        return out
+
     def score_err(self, n=1024):
         """Score error on exact draws of p: mean over n draws of sqrt(|sigma (grad log q - grad log p)|^2 / N), in basin
         widths per row (0 = q's forces equal the target's where p's mass is); a readout on every run, force term or not."""
@@ -2195,6 +2234,8 @@ class Arm:
         label): optimiser betas for an optimiser the TB phase does not build, clip-reference knobs with the adaptive
         clip off, and a stored-row kick law on the path that does not read it."""
         bad = []
+        if not float(c['jump_w']) >= 0 or int(c['jump_n']) < 1:
+            bad.append(f"jump_w {c['jump_w']} must be >= 0 and jump_n {c['jump_n']} >= 1")
         band_keys = ('band_starts', 'band_steps', 'band_every', 'band_kT', 'band_net', 'band_from', 'band_kick_lo',
                      'band_kick_hi')
         if c['anchor_src'] not in ('minima', 'band'):
@@ -3410,6 +3451,7 @@ class Arm:
         if getattr(self, '_eval_hook', None) is not None:   # ovf_target: the refresh controller reads this eval's ovf_tb_ho
             rec.update(self._eval_hook(rec['train']))
         rec['train']['score_err'] = self.score_err()
+        rec['train'].update(self.smooth_stats())
         if self._parity is not None:     # parity.jsonl: one line per eval (training conditions)
             self.parity.write(json.dumps({'phase': self.phase, 'step': self.step, **{
                 k: [round(v, 3) for v in vs] if 'cond' not in k else vs for k, vs in self._parity.items()}}) + '\n')
@@ -3533,23 +3575,27 @@ class Arm:
             mult = lr_schedule_value(seg, s)[0]
             for g in opt.param_groups:
                 g['lr'] = c['mle_lr'] * mult
-            if c['mle_fresh']:   # unlimited data: fresh exact draws, kicked like the anchors
-                ci = torch.randint(0, self.C.shape[0], (c['mle_batch'],), device=self.dev, generator=self.gen)
-                x, mx = self.t.sample(self.C[ci], gen=self.gen)
-                x = self.kick_rows(x, c['kick_law'], c['noise'], c['kick_lo'], c['kick_hi'], self.gen, modes=mx,
-                                   conds=self.C[ci])
-                loss = -self.flow.log_prob(x.float(), Cf[ci]).mean()
-                fx, fc = x, ci
-            elif c['mle_live']:   # fresh kicks of the minima every step (no fixed store)
-                j = torch.randint(0, live_c.shape[0], (c['mle_batch'],), device=self.dev, generator=self.gen)
-                x = self.kick_rows(live_x[j], c['kick_law'], c['noise'], c['kick_lo'], c['kick_hi'], self.gen,
-                                   modes=live_m[j], conds=self.C[live_c[j]])
-                loss = -self.flow.log_prob(x.float(), Cf[live_c[j]]).mean()
-                fx, fc = x, live_c[j]
-            else:
-                i = torch.randint(0, self.X.shape[0], (c['mle_batch'],), device=self.dev, generator=self.gen)
-                loss = -self.flow.log_prob(self.X[i], Cf[self.cid[i]]).mean()
-                fx, fc = self.X[i], self.cid[i]
+            # jump_w: the batch's own forward also yields its splines' knot jumps (no extra pass)
+            with (_PF.collect_knot_jumps() if float(c['jump_w']) > 0 else contextlib.nullcontext()) as jl:
+                if c['mle_fresh']:   # unlimited data: fresh exact draws, kicked like the anchors
+                    ci = torch.randint(0, self.C.shape[0], (c['mle_batch'],), device=self.dev, generator=self.gen)
+                    x, mx = self.t.sample(self.C[ci], gen=self.gen)
+                    x = self.kick_rows(x, c['kick_law'], c['noise'], c['kick_lo'], c['kick_hi'], self.gen, modes=mx,
+                                       conds=self.C[ci])
+                    loss = -self.flow.log_prob(x.float(), Cf[ci]).mean()
+                    fx, fc = x, ci
+                elif c['mle_live']:   # fresh kicks of the minima every step (no fixed store)
+                    j = torch.randint(0, live_c.shape[0], (c['mle_batch'],), device=self.dev, generator=self.gen)
+                    x = self.kick_rows(live_x[j], c['kick_law'], c['noise'], c['kick_lo'], c['kick_hi'], self.gen,
+                                       modes=live_m[j], conds=self.C[live_c[j]])
+                    loss = -self.flow.log_prob(x.float(), Cf[live_c[j]]).mean()
+                    fx, fc = x, live_c[j]
+                else:
+                    i = torch.randint(0, self.X.shape[0], (c['mle_batch'],), device=self.dev, generator=self.gen)
+                    loss = -self.flow.log_prob(self.X[i], Cf[self.cid[i]]).mean()
+                    fx, fc = self.X[i], self.cid[i]
+            if jl is not None:
+                loss = loss + float(c['jump_w']) * self._jump_pen(jl)
             if c['force_w_mle'] > 0:
                 fl, self._force_r = self._force_loss(fx, fc, c['force_n'])
                 loss = loss + c['force_w_mle'] * self._anneal(c['force_anneal'], s, c['mle_max']) * fl
@@ -4357,6 +4403,13 @@ class Arm:
                 fl, self._force_r = self._force_loss(fx, fc, c['force_n'], iw=(fr == 'fresh_iw'), beta=bt)
                 loss = loss + c['force_w_tb'] * self._anneal(c['force_anneal'], s, c['tb_steps']) * fl
                 acc.setdefault('force_r', []).append(self._force_r)
+            if float(c['jump_w']) > 0:   # knot-jump penalty: one extra forward on jump_n of the fresh draws
+                k_ = min(int(c['jump_n']), xf.shape[0])
+                with _PF.collect_knot_jumps() as jl:
+                    self.flow.log_prob(xf[:k_].float(), self.C[cf[:k_]].float())
+                jp = self._jump_pen(jl)
+                loss = loss + float(c['jump_w']) * jp
+                acc.setdefault('jump_pen', []).append(float(jp.detach()))
             if c['fkl_w'] > 0:   # self-normalised importance-weighted forward KL on q's fresh draws
                 with torch.no_grad():
                     w_ = torch.softmax((lr_f - lq_f).detach().view(B, nf).double(), 1)

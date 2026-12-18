@@ -33,6 +33,7 @@ in train.py's init_gfn.
 """
 from __future__ import annotations
 
+import contextlib
 import math
 import time
 
@@ -122,6 +123,56 @@ def _bin_fractions(params, n_bins, min_height=None):
     return lo + (1.0 - lo * n_bins) * wh
 
 
+_KNOT_JUMPS = None   # a list while collect_knot_jumps() is active, else None (no work done)
+_MIN_LOGDET = None   # a list while collect_min_logdet() is active, else None
+
+
+@contextlib.contextmanager
+def collect_min_logdet():
+    """Within the block every _rq_spline call appends, per row, the smallest log f' over its dims (detached [B]).
+    A draw whose path meets a near-flat spline stretch (small f') has a steep inverse map (dx/dz = 1/f')."""
+    global _MIN_LOGDET
+    prev, _MIN_LOGDET = _MIN_LOGDET, []
+    try:
+        yield _MIN_LOGDET
+    finally:
+        _MIN_LOGDET = prev
+
+
+def knot_jump_sq(w, h, d, circular):
+    """Per row, the sum over dims of the mean over knots of J^2, J the jump of the spline's score d/dx log f'(x)
+    across a knot (right limit minus left limit), in closed form from the bin widths w [B, D, K], heights h [B, D, K]
+    and knot derivatives d [B, D, K + 1]. RQ splines match f and f' at a knot but not f'', so J != 0 in general and is
+    0 exactly where f is C2 there. Interior knots 1..K-1 on every dim; on a circular dim also the seam knot (bin K-1
+    to bin 0, d_K = d_0). One-sided limits at knot k (bin k to its right, bin k-1 to its left; s = h / w):
+      R_k = (2 / w_k) [1 + s_k / d_k - (d_k + d_{k+1}) / s_k],
+      L_k = (2 / w_{k-1}) [(d_{k-1} + d_k) / s_{k-1} - 1 - s_{k-1} / d_k].
+    An explicit function of the spline parameters: its autograd gradient is exact. Returns [B]."""
+    s = h / w
+
+    def jump(wr, sr, d0, d1, wl, sl, dl):   # knot with right bin (wr, sr, d0 = this knot, d1 = next), left bin (wl, sl)
+        R = (2.0 / wr) * (1.0 + sr / d0 - (d0 + d1) / sr)
+        L = (2.0 / wl) * ((dl + d0) / sl - 1.0 - sl / d0)
+        return R - L
+    Ji = jump(w[..., 1:], s[..., 1:], d[..., 1:-1], d[..., 2:], w[..., :-1], s[..., :-1], d[..., :-2])   # [B, D, K-1]
+    Js = jump(w[..., 0], s[..., 0], d[..., 0], d[..., 1], w[..., -1], s[..., -1], d[..., -2])            # seam [B, D]
+    circ = circular.view(1, -1).to(Ji.dtype)
+    per_dim = ((Ji * Ji).sum(-1) + circ * Js * Js) / (Ji.shape[-1] + circ)
+    return per_dim.sum(-1)
+
+
+@contextlib.contextmanager
+def collect_knot_jumps():
+    """Within the block every _rq_spline call appends knot_jump_sq of its spline parameters (one [B] tensor per call,
+    with the autograd graph) to the yielded list. Outside it nothing is computed."""
+    global _KNOT_JUMPS
+    prev, _KNOT_JUMPS = _KNOT_JUMPS, []
+    try:
+        yield _KNOT_JUMPS
+    finally:
+        _KNOT_JUMPS = prev
+
+
 def _rq_spline(inputs, params, bound, circular, bounded=None, end_raw=None, min_height=None, tied=False):
     """Monotone rational-quadratic spline; returns (outputs, log|dy/dx|).
 
@@ -152,6 +203,8 @@ def _rq_spline(inputs, params, bound, circular, bounded=None, end_raw=None, min_
 
     d = (_tied_derivatives(params, h / w, circular, bounded, end_raw, 2.0 if tied is True else float(tied)) if tied
          else _knot_derivatives(params, circular, bounded, end_raw))
+    if _KNOT_JUMPS is not None:   # collect_knot_jumps(): this call's squared score jumps per row (readout / penalty)
+        _KNOT_JUMPS.append(knot_jump_sq(w, h, d, circular))
 
     x = torch.maximum(torch.minimum(inputs, b.squeeze(-1)), -b.squeeze(-1))
     idx = torch.searchsorted(cumw.detach().contiguous(),
@@ -185,6 +238,8 @@ def _rq_spline(inputs, params, bound, circular, bounded=None, end_raw=None, min_
         y = torch.where(tails, inputs, y)
         logdet = torch.where(tails, torch.zeros_like(logdet), logdet)
         logdet = torch.where(outside & bnd, torch.full_like(logdet, -float('inf')), logdet)
+    if _MIN_LOGDET is not None:   # collect_min_logdet(): per row, the smallest log f' over this call's dims (readout)
+        _MIN_LOGDET.append(logdet.detach().amin(-1))
     return y, logdet
 
 

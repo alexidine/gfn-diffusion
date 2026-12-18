@@ -2448,3 +2448,23 @@ def test_fresh_probe_ray2_refusals():
         bad(fresh_probe_ray2=1)                                       # without fresh_sense
     with pytest.raises(ValueError, match="fresh_ray_hi"):
         bad(fresh_ray_cap=10.0)                                       # inert without fresh_probe_ray2
+
+
+def test_jump_penalty_smooths_and_refuses(tmp_path):
+    """jump_w (knot-jump penalty, energies/prior_flow.py::knot_jump_sq): an MLE run with jump_w 10 ends with a smaller
+    jump_rms readout than the same run with jump_w 0 (the readout is on every run), a TB phase with the penalty runs
+    and logs jump_pen in its step record, and a negative weight or jump_n 0 is refused."""
+    tmp = str(tmp_path)
+    kw = dict(mle_max=200, mle_min=200, eval_every=100, tb_steps=4, bins=8, tied=2.0)
+    _, s0 = arm(tmp, 'j0', **kw)
+    a1, s1 = arm(tmp, 'j1', jump_w=10.0, **kw)
+    m0 = [json.loads(l) for l in open(os.path.join(tmp, 'j0', 'metrics.jsonl'))]
+    m1 = [json.loads(l) for l in open(os.path.join(tmp, 'j1', 'metrics.jsonl'))]
+    j0 = [x['train']['jump_rms'] for x in m0 if 'train' in x and 'jump_rms' in x['train']]
+    j1 = [x['train']['jump_rms'] for x in m1 if 'train' in x and 'jump_rms' in x['train']]
+    assert j0 and j1, (m0[-1], m1[-1])
+    assert j1[-1] < 0.5 * j0[-1], (j0, j1)
+    assert any('flat_frac' in x.get('train', {}) for x in m1)
+    assert any('jump_pen' in x for x in m1 if x.get('phase') == 'tb'), m1[-1]
+    _refused(_cfg({}, jump_w=-1.0), 'jump_w')
+    _refused(_cfg({}, jump_n=0), 'jump_n')
