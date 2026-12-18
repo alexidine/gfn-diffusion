@@ -209,37 +209,99 @@ def fig_dots(out, name, panels, samplers, ncols=2):
     return save(fig, out, name)
 
 
-def fig_axes(out, surface, samplers):
-    """the two topline axes: coverage against draws N (each relaxed up to 500 steps) and against relaxation steps E
-    (all 500 draws), mean over molecules, all-groups window"""
+def cube_mean(cube, s, E, N, r, col='modes'):
+    v = [num(x[col]) for x in cube if x['sampler'] == s and x['E'] == E and x['N'] == N and x['r'] == r]
+    return np.mean(v) if v else np.nan
+
+
+def fig_axes(out, cube, samplers):
+    """the two topline axes, linear: coverage against draws N (each relaxed up to 500 steps) and against relaxation
+    steps E (all 500 draws); identity radius; mean over molecules (exact expectation over draw subsets)"""
     plt = mpl()
-    rows = [r for r in surface if r['view'] == 'allgroups' and r['measure'] == 'window modes (median over orders)']
-    fig, axes = plt.subplots(1, 2, figsize=(7.0, 2.5), sharey=True)
+    Ns = sorted({int(x['N']) for x in cube})
+    Es = sorted({int(x['E']) for x in cube})
+    fig, axes = plt.subplots(1, 2, figsize=(7.0, 2.6), sharey=True)
     for s in samplers:
         c, mk = STYLE.get(s, ('#000000', 'o'))
-        a = sorted((num(r['N']), num(r['mean'])) for r in rows if r['sampler'] == s and r['E'] == '500')
-        b = sorted((num(r['E']), num(r['mean'])) for r in rows if r['sampler'] == s and r['N'] == '500')
-        axes[0].plot(*zip(*a), color=c, lw=2, marker=mk, ms=4, label=SHORT.get(s, s))
-        axes[1].plot(*zip(*b), color=c, lw=2, marker=mk, ms=4)
-    axes[0].set_xscale('log')
-    axes[0].set_xticks([1, 10, 100, 500])
-    axes[0].set_xticklabels(['1', '10', '100', '500'])
-    axes[0].set_xlabel('draws N (each relaxed up to 500 steps)')
-    axes[1].set_xlabel('relaxation steps E (all 500 draws)')
+        axes[0].plot(Ns, [cube_mean(cube, s, '500', str(n), '1.0') for n in Ns], color=c, lw=2, marker=mk, ms=4,
+                     label=SHORT.get(s, s))
+        axes[1].plot(Es, [cube_mean(cube, s, str(e), '500', '1.0') for e in Es], color=c, lw=2, marker=mk, ms=4)
+    axes[0].set_xlabel('draws N')
+    axes[1].set_xlabel('relaxation steps E (at most)')
     axes[0].set_ylabel('window modes found (%)')
-    axes[0].set_title('Coverage against draws', loc='left')
-    axes[1].set_title('Coverage against relaxation steps', loc='left')
+    axes[0].set_title('Draws varied; each relaxed up to 500 steps', loc='left')
+    axes[1].set_title('Relaxation varied; all 500 draws', loc='left')
     axes[0].set_ylim(0, None)
     for ax in axes:
+        ax.set_xlim(0, 510)
         ax.grid(True)
         ax.set_axisbelow(True)
     axes[0].legend(fontsize=7.5, loc='upper left', handletextpad=0.3)
     return save(fig, out, 'fig_axes.svg')
 
 
+def fig_EN(out, cube, samplers, Ns=(50, 100, 200, 500)):
+    """one panel per sampler: coverage against relaxation steps, one line per draw count (lighter = fewer draws)"""
+    import matplotlib.colors as mc
+    plt = mpl()
+    Es = sorted({int(x['E']) for x in cube})
+    fig, axes = plt.subplots(1, len(samplers), figsize=(7.0, 2.2), sharey=True)
+    for ax, s in zip(axes, samplers):
+        c = STYLE.get(s, ('#000000', 'o'))[0]
+        for j, n in enumerate(Ns):
+            shade = mc.to_hex(np.array(mc.to_rgb(c)) * (0.35 + 0.65 * (j + 1) / len(Ns))
+                              + np.ones(3) * (1 - (0.35 + 0.65 * (j + 1) / len(Ns))))
+            y = [cube_mean(cube, s, str(e), str(n), '1.0') for e in Es]
+            ax.plot(Es, y, color=shade, lw=1.8)
+            ax.text(Es[-1] + 12, y[-1], f'N={n}', fontsize=6.5, va='center', color='#444444')
+        ax.set_title(SHORT.get(s, s), loc='left', fontsize=8.5)
+        ax.set_xlim(0, 600)
+        ax.set_xticks([0, 250, 500])
+        ax.set_xlabel('steps E (at most)')
+        ax.grid(True)
+        ax.set_axisbelow(True)
+    axes[0].set_ylabel('window modes found (%)')
+    axes[0].set_ylim(0, None)
+    fig.tight_layout()
+    return save(fig, out, 'fig_EN.svg')
+
+
+def fig_radius_grid(out, cube, samplers, col, name, ylabel):
+    """rows raw / after relaxation, columns match radius 1, 2, 3 tolerances; mean with 95% t-interval over molecules,
+    all 500 draws"""
+    from scipy import stats
+    plt = mpl()
+    radii = ('1.0', '2.0', '3.0')
+    fig, axes = plt.subplots(2, 3, figsize=(7.0, 2 * (0.32 * len(samplers) + 0.8)), sharey=True, sharex=True)
+    for i, (E, stage) in enumerate((('0', 'Raw'), ('500', 'Relaxed'))):
+        for j, r in enumerate(radii):
+            ax = axes[i, j]
+            for k, s in enumerate(samplers):
+                v = np.array([num(x[col]) for x in cube if x['sampler'] == s and x['E'] == E and x['N'] == '500'
+                              and x['r'] == r])
+                m = v.mean()
+                h = stats.t.ppf(0.975, len(v) - 1) * v.std(ddof=1) / np.sqrt(len(v))
+                c, mk = STYLE.get(s, ('#000000', 'o'))
+                ax.plot([m - h, m + h], [k, k], color=c, lw=2, solid_capstyle='butt')
+                ax.plot(m, k, marker=mk, color=c, ms=6, mec='white', mew=1.1)
+                ax.text(m + h + 1.5, k, f'{m:.1f}', va='center', fontsize=7, color='#222222')
+            ax.set_xlim(0, 100)
+            ax.set_title(f'{stage}, {float(r):g} tolerance{"s" if r != "1.0" else ""}', loc='left', fontsize=8.5)
+            ax.grid(axis='x')
+            ax.set_axisbelow(True)
+            ax.tick_params(axis='y', length=0)
+            if i == 1:
+                ax.set_xlabel(ylabel)
+        axes[i, 0].set_yticks(range(len(samplers)))
+        axes[i, 0].set_yticklabels([SHORT.get(s, s) for s in samplers])
+        axes[i, 0].set_ylim(len(samplers) - 0.5, -0.6)
+    fig.tight_layout()
+    return save(fig, out, name)
+
+
 def fig_map(out, land_dir, mol, names):
     """UMAP of one molecule's structures by RDF features: one column per sampler, raw draws (top) and relaxed draws
-    (bottom); grey squares: Day's minima relaxed under exp-6; circles: window modes, open when no draw of that
+    (bottom); grey squares: Day's minima relaxed in our FF; circles: window modes, open when no draw of that
     stage matched them, filled when one did"""
     plt = mpl()
     rows = read(os.path.join(land_dir, f'map_{mol}.csv'))
@@ -271,7 +333,7 @@ def fig_map(out, land_dir, mol, names):
                 ax.set_title(SHORT.get(s, s), fontsize=8, fontweight='bold')
             if j == 0:
                 ax.set_ylabel('raw draws' if stage == 'raw' else 'after relaxation', fontsize=8)
-    hs = [plt.Line2D([], [], ls='', marker='s', color='#d9d9d9', ms=4, label='Day minimum (exp-6 relaxed)'),
+    hs = [plt.Line2D([], [], ls='', marker='s', color='#d9d9d9', ms=4, label='Day minimum (relaxed in our FF)'),
           plt.Line2D([], [], ls='', marker='o', mfc='white', mec='#222222', ms=4, label='window mode, not matched'),
           plt.Line2D([], [], ls='', marker='o', color='#222222', ms=4, label='window mode, matched'),
           plt.Line2D([], [], ls='', marker='o', color='#888888', ms=2.5, label='draw')]
@@ -394,15 +456,12 @@ def main():
     N_EQ = 100
     inside = [r for r in ig if r['window'] == 'all_inside']
     eq_mols = {m for m in mols if all(r['reach_at_%d' % N_EQ] != '' for r in inside if r['molecule'] == m)}
-    f_axes = fig_axes(a.out, surface, samplers)
-    f_scales = fig_dots(a.out, 'fig_scales.svg', [
-        ('Identity (1 tolerance)', msv('hard_modes', '1'), 'window modes found (%)', 100),
-        ('Family (2 tolerances)', msv('family_modes', '2'), 'window-mode families found (%)', 100),
-        ('Family (3 tolerances)', msv('family_modes', '3'), 'window-mode families found (%)', 100),
-        ('Identity, Boltzmann', msv('hard_boltzmann', '1'), 'Boltzmann weight found (%)', 100),
-        ('Family (2 tol.), Boltzmann', msv('family_boltzmann', '2'), 'Boltzmann weight found (%)', 100),
-        ('Family (3 tol.), Boltzmann', msv('family_boltzmann', '3'), 'Boltzmann weight found (%)', 100)],
-        samplers, ncols=3)
+    cube = D('cube.csv')
+    f_axes = fig_axes(a.out, cube, samplers)
+    f_EN = fig_EN(a.out, cube, samplers)
+    f_rm = fig_radius_grid(a.out, cube, samplers, 'modes', 'fig_radius_modes.svg', 'window modes found (%)')
+    f_rb = fig_radius_grid(a.out, cube, samplers, 'boltzmann', 'fig_radius_boltz.svg',
+                           'window weight found (%)')
     f_eff = fig_effort(a.out, effort, samplers)
     f_split = fig_dots(a.out, 'fig_split.svg', [
         ('All window modes', per(ig, lambda r: r['window'] == 'all', 'reach_all_draws', igk), 'reach (%)', 70),
@@ -416,7 +475,6 @@ def main():
     f_mol = fig_reach(a.out, [('Modes inside the four groups', val('all_inside')),
                               ('Modes outside the four groups', val('all_outside'))], trained, samplers, mols)
     f_modes = fig_modes(a.out, reach, mols, samplers)
-    f_rad = fig_radius(a.out, rr, samplers)
     f_en = fig_energy(a.out, energy, samplers)
     land = os.path.join(interim, 'landscape')
     maps = [(m, fig_map(a.out, land, m, KEYNAME)) for m in a.maps.split(',')
@@ -499,13 +557,16 @@ figure svg { max-width: 100%; height: auto; display: block; margin: 0 auto; }
     tcap = lambda title, text: f'<div class="cap"><b>Table {next(tab_n)}. {title}</b> {text}</div>'  # noqa: E731
     B = '500 draws per sampler and molecule'
     caps = [
-        cap('Window modes found against draws and against relaxation steps, all space groups.',
-            f'Mean over {n_mol} molecules of the share of window modes found; each per-molecule value is a median over '
-            f'200 random orders of the draws. {B}.'),
-        cap('Coverage at identity and family scales, after relaxation, all space groups.', f'Mean over {n_mol} '
-            'molecules; bars: 95% t-interval over molecules. Top: share of window modes, or of window-mode families, '
-            'found. Bottom: share of the landscape&rsquo;s 300 K Boltzmann weight in the modes or families found.'),
-        cap('Window modes found against energy calls, after relaxation, all space groups.',
+        cap('Window modes found against draws and against relaxation steps, identity radius, all space groups.',
+            f'Mean over {n_mol} molecules; per molecule, the expected share over random subsets of the draws. {B}.'),
+        cap('Window modes found against relaxation steps, one line per number of draws, identity radius.',
+            f'Mean over {n_mol} molecules; lighter lines: fewer draws (N = 50, 100, 200, 500).'),
+        cap('Window modes found within 1, 2 and 3 tolerances, raw and after relaxation, all space groups.',
+            f'All 500 draws per sampler. Mean over {n_mol} molecules; bars: 95% t-interval over molecules.'),
+        cap('Boltzmann weight of the window found within 1, 2 and 3 tolerances, raw and after relaxation.',
+            f'As the previous figure, each window mode weighted by its 300 K Boltzmann factor on Day&rsquo;s energy '
+            f'(&Delta;-ML, FIT+DMA where none), normalised over the window.'),
+        cap('Window modes found against energy calls, after relaxation, identity radius, all space groups.',
             f'Median over {n_mol} molecules; at each call count, the relaxation depth (0&ndash;500 steps) with the '
             'highest coverage. Curves end at the calls the sampler spent on all 500 draws.'),
         cap('Reach on the all-groups window, split by space group, after relaxation.', f'Mean over {n_mol} molecules; '
@@ -518,9 +579,6 @@ figure svg { max-width: 100%; height: auto; display: block; margin: 0 auto; }
             'contains that molecule&rsquo;s experimental crystal.'),
         cap('Reach against the number of window modes, after relaxation, all space groups.',
             f'One point per sampler and molecule ({n_mol} molecules).'),
-        cap('Window modes with a draw within a radius of RDF distance, raw and after relaxation, all space groups.',
-            f'Mean over {n_mol} molecules. Radius in units of each molecule&rsquo;s identity tolerance; 1 tolerance '
-            'after relaxation is reach. No severe-overlap filter.'),
         cap('Energy of draws above the lowest reference minimum, raw and after relaxation.', 'All molecules '
             'pooled. Box: 25th&ndash;75th percentile; line: median; whiskers: 5th&ndash;95th percentile. Raw panel '
             'on a log scale.')]
@@ -542,11 +600,11 @@ figure svg { max-width: 100%; height: auto; display: block; margin: 0 auto; }
     body = f"""
 <h1>CSP generators on Day&rsquo;s landscapes: small tier, interim</h1>
 <div class="sub">{a.date} &middot; {n_mol} of 38 molecules &middot; {n_in} of {len(smp)} samplers &middot; {B}
-&middot; relaxation and scoring energy: exp-6 (tuned_v2)</div>
+&middot; relaxation and scoring energy: our FF</div>
 
 <h2>Definitions</h2>
 <dl>
-<dt>exp-6 (tuned_v2)</dt><dd>Energy for all relaxation and scoring here. Buckingham pairs A&nbsp;e<sup>&minus;Br</sup>
+<dt>Our FF</dt><dd>Force field for all relaxation and scoring here (exp-6, parameter set tuned_v2). Buckingham pairs A&nbsp;e<sup>&minus;Br</sup>
 &minus; C/r<sup>6</sup> on FIT atom types (switched off over 9&ndash;10 &Aring;, with a long-range dispersion tail)
 plus shifted-force Coulomb between MMFF94 charges scaled by 0.849. Parameters refitted to MACE-CSP + D3(BJ) energies
 and cell gradients on 104 Day molecules. kJ/mol per molecule.</dd>
@@ -555,41 +613,45 @@ electrostatics from the molecular wavefunction (DMACRYS).</dd>
 <dt>&Delta;-ML</dt><dd>Day&rsquo;s machine-learned correction of FIT+DMA energies toward periodic DFT (B86bPBE+XDM);
 covers part of some landscapes.</dd>
 <dt>MACE-CSP</dt><dd>Machine-learned interatomic potential for molecular crystals (MACE-CSP-25.2, with D3(BJ)
-dispersion). Planned replacement for exp-6 as the relaxation and scoring energy; not used here.</dd>
-<dt>Window mode</dt><dd>Day&rsquo;s minima relaxed under exp-6 and merged at a per-molecule identity tolerance (RDF
-distance, calibrated against COMPACK at 15 of 20 molecules). A mode is in the window when it lies within 8 kJ/mol of
+dispersion). Planned replacement for our FF as the relaxation and scoring energy; not used here.</dd>
+<dt>Tolerance</dt><dd>Per molecule, the largest RDF distance at which the fitted probability that a structure and a
+reference minimum match under COMPACK (at least 15 of a 20-molecule shell overlaid, 30% and 30&deg; tolerances) is at
+least 0.9. Fitted on about 170 structure&ndash;minimum pairs spread over RDF distance.</dd>
+<dt>Window mode</dt><dd>Day&rsquo;s minima relaxed in our FF and merged at the tolerance. A mode is in the window when it lies within 8 kJ/mol of
 the landscape minimum under FIT+DMA and under &Delta;-ML (FIT+DMA alone where &Delta;-ML does not cover it).</dd>
 <dt>Reach</dt><dd>Percentage of window modes within the identity tolerance of at least one relaxed draw free of severe
 van der Waals overlap.</dd>
-<dt>Family</dt><dd>Window modes merged by complete linkage at 2 or 3 identity tolerances (every pair of modes in a
-family within that distance). Found when one of its modes is found.</dd>
+<dt>Radius</dt><dd>A mode is found within r tolerances when a draw lies within r &times; tolerance of one of its
+members; r = 1 is identity (reach).</dd>
 <dt>Inside / outside</dt><dd>A window mode is inside the four groups when one of its members is in {SG4}, the groups
 MXtalGFlow and the four-group random search draw in.</dd>
 </dl>
 
-<h2>Coverage after relaxation</h2>
+<h2>Coverage: draws, relaxation and radius</h2>
 <div class="blk"><figure>{svg(f_axes)}</figure>
 {caps[0]}</div>
-<div class="blk"><figure>{svg(f_scales)}</figure>
+<div class="blk"><figure>{svg(f_EN)}</figure>
 {caps[1]}</div>
-<div class="blk"><figure>{svg(f_eff)}</figure>
+<div class="blk"><figure>{svg(f_rm)}</figure>
 {caps[2]}</div>
+<div class="blk"><figure>{svg(f_rb)}</figure>
+{caps[3]}</div>
+<div class="blk"><figure>{svg(f_eff)}</figure>
+{caps[4]}</div>
 
 <h2 class="pb">Space groups</h2>
 <div class="blk"><figure>{svg(f_split)}</figure>
-{caps[3]}</div>
+{caps[5]}</div>
 <div class="blk">{t_land}
 {tcaps[0]}</div>
 <div class="blk"><figure>{svg(f_mol)}</figure>
-{caps[4]}</div>
-<div class="blk"><figure>{svg(f_modes)}</figure>
-{caps[5]}</div>
-
-<h2>Raw and relaxed draws</h2>
-<div class="blk"><figure>{svg(f_rad)}</figure>
 {caps[6]}</div>
-<div class="blk"><figure>{svg(f_en)}</figure>
+<div class="blk"><figure>{svg(f_modes)}</figure>
 {caps[7]}</div>
+
+<h2>Draws and relaxation</h2>
+<div class="blk"><figure>{svg(f_en)}</figure>
+{caps[8]}</div>
 <div class="blk">{t_draws}
 {tcaps[1]}</div>
 
