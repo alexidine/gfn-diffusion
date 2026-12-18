@@ -2147,7 +2147,7 @@ def pes_cartoon(seed=42, distributions=('prior', 'equilibrium'), line_width=2.5,
     fig.add_trace(go.Scatter(x=x, y=V, line=dict(color="#555", width=line_width, simplify=not bare),
                              name="V(x)", hoverinfo='skip'))
     # P is drawn on its own axis with the SAME span as V, so the tallest P peak meets the top of V's range
-    curves = {'prior': (p_cold, prior_c, "Prior Distribution"), 'equilibrium': (p_full, eq_c, "Equilibrium Distribution")}
+    curves = {'prior': (p_cold, prior_c, "Support Distribution"), 'equilibrium': (p_full, eq_c, "Equilibrium Distribution")}
     for p, c, name in (curves[k] for k in distributions):
         fig.add_trace(go.Scatter(x=x, y=p / p.max(), fill='tozeroy', fillcolor=rgba(c, 0.30),
                                  line=dict(color=c, width=line_width, simplify=not bare), name=name, yaxis='y2'))
