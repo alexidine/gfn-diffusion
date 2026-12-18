@@ -810,11 +810,11 @@ protocols:
                                              # do not enter the replay buffer. Must be > 0 AND
                                              # strictly less than fwd_rollout_every, or it
                                              # fires on no step at all. 0 = off
-        replay_tether: null                  # null = off. {floor, floor_rel} (row store only): a rollout every round(k_eff) steps,
+        replay_tether: null                  # null = off. {floor, floor_rel, ceiling} (row store only): a rollout every round(k_eff) steps,
                                              # k_eff in [1, fwd_rollout_every], moved at each eval by the gap between stored
                                              # on-policy rows' and this rollout's rows' median |TB residual| (nats). floor 0 =
                                              # readings only; floor < 0 = controller on; floor_rel > 0 widens the floor to
-                                             # -max(|floor|, floor_rel x fresh misfit)
+                                             # -max(|floor|, floor_rel x fresh misfit); ceiling > 0 caps that size (nats)
         twin_readout: null                   # null = off. {rows: N >= 64} (row store only): at the stage's first step N anchors
                                              # each kicked twice; one kick stored as a child, one held out; each eval publishes
                                              # store/overfit_nats = median [log q - log R](child) - [log q - log R](twin)
@@ -1005,11 +1005,11 @@ protocols:
         # it, and the fill refuses a Z(c) head. flags.z_calibration stays refused.
         fwd_rollout_every: 20                # run fwd on 1 step in N
         z_pin_rollout_every: 0               # off
-        replay_tether: null                  # null = off. {floor, floor_rel} (row store only): a rollout every round(k_eff) steps,
+        replay_tether: null                  # null = off. {floor, floor_rel, ceiling} (row store only): a rollout every round(k_eff) steps,
                                              # k_eff in [1, fwd_rollout_every], moved at each eval by the gap between stored
                                              # on-policy rows' and this rollout's rows' median |TB residual| (nats). floor 0 =
                                              # readings only; floor < 0 = controller on; floor_rel > 0 widens the floor to
-                                             # -max(|floor|, floor_rel x fresh misfit)
+                                             # -max(|floor|, floor_rel x fresh misfit); ceiling > 0 caps that size (nats)
         twin_readout: null                   # null = off. {rows: N >= 64} (row store only): at the stage's first step N anchors
                                              # each kicked twice; one kick stored as a child, one held out; each eval publishes
                                              # store/overfit_nats = median [log q - log R](child) - [log q - log R](twin)

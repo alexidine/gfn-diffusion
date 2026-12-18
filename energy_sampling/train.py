@@ -11496,7 +11496,7 @@ class Modeller:
         line = (f"replay tether at step {int(self.step_ind)}: gap {fmt(g)} nats over "
                 f"{len(acc.get('gap', []))} rollout steps, fresh misfit {fmt(m)} nats")
         if tether['floor'] < 0:
-            ft = OC.tether_floor(tether['floor'], tether['floor_rel'], m)
+            ft = OC.tether_floor(tether['floor'], tether['floor_rel'], m, tether.get('ceiling', 0.0))
             ts['k_eff'], act = OC.tether_update(ts['k_eff'], g, ft, K)
             out['replay/gap_floor_nats'] = ft
             out['tether/act'] = float(act)

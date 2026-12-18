@@ -56,6 +56,15 @@ def test_tether_floor_widens_with_the_misfit_and_keeps_its_smallest_size():
     assert OC.tether_floor(-0.1, 0.1, None) == -0.1                    # no misfit reading yet
 
 
+def test_tether_ceiling_caps_the_scaled_floor_and_nothing_else():
+    assert OC.tether_floor(-0.1, 0.15, 4.0, 0.5) == pytest.approx(-0.5)   # 0.6 capped at 0.5
+    assert OC.tether_floor(-0.1, 0.15, 3.0, 0.5) == pytest.approx(-0.45)  # below the cap: the relative size
+    assert OC.tether_floor(-0.1, 0.15, 0.4, 0.5) == pytest.approx(-0.1)   # |floor| still the smallest size
+    assert OC.tether_floor(-0.1, 0.15, 4.0, 0.0) == pytest.approx(-0.6)   # 0 = no cap
+    assert OC.tether_floor(-0.1, 0.15, 4.0) == pytest.approx(-0.6)        # absent = no cap
+    assert OC.tether_floor(-0.1, 0.15, None, 0.5) == -0.1                 # no misfit reading yet
+
+
 @pytest.mark.parametrize('o, prev, n_out, act', [
     (2.0, None, 13.0, 1),          # above tau, no previous reading: attack
     (2.0, 1.5, 13.0, 1),           # above tau and rising: attack
