@@ -544,6 +544,56 @@ def capmle_soap_arm(store, smiles, name, lr):
     return cfg
 
 
+#: the recipe battery (--recipe-dec19, owner 2026-12-19), three groups, one sbatch each:
+#: recipe_fork: plateau forks from capall's start (CAP_SOURCE, as FORK_ARMS) combining the fork winners: Huber knees
+#: (replay, stored rows) in nats, peak TB LR (absolute), and the replay tether {floor, floor_rel, ceiling} at
+#: fwd_rollout_every 20 (None = the fixed period 5 of tbctl_k5); read against fork_knee_replay10 and fork_knee_r5_bwd5
+RECIPE_TETHER = {'floor': -0.1, 'floor_rel': 0.15, 'ceiling': 0.5}
+RECIPE_FORK_ARMS = {
+    'fork3_r10_b5': ({'replay': 10.0, 'bwd': 5.0}, LONG_PEAK, None),
+    'fork3_r20_b5': ({'replay': 20.0, 'bwd': 5.0}, LONG_PEAK, None),
+    'fork3_r10_b2': ({'replay': 10.0, 'bwd': 2.0}, LONG_PEAK, None),
+    'fork3_r10_b5_lr5e-6': ({'replay': 10.0, 'bwd': 5.0}, 5e-6, None),
+    'fork3_r10_b5_tether': ({'replay': 10.0, 'bwd': 5.0}, LONG_PEAK, RECIPE_TETHER),
+}
+#: recipe_tbmle: TB from an MLE checkpoint (weights only, the TB stage from its weight average) at long_ctl's settings
+#: with the fork3_r10_b5 knees, RECIPE_TBMLE_STEPS steps: the pair differs only in the MLE start, both 150k MLE steps
+#: from the same run, mle_src_dec13 at 2.5e-5 throughout and mlemore_lr1e-4 at 1e-4 from ~76k
+RECIPE_TBMLE_ARMS = {'tbmle_src': 'exp6_dec11_mle_src_dec13.pt', 'tbmle_more': MLE_MORE_FINAL}
+RECIPE_TBMLE_STEPS = 20000
+RECIPE_TBMLE_WALL = '16:00:00'
+#: recipe_mle: the two MLE wins together (width 768 and held LR 2e-4), read against capmle_lr2e-4 and
+#: capmle_w768_lr1e-4 at matched wall
+RECIPE_MLE_ARMS = {'capmle_w768_lr2e-4': ({'tf_width': 768, 'tf_heads': 12}, 2e-4)}
+RECIPE_GROUPS = {'recipe_fork': list(RECIPE_FORK_ARMS), 'recipe_tbmle': list(RECIPE_TBMLE_ARMS),
+                 'recipe_mle': list(RECIPE_MLE_ARMS)}
+
+
+def set_knees(cfg, knees):
+    t = tb_stage(cfg)
+    for branch, knee in knees.items():
+        assert t['loss_coeffs'][branch]['beta'] == TB_KNEES[branch], (branch, t['loss_coeffs'][branch])
+        t['loss_coeffs'][branch]['beta'] = float(knee)
+    return cfg
+
+
+def recipe_fork(store, smiles, name, knees, peak, tether):
+    cfg = set_knees(fork_arm(store, smiles, name, peak, {}, {}), knees)
+    if tether is not None:
+        t = tb_stage(cfg)
+        assert t['fwd_rollout_every'] == 5 and t['replay_tether'] == _SENSOR, (t['fwd_rollout_every'], t['replay_tether'])
+        t['fwd_rollout_every'] = 20
+        t['replay_tether'] = dict(tether)
+        assert cfg['buffers']['store']['growth_per_step'] == LONG_KICK['growth_per_step']   # kicks unchanged by the period
+    return cfg
+
+
+def recipe_tbmle(store, smiles, name, source, steps=RECIPE_TBMLE_STEPS):
+    cfg = set_knees(long_arm(store, smiles, name, source, 'tbctl_k5', None, steps), RECIPE_FORK_ARMS['fork3_r10_b5'][0])
+    cfg['archive_period'] = None   # the stage's tb_exit snapshot is the save worth keeping
+    return cfg
+
+
 #: the capacity MLE continuations (--cap-mle-more, owner 2026-12-17: run the bottleneck arms and their control on until
 #: the held-out gap shows, past ~100k steps): a FULL load of each arm's own running checkpoint (weights, optimiser, weight
 #: average, step count and the stage clock, so the LR stays at its held 2.5e-5: no jump and no ramp) under the run name
@@ -735,8 +785,27 @@ if __name__ == '__main__':
                    'CAPMLE_SF_ARMS (submit_exp6_dec11_capmle_sf.sbatch, wall CAPMLE_WALL), fresh MLE from scratch')
     p.add_argument('--cap-mle-soap', action='store_true', help='cluster: write the capacity MLE leg\'s SOAP arms '
                    'CAPMLE_SOAP_ARMS (submit_exp6_dec11_capmle_soap.sbatch, wall CAPMLE_WALL), fresh MLE from scratch')
+    p.add_argument('--recipe-dec19', action='store_true', help='cluster: write the recipe battery RECIPE_GROUPS '
+                   '(submit_exp6_dec11_recipe_{fork,tbmle,mle}.sbatch)')
     a = p.parse_args()
-    if a.cap_mle_soap:
+    if a.recipe_dec19:
+        for name, (knees, peak, tether) in RECIPE_FORK_ARMS.items():
+            write(recipe_fork(STORE, SMILES, name, knees, peak, tether), name=name)
+        for name, source in RECIPE_TBMLE_ARMS.items():
+            write(recipe_tbmle(STORE, SMILES, name, source), name=name)
+        for name, (over, lr) in RECIPE_MLE_ARMS.items():
+            write(capmle_arm(STORE, SMILES, name, over, lr=lr), name=name)
+        fork_pre = TBCTL_PREFLIGHT + FORK_PREFLIGHT.replace('@SRC@', CAP_SOURCE)
+        for group, text in (
+                ('recipe_fork', long_sbatch(walled(sbatch(RECIPE_GROUPS['recipe_fork'], fork_pre), CAP_WALL, LONG_RAM_GB),
+                                            requeue=False)),
+                ('recipe_tbmle', long_sbatch(walled(sbatch(RECIPE_GROUPS['recipe_tbmle'], TBCTL_PREFLIGHT),
+                                                    RECIPE_TBMLE_WALL, LONG_RAM_GB), requeue=False)),
+                ('recipe_mle', walled(sbatch(RECIPE_GROUPS['recipe_mle']), CAPMLE_WALL, RAM_GB))):
+            (HERE / f'submit_{TAG}_{group}.sbatch').write_text(text, encoding='utf-8', newline='\n')
+        print(f'{", ".join(n for g in RECIPE_GROUPS.values() for n in g)} and submit_{TAG}_{{{",".join(RECIPE_GROUPS)}}}'
+              f'.sbatch in {HERE}')
+    elif a.cap_mle_soap:
         for name, lr in CAPMLE_SOAP_ARMS.items():
             write(capmle_soap_arm(STORE, SMILES, name, lr), name=name)
         (HERE / f'submit_{TAG}_capmle_soap.sbatch').write_text(walled(sbatch(list(CAPMLE_SOAP_ARMS)), CAPMLE_WALL,
