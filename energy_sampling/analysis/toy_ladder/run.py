@@ -520,6 +520,7 @@ DEFAULTS = dict(
     # MLE start reuse: save_mle=<path.pt> writes the MLE-end state; init_from=<path.pt> loads it and skips MLE (target,
     # anchor and flow settings must match the saved ones)
     save_mle='', init_from='',
+    save_tb='',   # <path.pt>: the TB-end flow (raw weights + the EMA weights evaluations read), readout only
     # eval / bounds
     eval_every=250, eval_conds=64, eval_samples=1024, kl_bar=0.001, kl_bar_loose=0.01, max_minutes=40.0, mem_frac=0.06, device='cuda',
     # starved-anchor readout (_anchor_sensor; reads q's eval draws only: no random draws, no energy calls, training
@@ -4760,6 +4761,13 @@ class Arm:
                     for p_, e in zip(self.flow_params, self.mle_ema):
                         p_.copy_(e)
             self.run_tb()
+            if self.cfg['save_tb']:   # save_tb (readout): the TB-end flow, raw weights and the evaluated EMA weights
+                ema_w = getattr(self, '_tb_ema_w', None)
+                os.makedirs(os.path.dirname(os.path.abspath(self.cfg['save_tb'])), exist_ok=True)
+                torch.save({'cfg': dict(self.cfg), 'flow': self.flow.state_dict(),
+                            'ema': [e.detach().cpu() for e in ema_w] if ema_w is not None else None,
+                            'step': self.step}, self.cfg['save_tb'] + '.part')
+                os.replace(self.cfg['save_tb'] + '.part', self.cfg['save_tb'])
         final_kl = None
         if int(self.cfg['final_eval_samples']) > 0:   # a large fixed-seed KL(p||q): evaluated weights and raw weights
             S_ = int(self.cfg['final_eval_samples'])
