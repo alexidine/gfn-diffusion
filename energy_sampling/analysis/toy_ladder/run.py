@@ -1907,6 +1907,39 @@ class Arm:
                 out['minlf_p01'] = float(torch.quantile(m.double(), 0.01))
         return out
 
+    def _force_axis_stats(self, n=512):
+        """Readout on every TB eval (force term or not): on n stored rows (fixed draw), the force residual
+        (grad log q - grad log R) in each row's basin frame, axis k scaled by that basin's width on k (thermal units),
+        RMS over the stiffest, middle and softest thirds of the axes (fres_stiff / fres_mid / fres_soft), and the same
+        residual in sigma_min units pooled (fres_huber, what the huber norm sees). Rotated hier targets only."""
+        t = self.t
+        X = getattr(self, 'Xtb', None)
+        if X is None or self.phase != 'tb' or not getattr(t, 'rot', False):
+            return {}
+        k = min(int(n), X.shape[0])
+        idx = torch.randperm(X.shape[0], generator=torch.Generator(device='cpu').manual_seed(11))[:k].to(X.device)
+        x, ci = X[idx].detach().float(), self.cidtb[idx]
+        cc = self.C[ci]
+        with torch.enable_grad():
+            from torch.nn.attention import sdpa_kernel, SDPBackend
+            xs = x.clone().requires_grad_(True)
+            with sdpa_kernel(SDPBackend.MATH):
+                gq = torch.autograd.grad(self.flow.log_prob(xs, cc.float()).sum(), xs)[0].double()
+            xd = x.double().clone().requires_grad_(True)
+            gp = torch.autograd.grad(t.log_r(xd, cc).sum(), xd)[0].double()
+        ok = torch.isfinite(gq).all(1) & torch.isfinite(gp).all(1)
+        if not bool(ok.any()):
+            return {}
+        d = (gq - gp)[ok]
+        m = t.resp(x[ok].double(), cc[ok]).argmax(-1)
+        db = torch.einsum('nd,nde->ne', d, t.R_of(cc[ok], m).double())
+        rb = db * t.sig_of(m, cc[ok]).double()
+        N = rb.shape[1]
+        th = max(N // 3, 1)
+        rms = lambda v: float(v.pow(2).mean().sqrt())
+        return {'fres_stiff': rms(rb[:, :th]), 'fres_mid': rms(rb[:, th:N - th]), 'fres_soft': rms(rb[:, N - th:]),
+                'fres_huber': rms(d * float(t.sigma))}
+
     def score_err(self, n=1024):
         """Score error on exact draws of p: mean over n draws of sqrt(|sigma (grad log q - grad log p)|^2 / N), in basin
         widths per row (0 = q's forces equal the target's where p's mass is); a readout on every run, force term or not."""
@@ -3472,6 +3505,7 @@ class Arm:
         if getattr(self, '_eval_hook', None) is not None:   # ovf_target: the refresh controller reads this eval's ovf_tb_ho
             rec.update(self._eval_hook(rec['train']))
         rec['train']['score_err'] = self.score_err()
+        rec['train'].update(self._force_axis_stats())
         rec['train'].update(self.smooth_stats())
         if self._parity is not None:     # parity.jsonl: one line per eval (training conditions)
             self.parity.write(json.dumps({'phase': self.phase, 'step': self.step, **{
