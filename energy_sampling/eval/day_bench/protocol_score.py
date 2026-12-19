@@ -15,7 +15,14 @@ on the device in blocks against the reference only. CONFORMER defaults to REF_DI
 
 usage (licensed CSD Python API; GPU):
     python -m eval.day_bench.protocol_score OUT_NPZ REFCODE REF_DIR LABEL=DIR[+DIR...] [LABEL=DIR ...]
-        [--conformer SPEC] [--energy exp6] [--device cuda] [--vram 0.3]
+        [--conformer SPEC] [--energy exp6] [--device cuda] [--vram 0.3] [--append OLD_NPZ [--drop LABEL ...]]
+
+--append OLD_NPZ scores only the given sources and merges them into OLD_NPZ's scores: OLD_NPZ's rows of every label
+given here are replaced, its other rows kept. The reference minima are rebuilt and their RDFs recomputed; the merge is
+refused unless the same minima are scored and their distances to each other (``D_ref``) match OLD_NPZ's to within
+1e-3 of the median distance (float32 RDFs differ in their last digits with batch composition), which is what makes
+old and new rows comparable (same rebuild, same RDF channels). --drop also removes OLD_NPZ's rows of each LABEL (a
+sampler this one supersedes).
 
 Writes OUT_NPZ: ``D`` [structures, minima], ``D_ref`` [minima, minima], per scored structure ``label``, ``folder``,
 ``depth``, ``fname``, ``path``, ``rebuild_residual`` (Angstrom); per scored minimum ``ref_file``, ``ref_path``,
@@ -78,6 +85,8 @@ def main():
     ap.add_argument('--energy', default='exp6')
     ap.add_argument('--device', default='cuda')
     ap.add_argument('--vram', type=float, default=0.3, help='share of GPU memory this process may use')
+    ap.add_argument('--append', default=None, help='existing score npz to merge these sources into')
+    ap.add_argument('--drop', nargs='*', default=[], help='with --append: labels whose old rows are removed')
     a = ap.parse_args()
     conformer = a.conformer or open(os.path.join(a.ref_dir, 'conformer.txt')).read().strip()
     from ccdc import io as ccdc_io
@@ -141,8 +150,8 @@ def main():
             D[i:i + len(blk)] = compute_rdf_distance(blk[:, None], r_ref[None], bins).cpu().numpy()
     print(f'distances in {time.time() - t0:.0f} s', flush=True)
     s, refs = kept[n_ref:], kept[:n_ref]
-    np.savez_compressed(
-        a.out_npz, D=D[n_ref:], D_ref=D[:n_ref], label=np.array([e['label'] for e in s]),
+    out = dict(
+        D=D[n_ref:], D_ref=D[:n_ref], label=np.array([e['label'] for e in s]),
         folder=np.array([e['folder'] for e in s]), depth=np.array([e['depth'] for e in s]),
         fname=np.array([e['file'] for e in s]), path=np.array([e['path'] for e in s]),
         rebuild_residual=np.array([e['residual'] for e in s], dtype=float),
@@ -160,7 +169,44 @@ def main():
         drop_count_depth=np.array([k for _, k in pairs], dtype=int),
         drop_count=np.array([n_drop[p] for p in pairs], dtype=int),
         drop_count_of=np.array([n_read[p] for p in pairs], dtype=int))
-    print(f'wrote {a.out_npz}', flush=True)
+    if a.append:
+        out = merge(dict(np.load(a.append, allow_pickle=False)), out, a.drop)
+    np.savez_compressed(a.out_npz, **out)
+    print(f'wrote {a.out_npz}' + (f' ({len(out["label"])} sample rows after merging into {a.append})' if a.append
+                                  else ''), flush=True)
+
+
+ROW = ('D', 'label', 'folder', 'depth', 'fname', 'path', 'rebuild_residual')
+DROP = ('dropped_kind', 'dropped_label', 'dropped_depth', 'dropped_path', 'dropped_residual', 'dropped_why')
+COUNT = ('drop_count_label', 'drop_count_depth', 'drop_count', 'drop_count_of')
+
+
+def merge(old, new, drop=()):
+    """``new``'s scores merged into ``old``'s: old sample rows (and drop records) of ``new``'s labels replaced, the
+    rest kept, reference arrays from ``new``; raises unless both score the same minima with matching ``D_ref``."""
+    if not np.array_equal(old['ref_file'], new['ref_file']):
+        raise SystemExit('append refused: the reference minima scored differ from the old file')
+    gap = float(np.abs(old['D_ref'] - new['D_ref']).max())
+    scale = float(np.median(old['D_ref'][old['D_ref'] > 0]))
+    if gap > 1e-3 * scale:  # float32 RDFs differ in the last digits with batch composition; a real change is far larger
+        raise SystemExit(f'append refused: D_ref differs from the old file by up to {gap:.2e} '
+                         f'(> 1e-3 x median distance {scale:.3g})')
+    labels = set(new['label'].tolist()) | set(new['drop_count_label'].tolist()) | set(drop)
+    keep = ~np.isin(old['label'], list(labels))
+    out = {k: v for k, v in new.items() if k in old}  # an older file lacks the rebuild and drop records: so does the merge
+    for k in ROW:
+        if k in out:
+            out[k] = np.concatenate([old[k][keep], new[k]])
+    if 'dropped_kind' in out:
+        dk = (old['dropped_kind'] == 'sample') & ~np.isin(old['dropped_label'], list(labels))
+        for k in DROP:
+            out[k] = np.concatenate([old[k][dk], new[k]])
+        ck = ~np.isin(old['drop_count_label'], list(labels))
+        for k in COUNT:
+            out[k] = np.concatenate([old[k][ck], new[k]])
+    print(f'merge: D_ref matches to {gap:.1e} (median distance {scale:.3g}); kept {int(keep.sum())} old sample rows, replaced '
+          f'{int((~keep).sum())} rows of {sorted(labels)} with {len(new["label"])}', flush=True)
+    return out
 
 
 if __name__ == '__main__':
