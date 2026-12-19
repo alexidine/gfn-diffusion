@@ -468,10 +468,11 @@ def fig_kernel_draws(out, kern, samplers, widths=('1.0', '3.0')):
 
 
 def fig_map_density(out, land_dir, run, interim, mol, names):
-    """UMAP of one molecule's structures. Reference drawn sharp: every Day minimum (relaxed in our FF) as a point, window
-    minima coloured by energy above the landscape minimum (Day's corrected energy, FIT+DMA where none; darker = lower)
-    and sized by 300 K Boltzmann weight, over a narrow-bandwidth weighted density; minima outside the window as faint
-    points. The sampler's draws underneath as small coloured dots. One column per sampler, raw (top) and relaxed (bottom)."""
+    """UMAP of one molecule's structures, densities only (no points). Left: the reference, a narrow-bandwidth density of
+    the window minima (relaxed in our FF), each weighted by its 300 K Boltzmann factor, in filled bands. Right, one
+    column per sampler, raw (top) and relaxed (bottom): the same reference bands, lighter, with the density of the
+    sampler's draws as contour lines in the sampler's colour."""
+    import matplotlib.patheffects as pe
     from scipy.stats import gaussian_kde
     from eval.day_bench.protocol_report import KT, mode_table, modes
     plt = mpl()
@@ -487,49 +488,44 @@ def fig_map_density(out, land_dir, run, interim, mol, names):
     ri = np.where(kind == 'ref')[0]
     re_ = np.array([info.get(f, (np.nan, False))[0] for f in fname[ri]])
     rin = np.array([info.get(f, (np.nan, False))[1] for f in fname[ri]])
-    w = np.where(rin, np.exp(-(re_ - np.nanmin(re_[rin])) / KT), 0.0)
-    kde = gaussian_kde(xy[ri][rin].T, weights=w[rin] / w[rin].sum(), bw_method=0.035)
+    w = np.exp(-(re_[rin] - np.nanmin(re_[rin])) / KT)
     lo, hi = xy.min(0), xy.max(0)
     pad = 0.04 * (hi - lo)
-    gx, gy = np.meshgrid(np.linspace(lo[0] - pad[0], hi[0] + pad[0], 260), np.linspace(lo[1] - pad[1], hi[1] + pad[1], 260))
-    dens = kde(np.vstack([gx.ravel(), gy.ravel()])).reshape(gx.shape)
-    dens /= dens.max()
-    order = np.argsort(-re_[rin])  # low energy drawn last (on top)
-    pin, ein, win_ = xy[ri][rin][order], re_[rin][order], w[rin][order]
-    size = 3 + 60 * np.sqrt(win_ / win_.max())
+    gx, gy = np.meshgrid(np.linspace(lo[0] - pad[0], hi[0] + pad[0], 300), np.linspace(lo[1] - pad[1], hi[1] + pad[1], 300))
+    grid = np.vstack([gx.ravel(), gy.ravel()])
+    ref = gaussian_kde(xy[ri][rin].T, weights=w / w.sum(), bw_method=0.06)(grid).reshape(gx.shape)
+    ref /= ref.max()
+    lv = [0.01, 0.03, 0.08, 0.18, 0.35, 0.6, 1.01]
+    dark = ['#ededed', '#d4d4d4', '#b4b4b4', '#8f8f8f', '#666666', '#333333']
+    light = ['#f0f0f0', '#e2e2e2', '#cfcfcf', '#b8b8b8', '#9f9f9f', '#858585']
+    box = lambda ax: (ax.set_xticks([]), ax.set_yticks([]), ax.set_xlim(gx.min(), gx.max()),  # noqa: E731
+                      ax.set_ylim(gy.min(), gy.max()), [sp.set_color('#cccccc') for sp in ax.spines.values()])
     keys = [k for k in names if np.any(label == k)]
     fig = plt.figure(figsize=(7.0, 3.5))
-    gs = fig.add_gridspec(2, len(keys) + 2, width_ratios=[2.0] + [1.0] * len(keys) + [0.06], wspace=0.06, hspace=0.06)
-    box = lambda ax: (ax.set_xticks([]), ax.set_yticks([]), ax.set_xlim(gx.min(), gx.max()),  # noqa: E731
-                      ax.set_ylim(gy.min(), gy.max()), [sp.set_color('#cccccc') for sp in ax.spines.values()],
-                      [sp.set_visible(True) for sp in ax.spines.values()])
+    gs = fig.add_gridspec(2, len(keys) + 1, width_ratios=[2.0] + [1.0] * len(keys), wspace=0.06, hspace=0.06)
     ax = fig.add_subplot(gs[:, 0])
-    ax.contourf(gx, gy, dens, levels=[0.01, 0.05, 0.2, 1.01], colors=['#f4f4f4', '#e8e8e8', '#d8d8d8'], zorder=0)
-    ax.scatter(xy[ri][~rin, 0], xy[ri][~rin, 1], s=1.5, c='#cfcfcf', lw=0, zorder=1)
-    sc = ax.scatter(pin[:, 0], pin[:, 1], s=size, c=ein, cmap='Greys_r', vmin=0, vmax=10, edgecolors='white',
-                    linewidths=0.3, zorder=2)
+    ax.contourf(gx, gy, ref, levels=lv, colors=dark)
     box(ax)
-    ax.set_title('Reference: window minima', fontsize=8, fontweight='bold')
+    ax.set_title('Reference (Boltzmann-weighted)', fontsize=7.5, fontweight='bold')
     for j, k in enumerate(keys):
         s = names[k]
         c = STYLE.get(s, ('#000000', 'o'))[0]
         for i, stage in enumerate(('raw', 'relaxed')):
             ax = fig.add_subplot(gs[i, j + 1])
-            ax.contourf(gx, gy, dens, levels=[0.01, 0.05, 0.2, 1.01], colors=['#f4f4f4', '#e8e8e8', '#d8d8d8'],
-                        zorder=0)
-            sel = (label == k) & (kind == stage)
-            ax.scatter(xy[sel, 0], xy[sel, 1], s=1.6, c=c, alpha=0.6, lw=0, zorder=1)
-            ax.scatter(pin[:, 0], pin[:, 1], s=4, facecolors='none', edgecolors='#000000', linewidths=0.35, zorder=2)
+            ax.contourf(gx, gy, ref, levels=lv, colors=light)
+            pts = xy[(label == k) & (kind == stage)]
+            if len(pts) > 5:
+                d = gaussian_kde(pts.T, bw_method=0.13)(grid).reshape(gx.shape)
+                d /= d.max()
+                cs = ax.contour(gx, gy, d, levels=[0.1, 0.35, 0.7], colors=[c], linewidths=[0.7, 1.1, 1.6])
+                for coll in getattr(cs, 'collections', [cs]):
+                    coll.set_path_effects([pe.Stroke(linewidth=2.6, foreground='white'), pe.Normal()])
             box(ax)
             if i == 0:
                 ax.set_title({'random search, four groups': 'random, 4 groups',
                               'random search, all groups': 'random, all'}.get(s, s), fontsize=7.5, fontweight='bold')
             if j == 0:
                 ax.set_ylabel('raw' if stage == 'raw' else 'relaxed', fontsize=7.5)
-    cax = fig.add_subplot(gs[:, -1])
-    cb = fig.colorbar(sc, cax=cax)
-    cb.set_label('window minimum energy (kJ/mol)', fontsize=7)
-    cb.ax.tick_params(labelsize=6.5)
     return save(fig, out, f'fig_mapdens_{mol}.svg'), int(rin.sum())
 
 
@@ -782,11 +778,10 @@ figure svg { max-width: 100%; height: auto; display: block; margin: 0 auto; }
     maps_html = ''.join(
         f'<div class="blk"><figure>{svg(f)}</figure>'
         + cap(f'Structure map of {m}, raw and after relaxation.',
-              'UMAP of RDF features (Manhattan distance between features equals the benchmark RDF distance). '
-              f'Left: the {nw} window minima, shade by energy above the landscape minimum (Day&rsquo;s &Delta;-ML, '
-              'FIT+DMA where none), area by 300 K Boltzmann weight, over their weighted density; light points: minima '
-              'outside the window. Right: each sampler&rsquo;s draws (filled dots), raw and relaxed, with the same '
-              'window minima as black rings over their density.') + '</div>'
+              'UMAP of RDF features (Manhattan distance between features equals the benchmark RDF distance). Left: '
+              f'density of the {nw} window minima, each weighted by its 300 K Boltzmann factor (darker = more weight). '
+              'Right: the same density, lighter, with the density of the sampler&rsquo;s draws as contour lines '
+              '(thicker = denser). One column per sampler.') + '</div>'
         for m, (f, nw) in maps)
     tcaps += [tcap('Samplers.', 'P1 cells of 2/4/8 molecules: 142/328/30 draws per molecule, no symmetry imposed. '
                    f'Four space groups: {SG4}.'), tcap('Molecules not in this draft.', '')]
