@@ -529,6 +529,21 @@ def capmle_sf_arm(store, smiles, name, lr):
     return cfg
 
 
+#: the capacity MLE leg's SOAP arms (--cap-mle-soap, owner 2026-12-19): capmle_lr1e-4's and capmle_lr2e-4's recipe,
+#: model, ramp and weight average with optimizer soap (soap_optim.SOAP on the policy, the `soap` block at its code
+#: defaults, as the TB arms run it) in place of Adam; every MLE arm before these ran Adam; read against capmle_lr1e-4 and
+#: capmle_lr2e-4 at matched wall
+CAPMLE_SOAP_ARMS = {'capmle_soap_lr1e-4': 1e-4, 'capmle_soap_lr2e-4': 2e-4}
+
+
+def capmle_soap_arm(store, smiles, name, lr):
+    cfg = capmle_arm(store, smiles, name, {}, lr=lr)
+    assert cfg.get('optimizer', 'adam') == 'adam' and cfg.get('soap') is None, (cfg.get('optimizer'), cfg.get('soap'))
+    assert cfg['ema_decay'] == 0.999 and cfg['use_weight_decay'] is False, (cfg['ema_decay'], cfg['use_weight_decay'])
+    cfg['optimizer'] = 'soap'
+    return cfg
+
+
 #: the capacity MLE continuations (--cap-mle-more, owner 2026-12-17: run the bottleneck arms and their control on until
 #: the held-out gap shows, past ~100k steps): a FULL load of each arm's own running checkpoint (weights, optimiser, weight
 #: average, step count and the stage clock, so the LR stays at its held 2.5e-5: no jump and no ramp) under the run name
@@ -718,8 +733,16 @@ if __name__ == '__main__':
                    'CAPMLE_R3_ARMS (submit_exp6_dec11_capmle_r3.sbatch, wall CAPMLE_WALL), fresh MLE from scratch')
     p.add_argument('--cap-mle-sf', action='store_true', help='cluster: write the capacity MLE leg\'s schedule-free arms '
                    'CAPMLE_SF_ARMS (submit_exp6_dec11_capmle_sf.sbatch, wall CAPMLE_WALL), fresh MLE from scratch')
+    p.add_argument('--cap-mle-soap', action='store_true', help='cluster: write the capacity MLE leg\'s SOAP arms '
+                   'CAPMLE_SOAP_ARMS (submit_exp6_dec11_capmle_soap.sbatch, wall CAPMLE_WALL), fresh MLE from scratch')
     a = p.parse_args()
-    if a.cap_mle_sf:
+    if a.cap_mle_soap:
+        for name, lr in CAPMLE_SOAP_ARMS.items():
+            write(capmle_soap_arm(STORE, SMILES, name, lr), name=name)
+        (HERE / f'submit_{TAG}_capmle_soap.sbatch').write_text(walled(sbatch(list(CAPMLE_SOAP_ARMS)), CAPMLE_WALL,
+                                                                          RAM_GB), encoding='utf-8', newline='\n')
+        print(f'{", ".join(CAPMLE_SOAP_ARMS)} and submit_{TAG}_capmle_soap.sbatch in {HERE}')
+    elif a.cap_mle_sf:
         for name, lr in CAPMLE_SF_ARMS.items():
             write(capmle_sf_arm(STORE, SMILES, name, lr), name=name)
         (HERE / f'submit_{TAG}_capmle_sf.sbatch').write_text(walled(sbatch(list(CAPMLE_SF_ARMS)), CAPMLE_WALL, RAM_GB),
