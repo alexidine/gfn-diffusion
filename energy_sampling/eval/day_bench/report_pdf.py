@@ -467,11 +467,11 @@ def fig_kernel_draws(out, kern, samplers, widths=('1.0', '3.0')):
     return save(fig, out, 'fig_kernel_draws.svg')
 
 
-def fig_map_density(out, land_dir, run, interim, mol, names, style='bands'):
+def fig_map_density(out, land_dir, run, interim, mol, names, style='refline'):
     """UMAP of one molecule's structures, densities only (no points). Left: the reference, a narrow-bandwidth density of
     the window minima (relaxed in our FF), each weighted by its 300 K Boltzmann factor, in filled bands. Right, one
-    column per sampler, raw (top) and relaxed (bottom): the same reference bands, lighter, with the density of the
-    sampler's draws as contour lines in the sampler's colour. style (overlay panels only): 'bands' = light reference
+    column per sampler, raw (top) and relaxed (bottom): the reference as dark outlines, with the density of the
+    sampler's draws as filled bands in the sampler's colour. style (overlay panels only): 'bands' = light reference
     bands + draw lines; 'heavy' = the left panel's dark bands + draw lines; 'refline' = reference as dark grey lines,
     draws as filled colour; 'lines' = both as lines (reference grey, draws in colour)."""
     import matplotlib.colors as mpl_colors
@@ -537,7 +537,7 @@ def fig_map_density(out, land_dir, run, interim, mol, names, style='bands'):
                               'random search, all groups': 'random, all'}.get(s, s), fontsize=7.5, fontweight='bold')
             if j == 0:
                 ax.set_ylabel('raw' if stage == 'raw' else 'relaxed', fontsize=7.5)
-    return save(fig, out, f'fig_mapdens_{mol}.svg' if style == 'bands' else f'fig_mapdens_{mol}_{style}.svg'), int(rin.sum())
+    return save(fig, out, f'fig_mapdens_{mol}.svg' if style == 'refline' else f'fig_mapdens_{mol}_{style}.svg'), int(rin.sum())
 
 
 def svg(path):
@@ -791,8 +791,8 @@ figure svg { max-width: 100%; height: auto; display: block; margin: 0 auto; }
         + cap(f'Structure map of {m}, raw and after relaxation.',
               'UMAP of RDF features (Manhattan distance between features equals the benchmark RDF distance). Left: '
               f'density of the {nw} window minima, each weighted by its 300 K Boltzmann factor (darker = more weight). '
-              'Right: the same density, lighter, with the density of the sampler&rsquo;s draws as contour lines '
-              '(thicker = denser). One column per sampler.') + '</div>'
+              'Right: the same density as dark outlines, with the density of the sampler&rsquo;s draws as filled '
+              'colour (darker = denser). One column per sampler.') + '</div>'
         for m, (f, nw) in maps)
     tcaps += [tcap('Samplers.', 'P1 cells of 2/4/8 molecules: 142/328/30 draws per molecule, no symmetry imposed. '
                    f'Four space groups: {SG4}.'), tcap('Molecules not in this draft.', '')]
