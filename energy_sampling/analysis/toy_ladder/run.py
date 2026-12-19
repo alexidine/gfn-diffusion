@@ -317,6 +317,10 @@ DEFAULTS = dict(
     # closed form in the spline parameters; 0 where f is C2). MLE: on the MLE batch's own forward; TB: one extra forward
     # on jump_n of the step's fresh draws. Costs no energy calls.
     jump_w=0.0, jump_n=256,
+    # force_probe_every (readout only, owner 2026-12-19): every this many TB steps with a TB force term, the TB-side and
+    # force gradients on the flow are taken separately before the shared clip; logs fp_gn_tb, fp_gn_force (norms) and
+    # fp_cos (their cosine). force_sat: share of force rows past the Huber knee (fixed-size pulls). 0 = off.
+    force_probe_every=50,
     # TB
     loss='pooled', center='mean', beta=10.0, tb_steps=3000, tb_lr=3e-4, tb_ramp=500, tb_decay_steps=0,
     tb_lr_end=0.1, conds_per_step=16, fwd_per_cond=16, bwd_per_cond=4, head_lr=3e-3, switch='fresh', tween_steps=500,
@@ -1854,6 +1858,7 @@ class Arm:
         elif c['force_norm'] == 'huber':
             a = (r2 / N).clamp_min(1e-12).sqrt()
             e = torch.where(a < 1.0, 0.5 * a ** 2, a - 0.5)
+            self._force_sat = float((a.detach() >= 1.0).float().mean())   # rows past the knee: fixed-size pulls
         elif c['force_norm'] == 'metric':   # in each row's basin frame, axis k scaled by that basin's own width on k
             # (the error in thermal units per axis: stiff and soft directions count alike), then Huber per row
             xv = x[:k][ok].detach().double()
@@ -1864,6 +1869,7 @@ class Arm:
             rb = (d * t.sig_of(m, cc[ok])).float()
             a = ((rb ** 2).sum(1) / N).clamp_min(1e-12).sqrt()
             e = torch.where(a < 1.0, 0.5 * a ** 2, a - 0.5)
+            self._force_sat = float((a.detach() >= 1.0).float().mean())
         else:
             raise ValueError(f"force_norm {c['force_norm']!r}: none, rel, huber or metric")
         el = (e * wts).sum() if wts is not None else e.mean()
@@ -4416,8 +4422,12 @@ class Arm:
                 else:
                     raise ValueError(f"force_rows {fr!r}: fresh, fresh_iw, stored or both")
                 fl, self._force_r = self._force_loss(fx, fc, c['force_n'], iw=(fr == 'fresh_iw'), beta=bt)
-                loss = loss + c['force_w_tb'] * self._anneal(c['force_anneal'], s, c['tb_steps']) * fl
+                fterm = c['force_w_tb'] * self._anneal(c['force_anneal'], s, c['tb_steps']) * fl
+                loss_rest = loss   # everything added before the force term (the TB loss and its companions)
+                loss = loss + fterm
                 acc.setdefault('force_r', []).append(self._force_r)
+                if getattr(self, '_force_sat', None) is not None:
+                    acc.setdefault('force_sat', []).append(self._force_sat)
             if float(c['jump_w']) > 0:   # knot-jump penalty: one extra forward on jump_n of the fresh draws
                 k_ = min(int(c['jump_n']), xf.shape[0])
                 with _PF.collect_knot_jumps() as jl:
@@ -4470,6 +4480,20 @@ class Arm:
                 loss = loss + hl
             if gp_on and gp_ri is not None:   # grad_probe: before the update, under the weights this step's loss saw
                 self._grad_probe(opt, ci, xf, lr_f, gp_ri, xb, cb, lr_b, gb, gp_L)
+            if c['force_w_tb'] > 0 and int(c['force_probe_every']) > 0 and s_tb % int(c['force_probe_every']) == 0:
+                # force_probe_every (readout only): the TB-side and force gradients on the flow, separately, before the
+                # shared clip: their norms and the cosine between them (conflict < 0, synergy > 0)
+                fp_ = [p_ for p_ in self.flow_params if p_.requires_grad]
+                g_r = torch.autograd.grad(loss_rest, fp_, retain_graph=True, allow_unused=True)
+                g_f = torch.autograd.grad(fterm, fp_, retain_graph=True, allow_unused=True)
+                nr = math.sqrt(sum(float((a_ * a_).sum()) for a_ in g_r if a_ is not None))
+                nf_ = math.sqrt(sum(float((b_ * b_).sum()) for b_ in g_f if b_ is not None))
+                dot = sum(float((a_ * b_).sum()) for a_, b_ in zip(g_r, g_f) if a_ is not None and b_ is not None)
+                acc.setdefault('fp_gn_tb', []).append(nr)
+                acc.setdefault('fp_gn_force', []).append(nf_)
+                if nr > 0 and nf_ > 0:
+                    acc.setdefault('fp_cos', []).append(dot / (nr * nf_))
+                del g_r, g_f
             opt.zero_grad(set_to_none=True)
             hopt.zero_grad(set_to_none=True)
             loss.backward()

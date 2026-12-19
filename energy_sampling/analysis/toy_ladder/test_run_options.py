@@ -2496,3 +2496,23 @@ def test_bspline_spline_runs_and_refuses(tmp_path):
     _refused(_cfg({}, spline='bspline', tied=2.0), 'spline bspline')
     _refused(_cfg({}, spline='bspline', tied=0.0, jump_w=1.0), 'spline bspline')
     _refused(_cfg({}, spline='cubic'), "spline 'cubic'")
+
+
+def test_force_probe_logs_gradient_split(tmp_path):
+    """force_probe_every (readout only): a TB force run logs the TB-side and force gradient norms, their cosine in
+    [-1, 1], and the share of force rows past the Huber knee; with the probe off none of them is logged, and the
+    training trace is identical with the probe on and off (the probe takes no optimiser step and draws nothing)."""
+    tmp = str(tmp_path)
+    kw = dict(mle_max=40, mle_min=40, tb_steps=10, eval_every=10, force_w_tb=1.0, force_norm='huber',
+              force_rows='stored', tb_seed=0)
+    arm(tmp, 'on', force_probe_every=2, **kw)
+    arm(tmp, 'off', force_probe_every=0, **kw)
+    m_on = [json.loads(l) for l in open(os.path.join(tmp, 'on', 'metrics.jsonl'))]
+    m_off = [json.loads(l) for l in open(os.path.join(tmp, 'off', 'metrics.jsonl'))]
+    on = [x for x in m_on if x.get('phase') == 'tb' and 'fp_cos' in x]
+    assert on and all(-1.0 <= x['fp_cos'] <= 1.0 and x['fp_gn_tb'] > 0 and x['fp_gn_force'] > 0 for x in on)
+    assert all(0.0 <= x['force_sat'] <= 1.0 for x in on)
+    assert not any('fp_cos' in x for x in m_off)
+    t_on = [json.loads(l)['loss'] for l in open(os.path.join(tmp, 'on', 'trace.jsonl'))]
+    t_off = [json.loads(l)['loss'] for l in open(os.path.join(tmp, 'off', 'trace.jsonl'))]
+    assert t_on == t_off
