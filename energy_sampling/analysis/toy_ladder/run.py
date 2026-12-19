@@ -287,6 +287,10 @@ DEFAULTS = dict(
     # covering prior) and set as a per-row output bias (CausalTransformerConditioner.set_row_bias). 'even': the
     # identity start (even knots).
     spline_init='even',
+    # spline family of every flow block in this process (owner 2026-12-18): 'rq' (rational-quadratic, the default) or
+    # 'bspline' (energies/bspline.py: C2 cubic B-spline, closed-form inverse, density <= 3 x interval mean; `tied`
+    # and the knot-jump penalty do not apply). Set as energies/prior_flow._SPLINE at Arm init; a start records it.
+    spline='rq',
     # MLE optimizer: Adam (AdamW when weight_decay > 0) with betas (0.9, adam_b2); grad_clip > 0: global grad-norm clip
     adam_b2=0.999, weight_decay=0.0, grad_clip=0.0,
     # MLE
@@ -737,6 +741,7 @@ class Arm:
         if float(c['min_bin_width']) > 0:   # this process only: the spline functions read the module global at call time
             import energies.prior_flow as _pf
             _pf._MIN_BIN = float(c['min_bin_width'])
+        _PF._SPLINE = c['spline']   # this process only: the spline functions read it at call time
         self.dev = torch.device(c['device'])
         if self.dev.type == 'cuda':
             torch.cuda.set_per_process_memory_fraction(float(c['mem_frac']), self.dev.index or 0)
@@ -2236,6 +2241,13 @@ class Arm:
         bad = []
         if not float(c['jump_w']) >= 0 or int(c['jump_n']) < 1:
             bad.append(f"jump_w {c['jump_w']} must be >= 0 and jump_n {c['jump_n']} >= 1")
+        if c['spline'] not in ('rq', 'bspline'):
+            bad.append(f"spline {c['spline']!r}: rq or bspline")
+        elif c['spline'] == 'bspline':
+            if float(c['tied']) != 0 or float(c['jump_w']) > 0 or c['spline_init'] != 'even' \
+                    or float(c['min_bin_width']) > 0:
+                bad.append('spline bspline: tied, jump_w, spline_init and min_bin_width act only on the rq spline '
+                           '(set tied 0, jump_w 0, spline_init even, min_bin_width 0)')
         band_keys = ('band_starts', 'band_steps', 'band_every', 'band_kT', 'band_net', 'band_from', 'band_kick_lo',
                      'band_kick_hi')
         if c['anchor_src'] not in ('minima', 'band'):
@@ -2801,7 +2813,8 @@ class Arm:
     # ---------------------------------------------------------------- MLE starts
     def _save_start(self, path):
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        torch.save({'cfg': {k: self.cfg[k] for k in START_KEYS}, 'flow': self.flow.state_dict(),
+        torch.save({'cfg': {**{k: self.cfg[k] for k in START_KEYS}, 'spline': self.cfg['spline']},
+                    'flow': self.flow.state_dict(),
                     'X': self.X, 'cid': self.cid, 'X0': self.X0, 'cid0': self.cid0, 'Xh': self.Xh, 'cidh': self.cidh,
                     'cov': self.cov, 'covh': self.covh, 'ancnt': self.ancnt, 'ancnth': self.ancnth,
                     'mle_steps': self.mle_steps, 'mle_lr_end': self.mle_lr_end, 'mle_trigger': self.mle_trigger,
@@ -2812,6 +2825,8 @@ class Arm:
         s = torch.load(path, map_location=self.dev, weights_only=False)
         saved = {k: s['cfg'].get(k, DEFAULTS[k]) for k in START_KEYS}   # (a start saved before a key existed: its default)
         bad = {k: (saved[k], self.cfg[k]) for k in START_KEYS if saved[k] != self.cfg[k]}
+        if s['cfg'].get('spline', 'rq') != self.cfg['spline']:   # not a start key (zoo hashes start keys)
+            bad['spline'] = (s['cfg'].get('spline', 'rq'), self.cfg['spline'])
         if bad:
             raise SystemExit(f'init_from {path}: settings differ from the saved start (saved, this run): {bad}')
         self.flow.load_state_dict(s['flow'])

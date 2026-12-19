@@ -2468,3 +2468,31 @@ def test_jump_penalty_smooths_and_refuses(tmp_path):
     assert any('jump_pen' in x for x in m1 if x.get('phase') == 'tb'), m1[-1]
     _refused(_cfg({}, jump_w=-1.0), 'jump_w')
     _refused(_cfg({}, jump_n=0), 'jump_n')
+
+
+def test_bspline_spline_runs_and_refuses(tmp_path):
+    """spline bspline (energies/bspline.py through prior_flow._SPLINE): a tiny MLE + TB run completes with finite KL,
+    its draws round-trip through the flow (sample, then log_prob finite), the readouts show no knot jumps, a start
+    saved under one spline is refused by a run with the other, and rq-only knobs are refused with bspline."""
+    import energies.prior_flow as PF
+    tmp = str(tmp_path)
+    try:
+        a, s = arm(tmp, 'b', spline='bspline', tied=0.0, mle_max=80, mle_min=80, eval_every=40, tb_steps=6,
+                   save_mle=os.path.join(tmp, 'b_start.pt'))
+        m = [json.loads(l) for l in open(os.path.join(tmp, 'b', 'metrics.jsonl'))]
+        assert all(math.isfinite(x['train']['kl_med']) for x in m if 'train' in x and 'kl_med' in x['train'])
+        assert max(x['train']['jump_rms'] for x in m if 'train' in x and 'jump_rms' in x['train']) == 0.0
+        C = a.C[:4].float()
+        xq = a.flow.sample(4, C)
+        assert torch.isfinite(a.flow.log_prob(xq, C)).all()
+        try:
+            arm(tmp, 'r', spline='rq', tied=0.0, init_from=os.path.join(tmp, 'b_start.pt'), tb_steps=2)
+        except SystemExit as e:
+            assert 'spline' in str(e)
+        else:
+            raise AssertionError('an rq run loaded a bspline start')
+    finally:
+        PF._SPLINE = 'rq'
+    _refused(_cfg({}, spline='bspline', tied=2.0), 'spline bspline')
+    _refused(_cfg({}, spline='bspline', tied=0.0, jump_w=1.0), 'spline bspline')
+    _refused(_cfg({}, spline='cubic'), "spline 'cubic'")

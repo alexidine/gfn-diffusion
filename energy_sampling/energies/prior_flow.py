@@ -123,6 +123,9 @@ def _bin_fractions(params, n_bins, min_height=None):
     return lo + (1.0 - lo * n_bins) * wh
 
 
+_SPLINE = 'rq'   # the spline family every _rq_spline / rq_spline_inverse call uses in this process: 'rq' (this file)
+#                  or 'bspline' (energies/bspline.py, C2 cubic B-spline, same params layout; `tied` is not read). Set by
+#                  the caller before building a flow (the toy trainer's `spline` key), like _MIN_BIN.
 _KNOT_JUMPS = None   # a list while collect_knot_jumps() is active, else None (no work done)
 _MIN_LOGDET = None   # a list while collect_min_logdet() is active, else None
 
@@ -189,6 +192,12 @@ def _rq_spline(inputs, params, bound, circular, bounded=None, end_raw=None, min_
     derivatives from the bin slopes (_tied_derivatives) instead of reading them free:
     True for a learned factor in [1/2, 2], or a number F >= 1 for [1/F, F].
     """
+    if _SPLINE == 'bspline':   # C2 cubic B-spline: no knot jumps to collect (C2 by construction)
+        from energies.bspline import cubic_bspline
+        y, logdet = cubic_bspline(inputs, params, bound, circular, bounded, end_raw, min_height)
+        if _MIN_LOGDET is not None:
+            _MIN_LOGDET.append(logdet.detach().amin(-1))
+        return y, logdet
     n_bins = params.shape[-1]
     b = bound.view(1, -1, 1)
 
@@ -471,6 +480,9 @@ def _spline_knots(params, bound, circular, bounded=None, end_raw=None, min_heigh
     return cumw, cumh, w, h, d, n_bins
 
 def rq_spline_inverse(y, params, bound, circular, bounded=None, end_raw=None, min_height=None, tied=False):
+    if _SPLINE == 'bspline':   # see _SPLINE
+        from energies.bspline import cubic_bspline_inverse
+        return cubic_bspline_inverse(y, params, bound, circular, bounded, end_raw, min_height)
     cumw, cumh, w, h, d, n_bins = _spline_knots(params, bound, circular, bounded, end_raw, min_height, tied)
     bb = bound.view(1, -1)
     yc = torch.maximum(torch.minimum(y, bb), -bb)
