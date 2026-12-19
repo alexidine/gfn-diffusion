@@ -583,7 +583,7 @@ def table(head, rows, cls=''):
     return f'<table class="{cls}"><thead>{h}</thead><tbody>{b}</tbody></table>'
 
 
-KEYNAME = {'long_f30': OURS, 'packflow': 'PackFlow', 'random': 'random search, four groups',
+KEYNAME = {'long_ctl': OURS, 'packflow': 'PackFlow', 'random': 'random search, four groups',
            'random_all': 'random search, all groups', 'clari-m': 'Clari-M', 'clari-h': 'Clari-H',
            'crystaf': 'CrystAF-UMA', 'packora': 'Packora-L', 'sala': 'SALA', 'mcf': 'MolCrystalFlow', 'oxtal': 'OXtal'}
 
@@ -637,7 +637,7 @@ def steps_of(interim, mols):
     """per sampler key: FIRE steps of every rebuilt draw and whether it converged before the 500-step cap"""
     out = {}
     for m in mols:
-        for k in ('long_f30', 'packflow', 'random', 'random_all'):
+        for k in ('long_ctl', 'packflow', 'random', 'random_all'):
             p = os.path.join(interim, m, f'{k}_refined', 'refine_exp6_tuned.csv')
             if not os.path.exists(p):
                 continue
@@ -709,8 +709,8 @@ def main():
     kern = D('kernel.csv')
     f_kw = fig_kernel_width(a.out, kern, samplers)
     f_kn = fig_kernel_draws(a.out, kern, samplers)
-    n_out = np.mean([num(r['window_modes']) for r in ig if r['window'] == 'all_outside' and r['sampler'] == 'long_f30'])
-    n_all = np.mean([num(r['window_modes']) for r in ig if r['window'] == 'all' and r['sampler'] == 'long_f30'])
+    n_out = np.mean([num(r['window_modes']) for r in ig if r['window'] == 'all_outside' and r['sampler'] == 'long_ctl'])
+    n_all = np.mean([num(r['window_modes']) for r in ig if r['window'] == 'all' and r['sampler'] == 'long_ctl'])
 
     # Table 1: where draws start and land
     rows = []

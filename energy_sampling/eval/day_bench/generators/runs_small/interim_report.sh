@@ -27,7 +27,7 @@ for m in $MOLS; do
     src=""
     run mkdir -p $O/ref_all $O/calibration $O/logs
     run cp $D/ref_all/refine_exp6_tuned.csv $O/ref_all/
-    for s in random random_all long_f30 packflow clari-m clari-h; do
+    for s in random random_all long_ctl packflow clari-m clari-h; do
         f=$D/${s}_refined/refine_exp6_tuned.csv
         [ -s $f ] || continue
         run mkdir -p $O/${s}_refined && run cp $f $O/${s}_refined/

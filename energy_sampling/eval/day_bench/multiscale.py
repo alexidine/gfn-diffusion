@@ -56,8 +56,8 @@ from scipy.spatial.distance import squareform
 
 from eval.day_bench.protocol_report import mode_table, modes
 
-SAMPLERS = ('long_f30', 'packflow', 'random', 'random_all', 'clari-m', 'clari-h')
-NAMES = {'long_f30': 'MXtalGFlow', 'packflow': 'PackFlow', 'random': 'random search, four groups',
+SAMPLERS = ('long_ctl', 'packflow', 'random', 'random_all', 'clari-m', 'clari-h')
+NAMES = {'long_ctl': 'MXtalGFlow', 'packflow': 'PackFlow', 'random': 'random search, four groups',
          'random_all': 'random search, all groups', 'clari-m': 'Clari-M', 'clari-h': 'Clari-H'}
 
 

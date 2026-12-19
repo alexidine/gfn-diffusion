@@ -27,7 +27,7 @@ import numpy as np
 
 from eval.day_bench.protocol_report import KT, mode_table, modes
 
-KEYS = {'long_f30': 'MXtalGFlow', 'packflow': 'PackFlow', 'random': 'random search, four groups',
+KEYS = {'long_ctl': 'MXtalGFlow', 'packflow': 'PackFlow', 'random': 'random search, four groups',
         'random_all': 'random search, all groups', 'clari-m': 'Clari-M', 'clari-h': 'Clari-H'}
 WIDTHS = tuple(np.round(np.arange(0.25, 6.01, 0.25), 2))
 NS = (10, 25, 50, 100, 200, 300, 400, 500)

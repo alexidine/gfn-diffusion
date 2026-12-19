@@ -28,11 +28,11 @@ from eval.day_bench.panel_summary import NAMES as PANEL_NAMES
 SET = os.path.join(os.path.dirname(__file__), 'panel', 'small_random_set.csv')
 TAG = '_15of20'
 #: which column of small_random_set.csv says whether a sampler trained on the molecule
-TRAINED = {'long_f30': 'trained_ours', 'packflow': 'trained_packflow', 'clari-m': 'trained_clari_line',
+TRAINED = {'long_ctl': 'trained_ours', 'packflow': 'trained_packflow', 'clari-m': 'trained_clari_line',
            'clari-h': 'trained_clari_line', 'crystaf': 'trained_clari_line', 'packora': 'trained_clari_line',
            'sala': 'trained_sala', 'mcf': 'trained_molcrystalflow', 'oxtal': 'trained_oxtal'}
 #: every planned sampler: (key, kind, where its draws come from, draws per molecule)
-SAMPLERS = [('long_f30', 'ours', 'local CPU, four space groups (CSD split)', 500),
+SAMPLERS = [('long_ctl', 'ours', 'local CPU, four space groups (CSD split)', 500),
             ('random', 'baseline', 'local CPU, random search in the same four groups and split', 500),
             ('random_all', 'baseline', "local CPU, random search over all of Day's groups (CSD split)", 500),
             ('packflow', 'published', 'local CPU, P1 cells of 2/4/8 molecules (142/328/30)', 500),
@@ -47,8 +47,8 @@ EXCLUDED = {'ethlen': 'excluded: fewer than 3 heavy atoms, crystal frame undefin
             'kemzil': 'excluded: fewer than 3 heavy atoms, crystal frame undefined (owner decision pending)',
             'cychex': 'pending: rerun after the tied-farthest-atom fix (no usable identity tolerance either)',
             'trizin': 'pending: rerun after the tied-farthest-atom fix'}
-NAMES = dict(PANEL_NAMES, long_f30='MXtalGFlow', random_all='random search, all groups', random='random search, four groups', oxtal='OXtal')
-KIND = {'long_f30': 'ours', 'random': 'baseline', 'random_all': 'baseline'}   # every other sampler: published
+NAMES = dict(PANEL_NAMES, long_ctl='MXtalGFlow', random_all='random search, all groups', random='random search, four groups', oxtal='OXtal')
+KIND = {'long_ctl': 'ours', 'random': 'baseline', 'random_all': 'baseline'}   # every other sampler: published
 
 
 def read(path):
@@ -166,7 +166,7 @@ def main():
                'heavy_atoms': int(float(info[m]['n_heavy'])), 'smiles': info[m]['smiles'], 'status': status,
                'tolerance': c.get('tolerance', ''), 'passing_pairs': c.get('n_pass', ''), 'pairs': c.get('pairs', ''),
                'window_modes': nmodes['allgroups'], 'window_modes_4g': nmodes['4groups']}
-        for k in ('long_f30', 'packflow', 'clari-m', 'sala', 'mcf', 'oxtal'):
+        for k in ('long_ctl', 'packflow', 'clari-m', 'sala', 'mcf', 'oxtal'):
             row['trained_' + k.replace('-', '_')] = info[m][TRAINED[k]]
         mols.append(row)
     write(os.path.join(out, 'ledger.csv'), ledger)

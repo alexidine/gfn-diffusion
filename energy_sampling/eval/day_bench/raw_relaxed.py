@@ -38,7 +38,7 @@ import numpy as np
 from eval.day_bench.protocol_report import mode_table, modes
 
 R_GRID = (1, 1.5, 2, 3, 5)
-SAMPLERS = ('random', 'random_all', 'long_f30', 'packflow', 'clari-m', 'clari-h')
+SAMPLERS = ('random', 'random_all', 'long_ctl', 'packflow', 'clari-m', 'clari-h')
 
 
 def tolerance(path, level='15/20'):

@@ -33,7 +33,7 @@ found_by_other_draws, reach_at_50, reach_at_100, reach_at_200; reach in % of the
 molecules.
 
 usage (CPU, one thread):
-    python -m eval.day_bench.landing RUN INTERIM [--mols a,b] [--symprec 0.5] [--samplers long_f30,packflow,random,random_all]
+    python -m eval.day_bench.landing RUN INTERIM [--mols a,b] [--symprec 0.5] [--samplers long_ctl,packflow,random,random_all]
         [--out DIR]
 """
 import argparse
@@ -75,7 +75,7 @@ def main():
     ap.add_argument('run'), ap.add_argument('interim')
     ap.add_argument('--mols', default=None)
     ap.add_argument('--symprec', type=float, default=0.5)
-    ap.add_argument('--samplers', default='long_f30,packflow,random,random_all')
+    ap.add_argument('--samplers', default='long_ctl,packflow,random,random_all')
     ap.add_argument('--out', default=None, help='output folder (default INTERIM/dash)')
     a = ap.parse_args()
     mols = a.mols.split(',') if a.mols else [r['molecule'] for r in csv.DictReader(

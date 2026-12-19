@@ -30,7 +30,7 @@ from scipy.special import gammaln
 
 from eval.day_bench.protocol_report import found_matrices, mode_table, modes
 
-KEYS = {'long_f30': 'MXtalGFlow', 'packflow': 'PackFlow', 'random': 'random search, four groups',
+KEYS = {'long_ctl': 'MXtalGFlow', 'packflow': 'PackFlow', 'random': 'random search, four groups',
         'random_all': 'random search, all groups', 'clari-m': 'Clari-M', 'clari-h': 'Clari-H'}
 NS = tuple(sorted({1, 2, 5, 10, 20, 50, 100, 200, 300, 400, 500} | set(range(25, 501, 25))))
 

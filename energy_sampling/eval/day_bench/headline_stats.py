@@ -16,7 +16,7 @@ Fewer than ``--min_mols`` shared molecules: descriptive only (no interval or tes
 is in neither the interval nor the test (one draw set per sampler).
 
 usage:
-    python -m eval.day_bench.headline_stats PILOT OUT_CSV [--view allgroups|4groups] [--ours long_f30] [--min_mols 4]
+    python -m eval.day_bench.headline_stats PILOT OUT_CSV [--view allgroups|4groups] [--ours long_ctl] [--min_mols 4]
 """
 import argparse
 import csv
@@ -49,7 +49,7 @@ def main():
     ap.add_argument('out_csv')
     ap.add_argument('--view', default='allgroups', choices=('allgroups', '4groups'))
     ap.add_argument('--mols', default=MOLS)
-    ap.add_argument('--ours', default='long_f30')
+    ap.add_argument('--ours', default='long_ctl')
     ap.add_argument('--tag', default='_15of20')
     ap.add_argument('--min_mols', type=int, default=4)
     a = ap.parse_args()
