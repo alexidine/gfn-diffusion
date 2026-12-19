@@ -19,7 +19,7 @@ OURS = 'MXtalGFlow'
 STYLE = {OURS: ('#257de0', 'o'), 'PackFlow': ('#f47230', 's'), 'Clari-M': ('#00b894', 'D'),
          'Clari-H': ('#f2a600', 'v'), 'CrystAF-UMA': ('#ee7fac', 'P'), 'Packora-L': ('#008a17', 'X'),
          'SALA': ('#6a4ce2', '^'), 'MolCrystalFlow': ('#ec4647', '<'), 'OXtal': ('#8c564b', '>'),
-         'random search, four groups': ('#4d4d4d', 'h'), 'random search, all groups': ('#a6a6a6', 'p')}
+         'random search, four groups': ('#881177', 'h'), 'random search, all groups': ('#dd00aa', 'p')}
 SHORT = {'random search, four groups': 'random, four groups', 'random search, all groups': 'random, all groups'}
 CHROME = r'C:\Program Files\Google\Chrome\Application\chrome.exe'
 SG4 = 'P1&#772;, P2<sub>1</sub>/c, P2<sub>1</sub>2<sub>1</sub>2<sub>1</sub>, Pbca'
@@ -467,6 +467,27 @@ def fig_kernel_draws(out, kern, samplers, widths=('1.0', '3.0')):
     return save(fig, out, 'fig_kernel_draws.svg')
 
 
+def mol_image(smiles, px=400):
+    """RGBA array of an RDKit 2D drawing of ``smiles`` (transparent background, hydrogens implicit)"""
+    import io
+    from PIL import Image
+    from rdkit import Chem
+    from rdkit.Chem.Draw import rdMolDraw2D
+    d = rdMolDraw2D.MolDraw2DCairo(px, px)
+    o = d.drawOptions()
+    o.clearBackground = False
+    o.bondLineWidth = 10
+    o.scaleBondWidth = False
+    o.baseFontSize = 1.0
+    o.minFontSize = 56
+    o.maxFontSize = 90
+    o.annotationFontScale = 0.9
+    o.padding = 0.12
+    d.DrawMolecule(Chem.MolFromSmiles(smiles))
+    d.FinishDrawing()
+    return np.asarray(Image.open(io.BytesIO(d.GetDrawingText())).convert('RGBA'))
+
+
 def fig_map_density(out, land_dir, run, interim, mol, names, style='refline'):
     """UMAP of one molecule's structures, densities only (no points). Left: the reference, a narrow-bandwidth density of
     the window minima (relaxed in our FF), each weighted by its 300 K Boltzmann factor, in filled bands. Right, one
@@ -510,6 +531,16 @@ def fig_map_density(out, land_dir, run, interim, mol, names, style='refline'):
     ax.contourf(gx, gy, ref, levels=lv, colors=dark)
     box(ax)
     ax.set_title('Reference (Boltzmann-weighted)', fontsize=7.5, fontweight='bold')
+    smi = {r['molecule']: r['smiles'] for r in read(os.path.join(interim, 'dash', 'molecules.csv'))}.get(mol)
+    if smi:  # 2D drawing of the molecule in the reference panel's emptiest corner
+        n, f = ref.shape[0], 0.34
+        m = int(f * n)
+        corners = {(0.0, 0.0): ref[:m, :m], (1 - f, 0.0): ref[:m, -m:], (0.0, 1 - f): ref[-m:, :m],
+                   (1 - f, 1 - f): ref[-m:, -m:]}
+        x0, y0 = min(corners, key=lambda k: corners[k].sum())
+        ins = ax.inset_axes([x0 + 0.01, y0 + 0.01, f - 0.02, f - 0.02])
+        ins.imshow(mol_image(smi))
+        ins.set_axis_off()
     for j, k in enumerate(keys):
         s = names[k]
         c = STYLE.get(s, ('#000000', 'o'))[0]
@@ -790,7 +821,8 @@ figure svg { max-width: 100%; height: auto; display: block; margin: 0 auto; }
         f'<div class="blk"><figure>{svg(f)}</figure>'
         + cap(f'Structure map of {m}, raw and after relaxation.',
               'UMAP of RDF features (Manhattan distance between features equals the benchmark RDF distance). Left: '
-              f'density of the {nw} window minima, each weighted by its 300 K Boltzmann factor (darker = more weight). '
+              f'density of the {nw} window minima, each weighted by its 300 K Boltzmann factor (darker = more weight); '
+              'inset: the molecule. '
               'Right: the same density as dark outlines, with the density of the sampler&rsquo;s draws as filled '
               'colour (darker = denser). One column per sampler.') + '</div>'
         for m, (f, nw) in maps)
