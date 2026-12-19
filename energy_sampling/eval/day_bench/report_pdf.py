@@ -467,11 +467,14 @@ def fig_kernel_draws(out, kern, samplers, widths=('1.0', '3.0')):
     return save(fig, out, 'fig_kernel_draws.svg')
 
 
-def fig_map_density(out, land_dir, run, interim, mol, names):
+def fig_map_density(out, land_dir, run, interim, mol, names, style='bands'):
     """UMAP of one molecule's structures, densities only (no points). Left: the reference, a narrow-bandwidth density of
     the window minima (relaxed in our FF), each weighted by its 300 K Boltzmann factor, in filled bands. Right, one
     column per sampler, raw (top) and relaxed (bottom): the same reference bands, lighter, with the density of the
-    sampler's draws as contour lines in the sampler's colour."""
+    sampler's draws as contour lines in the sampler's colour. style (overlay panels only): 'bands' = light reference
+    bands + draw lines; 'heavy' = the left panel's dark bands + draw lines; 'refline' = reference as dark grey lines,
+    draws as filled colour; 'lines' = both as lines (reference grey, draws in colour)."""
+    import matplotlib.colors as mpl_colors
     import matplotlib.patheffects as pe
     from scipy.stats import gaussian_kde
     from eval.day_bench.protocol_report import KT, mode_table, modes
@@ -512,11 +515,19 @@ def fig_map_density(out, land_dir, run, interim, mol, names):
         c = STYLE.get(s, ('#000000', 'o'))[0]
         for i, stage in enumerate(('raw', 'relaxed')):
             ax = fig.add_subplot(gs[i, j + 1])
-            ax.contourf(gx, gy, ref, levels=lv, colors=light)
+            if style in ('bands', 'heavy'):
+                ax.contourf(gx, gy, ref, levels=lv, colors=dark if style == 'heavy' else light)
             pts = xy[(label == k) & (kind == stage)]
+            d = None
             if len(pts) > 5:
                 d = gaussian_kde(pts.T, bw_method=0.13)(grid).reshape(gx.shape)
                 d /= d.max()
+            if d is not None and style == 'refline':
+                rgb = mpl_colors.to_rgb(c)
+                ax.contourf(gx, gy, d, levels=[0.1, 0.35, 0.7, 1.01], colors=[(*rgb, a) for a in (0.25, 0.45, 0.7)])
+            if style in ('refline', 'lines'):
+                ax.contour(gx, gy, ref, levels=[0.03, 0.18, 0.6], colors=['#222222'], linewidths=[0.5, 0.8, 1.1])
+            if d is not None and style != 'refline':
                 cs = ax.contour(gx, gy, d, levels=[0.1, 0.35, 0.7], colors=[c], linewidths=[0.7, 1.1, 1.6])
                 for coll in getattr(cs, 'collections', [cs]):
                     coll.set_path_effects([pe.Stroke(linewidth=2.6, foreground='white'), pe.Normal()])
@@ -526,7 +537,7 @@ def fig_map_density(out, land_dir, run, interim, mol, names):
                               'random search, all groups': 'random, all'}.get(s, s), fontsize=7.5, fontweight='bold')
             if j == 0:
                 ax.set_ylabel('raw' if stage == 'raw' else 'relaxed', fontsize=7.5)
-    return save(fig, out, f'fig_mapdens_{mol}.svg'), int(rin.sum())
+    return save(fig, out, f'fig_mapdens_{mol}.svg' if style == 'bands' else f'fig_mapdens_{mol}_{style}.svg'), int(rin.sum())
 
 
 def svg(path):
