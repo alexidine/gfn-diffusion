@@ -2516,3 +2516,83 @@ def test_force_probe_logs_gradient_split(tmp_path):
     t_on = [json.loads(l)['loss'] for l in open(os.path.join(tmp, 'on', 'trace.jsonl'))]
     t_off = [json.loads(l)['loss'] for l in open(os.path.join(tmp, 'off', 'trace.jsonl'))]
     assert t_on == t_off
+
+
+def _hess_ns(**kw):
+    """A namespace with H2's target (24 rotated basins, 12 circular rows) for the approximate-Hessian kick laws."""
+    import types
+    from target import MixtureTarget
+    t = MixtureTarget(N=12, kinds='c' * 12, d_c=0, M=1, sigma=0.006, hier=json.loads(H2_LAYOUT))
+    cfg = dict(hess_rank=0, hess_n=0, hess_ridge=1e-3, hess_cap=0.2, hess_window=6.0, kick_lo=0.1946, kick_hi=7.746,
+               seed=0)
+    cfg.update(kw)
+    return types.SimpleNamespace(t=t, dev=torch.device('cpu'), cfg=cfg), t
+
+
+def test_approx_hessian_kick_laws():
+    """hess_k (rank 4 of 12): in each basin's frame the 4 stiffest axes keep their widths, the other 8 share one width,
+    and the summed curvature sum 1/s^2 is the exact basin's (rel 1e-9); thermal hess_k kicks have unit variance per
+    axis of that covariance ([0.8, 1.25] over 4,096 kicks). hess_est with 48 = 4N force points recovers every basin's
+    width along its true axes within 10% (points within 6 nats of the minimum: farther ones reach neighbouring basins);
+    with 6 = N/2 points the factor stays finite and no width exceeds hess_cap."""
+    ns, t = _hess_ns(hess_rank=4)
+    C = t.sample_conditions(1, 0)
+    m = torch.arange(t.M)
+    rep = C.repeat(t.M, 1)
+    L = run.Arm._basin_factor(ns, 'hess_k', m, rep)
+    s, R = t.sig_of(m, rep), t.R_of(rep, m)
+    for i in range(t.M):
+        w = torch.diagonal(R[i].T @ L[i] @ L[i].T @ R[i]).sqrt()
+        o = torch.argsort(s[i])
+        assert torch.allclose(w[o[:4]], s[i][o[:4]], rtol=1e-9)
+        assert float(w[o[4:]].max() - w[o[4:]].min()) < 1e-12
+        assert abs(float((1 / w ** 2).sum() / (1 / s[i] ** 2).sum()) - 1) < 1e-9
+    g = torch.Generator().manual_seed(0)
+    mm = torch.randint(0, t.M, (4096,), generator=g)
+    x0 = t.mu(C.repeat(4096, 1))[torch.arange(4096), mm]
+    x = run.Arm.kick_rows(ns, x0, 'hess_k', t.sigma, 0, 0, g, modes=mm, conds=C.repeat(4096, 1))
+    Lr = run.Arm._basin_factor(ns, 'hess_k', mm, C.repeat(4096, 1))
+    z = torch.linalg.solve(Lr, t.fold(x - x0)[..., None])[..., 0]
+    v = z.var(0)
+    assert float(v.min()) >= 0.8 and float(v.max()) <= 1.25, v
+    ns, t = _hess_ns(hess_n=48)
+    L = run.Arm._basin_factor(ns, 'hess_est', m, rep)
+    for i in range(t.M):
+        w = torch.diagonal(R[i].T @ L[i] @ L[i].T @ R[i]).sqrt() / s[i]
+        assert float(w.min()) > 0.9 and float(w.max()) < 1.1, (i, w)
+    assert ns.hess_calls >= t.M * 49
+    ns, t = _hess_ns(hess_n=6)
+    L = run.Arm._basin_factor(ns, 'hess_est', m, rep)
+    assert bool(torch.isfinite(L).all())
+    ev = torch.linalg.eigvalsh(L @ L.transpose(1, 2))
+    assert float(ev.min()) > 0 and float(ev.max().sqrt()) <= 0.2 + 1e-9
+
+
+def test_approx_hessian_settings_refused():
+    """hess_rank / hess_n only with their kick law, in range; force_norm anchor only with a Hessian-shaped store law."""
+    _refused(_cfg(H2C, hess_rank=4), 'hess_rank acts only')
+    _refused(_cfg(H2C, tb_kick_law='hess_k'), 'hess_k needs 1 <= hess_rank < N')
+    _refused(_cfg(H2C, tb_kick_law='hess_k', hess_rank=12), 'hess_k needs 1 <= hess_rank < N')
+    _refused(_cfg(H2C, hess_n=24), 'hess_n / hess_ridge / hess_cap / hess_window act only')
+    _refused(_cfg(H2C, kick_law='hess_est', hess_n=1), 'hess_est needs hess_n >= 2')
+    _refused(_cfg(H2C, tb_kick_law='loguni', tb_kick_lo=0.2, tb_kick_hi=5.0, force_norm='anchor', force_w_tb=1.0),
+             'force_norm anchor')
+
+
+def test_anchor_force_matches_metric(tmp_path):
+    """force_norm 'anchor' with tb_kick_law 'hess' (the exact factor, nearest stored minimum) gives the oracle 'metric'
+    loss on rows near the basin centres (where nearest = responsible), to 1e-5; a tiny H2 arm trains with it (TB on
+    q's own draws, finite trace)."""
+    a, _ = arm(str(tmp_path), 'anc', **{**H2C, 'force_w_tb': 1.0, 'force_norm': 'anchor', 'force_rows': 'fresh',
+                                         'force_n': 8})
+    assert all(math.isfinite(v) for v in trace(str(tmp_path), 'anc'))
+    g = torch.Generator().manual_seed(3)
+    m = torch.randint(0, a.t.M, (32,), generator=g)
+    cid = torch.zeros(32, dtype=torch.long)
+    x = a.t.mu(a.C[cid])[torch.arange(32), m] + 1e-4 * torch.randn(32, a.t.N, dtype=torch.float64, generator=g)
+    x = a.t.fold(x).float()
+    a.cfg['force_norm'] = 'anchor'
+    la, _ = a._force_loss(x, cid, 32)
+    a.cfg['force_norm'] = 'metric'
+    lm, _ = a._force_loss(x, cid, 32)
+    assert abs(float(la) - float(lm)) < 1e-5 * max(1.0, abs(float(lm))), (float(la), float(lm))

@@ -217,6 +217,15 @@ DEFAULTS = dict(
     # 'loguni' = a uniform direction in R^N at radius sigma x 10^U(log10 kick_lo, log10 kick_hi) (kick_lo/hi in units
     # of the target's sigma; the crystal kicks minima at radii 10^U(-2, -0.375) A, 1.625 decades)
     mle_rows='draws', mle_copies=32, kick_law='gauss', kick_lo=0.1, kick_hi=4.2,
+    # approximate-Hessian kick laws (kick_law / tb_kick_law; owner 2026-12-19/20): 'hess_k' = the basin's frame and
+    # widths on its hess_rank stiffest axes, every other axis one width with variance 1 / (mean curvature of those
+    # axes) (a trace estimate); 'hess_est' = covariance H^-1 of H fitted by ridge regression (ridge hess_ridge x
+    # tr(D^T D) / N) of the target's force minus its force at the minimum on hess_n offsets D (uniform directions,
+    # radii sigma x 10^U(log10 kick_lo, log10 kick_hi), kept only within hess_window nats of the minimum's log R:
+    # candidates drawn hess_n at a time, at most 50 rounds), eigen-widths capped at hess_cap (chart units). Either is
+    # drawn at noise / sigma x that factor (noise = sigma: thermal); one factor per basin, also read by force_norm
+    # 'anchor'. Every candidate + the minimum is one force call, counted in hess_calls (logged with each TB record).
+    hess_rank=0, hess_n=0, hess_ridge=1e-3, hess_cap=0.2, hess_window=6.0,
     # the basin centres MLE 'centres' rows and TB's centres / centres_kicked store are built around (_centres):
     # 'minima' = each found basin's minimum; 'band' = band anchors (_band): band_starts uniform starts per condition,
     # band_steps Rprop steps on -log R, states recorded every band_every steps, those within band_kT nats of the
@@ -310,7 +319,10 @@ DEFAULTS = dict(
     # force_w_mle / force_w_tb: the weight in MLE (on the MLE batch rows) / in TB (on force_rows: 'fresh' draws of q,
     # 'stored' rows, 'both'); force_norm: 'none' e = |r|^2 / N, 'rel' e = |r|^2 / (|sigma grad log R|^2 + N) (error
     # relative to the force), 'huber' e = Huber(|r| / sqrt N, knee 1) (each row's pull clipped); force_anneal: the
-    # weight over its phase, 'const', 'down' (linear 1 -> 0) or 'up' (0 -> 1)
+    # weight over its phase, 'const', 'down' (linear 1 -> 0) or 'up' (0 -> 1); 'metric' = each row's residual in its
+    # responsible basin's frame times that basin's widths, then Huber (the true basin: an oracle); 'anchor' = the
+    # residual times the covariance factor of the row's NEAREST stored minimum under tb_kick_law hess / hess_k /
+    # hess_est (|L^T r|), then Huber (no oracle label; hess_k / hess_est: no oracle covariance)
     force_w_mle=0.0, force_w_tb=0.0, force_norm='none', force_anneal='const', force_rows='fresh', force_n=64,
     # knot-jump penalty (owner 2026-12-18): + jump_w x sigma^2 x the mean over rows of the per-dim mean squared jump of
     # the spline score d/dx log f' at the knots of every spline the rows evaluate (energies/prior_flow.py::knot_jump_sq,
@@ -539,7 +551,8 @@ START_KEYS = ('seed', 'N', 'kinds', 'd_c', 'M', 'sigma', 'smooth', 'mode_amp', '
               'mle_fresh', 'mle_decay_steps', 'mle_lr_end', 'conditioner', 'tf_width', 'tf_layers', 'tf_heads', 'tf_norm',
               'tf_mlp_ratio', 'min_bin_height', 'tied', 'tf_dropout', 'tf_ckpt', 'fourier_k', 'spline_init',
               'disc_op', 'disc_rho', 'cond_in', 'holes_own', 'cond_draw', 'held_draw', 'n_mol', 'prior_conds',
-              'prior_every', 'prior_frac', 'prior_axis', 'prior_p_min', 'prior_sys_n') + tuple(f'cc_{k}' for k in (
+              'prior_every', 'prior_frac', 'prior_axis', 'prior_p_min', 'prior_sys_n', 'hess_rank', 'hess_n',
+              'hess_ridge', 'hess_cap', 'hess_window') + tuple(f'cc_{k}' for k in (
                   'pos_amp', 'pos_rough', 'w_amp', 'w_rough', 'width_amp', 'width_rough', 'level_amp', 'level_rough',
                   'gates', 'gate_thr', 'gate_sharp', 'gate_rough', 'off', 'step_n', 'step_shift', 'step_w',
                   'step_sharp', 'freq', 'oct', 'lac', 'feat', 'pos_major_amp', 'pos_major_rough'))
@@ -1871,8 +1884,14 @@ class Arm:
             a = ((rb ** 2).sum(1) / N).clamp_min(1e-12).sqrt()
             e = torch.where(a < 1.0, 0.5 * a ** 2, a - 0.5)
             self._force_sat = float((a.detach() >= 1.0).float().mean())
+        elif c['force_norm'] == 'anchor':   # times the nearest stored minimum's covariance factor: |L^T r|, then Huber
+            L = self._nearest_factor(x[:k][ok].detach().double(), cidx[:k][ok])
+            rb = torch.einsum('nd,nde->ne', (gq[ok] - gp[ok]).double(), L).float()
+            a = ((rb ** 2).sum(1) / N).clamp_min(1e-12).sqrt()
+            e = torch.where(a < 1.0, 0.5 * a ** 2, a - 0.5)
+            self._force_sat = float((a.detach() >= 1.0).float().mean())
         else:
-            raise ValueError(f"force_norm {c['force_norm']!r}: none, rel, huber or metric")
+            raise ValueError(f"force_norm {c['force_norm']!r}: none, rel, huber, metric or anchor")
         el = (e * wts).sum() if wts is not None else e.mean()
         return el, float((r2.detach() / N).sqrt().mean())
 
@@ -2370,8 +2389,22 @@ class Arm:
         if c['tb_rows'] == 'anchors' and float(c['tb_noise']) > 0 and c['tb_kick_law'] != 'gauss':
             bad.append(f"tb_rows anchors kicks its stored rows 'gauss' at tb_noise; tb_kick_law {c['tb_kick_law']!r} "
                        f"acts only with tb_rows centres_kicked")
-        if c['tb_kick_law'] not in ('gauss', 'hess', 'loguni', 'curv'):
-            bad.append(f"tb_kick_law {c['tb_kick_law']!r}: gauss, hess, loguni or curv")
+        if c['tb_kick_law'] not in ('gauss', 'hess', 'loguni', 'curv', 'hess_k', 'hess_est'):
+            bad.append(f"tb_kick_law {c['tb_kick_law']!r}: gauss, hess, loguni, curv, hess_k or hess_est")
+        laws = (c['kick_law'], c['tb_kick_law'])
+        if 'hess_k' in laws and not 1 <= int(c['hess_rank']) < int(c['N']):
+            bad.append(f"hess_k needs 1 <= hess_rank < N, got {c['hess_rank']}")
+        if 'hess_k' not in laws and int(c['hess_rank']) != 0:
+            bad.append('hess_rank acts only with kick law hess_k')
+        if 'hess_est' in laws and int(c['hess_n']) < 2:
+            bad.append(f"hess_est needs hess_n >= 2, got {c['hess_n']}")
+        if 'hess_est' not in laws and (int(c['hess_n']), float(c['hess_ridge']), float(c['hess_cap']),
+                                       float(c['hess_window'])) != (0, 1e-3, 0.2, 6.0):
+            bad.append('hess_n / hess_ridge / hess_cap / hess_window act only with kick law hess_est')
+        if c['force_norm'] == 'anchor' and (c['tb_kick_law'] not in ('hess', 'hess_k', 'hess_est')
+                                            or c['tb_rows'] != 'centres_kicked'):
+            bad.append("force_norm anchor reads tb_kick_law's basin factor at the nearest stored minimum: needs "
+                       "tb_kick_law hess / hess_k / hess_est and tb_rows centres_kicked")
         if c['kick_law'] == 'curv':
             bad.append("kick_law 'curv' (the two-point kick) is a stored-row law: set it as tb_kick_law")
         if c['tb_kick_law'] == 'curv' and (c['tb_rows'] != 'centres_kicked' or c['tb_live'] == 'kicks'
@@ -2584,6 +2617,12 @@ class Arm:
             if getattr(self.t, 'rot', False):
                 z = torch.einsum('nde,ne->nd', self.t.R_of(conds, modes).to(x.dtype), z)
             return self.t.fold(x + z)
+        if law in ('hess_k', 'hess_est'):   # approximate-Hessian Gaussian kicks (DEFAULTS hess_rank / hess_n)
+            if modes is None or conds is None:
+                raise ValueError(f"kick law {law!r} needs each row's basin and condition")
+            L = Arm._basin_factor(self, law, modes, conds).to(x.dtype)
+            z = torch.randn(x.shape, dtype=x.dtype, generator=gen, device=x.device)
+            return self.t.fold(x + (noise / self.t.sigma) * torch.einsum('nde,ne->nd', L, z))
         if law == 'loguni':
             a, b = math.log10(lo), math.log10(hi)
             u = torch.rand(x.shape[0], dtype=torch.float64, generator=gen, device=self.dev)
@@ -2592,7 +2631,88 @@ class Arm:
             if conds is None:
                 raise ValueError("kick law 'curv' needs each row's condition (it reads the energy there)")
             return curv_kick(self.t, x, lo, hi, gen, conds)
-        raise ValueError(f'kick law {law!r}: gauss, hess, loguni or curv')
+        raise ValueError(f'kick law {law!r}: gauss, hess, loguni, curv, hess_k or hess_est')
+
+    def _basin_factor(self, law, modes, conds):
+        """[n, N, N] float64: per row the factor L (L L^T = its basin's covariance at noise = sigma) of basin modes[i]
+        at condition row conds[i] under kick law 'hess' (exact), 'hess_k' or 'hess_est' (DEFAULTS); cached per basin."""
+        cache = self.__dict__.setdefault('_bfac', {})
+        keys = torch.cat([conds.double(), modes.double()[:, None]], 1)
+        uk, inv = torch.unique(keys, dim=0, return_inverse=True)
+        out = []
+        for j in range(uk.shape[0]):
+            key = (law,) + tuple(round(float(v), 9) for v in uk[j])
+            if key not in cache:
+                cache[key] = Arm._factor_one(self, law, uk[j, :-1][None].to(conds.dtype), uk[j, -1:].long())
+            out.append(cache[key])
+        return torch.stack(out)[inv]
+
+    def _factor_one(self, law, c1, m1):
+        """[N, N] float64 factor of one basin (condition row c1 [1, K], basin m1 [1]); see _basin_factor."""
+        t, c = self.t, self.cfg
+        s = t.sig_of(m1, c1)[0].double()
+        R = (t.R_of(c1, m1)[0].double() if getattr(t, 'rot', False)
+             else torch.eye(s.numel(), dtype=torch.float64, device=s.device))
+        if law == 'hess':
+            return R * s[None, :]
+        if law == 'hess_k':   # the hess_rank stiffest axes exact; the rest one width, variance 1 / their mean curvature
+            k = int(c['hess_rank'])
+            rest = torch.argsort(s)[k:]
+            s2 = s.clone()
+            s2[rest] = (1.0 / (1.0 / s[rest] ** 2).mean()).sqrt()
+            return R * s2[None, :]
+        if law == 'hess_est':   # H from forces at hess_n offsets of the minimum (ridge), covariance H^-1
+            n, N = int(c['hess_n']), s.numel()
+            x0 = t.mu(c1)[0, int(m1)].double()
+            g = torch.Generator(device=x0.device).manual_seed(71_000 + 1009 * int(m1) + int(c['seed']))
+            a, b = math.log10(float(c['kick_lo'])), math.log10(float(c['kick_hi']))
+
+            def lr_grad(X):
+                X = X.clone().requires_grad_(True)
+                with torch.enable_grad():
+                    lr = t.log_r(X, c1.expand(X.shape[0], -1))
+                    gr, = torch.autograd.grad(lr.sum(), X)
+                return lr.detach().double(), gr.double()
+            lr0, g0 = lr_grad(x0[None])
+            Ds, Gs, kept, calls = [], [], 0, 1
+            for _ in range(50):   # bounded: at most 50 rounds of hess_n candidates
+                r = t.sigma * 10.0 ** (a + (b - a) * torch.rand(n, dtype=torch.float64, generator=g, device=x0.device))
+                u = torch.randn(n, N, dtype=torch.float64, generator=g, device=x0.device)
+                D = r[:, None] * u / u.norm(dim=1, keepdim=True).clamp_min(1e-12)
+                lr, gr = lr_grad(t.fold(x0[None] + D))
+                calls += n
+                ok = (lr0 - lr) <= float(c['hess_window'])
+                Ds.append(D[ok]); Gs.append(gr[ok] - g0)
+                kept += int(ok.sum())
+                if kept >= n:
+                    break
+            D, G = torch.cat(Ds)[:n], torch.cat(Gs)[:n]          # G ~ -D H (H of -log R, symmetric)
+            if D.shape[0] < 2:
+                raise ValueError(f'hess_est: fewer than 2 points within hess_window of basin {int(m1)}')
+            lam = float(c['hess_ridge']) * float((D * D).sum()) / N
+            B = torch.linalg.solve(D.T @ D + lam * torch.eye(N, dtype=torch.float64, device=D.device), D.T @ G)
+            ev, V = torch.linalg.eigh(-0.5 * (B + B.T))
+            ev = ev.clamp_min(1.0 / float(c['hess_cap']) ** 2)
+            self.__dict__['hess_calls'] = self.__dict__.get('hess_calls', 0) + calls
+            return V * ev.rsqrt()[None, :]
+        raise ValueError(f'_factor_one: law {law!r}')
+
+    def _nearest_factor(self, x, cid):
+        """[n, N, N]: tb_kick_law's basin factor (_basin_factor) at each row's NEAREST stored minimum (wrapped
+        distance, among its condition's found basins in the centres_kicked store)."""
+        if self.__dict__.get('_anc') is None:
+            key = self.cidtb.long() * SD_STRIDE + self._tb_modes.long()
+            uk, inv = torch.unique(key, return_inverse=True)
+            first = torch.full((uk.numel(),), key.numel(), dtype=torch.long, device=key.device).scatter_reduce_(
+                0, inv, torch.arange(key.numel(), device=key.device), 'amin')
+            self._anc = (uk // SD_STRIDE, uk % SD_STRIDE, self._tb_centres[first].double())
+        ac, am, ax = self._anc
+        modes = torch.empty(x.shape[0], dtype=torch.long, device=x.device)
+        for cc in torch.unique(cid).tolist():
+            sel, aa = cid == cc, ac == cc
+            d = self.t.fold(x[sel][:, None, :].double() - ax[aa][None])
+            modes[sel] = am[aa][(d * d).sum(-1).argmin(1)]
+        return Arm._basin_factor(self, self.cfg['tb_kick_law'], modes, self.C[cid])
 
     # ---------------------------------------------------------------- continuous stored-row refresh (tb_refresh_n)
     def _store_alloc(self, cap):
@@ -4586,6 +4706,8 @@ class Arm:
                          'clipped_steps': n_clip, 'nonfinite_steps': n_nonfinite}
                 if tb_b0 < 1.0:   # this step's tempering
                     extra['tb_beta'] = round(bt, 6)
+                if self.__dict__.get('hess_calls'):   # hess_est's force calls (in neither calls nor stored_calls)
+                    extra['hess_calls'] = self.__dict__['hess_calls']
                 if st_on:   # the continuous refresh: live store size, n over the interval just ended, rows made (one
                     # energy call each, in stored_calls); twin_calls: the held-out twins of those rows the overfit
                     # sensor reads (all of them, or the sensor slots' with ovf_sensor_every > 1), a sensor's cost like
