@@ -159,7 +159,7 @@ DEFAULTS = dict(
     seed=0,
     # target (target.py)
     N=1, kinds='b', d_c=1, M=1, sigma=0.15, smooth=1.0, mode_amp=0.6, weight_spread=0.0, level_amp=2.0, n_feat=16,
-    target_seed=0, aniso=1.0, rot=0,   # rot 1 (all rows circular): basins turned to random angles (target.py)
+    target_seed=0, aniso=1.0, rot=0, skew=0.0,   # rot 1 (all rows circular): basins turned to random angles (target.py)
     width_mult='',   # comma-separated per-mode width factors (one per mode): mixed basin widths; '' = off
     hier='',   # JSON dict of target.hier_layout settings ('{}' = HIER_DEFAULTS): the rugged hierarchical landscape;
       # sets M itself (majors x metas x nests); needs d_c 0, every row circular; '' = off
@@ -545,7 +545,7 @@ DEFAULTS = dict(
 )
 # settings a saved MLE start fixes (init_from refuses a mismatch)
 START_KEYS = ('seed', 'N', 'kinds', 'd_c', 'M', 'sigma', 'smooth', 'mode_amp', 'weight_spread', 'level_amp', 'n_feat',
-              'target_seed', 'aniso', 'rot', 'hier', 'width_mult', 'n_disc', 'disc_w', 'disc_level', 'prior_holes',
+              'target_seed', 'aniso', 'rot', 'skew', 'hier', 'width_mult', 'n_disc', 'disc_w', 'disc_level', 'prior_holes',
               'holes_seed', 'holes_n', 'n_cond', 'n_held', 'm_s', 'kicks', 'noise', 'anchor_mode', 'anchor_modes', 'blocks', 'bins', 'hidden', 'depth',
               'context_dim', 'context_hidden', 'level_hidden', 'mle_rows', 'mle_copies', 'kick_law', 'kick_lo', 'kick_hi',
               'mle_fresh', 'mle_decay_steps', 'mle_lr_end', 'conditioner', 'tf_width', 'tf_layers', 'tf_heads', 'tf_norm',
@@ -600,7 +600,8 @@ def make_target(c, device='cpu'):
                          width_mult=str(c['width_mult']).split(',') if c.get('width_mult') else None,
                          n_disc=c.get('n_disc', 0), disc_w=c.get('disc_w', 0.0), disc_level=c.get('disc_level', 0.0),
                          disc_op=c.get('disc_op', ''), disc_rho=c.get('disc_rho', 0.0),
-                         cond_in=c.get('cond_in', 'onehot'), cc=cc, n_mol=c.get('n_mol', 0), check_c=check)
+                         cond_in=c.get('cond_in', 'onehot'), cc=cc, n_mol=c.get('n_mol', 0), check_c=check,
+                         skew=c.get('skew', 0.0))
 
 
 def cell_classes(found, own, mol, k, creal):

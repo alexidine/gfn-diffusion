@@ -66,6 +66,24 @@ import torch
 
 _LOG2PI = math.log(2.0 * math.pi)
 
+
+def _gamma_draw(shape, k, gen, dev):
+    """Gamma(k, 1) draws (k >= 1) by Marsaglia-Tsang rejection on gen; bounded at 200 rounds (acceptance > 0.95)."""
+    d = k - 1.0 / 3.0
+    c = 1.0 / math.sqrt(9.0 * d)
+    out = torch.empty(shape, dtype=torch.float64, device=dev)
+    todo = torch.ones(shape, dtype=torch.bool, device=dev)
+    for _ in range(200):
+        x = torch.randn(shape, dtype=torch.float64, generator=gen, device=dev)
+        u = torch.rand(shape, dtype=torch.float64, generator=gen, device=dev)
+        v = (1.0 + c * x) ** 3
+        ok = todo & (v > 0) & (torch.log(u) < 0.5 * x * x + d - d * v + d * torch.log(v.clamp_min(1e-300)))
+        out[ok] = (d * v)[ok]
+        todo &= ~ok
+        if not bool(todo.any()):
+            return out
+    raise RuntimeError('_gamma_draw: rejection did not finish in 200 rounds')
+
 # continuous-condition (cc) settings: run.py's cc_<key> knobs; every amplitude 0 = no dependence on c
 CC_DEFAULTS = dict(pos_amp=0.0, pos_rough=0.0, w_amp=0.0, w_rough=0.0, width_amp=0.0, width_rough=0.0,
                    level_amp=0.0, level_rough=0.0, gates=0, gate_thr=0.0, gate_sharp=4.0, gate_rough=0.0, off=12.0,
@@ -286,8 +304,12 @@ class MixtureTarget:
     def __init__(self, N=1, kinds='b', d_c=1, M=1, sigma=0.15, smooth=1.0, mode_amp=0.6, weight_spread=0.0,
                  level_amp=2.0, n_feat=16, seed=0, device='cpu', aniso=1.0, rot=0, hier=None, width_mult=None,
                  n_disc=0, disc_w=0.0, disc_level=0.0, disc_op='', disc_rho=0.0, cond_in='onehot', cc=None, n_mol=0,
-                 check_c=None):
-        """cc: a dict of CC_DEFAULTS keys (the continuous molecule axis; needs hier and d_c >= 1), None = off.
+                 check_c=None, skew=0.0):
+        """skew a in (0, 1] (hier only): every basin axis lopsided, the log-gamma profile per axis in the basin frame,
+        log n(u) = -(e^{e a u} - 1 - e a u) / a^2 - log s - log Z_a, u = y / s, sign e = +-1 per (basin, axis) from its
+        own generator, Z_a = e^k k^-k Gamma(k) / a, k = 1 / a^2: same minimum and same curvature there as the Gaussian
+        (a -> 0), a steep wall on one side and an exponential tail on the other; 0 = Gaussian (bit for bit).
+        cc: a dict of CC_DEFAULTS keys (the continuous molecule axis; needs hier and d_c >= 1), None = off.
         check_c [n, d_c]: the real condition points the cc separation guard and the mixed own-basin placement are
         checked at (run.py passes the training and held-out points); None = a fixed set (grid / Sobol, 33 points)."""
         kinds = kinds * N if len(kinds) == 1 else kinds
@@ -361,6 +383,14 @@ class MixtureTarget:
             self.groups = {'major': lay['major'].to(self.dev), 'meta': lay['meta'].to(self.dev)}
             if float(self.sig.max()) > 0.2:
                 raise ValueError("hier: a basin wider than 0.2 (nearest periodic image only); lower w_min, ratio or vol")
+        self.skew = float(skew)
+        if self.skew != 0.0:
+            if lay is None or not 0.0 < self.skew <= 1.0:
+                raise ValueError(f'skew {skew}: needs a hierarchical layout (hier) and 0 < skew <= 1')
+            gk = torch.Generator().manual_seed(int(seed) + 4242)
+            self.skew_eps = (torch.randint(0, 2, (M, N), generator=gk) * 2 - 1).to(**dd)
+            k = 1.0 / self.skew ** 2
+            self._skew_lz = k - k * math.log(k) + math.lgamma(k) - math.log(self.skew)
         # images of a wrapped normal: enough that the truncation is far below float64 resolution
         n_img = int(math.ceil(8.0 * float(self.sig.max()) / 2.0)) + 1
         self.img = torch.arange(-n_img, n_img + 1, **dd) * 2.0
@@ -811,6 +841,9 @@ class MixtureTarget:
                 for kk in torch.unique(k).tolist():
                     sel = k == kk
                     y[sel] = torch.einsum('nmd,mde->nme', dw[sel], self.Rk[kk])
+            if self.skew:
+                v = (self.skew * self.skew_eps * y / s).clamp(max=600.0)
+                return (-(torch.exp(v) - 1.0 - v) / self.skew ** 2 - torch.log(s) - self._skew_lz).sum(-1)
             return (-0.5 * (y / s) ** 2 - torch.log(s) - 0.5 * _LOG2PI).sum(-1)
         lin = -0.5 * (d / s) ** 2 - torch.log(s) - 0.5 * _LOG2PI
         dw = _wrap(d)[..., None] + self.img                                 # [n, M, N, images]
@@ -864,6 +897,9 @@ class MixtureTarget:
         uu = lo + (hi - lo) * torch.rand(n, self.N, dtype=torch.float64, generator=gen, device=self.dev)
         box = (mu + s * torch.special.ndtri(uu.clamp(1e-300, 1 - 1e-16))).clamp(-1.0, 1.0)
         if self.rot:
+            if self.skew:   # log-gamma per axis: u = e ln(t / k) / a, t ~ Gamma(k, 1)
+                k = 1.0 / self.skew ** 2
+                z = self.skew_eps[m] * torch.log(_gamma_draw((n, self.N), k, gen, self.dev) / k) / self.skew
             return _wrap(mu + torch.einsum('nde,ne->nd', self.R_of(c, m), s * z)), m
         x = torch.where(self.circ, _wrap(mu + s * z), box)
         return x, m

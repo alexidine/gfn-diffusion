@@ -2596,3 +2596,50 @@ def test_anchor_force_matches_metric(tmp_path):
     a.cfg['force_norm'] = 'metric'
     lm, _ = a._force_loss(x, cid, 32)
     assert abs(float(la) - float(lm)) < 1e-5 * max(1.0, abs(float(lm))), (float(la), float(lm))
+
+
+def test_skewed_basins():
+    """target skew a: the per-axis log-gamma profile integrates to 1 (a 0.3 / 0.7 / 1.0); on H2's layout at a = 0.7 the
+    exact sampler's per-axis offsets (basin frame, in widths) have the profile's mean e (psi(k) - ln k) / a and variance
+    psi'(k) / a^2 (k = 1 / a^2) within 5% over 20,000 draws, the curvature of log R at each minimum along its axes is
+    still -1 / s^2 (5%), and skew 0 leaves log R bit for bit; skew needs hier; a tiny H2 arm trains on it."""
+    from target import MixtureTarget
+    for a in (0.3, 0.7, 1.0):
+        k = 1.0 / a ** 2
+        u = torch.linspace(-60, 12, 400001, dtype=torch.float64)
+        lz = k - k * math.log(k) + math.lgamma(k) - math.log(a)
+        f = torch.exp(-(torch.exp(a * u) - 1 - a * u) / a ** 2 - lz)
+        assert abs(float(torch.trapezoid(f, u)) - 1.0) < 1e-6, a
+    h = json.loads(H2_LAYOUT)
+    t0 = MixtureTarget(N=12, kinds='c' * 12, d_c=0, M=1, sigma=0.006, hier=h)
+    t1 = MixtureTarget(N=12, kinds='c' * 12, d_c=0, M=1, sigma=0.006, hier=h, skew=0.0)
+    C = t0.sample_conditions(1, 0)
+    x, _ = t0.sample(C.repeat(256, 1), gen=torch.Generator().manual_seed(1))
+    assert torch.equal(t0.log_r(x, C.repeat(256, 1)), t1.log_r(x, C.repeat(256, 1)))
+    a = 0.7
+    k = 1.0 / a ** 2
+    t = MixtureTarget(N=12, kinds='c' * 12, d_c=0, M=1, sigma=0.006, hier=h, skew=a)
+    m = torch.full((20000,), 5, dtype=torch.long)
+    rep = C.repeat(20000, 1)
+    xs, _ = t.sample(rep, gen=torch.Generator().manual_seed(2), modes=m)
+    z = t.offsets(xs, rep, m) / t.sig_of(m, rep)
+    mean = t.skew_eps[5] * (torch.special.digamma(torch.tensor(k, dtype=torch.float64)) - math.log(k)) / a
+    var = float(torch.special.polygamma(1, torch.tensor(k, dtype=torch.float64))) / a ** 2
+    assert float((z.mean(0) - mean).abs().max()) < 0.05 * math.sqrt(var), (z.mean(0), mean)
+    assert float((z.var(0) / var - 1).abs().max()) < 0.05, z.var(0) / var
+    mu = t.mu(C)[0, 5]
+    R, s = t.R_of(C, torch.tensor([5]))[0], t.sig_of(torch.tensor([5]), C)[0]
+    for j in range(12):
+        e = 1e-3 * float(s[j]) * R[:, j]
+        X = torch.stack([mu - e, mu, mu + e])
+        lr = t.log_r(X, C.repeat(3, 1))
+        curv = float(lr[0] - 2 * lr[1] + lr[2]) / (1e-3 * float(s[j])) ** 2
+        assert abs(curv * float(s[j]) ** 2 + 1.0) < 0.05, (j, curv * float(s[j]) ** 2)
+    with pytest.raises(ValueError):
+        MixtureTarget(N=2, kinds='cc', d_c=0, M=2, sigma=0.05, skew=0.5)
+
+
+def test_skewed_arm_trains(tmp_path):
+    """A tiny H2 arm on skewed basins (skew 0.7) with the exact-Hessian store runs MLE and TB to finite losses."""
+    a, _ = arm(str(tmp_path), 'skew', **{**H2C, 'skew': 0.7})
+    assert all(math.isfinite(v) for v in trace(str(tmp_path), 'skew'))
