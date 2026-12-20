@@ -734,6 +734,38 @@ def sbatch(arms=(ARM,), preflight=''):
             .replace('@RAM_GB@', str(RAM_GB)))
 
 
+#: the SOAP MLE leg's second round (--cap-mle-soap2, owner 2026-12-20), both with the held-out molecules' stored
+#: crystals (test_crystals_path HELDOUT_STORE: eval_bwd_test_random/ and eval_bwd_test_scaffold/):
+#: capmle_soap_lr4e-4 = capmle_soap_lr2e-4 at held LR 4e-4 (2e-4 topped the 1e-4 / 2e-4 bracket), fresh, CAPMLE_WALL;
+#: capmle_soap_lr2e-4_more = a FULL load of capmle_soap_lr2e-4's running checkpoint (weights, SOAP state, weight
+#: average, step count and stage clock: the LR stays at its held 2e-4, no jump, no ramp), the MLE stage cap raised to
+#: CAPMLE_MORE_STEPS, fresh_on_switch as capmle_more, CAPMLE_MORE_WALL, with a _resume twin for a requeue
+CAPMLE_SOAP2_FRESH = {'capmle_soap_lr4e-4': 4e-4}
+CAPMLE_SOAP2_MORE = ('capmle_soap_lr2e-4', 2e-4)
+HELDOUT_PREFLIGHT = """if [ ! -s @HELDOUT@ ]; then
+    echo "FATAL: no held-out store file @HELDOUT@ (test_crystals_path)" >&2; exit 1
+fi
+"""
+
+
+def with_heldout(cfg):
+    assert cfg['test_crystals_path'] is None and cfg['test_molecules_path'], cfg['test_molecules_path']
+    cfg['test_crystals_path'] = HELDOUT_STORE
+    return cfg
+
+
+def capmle_soap_more(store, smiles, arm, lr, steps=CAPMLE_MORE_STEPS):
+    cfg = with_heldout(capmle_soap_arm(store, smiles, arm, lr))
+    first = cfg['protocols'][cfg['protocol']]['stages'][0]
+    first['max_steps'] = steps
+    cfg.update(run_name=f'{arm}_more', continue_from_checkpoint=False, load_weights_only=False,
+               checkpoint_name=running_name(HERE / f'{arm}.yaml'), warm_start_ignore_problem_keys=None,
+               epochs=steps + uni.LOOP_MARGIN)
+    cfg['buffers']['fresh_on_switch'] = True
+    cfg['archive_period'] = LONG_RESUME_ARCHIVE
+    return cfg
+
+
 if __name__ == '__main__':
     p = argparse.ArgumentParser()
     p.add_argument('--local', default=None, help='write a local config into this directory')
@@ -787,8 +819,29 @@ if __name__ == '__main__':
                    'CAPMLE_SOAP_ARMS (submit_exp6_dec11_capmle_soap.sbatch, wall CAPMLE_WALL), fresh MLE from scratch')
     p.add_argument('--recipe-dec19', action='store_true', help='cluster: write the recipe battery RECIPE_GROUPS '
                    '(submit_exp6_dec11_recipe_{fork,tbmle,mle}.sbatch)')
+    p.add_argument('--cap-mle-soap2', action='store_true', help='cluster: write CAPMLE_SOAP2_FRESH '
+                   '(submit_exp6_dec11_capmle_soap2.sbatch) and capmle_soap_lr2e-4_more (+ _resume; '
+                   'submit_exp6_dec11_capmle_soap_more[_resume].sbatch)')
     a = p.parse_args()
-    if a.recipe_dec19:
+    if a.cap_mle_soap2:
+        for name, lr in CAPMLE_SOAP2_FRESH.items():
+            write(with_heldout(capmle_soap_arm(STORE, SMILES, name, lr)), name=name)
+        (HERE / f'submit_{TAG}_capmle_soap2.sbatch').write_text(
+            walled(sbatch(list(CAPMLE_SOAP2_FRESH), HELDOUT_PREFLIGHT.replace('@HELDOUT@', HELDOUT_STORE)),
+                   CAPMLE_WALL, RAM_GB), encoding='utf-8', newline='\n')
+        arm, lr = CAPMLE_SOAP2_MORE
+        cfg = capmle_soap_more(STORE, SMILES, arm, lr)
+        write(cfg, name=f'{arm}_more')
+        write(resume_of(cfg, running_name(HERE / f'{arm}_more.yaml')), name=f'{arm}_more_resume')
+        pre = CAPMLE_MORE_PREFLIGHT.replace('@HELDOUT@', HELDOUT_STORE)
+        guard = CAPMLE_MORE_OWN_GUARD.replace('@TAG@', TAG).replace('capmle_more_resume', 'capmle_soap_more_resume')
+        for suffix, arms, g in (('', [f'{arm}_more'], guard), ('_resume', [f'{arm}_more_resume'], '')):
+            (HERE / f'submit_{TAG}_capmle_soap_more{suffix}.sbatch').write_text(
+                no_requeue(walled(sbatch(arms, pre.replace('@OWN_GUARD@', g)), CAPMLE_MORE_WALL, RAM_GB)),
+                encoding='utf-8', newline='\n')
+        print(f'{", ".join(CAPMLE_SOAP2_FRESH)}, {arm}_more (+ _resume) and submit_{TAG}_capmle_soap2 / '
+              f'capmle_soap_more[_resume].sbatch in {HERE}')
+    elif a.recipe_dec19:
         for name, (knees, peak, tether) in RECIPE_FORK_ARMS.items():
             write(recipe_fork(STORE, SMILES, name, knees, peak, tether), name=name)
         for name, source in RECIPE_TBMLE_ARMS.items():
