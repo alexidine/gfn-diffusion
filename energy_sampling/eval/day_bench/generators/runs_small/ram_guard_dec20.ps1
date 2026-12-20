@@ -1,5 +1,5 @@
 # RAM guard for the day_bench CPU jobs (owner, 2026-12-20, after the 2026-12-19 21:04 machine crash): every 30 s reads
-# free physical memory; below $MinGB it stops ONLY the day_bench processes (bash running clari_m_dec19.sh, worker_v2.sh,
+# free physical memory; below $MinGB it stops ONLY the day_bench processes (bash running clari_m_dec19.sh, cluster_samplers_dec20.sh, worker_v2.sh,
 # fixes_dec19.sh or sampler_append.sh; python running eval.day_bench.*; clari.exe), writes what it stopped, and exits.
 # Every 10 min it logs free memory and the working set of the day_bench processes. Exits on its own once none of those
 # processes is left (the jobs finished) or after 30 h.   log: <P>/ram_guard_dec20.log
@@ -9,7 +9,7 @@ function Stamp($s) { Add-Content -Path $log -Value ("[{0}] {1}" -f (Get-Date -Fo
 function Mine {
     Get-CimInstance Win32_Process | Where-Object {
         $c = $_.CommandLine
-        ($c -match 'clari_m_dec19\.sh|worker_v2\.sh|fixes_dec19\.sh|sampler_append\.sh' -and $_.Name -match 'bash') -or
+        ($c -match 'clari_m_dec19\.sh|cluster_samplers_dec20\.sh|worker_v2\.sh|fixes_dec19\.sh|sampler_append\.sh' -and $_.Name -match 'bash') -or
         ($c -match 'eval\.day_bench\.' -and $_.Name -match 'python') -or ($_.Name -eq 'clari.exe')
     }
 }
