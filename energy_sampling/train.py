@@ -736,7 +736,11 @@ class Modeller:
         `_MAX_LOG_FAILURES` consecutive publishes re-raises -- at that point the
         run is unreadable and continuing would burn the card for nothing.
         """
-        metrics['global_step'] = int(self.step_ind) + int(getattr(self, 'step_offset', 0) or 0)
+        # one step axis for every key: wandb's own step (_step) is the global step, the step counted from the weights'
+        # origin (step_ind + step_offset; step_offset > 0 only after a weights-only load), so a chart drawn on _step
+        # and one drawn on global_step agree
+        gstep = int(self.step_ind) + int(getattr(self, 'step_offset', 0) or 0)
+        metrics['global_step'] = gstep
         if type(self) is Modeller:
             # the crystal trainer's published names (publish_names.RULES); the INN and
             # conformer trainers share this method and keep their writers' names
@@ -751,7 +755,7 @@ class Modeller:
                 metrics, detail=bool(getattr(self.args, 'log_detail', False)),
                 exact_density=hasattr(self.gfn_model, 'log_density'))   # the one-step NF: no trajectory, no IS noise
         try:
-            wandb.log(metrics, step=self.step_ind, commit=True)
+            wandb.log(metrics, step=gstep, commit=True)
         except Exception as e:  # noqa: BLE001 - telemetry only
             self._log_failures = getattr(self, '_log_failures', 0) + 1
             self._log_failures_total = getattr(self, '_log_failures_total', 0) + 1
@@ -5876,7 +5880,7 @@ class Modeller:
             if type(self) is Modeller:
                 self._publish_config_diff()
             # every chart's x-axis: the step counted from the weights' origin (checkpointing MODELLER_STATE_DEFAULTS
-            # step_offset); equal to the step on a fresh run
+            # step_offset); equal to the step on a fresh run. _log_metrics also logs at that step, so _step = global_step
             wandb.define_metric('global_step')
             wandb.define_metric('*', step_metric='global_step')
 

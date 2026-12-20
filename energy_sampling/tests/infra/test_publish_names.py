@@ -221,6 +221,24 @@ def test_the_trainer_writes_the_settings_to_the_config_once_per_value(monkeypatc
     assert all('xcond/n_conditions' not in x for x in logged) and logged[0]['xcond/own_cond_top1'] == 0.5
 
 
+def test_every_key_is_logged_on_the_global_step(monkeypatch):
+    """Modeller._log_metrics: wandb's own step is global_step = step_ind + step_offset, so after a weights-only load
+    (step_offset > 0) a chart on _step and one on global_step read the same axis, and on a fresh run or a full resume
+    (step_offset 0) both are step_ind."""
+    from types import SimpleNamespace
+    import energy_sampling.train as T
+    calls = []
+    monkeypatch.setattr(T, 'wandb', SimpleNamespace(run=None, log=lambda m, step=None, commit=True: calls.append((m, step))))
+    for offset, want in ((0, 10), (235340, 235350), (None, 10)):
+        m = T.Modeller.__new__(T.Modeller)
+        m.args, m.step_ind, m.gfn_model = SimpleNamespace(log_detail=False), 10, SimpleNamespace()
+        if offset is not None:
+            m.step_offset = offset
+        m._log_metrics({'eval_fwd/tb_err': 1.0, 'top/J_b_minus_J_f': 0.5})
+        logged, step = calls[-1]
+        assert step == want and logged['global_step'] == want
+
+
 def test_config_diff_lists_only_the_settings_that_differ(tmp_path):
     from energy_sampling.train import config_diff, _flat_config
     from types import SimpleNamespace
