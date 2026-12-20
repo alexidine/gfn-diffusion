@@ -41,7 +41,7 @@ replaced=""
 for m in $WORK; do
     D=$P/$m; stage=$SUP/packflow_refit_dec19/$m; dest=$SUP/${m}_packflow_graph_scale_dec19
     has_files $D/p1gen/raw_packflow || { stamp "  $m: no raw PackFlow output"; continue; }
-    [ -e $dest ] && { stamp "  $m: already replaced"; continue; }
+    [ -e $dest ] && { stamp "  $m: already replaced"; replaced="$replaced $m"; continue; }  # a rerun still appends it
     if [ ! -s $stage/fit.csv ]; then
         act mkdir -p $SUP/packflow_refit_dec19
         if [ -n "$DRY" ]; then echo "  DRY: conformer_fit $D/p1gen/raw_packflow -> $stage"; continue; fi
