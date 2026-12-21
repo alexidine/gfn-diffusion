@@ -50,7 +50,8 @@ A stage may declare `cfg:stage.lr_sensor`, parsed by `protocol.py::Stage._parse_
 
 ## Owner choices
 
-*No owner decision recorded yet. Three buckets: bullets bitten, design choices, priorities.*
+- Design choices: the conditional crystal MLE phase (exp-6) trains with SOAP (`cfg:optimizer`); the schedule-free optimizer is dropped for it (owner agreement, 2026-12-20).
+- Priorities: the MLE phase is trained as far as it will go before TB starts from it. Owner's words: "The best possible MLE fit is worth trying for, I think." (2026-12-20). On 2026-12-21 the owner asked for the TB arms to be built while that MLE run was still improving.
 
 ## Config keys
 
