@@ -326,8 +326,8 @@ LONG_ARMS = {
 LONG_CANCELLED = ('long_bwd50', 'long_ctl_T5')
 
 
-def long_arm(store, smiles, name, source, settings, fracs, steps, temperature=None):
-    cfg = tb_ctl(store, smiles, name, source, tb_steps=steps, ram_gb=LONG_RAM_GB, peak=LONG_PEAK, settings=settings)
+def long_arm(store, smiles, name, source, settings, fracs, steps, temperature=None, peak=LONG_PEAK):
+    cfg = tb_ctl(store, smiles, name, source, tb_steps=steps, ram_gb=LONG_RAM_GB, peak=peak, settings=settings)
     if temperature is not None:
         cfg['energy_config']['temperature'] = float(temperature)
         # the temperature is part of the problem identity: a weights-only load from CK (another temperature) is
@@ -588,8 +588,9 @@ def recipe_fork(store, smiles, name, knees, peak, tether):
     return cfg
 
 
-def recipe_tbmle(store, smiles, name, source, steps=RECIPE_TBMLE_STEPS):
-    cfg = set_knees(long_arm(store, smiles, name, source, 'tbctl_k5', None, steps), RECIPE_FORK_ARMS['fork3_r10_b5'][0])
+def recipe_tbmle(store, smiles, name, source, steps=RECIPE_TBMLE_STEPS, knees=RECIPE_FORK_ARMS['fork3_r10_b5'][0],
+                 peak=LONG_PEAK):
+    cfg = set_knees(long_arm(store, smiles, name, source, 'tbctl_k5', None, steps, peak=peak), knees)
     cfg['archive_period'] = None   # the stage's tb_exit snapshot is the save worth keeping
     return cfg
 
@@ -766,6 +767,34 @@ def capmle_soap_more(store, smiles, arm, lr, steps=CAPMLE_MORE_STEPS):
     return cfg
 
 
+#: tbsoap100k (--tb-soap, owner 2026-12-21): TB from the SOAP MLE continuation's 100k-step archive (weights only, the TB
+#: stage from its weight average) at the settings the fork battery picked: Huber knees replay 10 / stored 2, peak LR
+#: 5e-6, 100 kicks a step, the held-out molecules' stored crystals evaluated (with_heldout). Per arm (fwd_rollout_every,
+#: TB steps): a step costs ~0.5 h per 1,000 at period 5 and ~1 h at period 1 (fork3_r10_b5_tether at k_eff 1), so the
+#: step counts give both arms ~20 h and each its LR decay over its own last sixth
+TBSOAP_SOURCE = ('capmle_soap_lr2e-4_more', 100000)
+TBSOAP_KNEES = {'replay': 10.0, 'bwd': 2.0}
+TBSOAP_PEAK = 5e-6
+TBSOAP_ARMS = {'tbsoap100k_k5': (5, 40000), 'tbsoap100k_k1': (1, 20000)}
+TBSOAP_WALL = '28:00:00'
+
+
+def archive_name(path, step):
+    """The step archive's file name for the arm config at `path` (Checkpointer.archive: <run>_<slug>_step<step>.pt)."""
+    name = running_name(path)
+    assert name.endswith('_running.pt'), name
+    return name[:-len('running.pt')] + f'step{step}.pt'
+
+
+def tbsoap(store, smiles, name, every, steps, source):
+    cfg = with_heldout(recipe_tbmle(store, smiles, name, source, steps=steps, knees=TBSOAP_KNEES, peak=TBSOAP_PEAK))
+    t = tb_stage(cfg)
+    assert t['fwd_rollout_every'] == 5 and t['replay_tether'] == _SENSOR, (t['fwd_rollout_every'], t['replay_tether'])
+    t['fwd_rollout_every'] = every
+    assert cfg['buffers']['store']['growth_per_step'] == LONG_KICK['growth_per_step']   # kicks unchanged by the period
+    return cfg
+
+
 if __name__ == '__main__':
     p = argparse.ArgumentParser()
     p.add_argument('--local', default=None, help='write a local config into this directory')
@@ -819,11 +848,23 @@ if __name__ == '__main__':
                    'CAPMLE_SOAP_ARMS (submit_exp6_dec11_capmle_soap.sbatch, wall CAPMLE_WALL), fresh MLE from scratch')
     p.add_argument('--recipe-dec19', action='store_true', help='cluster: write the recipe battery RECIPE_GROUPS '
                    '(submit_exp6_dec11_recipe_{fork,tbmle,mle}.sbatch)')
+    p.add_argument('--tb-soap', action='store_true', help='cluster: write TBSOAP_ARMS (TB from the SOAP MLE '
+                   'continuation\'s archive TBSOAP_SOURCE) and submit_exp6_dec11_tbsoap.sbatch')
     p.add_argument('--cap-mle-soap2', action='store_true', help='cluster: write CAPMLE_SOAP2_FRESH '
                    '(submit_exp6_dec11_capmle_soap2.sbatch) and capmle_soap_lr2e-4_more (+ _resume; '
                    'submit_exp6_dec11_capmle_soap_more[_resume].sbatch)')
     a = p.parse_args()
-    if a.cap_mle_soap2:
+    if a.tb_soap:
+        run, step = TBSOAP_SOURCE
+        source = archive_name(HERE / f'{run}.yaml', step)
+        for name, (every, steps) in TBSOAP_ARMS.items():
+            write(tbsoap(STORE, SMILES, name, every, steps, source), name=name)
+        pre = TBCTL_PREFLIGHT + HELDOUT_PREFLIGHT.replace('@HELDOUT@', HELDOUT_STORE)
+        (HERE / f'submit_{TAG}_tbsoap.sbatch').write_text(
+            long_sbatch(walled(sbatch(list(TBSOAP_ARMS), pre), TBSOAP_WALL, LONG_RAM_GB), requeue=False),
+            encoding='utf-8', newline='\n')
+        print(f'{", ".join(TBSOAP_ARMS)} and submit_{TAG}_tbsoap.sbatch in {HERE}, from {source}')
+    elif a.cap_mle_soap2:
         for name, lr in CAPMLE_SOAP2_FRESH.items():
             write(with_heldout(capmle_soap_arm(STORE, SMILES, name, lr)), name=name)
         (HERE / f'submit_{TAG}_capmle_soap2.sbatch').write_text(
