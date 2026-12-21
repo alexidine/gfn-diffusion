@@ -12,8 +12,12 @@
 #   7. sg_moves: dash/sg_draws.csv, sg_hits.csv, sg_moves.csv (our draws; about 15 s per molecule)
 #   8. zsg_levels: dash/zsg.csv (our model's learned group preferences, checkpoint $CKPT)
 #   9. report_stats: dash/{stats, curves, scores, group_stats, group_weights}.csv (coverage score, W, energies)
-#  10. landscape_map features per MOLS_MAP molecule, the snapshot's samplers only: $I/landscape/<mol>_map.npz (the
+#  10, 11. sg_all: dash/sg_all.csv (space group of every draw, raw and relaxed; continues from $I/sg_all/<mol>.csv: delete a
+#      molecule's file only if its structures changed, new samplers are added)
+#  12. recall: dash/{recall, recall_curves, recall_energy, calibration}.csv (the report's coverage measures)
+#  13. landscape_map features per MOLS_MAP molecule, the snapshot's samplers only: $I/landscape/<mol>_map.npz (the
 #      structure maps; the report reads nothing else under landscape/, so no landscape_map report step).
+# By hand (CSD licence, about 16 min): eval.day_bench.near_misses, dash/compack_near_misses.csv, which the report quotes.
 # Then: python -m eval.day_bench.report_pdf $I/dash $I/report
 # Steps 3-7 read the snapshot's score copies (--run $I). CPU only, one python process at a time, at most 2 threads.
 # usage: [I=artifacts/...] [MOLS="a b"] [MOLS_MAP="dikpip jonsio ..."] [FROM=<step number>] bash clean_snapshot.sh
@@ -51,6 +55,9 @@ step mode_size $PY -m eval.day_bench.mode_size $I
 step sg_moves $PY -m eval.day_bench.sg_moves $P $I
 step zsg_levels $PY -m eval.day_bench.zsg_levels $P $I $CKPT configs/exp6_dec11/long_ctl.yaml
 step report_stats $PY -m eval.day_bench.report_stats $I
+step sg_all $PY -m eval.day_bench.sg_all draws $P $I
+step sg_merge $PY -m eval.day_bench.sg_all merge $I
+step recall $PY -m eval.day_bench.recall $P $I
 maps() {
     local m srcs rc=0
     for m in $MOLS_MAP; do

@@ -127,3 +127,29 @@ def test_merging_keeps_only_the_minima_both_machines_rebuilt():
     assert old['D'].tolist() == [[0, 2], [3, 5]] and old['D_ref'].shape == (2, 2) and old['label'].tolist() == ['x', 'y']
     with pytest.raises(SystemExit):
         common_minima(z(list('abcd')), z(['a']))
+
+
+def test_recall_is_the_expected_share_of_modes_over_random_subsets():
+    from eval.day_bench.recall import recall
+    rng = np.random.default_rng(0)
+    found = rng.random((40, 7)) < 0.06
+    found[:, 0] = False  # a mode nobody finds
+    draws = [100 * found[rng.permutation(40)[:15]].any(0).mean() for _ in range(4000)]
+    assert recall(found, 15) == pytest.approx(np.mean(draws), abs=0.6)
+    assert recall(found, 40) == pytest.approx(100 * found.any(0).mean())
+    assert recall(found, 500) == recall(found, 40) and np.isnan(recall(found[:, :0], 5))
+
+
+def test_distinct_structures_are_never_overcounted():
+    """distances to landmarks bound the distance between two draws from below, so the count can only be too low"""
+    from scipy.cluster.hierarchy import fcluster, linkage
+    from scipy.spatial.distance import cdist, pdist
+
+    from eval.day_bench.recall import clusters
+    rng = np.random.default_rng(1)
+    x, marks = rng.random((60, 5)) * 4, rng.random((25, 5)) * 4
+    D = cdist(x, marks)
+    assert (pdist(D, 'chebyshev') <= pdist(x) + 1e-9).all()
+    true = fcluster(linkage(pdist(x), 'complete'), 1.0, 'distance').max()
+    assert 1 < len(set(clusters(D))) <= true
+    assert len(set(clusters(np.repeat(D[:3], 4, 0)))) == 3 and len(clusters(D[:1])) == 1 and len(clusters(D[:0])) == 0
