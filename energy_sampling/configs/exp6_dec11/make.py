@@ -795,6 +795,25 @@ def tbsoap(store, smiles, name, every, steps, source):
     return cfg
 
 
+#: tbsoap100k_k5_wall62 (--tb-soap-wall, owner 2026-12-21): tbsoap100k_k5 with a harder density wall that starts at
+#: packing 0.62 (energy_config.density_wall_start) at coefficient 1000: 1.0 kT at packing 0.59, 5.7 at 0.55, 18.5 at
+#: 0.50, against 0, 0 and 0.04 under tbsoap100k_k5's wall (10 from 0.55). Nothing else differs
+WALL62 = {'density_coeff': 1000.0, 'density_wall_start': 0.62}
+WALL62_ARM = 'tbsoap100k_k5_wall62'
+WALL_START_PREFLIGHT = """if ! grep -q 'density_wall_start: Optional' ${WORKDIR}/energies/molecular_crystal.py; then
+    echo "FATAL: ${WORKDIR} lacks energy_config.density_wall_start -- git pull gfn-diffusion" >&2; exit 1
+fi
+"""
+
+
+def tbsoap_wall(store, smiles, source):
+    cfg = tbsoap(store, smiles, WALL62_ARM, *TBSOAP_ARMS['tbsoap100k_k5'], source)
+    ec = cfg['energy_config']
+    assert (ec['density_coeff'], ec['density_reference_temperature'], ec['temperature']) == (10.0, 2.5, 2.5), ec
+    ec.update(WALL62)
+    return cfg
+
+
 if __name__ == '__main__':
     p = argparse.ArgumentParser()
     p.add_argument('--local', default=None, help='write a local config into this directory')
@@ -848,13 +867,24 @@ if __name__ == '__main__':
                    'CAPMLE_SOAP_ARMS (submit_exp6_dec11_capmle_soap.sbatch, wall CAPMLE_WALL), fresh MLE from scratch')
     p.add_argument('--recipe-dec19', action='store_true', help='cluster: write the recipe battery RECIPE_GROUPS '
                    '(submit_exp6_dec11_recipe_{fork,tbmle,mle}.sbatch)')
+    p.add_argument('--tb-soap-wall', action='store_true', help='cluster: write WALL62_ARM (tbsoap100k_k5 with the '
+                   'harder density wall WALL62) and submit_exp6_dec11_tbsoap_wall.sbatch')
     p.add_argument('--tb-soap', action='store_true', help='cluster: write TBSOAP_ARMS (TB from the SOAP MLE '
                    'continuation\'s archive TBSOAP_SOURCE) and submit_exp6_dec11_tbsoap.sbatch')
     p.add_argument('--cap-mle-soap2', action='store_true', help='cluster: write CAPMLE_SOAP2_FRESH '
                    '(submit_exp6_dec11_capmle_soap2.sbatch) and capmle_soap_lr2e-4_more (+ _resume; '
                    'submit_exp6_dec11_capmle_soap_more[_resume].sbatch)')
     a = p.parse_args()
-    if a.tb_soap:
+    if a.tb_soap_wall:
+        run, step = TBSOAP_SOURCE
+        source = archive_name(HERE / f'{run}.yaml', step)
+        write(tbsoap_wall(STORE, SMILES, source), name=WALL62_ARM)
+        pre = TBCTL_PREFLIGHT + HELDOUT_PREFLIGHT.replace('@HELDOUT@', HELDOUT_STORE) + WALL_START_PREFLIGHT
+        (HERE / f'submit_{TAG}_tbsoap_wall.sbatch').write_text(
+            long_sbatch(walled(sbatch([WALL62_ARM], pre), TBSOAP_WALL, LONG_RAM_GB), requeue=False),
+            encoding='utf-8', newline='\n')
+        print(f'{WALL62_ARM} and submit_{TAG}_tbsoap_wall.sbatch in {HERE}, from {source}')
+    elif a.tb_soap:
         run, step = TBSOAP_SOURCE
         source = archive_name(HERE / f'{run}.yaml', step)
         for name, (every, steps) in TBSOAP_ARMS.items():

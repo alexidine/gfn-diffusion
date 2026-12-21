@@ -56,6 +56,7 @@ def reset(ef):
     ef.energy_clip = None
     ef.physical_energy_clip = None
     ef.density_reference_temperature = None
+    ef.density_wall_start = None
 
 
 def live(ef, s, T):
@@ -189,6 +190,33 @@ def test_the_config_names_the_reference_temperature_and_the_live_wall_follows_it
     want = -ef.density_coeff * dens * (1 / 2.5 - 1 / T)                # the extra nats the tempered wall costs
     torch.testing.assert_close((tempered - untempered)[loose].double(), want[loose].double(), rtol=1e-4, atol=1e-3)
     assert torch.equal(tempered[~loose], untempered[~loose])           # inside the packing window: no wall either way
+
+
+def test_the_wall_start_moves_the_live_wall_and_the_stored_rows_alike(ef, states):
+    """cfg:energy_config.density_wall_start w: the loose side of the wall is ln(w / packing)^2 (up to 1) below w on the
+    live score, null is 0.55, and store_file.row_terms gives stored rows the same column."""
+    import store_file
+    _, batch, _ = live(ef, states, 2.5)
+    base = torch.as_tensor(batch.density_energy).flatten()
+    ef.density_wall_start = 0.55
+    assert torch.equal(torch.as_tensor(live(ef, states, 2.5)[1].density_energy).flatten(), base)
+    w = float(batch.packing_coeff.flatten().median())                  # half the rows below it
+    ef.density_wall_start = w
+    log_r, moved, _ = live(ef, states, 2.5)
+    cp = moved.packing_coeff.flatten()
+    u = torch.relu(math.log(w) - torch.log(cp))
+    want = torch.where(u <= 1, u ** 2, 2 * u - 1) + torch.relu(cp - 0.95) ** 2
+    dens = torch.as_tensor(moved.density_energy).flatten()
+    torch.testing.assert_close(dens, want, rtol=1e-4, atol=1e-6)
+    assert bool((dens > base).any())
+    terms = store_file.row_terms(ef, moved.mol_energy, cp, moved.log_reference_nats, moved.mol_volume.flatten())
+    torch.testing.assert_close(terms[:, 0], dens, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize('bad', [0, -0.5, 0.95, 1.2, float('nan'), True, '0.6'])
+def test_a_wall_start_outside_the_packing_range_is_refused(bad):
+    with pytest.raises(ValueError, match='density_wall_start'):
+        MolecularCrystal(**{**vars(_ef_kwargs()), 'density_wall_start': bad})
 
 
 def _ef_kwargs():

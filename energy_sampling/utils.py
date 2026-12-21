@@ -858,7 +858,8 @@ def _to_plain(obj):
 # numerical-precision improvement. Measure the size of it with
 # MolecularCrystal.gas_reference_audit before assuming it is small on a new
 # molecule set.
-_NON_IDENTITY_ENERGY_CONFIG_KEYS = ('density_coeff', 'density_reference_temperature', 'bounding_coeff',
+_NON_IDENTITY_ENERGY_CONFIG_KEYS = ('density_coeff', 'density_reference_temperature', 'density_wall_start',
+                                    'bounding_coeff',
                                     'reduction_coeff', 'lj_coeff',
                                     'reward_range', 'internal_oom_recovery',
                                     # a screen for evaluations no real structure reaches: it moves no
