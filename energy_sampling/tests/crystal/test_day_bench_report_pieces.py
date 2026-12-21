@@ -94,10 +94,12 @@ def test_coverage_score_is_one_for_the_ideal_sampler_and_never_counts_a_draw_twi
     rng = np.random.default_rng(0)
     K = 40
     ideal = np.eye(K, dtype=bool)[rng.integers(K, size=20000)]
-    assert score(ideal, 1) == pytest.approx(100) and score(ideal, 100) == pytest.approx(100, abs=1)
+    assert score(ideal, 100) == pytest.approx(100, abs=1)
+    curve = [score(ideal, n) for n in (1, 10, 50, 100)]
+    assert curve == sorted(curve) and curve[0] < 5  # rises with the number of draws
     half = ideal.copy()
     half[::2] = False  # every other draw finds nothing
-    assert score(half, 1) == pytest.approx(50)
+    assert score(half, 1, target=1) == pytest.approx(50)
     assert np.isnan(score(ideal[:50], 100))
     z = dict(label=np.array(['a', 'a']), depth=np.array([500, 500]), fname=np.array(['x', 'y']),
              D=np.array([[0.9, 0.2, 0.5], [9.0, 9.0, 0.1]]))

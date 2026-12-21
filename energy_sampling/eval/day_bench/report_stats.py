@@ -3,10 +3,10 @@ of 2026-12-20: absolute coverage says more about the landscape's size than about
 
 Definitions, per molecule with K modes and per sampler
 - a draw counts for one mode, the nearest it lies within the tolerance of (some draws lie within it of two).
-- score(n) = E[modes found by n of its draws] / [K (1 - (1 - 1/K)^n)], in %: the denominator is what n draws from an ideal
-  sampler find, one whose every draw lands on a mode, each mode equally likely. 100 = as good as that. The expectation is
-  exact over random subsets of the draws. At n = 1 it is the share of draws that find a mode. ``N_REF`` = 100 draws is the
-  headline: below every molecule's draw budget and near-independent of K.
+- score(n) = E[modes found by n of its draws] / [K (1 - (1 - 1/K)^N)], in %, for n <= N = ``N_REF`` = 100: the target is what N
+  draws from an ideal sampler find, one whose every draw lands on a mode, each mode equally likely. The expectation is exact
+  over random subsets of the draws, so the score rises with n; at n = N it is near-independent of K (over 34 molecules, rank
+  correlation -0.14 for our sampler against -0.74 for the share of modes found).
 - W: exact 1-Wasserstein distance on RDF distances between the draws (equal weights) and Day's minima that belong to
   modes, in tolerances; ``w`` weighs the minima equally, ``w_boltzmann`` by exp(-E / kT) at 300 K on Day's energies.
 - mean_energy: relaxed draws' mean energy above the molecule's lowest Day minimum, both in our FF (kJ/mol per molecule).
@@ -17,7 +17,8 @@ Definitions, per molecule with K modes and per sampler
 Writes INTERIM/dash/: stats.csv (molecule, sampler), curves.csv (molecule, sampler, relaxation depth, draws, score), scores.csv (molecule, sampler, subset, score at N_REF; subsets all,
 inside, outside the four groups, in_group = inside with n draws whose relaxed structure is in the four groups),
 group_stats.csv (molecule, space group; our draws) and group_weights.csv (molecule, weighting; our draws reallocated over the
-groups by CSD frequency, the model's shares or Day's shares, ``N_WEIGHT`` draws).
+groups by CSD frequency, the model's shares or Day's shares, ``N_WEIGHT`` draws against as many ideal draws) and mass.csv
+(space group; mean share of the Boltzmann mass of Day's minima in our FF over all their groups, and CSD frequency).
 
 usage (CPU, one process, under a minute; from energy_sampling/):  python -m eval.day_bench.report_stats INTERIM
 """
@@ -30,10 +31,11 @@ import numpy as np
 from scipy.special import gammaln, logsumexp, softmax
 
 from eval.day_bench import protocol_report as pr
+from eval.day_bench.protocol_random import DAY_GROUPS, csd_frequencies
 
 GROUPS = (2, 14, 19, 61)
 DEPTHS = (0, 10, 30, 100, 300, 500)
-COUNTS = (1, 5, 10, 25, 50, 75, 100, 150, 200, 250, 300, 350, 400, 450, 500)
+COUNTS = (1, 2, 5, 10, 15, 20, 30, 40, 50, 60, 70, 80, 90, 100)
 N_REF, N_WEIGHT, FAR, CLASH, WINDOW, KT_MODEL, F_TOL = 100, 60, 3.0, 0.75, 8.0, 2.5, 1.93
 
 
@@ -60,12 +62,13 @@ def nearest_only(found, z, rows, key, depth, lab_of):
     return out
 
 
-def score(found, n):
-    """score(n) in % from a [draws, modes] bool matrix; nan with fewer than ``n`` draws or no mode"""
+def score(found, n, target=N_REF):
+    """score(n) in % from a [draws, modes] bool matrix, against ``target`` ideal draws; nan with fewer than ``n`` draws or no
+    mode"""
     N, K = found.shape
     if N < n or K == 0:
         return np.nan
-    return 100 * (1 - p_miss(N, found.sum(0), n)).sum() / ideal(n, K)
+    return 100 * (1 - p_miss(N, found.sum(0), n)).sum() / ideal(target, K)
 
 
 def allocate(shares, n):
@@ -96,6 +99,7 @@ def main():
     landed = {(r['molecule'], r['file']): int(r['relaxed_0.5']) for r in read(f'{I}/dash/sg_draws.csv')}
     trained = {(r['molecule'], r['sampler']): r['trained'] for r in read(f'{I}/dash/reach.csv')}
     stats, scores, curves, groups, weights = [], [], [], [], []
+    mass = {}
     for m in [r['molecule'] for r in read(f'{I}/dash/molecules.csv') if r['status'] == 'in draft']:
         z = dict(np.load(f'{I}/{m}/score_all.npz'))
         for k in ('label', 'fname'):
@@ -107,6 +111,8 @@ def main():
         member = win[of]
         e_day = np.where(np.isfinite(z['ref_corrected_rel']), z['ref_corrected_rel'], z['ref_fitdma_rel'])[member]
         lowest = z['ref_e'].min()
+        for g, x in zip(z['ref_sg'], softmax(-(z['ref_e'] - lowest) / KT_MODEL)):
+            mass.setdefault(int(g), {}).setdefault(m, []).append(float(x))
         for key, name in pr.SAMPLER_NAMES.items():
             rec = f'{I}/{m}/{key}_refined/refine_exp6_tuned.csv'
             if key not in set(z['label']) or not os.path.exists(rec):
@@ -131,7 +137,8 @@ def main():
                 molecule=m, sampler=name, trained=trained.get((m, name), ''), draws=len(rows), modes=int(win.sum()),
                 score=score(F, N_REF), w=wasserstein(D[500][:, member]) / tol, w_raw=wasserstein(D[0][:, member]) / tol,
                 w_boltzmann=wasserstein(D[500][:, member], np.exp(-(e_day - e_day.min()) / pr.KT)) / tol,
-                mean_energy=e.mean(), median_energy=np.median(e), distinct=np.exp(-(p * np.log(p)).sum()),
+                mean_energy=e.mean(), median_energy=np.median(e), lattice_energy=e.mean() + lowest,
+                raw_lattice_energy=np.median([float(r['e_0']) for r in rows if r['e_0']]), day_lowest=lowest, found=F.any(0).sum(), distinct=np.exp(-(p * np.log(p)).sum()),
                 unmatched=100 * far.mean(), unmatched_low=100 * (far & (e <= WINDOW)).mean(),
                 matched_1tol=100 * (ok & (D[500].min(1) <= tol)).mean(), below_day=100 * (ok & (e < -0.5)).mean(),
                 same_nearest=100 * np.mean(same)))
@@ -160,7 +167,12 @@ def main():
                 miss = np.prod([p_miss(N[i], c[i], n[i]) for i in range(len(GROUPS))], axis=0)
                 weights.append(dict(molecule=m, weighting=s, draws=int(n.sum()), mean_energy=float((n * e_g).sum() / n.sum()),
                                     score=100 * (1 - miss).sum() / ideal(N_WEIGHT, len(miss))))
-    for name, rows in (('stats', stats), ('curves', curves), ('scores', scores), ('group_stats', groups), ('group_weights', weights)):
+    n_mol = len({r['molecule'] for r in stats})
+    known = [g for g in mass if g in DAY_GROUPS]
+    csd = csd_frequencies('CHNOF_zp1', groups=known)
+    masses = [dict(group=g, mass=sum(sum(v) for v in mass[g].values()) / n_mol, csd=csd.get(g, 0.0)) for g in mass]
+    masses.sort(key=lambda r: -r['mass'])
+    for name, rows in (('mass', masses), ('stats', stats), ('curves', curves), ('scores', scores), ('group_stats', groups), ('group_weights', weights)):
         with open(f'{I}/dash/{name}.csv', 'w', newline='') as fh:
             w = csv.DictWriter(fh, fieldnames=list(rows[0]))
             w.writeheader()
