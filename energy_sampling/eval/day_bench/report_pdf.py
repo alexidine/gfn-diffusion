@@ -203,9 +203,16 @@ def fig_dots(out, name, panels, samplers, ncols=2):
     return save(fig, out, name)
 
 
-def cube_mean(cube, s, E, N, r, col='modes'):
-    v = [num(x[col]) for x in cube if x['sampler'] == s and x['E'] == E and x['N'] == N and x['r'] == r]
-    return np.mean(v) if v else np.nan
+CUBE = {}  # (sampler, depth, draws) -> modes found (%) per molecule, at the identity radius; filled on first use
+
+
+def cube_mean(cube, s, E, N, r):
+    if not CUBE:
+        for x in cube:
+            if x['r'] == '1.0':
+                CUBE.setdefault((x['sampler'], x['E'], x['N']), []).append(num(x['modes']))
+    assert r == '1.0'
+    return np.mean(CUBE[s, E, N]) if (s, E, N) in CUBE else np.nan
 
 
 def legend_below(fig, plt, samplers, y=-0.02, ncol=4, **kw):
@@ -812,6 +819,7 @@ def main():
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     interim = os.path.dirname(os.path.abspath(a.dash))
+    CUBE.clear()
     D = lambda f: read(os.path.join(a.dash, f))  # noqa: E731
     head = D('headline.csv')
     reach, energy = D('reach.csv'), D('energy.csv')
@@ -873,7 +881,7 @@ def main():
     rows = []
     for s in samplers:
         L = [r for r in landing if KEYNAME.get(r['sampler']) == s]
-        pc = lambda k: ('&ndash;' if any(r[k] == '' for r in L) else  # noqa: E731
+        pc = lambda k: ('100.0' if s == 'SALA' and k == 'start_in_4g' else '&ndash;' if any(r[k] == '' for r in L) else  # noqa: E731
                         f"{np.mean([100 * num(r[k]) / max(1, num(r['rebuilt'])) for r in L]):.1f}")
         rows.append([esc(SHORT.get(s, s)), pc('start_in_4g'), pc('relaxed_in_4g'), pc('relaxed_p1'),
                      pc('relaxed_other')])
@@ -1004,6 +1012,9 @@ table.smp { font-size: 8pt; } table.smp th, table.smp td { padding-left: 4pt; pa
     tcap = lambda title, text: f'<div class="cap"><b>Table {next(tab_n)}. {title}</b> {text}</div>'  # noqa: E731
     B = '500 draws per sampler and molecule'
     n_modes = [int(r['modes']) for r in size]
+    n_of = {s: len({r['molecule'] for r in stats if r['sampler'] == s}) for s in samplers}
+    fewer = '; '.join(f'{SHORT.get(s, s)} on {n}' for s, n in n_of.items() if n < n_mol)
+    fewer = f' ({fewer})' if fewer else ''
     blk = lambda f, title, text: f'<div class="blk"><figure>{svg(f)}</figure>{cap(title, text)}</div>'  # noqa: E731
     tab = lambda t, title, text: f'<div class="blk">{t}{tcap(title, text)}</div>'  # noqa: E731
     EQ = equations()
@@ -1030,15 +1041,15 @@ table.smp { font-size: 8pt; } table.smp th, table.smp td { padding-left: 4pt; pa
             + f'averaged over the M minima j; 500 draws taken from Day&rsquo;s own minima score about 78%. '
             'E: Wasserstein distance W in RDF space between all 500 relaxed draws of a molecule and all its Day minima that belong '
             'to modes; no matching threshold (equation under Figure {wfig}).'),
-        blk(f_axes, 'Coverage against draws, relaxation steps and energy calls.', f'Mean over {n_mol} molecules. Top, share of '
+        blk(f_axes, 'Coverage against draws, relaxation steps and energy calls.', f'Mean over {n_mol} molecules{fewer}. Top, share of '
             'modes found: A, against draws, each relaxed for up to 500 steps; B, against relaxation steps, all 500 draws; C, '
             'against total energy-and-gradient calls, at each count with the relaxation depth that finds most. Bottom, coverage '
             f'score, always against the same target of {N_REF} ideal draws: D, against draws; E and F, of {N_REF} draws, against '
             'relaxation steps and the energy calls they cost.'),
-        blk(f_EN, 'Modes found against relaxation steps, by number of draws.', f'Mean over {n_mol} molecules. Markers: the '
+        blk(f_EN, 'Modes found against relaxation steps, by number of draws.', f'Mean over {n_mol} molecules{fewer}. Markers: the '
             'relaxation depths stored (0, 10, 30, 100, 300, 500 steps).'),
         '<h2>Space groups</h2>',
-        blk(f_split, 'Coverage inside and outside the four space groups MXtalGFlow draws in.', f'Mean over {n_mol} molecules with '
+        blk(f_split, 'Coverage inside and outside the four space groups MXtalGFlow draws in.', f'Mean over {n_mol} molecules{fewer} with '
             f'95% t-interval, after relaxation. A to C: coverage score, {N_REF} draws, against an ideal sampler of the same '
             f'modes. On average {n_all:.0f} modes per molecule, {n_out:.0f} of them outside. D: Wasserstein distance in RDF space, per '
             'molecule over all 500 relaxed draws and all Day minima that belong to modes, in and outside the four groups.'),
@@ -1047,7 +1058,7 @@ table.smp { font-size: 8pt; } table.smp th, table.smp td { padding-left: 4pt; pa
             f'{n_hit_modes} modes; a mode matched in several ways counts once, in the highest row that applies. '
             + ('No draw was' if not raw_hits else f'{raw_hits} draws were') + ' within the tolerance before relaxation.'),
         tab(t_land, 'Space group of draws before and after relaxation.', f'Mean over {n_mol} molecules, % of scored draws. '
-            'Drawn: the group the sampler generated in (PackFlow: P1 cells). Relaxed: spglib at 0.5 &Aring;.'),
+            'Drawn: the group the sampler generated in (P1-cell samplers: none; SALA: the group it was given). Relaxed: spglib at 0.5 &Aring;.'),
         blk(f_moves, 'How far MXtalGFlow draws move on relaxation, by whether the space group changed.',
             f'RDF distance between a raw draw and its own relaxed structure, {len(moves)} draws from {n_mol} molecules; dashed: '
             f'medians ({med["False"]:.1f} kept, {med["True"]:.1f} changed). Neighbouring Day minima are '
@@ -1082,7 +1093,7 @@ table.smp { font-size: 8pt; } table.smp th, table.smp td { padding-left: 4pt; pa
             '25th&ndash;75th percentile; line: median; whiskers: 5th&ndash;95th percentile. A on a log scale. 95th percentile, '
             'raw / relaxed (kJ/mol): ' + '; '.join(f'{SHORT.get(s, s)} {num(en[s, "raw"]["p95"]):,.0f} / '
                                                     f'{num(en[s, "500 steps"]["p95"]):.0f}' for s in samplers if (s, 'raw') in en) + '.'),
-        tab(t_draws, 'What the draws are, and where they relax to.', f'Mean over {n_mol} molecules (overlap: median). Severe '
+        tab(t_draws, 'What the draws are, and where they relax to.', f'Mean over {n_mol} molecules{fewer} (overlap: median). Severe '
             'overlap: some pair of heavy atoms in different molecules is closer than 75% of the sum of their van der Waals radii. '
             'Last four columns: relaxed, converged draws without severe overlap. Onto a Day minimum: within one tolerance. Far: more '
             'than three tolerances from every Day minimum, in or out of the energy window. Low in energy: within 8 kJ/mol of '

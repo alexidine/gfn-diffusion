@@ -113,3 +113,14 @@ def test_coverage_score_is_one_for_the_ideal_sampler_and_never_counts_a_draw_twi
     assert allocate([0.5, 0.3, 0.2], 7).sum() == 7
     assert wasserstein(np.array([[0.0, 2.0], [2.0, 0.0]])) == pytest.approx(0.0)
     assert wasserstein(np.array([[0.0, 2.0], [0.0, 2.0]])) == pytest.approx(1.0)
+
+
+def test_merging_keeps_only_the_minima_both_machines_rebuilt():
+    from eval.day_bench.relax_score_cluster.merge_back import common_minima
+    z = lambda names: dict(ref_file=np.array(names), ref_e=np.arange(len(names)), D=np.arange(2 * len(names)).reshape(2, -1),  # noqa: E731
+                           D_ref=np.zeros((len(names),) * 2), label=np.array(['x', 'y']))
+    old, new, apart = common_minima(z(['a', 'b', 'c']), z(['a', 'c']))
+    assert apart == ['b'] and old['ref_file'].tolist() == new['ref_file'].tolist() == ['a', 'c']
+    assert old['D'].tolist() == [[0, 2], [3, 5]] and old['D_ref'].shape == (2, 2) and old['label'].tolist() == ['x', 'y']
+    with pytest.raises(SystemExit):
+        common_minima(z(list('abcd')), z(['a']))
