@@ -54,11 +54,10 @@ import numpy as np
 from scipy.cluster.hierarchy import fcluster, linkage
 from scipy.spatial.distance import squareform
 
-from eval.day_bench.protocol_report import mode_table, modes
+from eval.day_bench.protocol_report import SAMPLER_NAMES, mode_table, modes
 
-SAMPLERS = ('long_ctl', 'packflow', 'random', 'random_all', 'clari-m', 'clari-h')
-NAMES = {'long_ctl': 'MXtalGFlow', 'packflow': 'PackFlow', 'random': 'random search, four groups',
-         'random_all': 'random search, all groups', 'clari-m': 'Clari-M', 'clari-h': 'Clari-H'}
+SAMPLERS = tuple(SAMPLER_NAMES)  # a sampler with no relaxation record or no scores for a molecule is skipped there
+NAMES = SAMPLER_NAMES
 
 
 def floats(s):
@@ -158,7 +157,7 @@ def one_molecule(run, interim, mol, a):
     sums = {}
     for s in SAMPLERS:
         path = os.path.join(interim, mol, f'{s}_refined', 'refine_exp6_tuned.csv')
-        if not os.path.exists(path):
+        if not os.path.exists(path) or s not in set(z['label'].astype(str)):
             continue
         rows = [r for r in csv.DictReader(open(path)) if r['legit'] == 'True' and r['rebuilt'] == 'True']
         folder = f'{s}_refined'

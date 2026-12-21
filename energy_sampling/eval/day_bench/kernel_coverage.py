@@ -25,10 +25,9 @@ import os
 
 import numpy as np
 
-from eval.day_bench.protocol_report import KT, mode_table, modes
+from eval.day_bench.protocol_report import KT, SAMPLER_NAMES, mode_table, modes
 
-KEYS = {'long_ctl': 'MXtalGFlow', 'packflow': 'PackFlow', 'random': 'random search, four groups',
-        'random_all': 'random search, all groups', 'clari-m': 'Clari-M', 'clari-h': 'Clari-H'}
+KEYS = SAMPLER_NAMES  # a sampler with no relaxation record or no scores for a molecule is skipped there
 WIDTHS = tuple(np.round(np.arange(0.25, 6.01, 0.25), 2))
 NS = (10, 25, 50, 100, 200, 300, 400, 500)
 SUBSETS = 50
@@ -51,6 +50,7 @@ def main():
         z = {k: v for k, v in np.load(os.path.join(a.run, mol, 'score_all.npz')).items()}
         for k in ('label', 'folder', 'fname'):
             z[k] = z[k].astype(str)
+        labels = set(z['label'])
         cal = {r['level']: r for r in read(os.path.join(a.interim, mol, 'calibration', 'compack_calibration.csv'))}
         tol = float(cal['15/20']['tolerance'])
         lab_of = modes(z['D_ref'], tol)
@@ -63,7 +63,7 @@ def main():
         idx = {(f, fl, int(k)): i for i, (f, fl, k) in enumerate(zip(z['folder'], z['fname'], z['depth']))}
         for key, name in KEYS.items():
             p = os.path.join(a.interim, mol, f'{key}_refined', 'refine_exp6_tuned.csv')
-            if not os.path.exists(p):
+            if not os.path.exists(p) or key not in labels:
                 continue
             rows = read(p)
             n = len(rows)

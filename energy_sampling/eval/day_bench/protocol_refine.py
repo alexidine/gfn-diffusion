@@ -164,13 +164,12 @@ def main():
     ap.add_argument('--vram', type=float, default=0.3, help='share of GPU memory this process may use')
     ap.add_argument('--f_tol', type=float, default=F_TOL, help='largest generalised force at which a row stops')
     a = ap.parse_args()
-    from ccdc import io as ccdc_io
-    from eval.day_bench.day_landscape import load_reference
+    from eval.day_bench.day_landscape import csd_reader, load_reference
     torch.set_num_threads(2)
     if str(a.device).startswith('cuda'):
         torch.cuda.set_per_process_memory_fraction(a.vram)
     depths = sorted(int(k) for k in a.depths.split(','))
-    ref = load_reference(a.refcode, a.conformer, ccdc_io.EntryReader('CSD'))
+    ref = load_reference(a.refcode, a.conformer, csd_reader(a.conformer))
     exp6_kwargs = stages_for(a.energy)[0].get('exp6_kwargs')
 
     paths = sorted(glob.glob(os.path.join(a.sample_dir, 'cifs', a.glob + '.cif'))

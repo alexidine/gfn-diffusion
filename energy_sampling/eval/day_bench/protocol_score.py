@@ -89,12 +89,11 @@ def main():
     ap.add_argument('--drop', nargs='*', default=[], help='with --append: labels whose old rows are removed')
     a = ap.parse_args()
     conformer = a.conformer or open(os.path.join(a.ref_dir, 'conformer.txt')).read().strip()
-    from ccdc import io as ccdc_io
-    from eval.day_bench.day_landscape import load_reference
+    from eval.day_bench.day_landscape import csd_reader, load_reference
     torch.set_num_threads(2)
     if str(a.device).startswith('cuda'):
         torch.cuda.set_per_process_memory_fraction(a.vram)
-    ref = load_reference(a.refcode, conformer, ccdc_io.EntryReader('CSD'))
+    ref = load_reference(a.refcode, conformer, csd_reader(conformer))
 
     day = {r['file']: r for r in csv.DictReader(open(os.path.join(a.ref_dir, 'reference.csv')))}
     refine = [r for r in csv.DictReader(open(os.path.join(a.ref_dir, f'refine_{a.energy}.csv')))

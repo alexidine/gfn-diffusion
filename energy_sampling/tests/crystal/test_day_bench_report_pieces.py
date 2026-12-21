@@ -1,0 +1,91 @@
+"""Day benchmark: the pieces that carry results between machines and the report's own numbers (synthetic, CPU)."""
+import tarfile
+
+import networkx as nx
+import numpy as np
+import pytest
+
+pytestmark = pytest.mark.fast
+
+
+def test_saved_reference_round_trips_exactly(tmp_path):
+    from eval.day_bench.day_landscape import csd_reader, load_reference, save_reference
+    from eval.day_bench.p1_ingest import Molecule, make_reference
+    z = np.array([8, 1, 1])
+    pos = np.array([[0.1, 1 / 3, 0.0], [0.96, 0.0, 1e-17], [-0.24, 0.93, 0.0]])
+    g = nx.Graph()
+    for i, zi in enumerate(z):
+        g.add_node(i, z=int(zi))
+    g.add_edges_from([(0, 1), (0, 2)])
+    ref = make_reference(Molecule(z=z, pos=pos, graph=g), smiles='O')
+    save_reference(ref, tmp_path / 'w.json')
+    spec = f'saved:{tmp_path / "w.json"}'
+    assert csd_reader(spec) is None
+    got = load_reference('WATER', spec, None)
+    assert np.array_equal(got.mol.pos, pos) and np.array_equal(got.mol.z, z)
+    assert got.automorphisms == ref.automorphisms and len(got.automorphisms) == 2
+    assert dict(got.mol.graph.nodes(data='z')) == {0: 8, 1: 1, 2: 1} and got.smiles == 'O'
+
+
+def _scores(path, folder, labels, shift=0.0):
+    n = len(labels)
+    np.savez(path, D=np.arange(2.0 * n).reshape(n, 2) + shift, D_ref=np.array([[0.0, 1.0], [1.0, 0.0]]),
+             label=np.array(labels), folder=np.array([f'{s}_refined' for s in labels]), depth=np.zeros(n, int),
+             fname=np.array([f'{i}.extxyz' for i in range(n)]), rebuild_residual=np.zeros(n),
+             path=np.array([f'{folder}/abc/{s}_refined/depth_0/{i}.extxyz' for i, s in enumerate(labels)]),
+             ref_file=np.array(['a', 'b']), ref_path=np.array([f'{folder}/abc/ref_all/{k}' for k in 'ab']),
+             dropped_kind=np.array([], str), dropped_label=np.array([], str), dropped_depth=np.array([], int),
+             dropped_path=np.array([], str), dropped_residual=np.array([]), dropped_why=np.array([], str),
+             drop_count_label=np.array(sorted(set(labels))), drop_count_depth=np.zeros(len(set(labels)), int),
+             drop_count=np.zeros(len(set(labels)), int), drop_count_of=np.ones(len(set(labels)), int))
+
+
+def test_merge_back_adds_samplers_and_keeps_the_old_file(tmp_path):
+    from eval.day_bench.relax_score_cluster.merge_back import TAG, bring
+    run, job = tmp_path / 'run', tmp_path / 'job'
+    (run / 'abc' / 'mcf_refined').mkdir(parents=True)
+    (run / 'abc' / 'mcf_refined' / 'refine_exp6_tuned.csv').write_text('local')
+    for s in ('mcf', 'sala'):
+        (job / 'abc' / f'{s}_refined').mkdir(parents=True)
+        (job / 'abc' / f'{s}_refined' / 'refine_exp6_tuned.csv').write_text('cluster')
+    _scores(run / 'abc' / 'score_all.npz', 'old', ['long_ctl', 'random'])
+    _scores(job / 'abc' / 'score_new.npz', '/scratch/job_7', ['mcf', 'sala'], shift=100)
+    with tarfile.open(tmp_path / 'abc.tar.gz', 'w:gz') as tar:
+        tar.add(job / 'abc', 'abc')
+    r = run.as_posix()
+    assert 'merged' in bring(str(tmp_path / 'abc.tar.gz'), r)
+    z = np.load(run / 'abc' / 'score_all.npz')
+    assert z['label'].tolist() == ['long_ctl', 'random', 'mcf', 'sala']
+    assert z['D'][2, 0] == 100 and z['path'][3] == f'{r}/abc/sala_refined/depth_0/1.extxyz'
+    assert (run / 'abc' / 'mcf_refined' / 'refine_exp6_tuned.csv').read_text() == 'local'
+    assert (run / 'abc' / 'sala_refined' / 'refine_exp6_tuned.csv').read_text() == 'cluster'
+    assert np.load(run / 'abc' / 'score_history' / TAG)['label'].tolist() == ['long_ctl', 'random']
+    assert 'already merged' in bring(str(tmp_path / 'abc.tar.gz'), r)
+
+
+def test_space_group_move_classes():
+    from eval.day_bench.sg_moves import category, relation
+    one, inv, two = (1,), (-1,), (2,)
+    assert relation({one, inv}, {one}) == 'loss' and relation({one}, {one, inv}) == 'gain'
+    assert relation({one, inv}, {one, two}) == 'unrelated' and relation(None, {one}) == 'undetected'
+    assert category(15, {15}, {14}) == 'genuine' and category(14, {15}, {14}) == 'label only'
+    assert category(2, {15}, {14}) == 'near match'
+    assert category(33, {15}, {14, 33}) == 'genuine'  # the group the mode's member relaxes to, itself outside the four
+
+
+def test_level_shares_follow_csd_when_levels_are_flat():
+    from eval.day_bench.zsg_levels import shares, total_variation
+    b = np.array([0.2, 0.5, 0.3])
+    model, day = shares(np.array([[1.0, 5.0, 9.0], [2.0, 6.0, 10.0]]), np.array([[0.0, 0.0, -np.inf]] * 2), b)
+    assert np.allclose(model, b)  # a constant per molecule and per group carries no preference
+    assert np.allclose(day, [0.5, 0.5, 0.0]) and np.allclose(total_variation(model, day), 0.3)
+
+
+def test_toy_figure_shows_what_its_caption_says():
+    from eval.day_bench.report_pdf import TOY_WINDOW, rdf_wasserstein, toy_landscape
+    _, _, x, e, lab, ok = toy_landscape()
+    assert ok.sum() == 3 and (~ok).sum() == 3
+    assert sorted(np.bincount(lab)) == [1, 1, 1, 1, 1, 2]  # one merged pair
+    assert all((e[lab == m].min() <= TOY_WINDOW) == ok[m] for m in range(len(ok)))
+    assert rdf_wasserstein(np.array([[0.0, 2.0], [2.0, 0.0]])) == pytest.approx(0.0)
+    assert rdf_wasserstein(np.array([[0.0, 2.0], [0.0, 2.0]])) == pytest.approx(1.0)

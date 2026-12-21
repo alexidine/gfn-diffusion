@@ -190,10 +190,47 @@ def untied(ref, refcode):
     return ref
 
 
+def save_reference(ref, path):
+    """``ref`` as JSON (exact: Python floats round-trip), for ``load_reference``'s 'saved:<path>' on a machine without
+    the CSD."""
+    import json
+    with open(path, 'w', newline='\n') as fh:
+        json.dump(dict(z=[int(v) for v in ref.mol.z], pos=np.asarray(ref.mol.pos, dtype=float).tolist(),
+                       nodes=[[int(n), int(d['z'])] for n, d in ref.mol.graph.nodes(data=True)],
+                       edges=[[int(i), int(j)] for i, j in ref.mol.graph.edges()],
+                       automorphisms=[[[int(k), int(v)] for k, v in a.items()] for a in ref.automorphisms],
+                       smiles=ref.smiles), fh)
+
+
+def saved_reference(path):
+    """The reference written by ``save_reference``, as it was: no CSD lookup, tie-breaking or SMILES repair again."""
+    import json
+    import networkx as nx
+    from eval.day_bench.p1_ingest import Molecule, Reference
+    d = json.load(open(path))
+    g = nx.Graph()
+    for n, z in d['nodes']:
+        g.add_node(n, z=z)
+    g.add_edges_from([tuple(e) for e in d['edges']])
+    return Reference(mol=Molecule(z=np.array(d['z']), pos=np.array(d['pos'], dtype=float), graph=g),
+                     automorphisms=[{k: v for k, v in a} for a in d['automorphisms']], smiles=d['smiles'])
+
+
+def csd_reader(conformer):
+    """The CSD entry reader ``load_reference`` needs for ``conformer``; None for 'saved:', which needs no CSD."""
+    if conformer.startswith('saved:'):
+        return None
+    from ccdc import io as ccdc_io
+    return ccdc_io.EntryReader('CSD')
+
+
 def load_reference(refcode, conformer, reader):
     """The rigid reference conformer named by ``conformer``: 'csd' (the refcode's deposited molecule) or
     'day:<stem CIF>:<structure id>' (Day's own, ``day_reference``), with its farthest heavy atom made unique
-    (``untied``) and a SMILES that gives exp-6 charges (``usable_smiles``)."""
+    (``untied``) and a SMILES that gives exp-6 charges (``usable_smiles``); or 'saved:<json>', a reference already
+    loaded that way and written by ``save_reference``."""
+    if conformer.startswith('saved:'):
+        return saved_reference(conformer.split(':', 1)[1])
     from eval.day_bench.csd_roundtrip import p1_cell
     smiles = family_smiles(reader, refcode)
     if conformer == 'csd':

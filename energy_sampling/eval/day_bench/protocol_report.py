@@ -60,6 +60,12 @@ PALETTE = ('#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6
 #: its label's prefix), then the published generators; random search is neutral grey, outside the palette
 SLOT = {'clari-m': 1, 'mcf': 2, 'molcrystalflow': 2, 'clari-h': 3, 'crystaf': 4, 'packora': 5, 'sala': 6,
         'packflow': 7}
+#: every sampler of the small-tier benchmark, score label -> display name, in report order (ours, the random baselines,
+#: the published generators). The report data modules loop over this and skip a sampler a molecule has no scores for.
+SAMPLER_NAMES = {'long_ctl': 'MXtalGFlow', 'random': 'random search, four groups',
+                 'random_all': 'random search, all groups', 'packflow': 'PackFlow', 'clari-m': 'Clari-M',
+                 'clari-h': 'Clari-H', 'crystaf': 'CrystAF-UMA', 'packora': 'Packora-L', 'sala': 'SALA',
+                 'mcf': 'MolCrystalFlow', 'oxtal': 'OXtal'}
 OURS = ('long_', 'pv_', 'ours', 'mle', 'tb')
 NEUTRAL = {'random': '#8a8a8a', 'pyxtal': '#5c5c5c'}
 

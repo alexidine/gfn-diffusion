@@ -7,7 +7,9 @@ Definitions
 - Four groups G = 2, 14, 19, 61 (P-1, P2_1/c, P2_12_12_1, Pbca): the groups our model draws in.
 - Counts in landing.csv are over rebuilt draws (``rebuilt``), except ``draws``.
 - Start group: the group a draw was generated in. Random search and our model name it in the file name
-  (``sample_sg<g>_<k>``); PackFlow draws are P1 cells by construction (start group 1). ``raw_in_4g`` also counts the
+  (``sample_sg<g>_<k>``); the P1-cell generators (``P1_CELL``: PackFlow, the Clari line, CrystAF-UMA, Packora-L,
+  MolCrystalFlow) draw P1 cells by construction (start group 1). Any other sampler (SALA) has no recorded start group:
+  its ``start_in_4g`` is blank. ``raw_in_4g`` also counts the
   raw (depth 0) structures spglib places in G at symprec 0.1 (``landscape_map.report``'s raw rule).
 - Landed group: spglib (``landscape_map.landed_group``, symprec ``--symprec`` default 0.5, angle tolerance 5 deg) on
   the deepest-depth structure (500 FIRE steps, rigid molecules, every molecule of the P1 cell free, so a draw can leave
@@ -23,9 +25,11 @@ Definitions
   draws that landed in G (``reach_ingroup_draws``); ``reach_at_<N>`` = median over 200 random orders of the reach of N
   in-group draws (blank when the sampler has fewer than N), as ``landscape_map.report``.
 
-Inputs: RUN/<mol>/score_all.npz and RUN/<mol>/<key>_refined/{refine_exp6_tuned.csv, depth_<k>/*.extxyz} (read only),
-INTERIM/<mol>/calibration/compack_calibration.csv (tolerance, level 15/20), INTERIM/dash/molecules.csv (molecules with
-status 'in draft', unless --mols).
+Inputs: SCORES/<mol>/score_all.npz (``--scores``, default RUN; the snapshot passes INTERIM, which holds a copy),
+INTERIM/<mol>/<key>_refined/refine_exp6_tuned.csv (RUN's when INTERIM has no copy), RUN/<mol>/<key>_refined/depth_<k>/
+*.extxyz (read only), INTERIM/<mol>/calibration/compack_calibration.csv (tolerance, level 15/20), INTERIM/dash/molecules.csv (molecules with
+status 'in draft', unless --mols). Samplers: ``--samplers``, default every benchmark sampler
+(``protocol_report.SAMPLER_NAMES``); one with no scores or no relaxation record for a molecule is skipped there.
 Outputs: INTERIM/dash/landing.csv (sampler, molecule, draws, rebuilt, start_in_4g, raw_in_4g, relaxed_in_4g,
 relaxed_p1, relaxed_other, undetected; counts of draws) and INTERIM/dash/ingroup.csv (sampler, molecule, window,
 window_modes, found_all_draws, reach_all_draws, ingroup_draws, found_ingroup_draws, reach_ingroup_draws,
@@ -33,8 +37,8 @@ found_by_other_draws, reach_at_50, reach_at_100, reach_at_200; reach in % of the
 molecules.
 
 usage (CPU, one thread):
-    python -m eval.day_bench.landing RUN INTERIM [--mols a,b] [--symprec 0.5] [--samplers long_ctl,packflow,random,random_all]
-        [--out DIR]
+    python -m eval.day_bench.landing RUN INTERIM [--mols a,b] [--symprec 0.5] [--samplers long_ctl,packflow,...]
+        [--scores DIR] [--out DIR]
 """
 import argparse
 import csv
@@ -47,6 +51,8 @@ from eval.day_bench import protocol_report as pr
 from eval.day_bench.landscape_map import GROUPS, landed_group
 
 N_MATCH = (50, 100, 200)
+#: generators whose draws are P1 cells by construction
+P1_CELL = ('packflow', 'clari-m', 'clari-h', 'crystaf', 'packora', 'mcf')
 ENERGY = 'exp6_tuned'
 
 
@@ -54,7 +60,7 @@ def start_group(fname, key):
     m = re.match(r'sample_sg(\d+)_', fname)
     if m:
         return int(m.group(1))
-    if key == 'packflow':
+    if key in P1_CELL:
         return 1
     return 0
 
@@ -75,7 +81,8 @@ def main():
     ap.add_argument('run'), ap.add_argument('interim')
     ap.add_argument('--mols', default=None)
     ap.add_argument('--symprec', type=float, default=0.5)
-    ap.add_argument('--samplers', default='long_ctl,packflow,random,random_all')
+    ap.add_argument('--samplers', default=','.join(pr.SAMPLER_NAMES))
+    ap.add_argument('--scores', default=None, help='folder holding <mol>/score_all.npz (default RUN)')
     ap.add_argument('--out', default=None, help='output folder (default INTERIM/dash)')
     a = ap.parse_args()
     mols = a.mols.split(',') if a.mols else [r['molecule'] for r in csv.DictReader(
@@ -84,7 +91,7 @@ def main():
     G = list(GROUPS)
     land, ing, other = [], [], {}
     for mol in mols:
-        z = {k: v for k, v in np.load(os.path.join(a.run, mol, 'score_all.npz')).items()}
+        z = {k: v for k, v in np.load(os.path.join(a.scores or a.run, mol, 'score_all.npz')).items()}
         for k in ('label', 'folder', 'fname'):
             z[k] = z[k].astype(str)
         cal = {r['level']: r for r in csv.DictReader(open(os.path.join(a.interim, mol, 'calibration',
@@ -102,7 +109,11 @@ def main():
                  'all_outside': (z, lab_all, win_all & ~ins), '4g': (z4, lab_4, win_4)}
         for key in keys:
             d = os.path.join(a.run, mol, f'{key}_refined')
-            rows = list(csv.DictReader(open(os.path.join(d, f'refine_{ENERGY}.csv'))))
+            rec = os.path.join(a.interim, mol, f'{key}_refined', f'refine_{ENERGY}.csv')
+            rec = rec if os.path.exists(rec) else os.path.join(d, f'refine_{ENERGY}.csv')
+            if key not in set(z['label']) or not os.path.exists(rec):
+                continue
+            rows = list(csv.DictReader(open(rec)))
             folder = os.path.basename(os.path.normpath(d))
             reb = np.array([r['rebuilt'] == 'True' for r in rows])
             sg_start = np.array([start_group(r['file'], key) for r in rows])
@@ -117,7 +128,8 @@ def main():
                 other.setdefault(key, {}).setdefault(int(g), 0)
                 other[key][int(g)] += 1
             land.append(dict(sampler=key, molecule=mol, draws=len(rows), rebuilt=int(reb.sum()),
-                             start_in_4g=int((reb & np.isin(sg_start, G)).sum()), raw_in_4g=int(np.isin(sg_raw, G).sum()),
+                             start_in_4g=int((reb & np.isin(sg_start, G)).sum()) if (sg_start > 0).any() else '',
+                             raw_in_4g=int(np.isin(sg_raw, G).sum()),
                              relaxed_in_4g=int(in4.sum()), relaxed_p1=int((sg_deep == 1).sum()),
                              relaxed_other=int((reb & ~in4 & (sg_deep > 1)).sum()),
                              undetected=int((reb & (sg_deep == 0)).sum())))
@@ -152,7 +164,9 @@ def main():
     # summary: means over molecules
     for key in keys:
         L = [r for r in land if r['sampler'] == key]
-        pct = lambda c: np.mean([100 * r[c] / max(1, r['rebuilt']) for r in L])
+        if not L:
+            continue
+        pct = lambda c: np.mean([100 * r[c] / max(1, r['rebuilt']) if r[c] != '' else np.nan for r in L])  # noqa: E731
         print(f'{key}: {len(L)} molecules; % of rebuilt draws: start in G {pct("start_in_4g"):.1f}, raw in G '
               f'{pct("raw_in_4g"):.1f}, relaxed in G {pct("relaxed_in_4g"):.1f}, P1 {pct("relaxed_p1"):.1f}, other '
               f'{pct("relaxed_other"):.1f}, undetected {pct("undetected"):.1f}')

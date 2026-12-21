@@ -35,10 +35,10 @@ import os
 
 import numpy as np
 
-from eval.day_bench.protocol_report import mode_table, modes
+from eval.day_bench.protocol_report import SAMPLER_NAMES, mode_table, modes
 
 R_GRID = (1, 1.5, 2, 3, 5)
-SAMPLERS = ('random', 'random_all', 'long_ctl', 'packflow', 'clari-m', 'clari-h')
+SAMPLERS = tuple(SAMPLER_NAMES)  # a sampler with no relaxation record or no scores for a molecule is skipped there
 
 
 def tolerance(path, level='15/20'):
@@ -64,7 +64,7 @@ def one_molecule(run, interim, mol, clash, window=8.0):
     out, checks = [], []
     for s in SAMPLERS:
         path = os.path.join(interim, mol, f'{s}_refined', 'refine_exp6_tuned.csv')
-        if not os.path.exists(path):
+        if not os.path.exists(path) or s not in set(z['label'].astype(str)):
             continue
         rows = [r for r in csv.DictReader(open(path)) if r['legit'] == 'True' and r['rebuilt'] == 'True']
         for stage, k in (('raw', 0), ('relaxed', deep)):

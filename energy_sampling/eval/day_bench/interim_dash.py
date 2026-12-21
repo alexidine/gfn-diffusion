@@ -16,12 +16,23 @@ Reads INTERIM (``small_dec17_interim``: per molecule ``report_allgroups`` / ``re
                                   passing pairs, window modes in each view, and the trained-on flag per generator
   samplers.csv                    every planned sampler: status in the draft and where its draws come from
 
+Statuses are computed from the files, never set by hand. A sampler: 'in this draft: n of M molecules' (rows in
+reach.csv), else the furthest stage it reached on how many of the set's molecules: scored (its label in the snapshot's
+INTERIM/<mol>/score_all.npz), relaxed (RUN/<mol>/<key>_refined/refine_exp6_tuned.csv), drawn (RUN/<mol>/<key>/cifs,
+the pulled raw draws PULL/<src>/<mol>/p1gen/raw_<key>, or a passing cluster check PULL/checks/<src>/small_dec17/<mol>/
+check.txt), else 'not run'; a sampler with no scoring route (``NO_ROUTE``) says so. A molecule: 'in draft' (its
+all-groups report exists), excluded (``EXCLUDED``), no usable identity tolerance (the calibration csv's 15/20 row and
+its nan_reason), not in the snapshot (no finished calibration), or not reported (the report failed, see INTERIM/<mol>/logs).
+
 usage (from energy_sampling/):
-    python -m eval.day_bench.interim_dash INTERIM RUN
+    python -m eval.day_bench.interim_dash INTERIM RUN [--pull D:/crystal_datasets/cluster_pull_dec20]
 """
 import argparse
 import csv
+import math
 import os
+
+import numpy as np
 
 from eval.day_bench.panel_summary import NAMES as PANEL_NAMES
 
@@ -43,10 +54,12 @@ SAMPLERS = [('long_ctl', 'ours', 'local CPU, four space groups (CSD split)', 500
             ('sala', 'published', 'cluster GPU, four space groups (CSD split)', 500),
             ('mcf', 'published', 'cluster GPU, P1 cells of 2/4/8 molecules (142/328/30)', 500),
             ('oxtal', 'published', 'cluster GPU (structure scoring by RDF of cluster cores still to build)', 500)]
-EXCLUDED = {'ethlen': 'excluded: fewer than 3 heavy atoms, crystal frame undefined (owner decision pending)',
-            'kemzil': 'excluded: fewer than 3 heavy atoms, crystal frame undefined (owner decision pending)',
-            'cychex': 'pending: rerun after the tied-farthest-atom fix (no usable identity tolerance either)',
-            'trizin': 'pending: rerun after the tied-farthest-atom fix'}
+EXCLUDED = {'ethlen': 'excluded: no reference minimum rebuilds within 0.1 A',
+            'kemzil': 'excluded: no reference minimum rebuilds within 0.1 A'}
+#: where a cluster sampler's pulled draws and checks sit under PULL
+PULL_SRC = {'crystaf': 'crystaf', 'mcf': 'molcrystalflow', 'packora': 'packora', 'sala': 'sala', 'oxtal': 'oxtal'}
+#: samplers the benchmark cannot score yet, and why
+NO_ROUTE = {'oxtal': 'scoring route to build (draws are cell-free clusters)'}
 NAMES = dict(PANEL_NAMES, long_ctl='MXtalGFlow', random_all='random search, all groups', random='random search, four groups', oxtal='OXtal')
 KIND = {'long_ctl': 'ours', 'random': 'baseline', 'random_all': 'baseline'}   # every other sampler: published
 
@@ -100,10 +113,53 @@ def headline(src):
     return rows
 
 
+def has_files(d):
+    return os.path.isdir(d) and any(True for _ in os.scandir(d))
+
+
+def stages(key, mols, interim, run, pull):
+    """{stage: molecules} for one sampler: drawn, relaxed, scored (see the module docstring)"""
+    src = PULL_SRC.get(key)
+    out = {'drawn': 0, 'relaxed': 0, 'scored': 0}
+    for m in mols:
+        sc = os.path.join(interim, m, 'score_all.npz')
+        if os.path.exists(sc):
+            with np.load(sc) as z:
+                if key in set(z['label'].astype(str)):
+                    out['scored'] += 1
+        if os.path.exists(os.path.join(run, m, f'{key}_refined', 'refine_exp6_tuned.csv')):
+            out['relaxed'] += 1
+        chk = os.path.join(pull, 'checks', src, 'small_dec17', m, 'check.txt') if src else ''
+        if chk and os.path.exists(chk):  # the cluster job's own verdict on its draws
+            out['drawn'] += open(chk, encoding='utf-8').read().startswith('PASS')
+        elif (has_files(os.path.join(run, m, key, 'cifs'))
+                or (src and os.path.isdir(os.path.join(pull, src, m, 'p1gen', f'raw_{key}')))):
+            out['drawn'] += 1
+    return out
+
+
+def sampler_status(key, in_draft, n_draft, st, n_set):
+    if in_draft:
+        s = f'in this draft: {in_draft} of {n_draft} molecules'
+    elif st['scored']:
+        s = f'scored on {st["scored"]} of {n_set} molecules; not in this draft'
+    elif st['relaxed']:
+        s = f'relaxed on {st["relaxed"]} of {n_set} molecules; scoring pending'
+    elif st['drawn']:
+        s = f'drawn on {st["drawn"]} of {n_set} molecules; ' + ('relaxation pending' if key not in NO_ROUTE else '')
+    else:
+        s = 'not run'
+    if key in NO_ROUTE and not in_draft:
+        s = (s.rstrip('; ') + '; ' + NO_ROUTE[key]) if s != 'not run' else NO_ROUTE[key]
+    return s
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('interim')
     ap.add_argument('run')
+    ap.add_argument('--pull', default='D:/crystal_datasets/cluster_pull_dec20',
+                    help='Globus pull folder of the cluster samplers (raw draws and checks), for the sampler statuses')
     a = ap.parse_args()
     out = os.path.join(a.interim, 'dash')
     os.makedirs(out, exist_ok=True)
@@ -154,14 +210,20 @@ def main():
         for v in ('allgroups', '4groups'):
             p = os.path.join(md, f'report_{v}', f'protocol_modes{TAG}.csv')
             nmodes[v] = len(read(p)) if os.path.exists(p) else ''
+        try:
+            tol_ok = math.isfinite(float(c.get('tolerance', ''))) and float(c['tolerance']) > 0
+        except ValueError:
+            tol_ok = False
         if in_draft:
             status = 'in draft'
         elif m in EXCLUDED:
             status = EXCLUDED[m]
-        elif c and not c.get('tolerance', '').replace('.', '', 1).isdigit():
-            status = f"no usable identity tolerance at 15/20 ({c.get('nan_reason') or 'fit failed'}; 10 needed)"
+        elif c and not tol_ok:
+            status = f"no usable identity tolerance at 15/20 ({c.get('nan_reason') or 'fit failed'})"
+        elif not c:
+            status = 'not in this snapshot (no finished calibration)'
         else:
-            status = 'pending: first pass still running'
+            status = f'not reported: the report failed (see {m}/logs in the snapshot)'
         row = {'molecule': m, 'stratum': info[m]['stratum'], 'leak_stratum': info[m]['leak_stratum'],
                'heavy_atoms': int(float(info[m]['n_heavy'])), 'smiles': info[m]['smiles'], 'status': status,
                'tolerance': c.get('tolerance', ''), 'passing_pairs': c.get('n_pass', ''), 'pairs': c.get('pairs', ''),
@@ -172,17 +234,11 @@ def main():
     write(os.path.join(out, 'ledger.csv'), ledger)
     write(os.path.join(out, 'molecules.csv'), mols)
 
-    have = {key_of(r['sampler']) for r in reach}
+    n_draft = len(done)
     rows = []
     for k, kind, where, n in SAMPLERS:
-        if k in have:
-            st = 'in draft'
-        elif k in ('clari-m', 'clari-h'):
-            st = 'running locally (CPU), after the first pass'
-        elif k == 'oxtal':
-            st = 'drawn on the cluster; scoring route still to build'
-        else:
-            st = 'running on the cluster; local relax and score to follow'
+        in_draft = len({r['molecule'] for r in reach if key_of(r['sampler']) == k})
+        st = sampler_status(k, in_draft, n_draft, stages(k, list(info), a.interim, a.run, a.pull), len(info))
         rows.append({'sampler': name(k), 'kind': kind, 'status': st, 'draws per molecule': n, 'draws from': where,
                      'trained-on flag from': TRAINED.get(k, 'n/a (no training)')})
     write(os.path.join(out, 'samplers.csv'), rows)

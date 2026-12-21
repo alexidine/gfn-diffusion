@@ -9,7 +9,9 @@ deepest depth) -- rebuilt as ``protocol_score`` rebuilds them and given envwise 
 structure is its per-channel normalised cumulative RDF times bin width / channels, flattened, and the Manhattan
 distance between two features is the benchmark distance wherever both structures have every channel active (checked on
 a sample of pairs and printed). Writes ``OUT_DIR/<mol>_map.npz``: a 2-D UMAP of the features (Manhattan metric), the
-structure table, and the distance from every raw draw to every Day minimum as Day gave it (``D_raw_day``).
+structure table, the features themselves (``feat``; Manhattan distance between two rows = the benchmark distance), and
+the distance from every raw draw to every Day minimum as Day gave it (``D_raw_day``). ``--sources a,b`` keeps only
+those sources' draws (default: every ``*_refined`` folder of the molecule).
 
 ``report`` (the panel; CPU): from each molecule's map file (``--map_dir``, default OUT_DIR), ``score_all.npz`` and
 calibration, with the reference (modes, window) restricted to ``--groups`` (default ``all``: every Day group, the
@@ -25,6 +27,7 @@ benchmark's headline view, owner 2026-12-16; ``2,14,19,61`` = the four groups ou
 
 usage:
     python -m eval.day_bench.landscape_map features PILOT MOL OUT_DIR [--device cuda] [--energy exp6_tuned]
+        [--sources a,b]
     python -m eval.day_bench.landscape_map report PILOT OUT_DIR [--mols ...] [--groups all|2,14,19,61] [--symprec 0.5]
         [--map_dir DIR] [--cal_root DIR]
 """
@@ -90,7 +93,10 @@ def features(a):
     entries = [dict(kind='day', label='Day', depth=0, file=f, path=os.path.join(ref_dir, 'depth_0', f)) for f in rebuilt]
     entries += [dict(kind='ref', label='Day', depth=deep_ref, file=f, path=os.path.join(ref_dir, f'depth_{deep_ref}', f))
                 for f in rebuilt]
+    keep = set(a.sources.split(',')) if a.sources else None
     for lab, d in sources_of(a.pilot, a.mol, a.energy).items():
+        if keep is not None and lab not in keep:
+            continue
         k = deepest(d)
         for depth, kind in ((0, 'raw'), (k, 'relaxed')):
             for p in sorted(glob.glob(os.path.join(d, f'depth_{depth}', '*.extxyz'))):
@@ -140,7 +146,7 @@ def features(a):
     np.savez_compressed(os.path.join(a.out_dir, f'{a.mol}_map.npz'), xy=xy.astype(np.float32), kind=kind,
                         label=np.array([e['label'] for e in entries]), depth=np.array([e['depth'] for e in entries]),
                         fname=np.array([e['file'] for e in entries]), path=np.array([e['path'] for e in entries]),
-                        all_active=active.all(1), D_raw_day=D_raw_day, D_day_ref=D_day_ref)
+                        all_active=active.all(1), D_raw_day=D_raw_day, D_day_ref=D_day_ref, feat=feat)
     print(f'{a.mol}: wrote {a.out_dir}/{a.mol}_map.npz', flush=True)
 
 
@@ -373,6 +379,7 @@ def main():
     f = sub.add_parser('features')
     f.add_argument('pilot'), f.add_argument('mol'), f.add_argument('out_dir')
     f.add_argument('--device', default='cuda'), f.add_argument('--energy', default='exp6_tuned')
+    f.add_argument('--sources', default=None, help='comma list of source labels to keep (default: all)')
     r = sub.add_parser('report')
     r.add_argument('pilot'), r.add_argument('out_dir')
     r.add_argument('--mols', default='dihixl,dunven,fowbau,lijfug,mexcup,xdhurc')
