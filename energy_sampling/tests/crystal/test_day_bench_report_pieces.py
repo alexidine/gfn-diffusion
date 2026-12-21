@@ -153,3 +153,19 @@ def test_distinct_structures_are_never_overcounted():
     true = fcluster(linkage(pdist(x), 'complete'), 1.0, 'distance').max()
     assert 1 < len(set(clusters(D))) <= true
     assert len(set(clusters(np.repeat(D[:3], 4, 0)))) == 3 and len(clusters(D[:1])) == 1 and len(clusters(D[:0])) == 0
+
+
+def test_overlap_is_100_for_draws_from_the_landscape_whatever_its_size():
+    from eval.day_bench.recall import Overlap
+    rng, got = np.random.default_rng(2), []
+    for K in (12, 60, 300):
+        x = rng.random((K, 4)) * 5
+        R = np.linalg.norm(x[:, None] - x[None], axis=-1)
+        o = Overlap(R)
+        got.append(np.mean([o.score(o.per_mode(R[rng.integers(0, K, 500)], np.ones(500, bool), 500)) for _ in range(40)]))
+        assert o.score(o.per_mode(R[:3] + 50, np.ones(3, bool), 3)) == pytest.approx(0)  # nothing nearby
+        one = np.repeat(R[:1], 500, 0)  # one structure 500 times
+        assert o.score(o.per_mode(one, np.ones(500, bool), 500)) < 40
+        ok = np.ones(500, bool)
+        assert o.score(o.per_mode(one, ok, 500, 5)) == pytest.approx(o.score(o.per_mode(one, ok, 500)))
+    assert np.allclose(got, 100, atol=1.5)

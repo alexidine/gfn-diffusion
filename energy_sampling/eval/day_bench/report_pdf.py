@@ -17,7 +17,6 @@ import subprocess
 import numpy as np
 
 from eval.day_bench.protocol_report import SAMPLER_NAMES as KEYNAME  # score label -> display name
-from eval.day_bench.report_stats import CLASH
 
 OURS = 'MXtalGFlow'
 #: fixed per-sampler colour and marker; colour follows the sampler, never its rank. The eight generators take the
@@ -232,9 +231,9 @@ def fitted(rows):
 MATCH, MISS = '#0b7285', '#d9480f'
 
 
-def fig_method(out, cal, example='uracil', top=0.35):
-    """A: the toy landscape; B: one molecule's COMPACK comparisons against RDF distance, with its tolerance; C: the fitted match
-    probability of every molecule, a dot at each tolerance"""
+def fig_method(out, cal, example='imazol', top=0.35, bins=12):
+    """A: the toy landscape; B: one molecule's COMPACK comparisons against RDF distance, with its tolerance; C: the
+    same molecule's calibration curve, the share of matches in equal-count bins of distance and the fit"""
     plt = mpl()
     fig = plt.figure(figsize=(7.0, 4.55))
     g = fig.add_gridspec(2, 2, height_ratios=[1.12, 1], hspace=0.36, wspace=0.3)
@@ -243,7 +242,7 @@ def fig_method(out, cal, example='uracil', top=0.35):
     d, n, u, p, tol = fitted(cal[example])
     ax.axvspan(0, tol, color='#e3f1f3', lw=0)
     ax.axhline(14.5, color='#777777', lw=0.8, ls='--')
-    for k, c, lab in ((n >= 15, MATCH, 'yes, 15 or more'), (n < 15, MISS, 'no')):
+    for k, c, lab in ((n >= 15, MATCH, 'yes'), (n < 15, MISS, 'no')):
         ax.scatter(d[k], n[k], s=11, color=c, lw=0, alpha=0.75, label=lab)
     ax.axvline(tol, color='#222222', lw=1.1)
     ax.text(tol + 0.006, 22.6, f'tolerance {tol:.3f}', fontsize=7.5, va='center')
@@ -254,19 +253,20 @@ def fig_method(out, cal, example='uracil', top=0.35):
     ax.set_xlabel(f'RDF distance, {example}')
     ax.legend(fontsize=7, loc='lower left', bbox_to_anchor=(0.0, 0.02), handletextpad=0.1, title='same crystal?', title_fontsize=7)
     ax = fig.add_subplot(g[1, 1])
-    for m in sorted(cal, key=lambda m: m == example):
-        _, _, u, p, tol = fitted(cal[m])
-        hot = m == example
-        ax.step(u, p, where='post', color='#222222' if hot else '#b9c4c9', lw=1.6 if hot else 0.7, zorder=3 if hot else 1)
-        ax.plot(tol, 0.9, 'o', ms=5 if hot else 3.4, color='#222222' if hot else MATCH, mec='white', mew=0.5, zorder=5 if hot else 4)
-    ax.axhline(0.9, color='#777777', lw=0.8, ls='--')
-    ax.text(top * 0.99, 0.915, 'probability 0.9', fontsize=7, color='#555555', ha='right', va='bottom')
-    ax.set_ylim(0, 1.03)
-    ax.set_ylabel('fitted probability of a match')
-    ax.set_xlabel(f'RDF distance, all {len(cal)} molecules')
-    hs = [plt.Line2D([], [], color='#222222', lw=1.6, label=example), plt.Line2D([], [], color='#b9c4c9', lw=1, label='other molecules'),
-          plt.Line2D([], [], ls='', marker='o', color=MATCH, ms=4, label='tolerance')]
-    ax.legend(handles=hs, fontsize=7, loc='center right', bbox_to_anchor=(1.0, 0.6))
+    edge = np.quantile(d, np.linspace(0, 1, bins + 1))
+    of = np.clip(np.searchsorted(edge, d, side='right') - 1, 0, bins - 1)
+    ax.axvspan(0, tol, color='#e3f1f3', lw=0)
+    ax.step(np.r_[0, u], np.r_[p[0], p], where='post', color='#222222', lw=1.6, label='fit')
+    ax.plot([d[of == k].mean() for k in range(bins)], [(n[of == k] >= 15).mean() for k in range(bins)], 'o', ms=4.6, color=MATCH, mec='white',
+            mew=0.6, label='share matched')
+    ax.plot([0, tol], [0.9, 0.9], color='#777777', lw=0.8, ls='--')
+    ax.axvline(tol, color='#222222', lw=1.1)
+    ax.text(tol + 0.006, 1.06, f'tolerance {tol:.3f}', fontsize=7.5, va='center')
+    ax.set_ylim(0, 1.12)
+    ax.set_yticks([0, 0.5, 0.9])
+    ax.set_ylabel('probability of a match')
+    ax.set_xlabel(f'RDF distance, {example}')
+    ax.legend(fontsize=7, loc='upper right', bbox_to_anchor=(1.03, 0.92))
     for ax in fig.axes[1:]:
         ax.set_xlim(0, top)
         ax.grid(True)
@@ -309,11 +309,11 @@ def mean_at(curves, s, col, depth, draws):
     return np.mean([num(r[col]) for r in v]) if v else np.nan
 
 
-YLAB = {'low10': 'recall, 10 most\nstable modes (%)', 'distinct': 'different low-energy\nstructures found (count)',
+YLAB = {'overlap': "overlap with Day's\nlandscape (%)", 'low10': 'recall, 10 most\nstable modes (%)', 'distinct': 'different low-energy\nstructures found (count)',
         'all': 'recall, all low-\nenergy modes (%)'}
 
 
-def fig_recall(out, curves, samplers, rows=('low10', 'distinct')):
+def fig_recall(out, curves, samplers, rows=('overlap', 'low10')):
     """rows of measures against draws (500 steps), relaxation steps (500 draws) and energy calls (500 steps)"""
     plt = mpl()
     Ns = sorted({k[2] for k in curves})
@@ -328,7 +328,7 @@ def fig_recall(out, curves, samplers, rows=('low10', 'distinct')):
             axes[i, 2].plot([mean_at(curves, s, 'calls', 500, n) * n / 1000 for n in Ns], y, **kw)
         axes[i, 0].set_ylabel(YLAB[col])
         for ax in axes[i]:
-            ax.set_ylim(0, 100 if col != 'distinct' else None)
+            ax.set_ylim(0, 100 if col != 'overlap' else 20)
     for j, lab in enumerate(('draws, fully relaxed', 'relaxation steps allowed, 500 draws', 'energy evaluations to relax (thousands)')):
         axes[-1, j].set_xlabel(lab)
     for ax in axes.flat:
@@ -348,18 +348,19 @@ OUTCOME = (('on_mode', "one of Day's low-energy modes", '#0b7285'), ('on_other',
 
 
 def fig_outcome(out, rec, energy, samplers):
-    """A: recall of the modes up to an energy above Day's lowest; B: where 500 relaxed draws end, in % of the draws"""
+    """A: overlap by the energy of the mode, 1 kJ/mol bins; B: where 500 relaxed draws end, in % of the draws"""
     plt = mpl()
     fig, axes = plt.subplots(1, 2, figsize=(7.0, 2.25), gridspec_kw=dict(width_ratios=[1, 1.5], wspace=0.62))
     ax = axes[0]
     for s in samplers:
         E = sorted({num(r['energy']) for r in energy})
-        y = [np.mean([num(r['recall']) for r in energy if r['sampler'] == s and num(r['energy']) == e]) for e in E]
-        ax.plot(E, y, color=STYLE[s][0], lw=1.7, marker=STYLE[s][1], ms=3.6, markevery=2)
-    ax.set_xlim(-0.15, 8.1)
-    ax.set_ylim(0, 100)
+        y = [np.nanmean([num(r['overlap']) for r in energy if r['sampler'] == s and num(r['energy']) == e]) for e in E]
+        ax.plot(np.array(E) + 0.5, y, color=STYLE[s][0], lw=1.7, marker=STYLE[s][1], ms=3.6)
+    ax.set_xlim(0, 8)
+    ax.set_xticks([0, 2, 4, 6, 8])
+    ax.set_ylim(0, 60)
     ax.set_xlabel("energy of the mode above\nDay's lowest (kJ/mol)")
-    ax.set_ylabel('recall of modes up\nto this energy (%)')
+    ax.set_ylabel("overlap with Day's\nlandscape (%)")
     ax.grid(True)
     ax.set_axisbelow(True)
     ax = axes[1]
@@ -381,6 +382,28 @@ def fig_outcome(out, rec, energy, samplers):
     legend_below(fig, plt, samplers, y=-0.13, ncol=4)
     fig.legend(handles=hs, loc='upper center', ncol=2, bbox_to_anchor=(0.5, -0.27), fontsize=7.5, handlelength=1.0)
     return save(fig, out, 'fig_outcome.svg')
+
+
+def fig_width(out, widths, samplers):
+    """the overlap of all draws against the kernel's width"""
+    plt = mpl()
+    fig, ax = plt.subplots(figsize=(4.6, 2.3))
+    W = sorted({num(r['width']) for r in widths})
+    for s in samplers:
+        ax.plot(W, [np.mean([num(r['overlap']) for r in widths if r['sampler'] == s and num(r['width']) == w]) for w in W], color=STYLE[s][0],
+                marker=STYLE[s][1], ms=4, lw=1.7, label=SHORT.get(s, s))
+    ax.axvline(0.5, color='#777777', lw=0.8, ls='--')
+    ax.set_xscale('log')
+    ax.set_xticks(W)
+    ax.set_xticklabels([f'{w:g}' for w in W])
+    ax.minorticks_off()
+    ax.set_ylim(0, 100)
+    ax.set_xlabel('width of the kernel (tolerances)')
+    ax.set_ylabel("overlap with Day's landscape (%)")
+    ax.grid(True)
+    ax.set_axisbelow(True)
+    ax.legend(fontsize=7, loc='center left', bbox_to_anchor=(1.02, 0.5))
+    return save(fig, out, 'fig_width.svg')
 
 
 def fig_steps(out, curves, samplers, Ns=(50, 100, 200, 500), ncols=4):
@@ -444,7 +467,7 @@ def fig_sg(out, sg, day, csd, samplers):
             ax.barh(y, 100 - left, 0.76, left=left, color='#e4e4e4', edgecolor='white', lw=0.7)
             if same is not None:
                 ax.text(103, y, f'{same:.0f}', fontsize=7.2, va='center', ha='left', fontweight='bold')
-        ax.text(103, 1.55, 'shared\nwith Day', fontsize=6.2, va='bottom', ha='left', color='#444444', linespacing=0.95)
+        ax.text(103, 1.55, 'overlap\nwith Day', fontsize=6.2, va='bottom', ha='left', color='#444444', linespacing=0.95)
         ax.set_title(title, loc='left')
         ax.set_xlim(0, 100)
         ax.set_xlabel('structures (%)')
@@ -559,38 +582,37 @@ def mol_image(smiles, px=400):
     return np.asarray(Image.open(io.BytesIO(d.GetDrawingText())).convert('RGBA'))
 
 
-def fig_map_density(out, land_dir, interim, mol, names, order, curves, per_row=5):
-    """UMAP of one molecule's structures as smoothed densities. Top left: Day's minima that belong to modes. Then per
-    sampler, raw above relaxed: those minima as dark outlines, the sampler's draws as filled colour, and the recall of Day's 10
-    most stable modes, each marked (filled: matched); bottom row, relaxed structures by energy."""
-    import matplotlib.colors as mpl_colors
+E_TOP = 100.0  # kJ/mol, top of the maps' colour scale
+
+
+def fig_map(out, land_dir, interim, mol, names, order, curves):
+    """UMAP of one molecule's structures, every one a point coloured by its energy above Day's lowest minimum in our FF. Left: Day's
+    minima that belong to modes. Then per sampler its raw draws above the same draws relaxed, over the outline of Day's minima, with
+    the overlap (``recall``) of that stage."""
+    from matplotlib.colors import PowerNorm
     from scipy.stats import gaussian_kde
     from eval.day_bench.protocol_report import mode_table, modes
     plt = mpl()
     M = dict(np.load(os.path.join(land_dir, f'{mol}_map.npz')).items())
     z = dict(np.load(os.path.join(interim, mol, 'score_all.npz')).items())
     cal = {r['level']: r for r in read(os.path.join(interim, mol, 'calibration', 'compack_calibration.csv'))}
-    tol = float(cal['15/20']['tolerance'])
-    lab_of = modes(z['D_ref'], tol)
-    table_ = mode_table(z, lab_of, 8.0)
-    member = table_['in_window'][lab_of]
-    win = np.nonzero(table_['in_window'])[0]
-    e_mode = np.where(np.isfinite(table_['corrected']), table_['corrected'], table_['fitdma'])[win]
-    ten = win[np.argsort(e_mode, kind='stable')[:10]]  # Day's 10 most stable modes, as ``recall``
-    top = [np.nonzero(lab_of == q)[0][np.argmin(z['ref_e'][lab_of == q])] for q in ten]  # drawn at their lowest minimum
-    wanted = set(z['ref_file'].astype(str)[member].tolist())
+    lab_of = modes(z['D_ref'], float(cal['15/20']['tolerance']))
+    member = mode_table(z, lab_of, 8.0)['in_window'][lab_of]
+    lowest = z['ref_e'].min()
+    e_ref = dict(zip(z['ref_file'].astype(str)[member], z['ref_e'][member] - lowest))
     kind, label, fname, xy = M['kind'].astype(str), M['label'].astype(str), M['fname'].astype(str), M['xy']
-    rxy = xy[(kind == 'ref') & np.isin(fname, list(wanted))]
+    isref = (kind == 'ref') & np.isin(fname, list(e_ref))
     lo, hi = xy.min(0), xy.max(0)
-    pad = 0.09 * (hi - lo)
+    pad = 0.06 * (hi - lo)
     gx, gy = np.meshgrid(np.linspace(lo[0] - pad[0], hi[0] + pad[0], 220), np.linspace(lo[1] - pad[1], hi[1] + pad[1], 220))
-    grid = np.vstack([gx.ravel(), gy.ravel()])
+    ref = gaussian_kde(xy[isref].T, bw_method=0.42 * isref.sum() ** (-1 / 6))(np.vstack([gx.ravel(), gy.ravel()])).reshape(gx.shape)
+    ref /= ref.max()
+    norm, cmap = PowerNorm(0.4, 0, E_TOP), plt.get_cmap('viridis')
 
-    def density(pts):
-        d = gaussian_kde(pts.T, bw_method=0.42 * len(pts) ** (-1 / 6))(grid).reshape(gx.shape)  # 0.42 x Scott's rule
-        return d / d.max()
-
-    def box(ax):
+    def draw(ax, pts, e, size):
+        ax.contour(gx, gy, ref, levels=[0.02], colors=['#777777'], linewidths=[0.6], zorder=1)
+        o = np.argsort(-e)  # lowest on top
+        ax.scatter(pts[o, 0], pts[o, 1], s=size, c=np.clip(e[o], 0, E_TOP), cmap=cmap, norm=norm, lw=0, rasterized=True, zorder=2)
         ax.set_xticks([])
         ax.set_yticks([])
         ax.set_xlim(gx.min(), gx.max())
@@ -599,99 +621,47 @@ def fig_map_density(out, land_dir, interim, mol, names, order, curves, per_row=5
             sp.set_visible(True)
             sp.set_color('#cccccc')
 
-    ref = density(rxy)
-    at_ref = {f: i for i, f in enumerate(fname) if kind[i] == 'ref'}
-    ten_xy = np.array([xy[at_ref[z['ref_file'].astype(str)[i]]] for i in top])
-
-    def matched(k):  # which of the ten some relaxed draw of sampler ``k`` matches
-        rows = {q['file']: num(q['ov_500']) for q in read(os.path.join(interim, mol, f'{k}_refined', 'refine_exp6_tuned.csv'))}
-        at = np.nonzero((z['label'].astype(str) == k) & (z['depth'] == 500))[0]
-        at = at[[rows[f] >= CLASH for f in z['fname'].astype(str)[at]]]
-        return np.array([(z['D'][at][:, lab_of == q] <= tol).any() for q in ten])
     keys = [k for k in order if np.any(label == k)]
-    blocks = [keys[i:i + per_row] for i in range(0, len(keys), per_row)]
-    lowest = z['ref_e'].min()
-    e_ref = dict(zip(z['ref_file'].astype(str), z['ref_e'] - lowest))
-    cmap, E_TOP = plt.get_cmap('viridis'), 20.0
-
-    def by_energy(ax, pts, e):
-        o = np.argsort(-e)  # lowest on top
-        ax.scatter(pts[o, 0], pts[o, 1], s=3.2, c=np.minimum(e[o], E_TOP), cmap=cmap, vmin=0, vmax=E_TOP, lw=0, rasterized=True)
-        ax.contour(gx, gy, ref, levels=[0.02], colors=['#555555'], linewidths=[0.6])
-
-    marked = []
-    fig = plt.figure(figsize=(7.0, 4.35 * len(blocks)))
-    outer = fig.add_gridspec(len(blocks), 1, hspace=0.16)
-    for b, block in enumerate(blocks):
-        gs = outer[b].subgridspec(3, per_row + 1 if len(blocks) > 1 else len(keys) + 1,
-                                  width_ratios=[2.0] + [1.0] * (per_row if len(blocks) > 1 else len(keys)), wspace=0.13,
-                                  hspace=0.06)
-        if b == 0:
-            ax = fig.add_subplot(gs[2, 0])
-            ax.set_box_aspect(1.21)  # the shape of the samplers' panels
-            by_energy(ax, rxy, np.array([e_ref[f] for f in fname[(kind == 'ref') & np.isin(fname, list(wanted))]]))
-            box(ax)
-            q = int(0.42 * len(ref))
-            cx, cy = min(((x0, y0) for x0 in (0, 1) for y0 in (0, 1)), key=lambda c: ref[-q:, :][:, -q:].sum() if c == (1, 1) else
-                         ref[-q:, :q].sum() if c == (0, 1) else ref[:q, -q:].sum() if c == (1, 0) else ref[:q, :q].sum())
-            cax = ax.inset_axes([0.58 if cx else 0.06, 0.80 if cy else 0.12, 0.36, 0.05])
-            fig.colorbar(plt.cm.ScalarMappable(plt.Normalize(0, E_TOP), cmap), cax=cax, orientation='horizontal', ticks=[0, 10, 20])
-            cax.set_xticklabels(['0', '10', '20+'], fontsize=6)
-            cax.tick_params(length=2, pad=1)
-            cax.set_title('kJ/mol', fontsize=6, fontweight='normal', pad=2)
-            ax = fig.add_subplot(gs[:2, 0])
-            ax.contourf(gx, gy, ref, levels=[0.02, 0.08, 0.2, 0.4, 0.7, 1.01],
-                        colors=['#e4e4e4', '#c6c6c6', '#9c9c9c', '#6d6d6d', '#3a3a3a'])
-            ax.contour(gx, gy, ref, levels=[0.02], colors=['#777777'], linewidths=[0.6])
-            box(ax)
-            ax.set_title("Day's minima", fontsize=7.5, fontweight='bold')
-            marked.append((ax, 'A'))
-            smi = {r['molecule']: r['smiles'] for r in read(os.path.join(interim, 'dash', 'molecules.csv'))}.get(mol)
-            if smi:  # 2D drawing of the molecule in the panel's emptiest corner
-                f = 0.34
-                m = int(f * len(ref))
-                corners = {(0.0, 0.0): ref[:m, :m], (1 - f, 0.0): ref[:m, -m:], (0.0, 1 - f): ref[-m:, :m],
-                           (1 - f, 1 - f): ref[-m:, -m:]}
-                x0, y0 = min(corners, key=lambda k: corners[k].sum())
-                ins = ax.inset_axes([x0 + 0.01, y0 + 0.01, f - 0.02, f - 0.02])
-                ins.imshow(mol_image(smi, 600), interpolation='none')  # 'none': embedded at its own resolution
-                ins.set_axis_off()
-        for j, k in enumerate(block):
-            c = mpl_colors.to_rgb(STYLE.get(names[k], ('#000000', 'o'))[0])
-            keep = (label == k) & (kind == 'relaxed')
-            rec = {q['file']: num(q['e_500']) - lowest for q in read(os.path.join(interim, mol, f'{k}_refined', 'refine_exp6_tuned.csv'))}
-            ax = fig.add_subplot(gs[2, j + 1])
-            by_energy(ax, xy[keep], np.array([rec[f] for f in fname[keep]]))
-            box(ax)
-            if j == 0:
-                ax.set_ylabel('relaxed, energy', fontsize=7.5, labelpad=1.5)
-                marked += [(ax, 'D')] * (b == 0)
-            for i, stage in enumerate(('raw', 'relaxed')):
-                ax = fig.add_subplot(gs[i, j + 1])
-                pts = xy[(label == k) & (kind == stage)]
-                if len(pts) > 5:
-                    ax.contourf(gx, gy, density(pts), levels=[0.05, 0.2, 0.5, 1.01],
-                                colors=[(*c, 0.25), (*c, 0.48), (*c, 0.75)])
-                ax.contour(gx, gy, ref, levels=[0.02, 0.2, 0.7], colors=['#222222'], linewidths=[0.6, 0.8, 1.1])
-                if stage == 'relaxed':
-                    got = matched(k)
-                    r = next(r for r in curves[names[k], 500, 500] if r['molecule'] == mol)
-                    assert abs(num(r['low10']) - 100 * got.mean()) < 0.01, (mol, k, r['low10'], got)
-                    ax.scatter(*ten_xy.T, s=15, c=['#111111' if g else 'white' for g in got], edgecolors='#111111', linewidths=0.8, zorder=8)
-                    ax.text(0.03, 0.03, f'recall {100 * got.mean():.0f}%', transform=ax.transAxes, fontsize=7, color='#111111', zorder=9,
-                            bbox=dict(facecolor='white', edgecolor='none', alpha=0.8, pad=1.0))
-                box(ax)
+    per_row = int(np.ceil(len(keys) / 2))
+    fig = plt.figure(figsize=(7.0, 5.0))
+    outer = fig.add_gridspec(2, 1, hspace=0.13)
+    grids = [outer[b].subgridspec(2, per_row + 1, width_ratios=[1.75] + [1.0] * per_row, wspace=0.09, hspace=0.05) for b in (0, 1)]
+    day = fig.add_subplot(grids[0][:, 0])
+    draw(day, xy[isref], np.array([e_ref[f] for f in fname[isref]]), 7)
+    day.set_title("Day's minima", fontsize=7.5, fontweight='bold')
+    marks = [(day, 'A')]
+    side = fig.add_subplot(grids[1][:, 0])
+    side.set_axis_off()
+    smi = {r['molecule']: r['smiles'] for r in read(os.path.join(interim, 'dash', 'molecules.csv'))}.get(mol)
+    ins = side.inset_axes([0.14, 0.42, 0.6, 0.5])
+    ins.imshow(mol_image(smi, 600), interpolation='none')  # 'none': embedded at its own resolution
+    ins.set_axis_off()
+    cax = side.inset_axes([0.06, 0.2, 0.76, 0.045])
+    fig.colorbar(plt.cm.ScalarMappable(norm, cmap), cax=cax, orientation='horizontal', ticks=[0, 2, 10, 30, 100])
+    cax.set_xticklabels(['0', '2', '10', '30', '100+'], fontsize=6.5)
+    cax.tick_params(length=2, pad=1.5)
+    cax.set_title("energy above Day's\nlowest minimum (kJ/mol)", fontsize=7, fontweight='normal', pad=3)
+    for i, k in enumerate(keys):
+        g, j = grids[i // per_row], i % per_row + 1
+        rec = {q['file']: q for q in read(os.path.join(interim, mol, f'{k}_refined', 'refine_exp6_tuned.csv'))}
+        for row, (stage, depth) in enumerate((('raw', 0), ('relaxed', 500))):
+            ax = fig.add_subplot(g[row, j])
+            q = (label == k) & (kind == stage)
+            draw(ax, xy[q], np.array([num(rec[f][f'e_{depth}']) for f in fname[q]]) - lowest, 3.2)
+            r = next(r for r in curves[names[k], depth, 500] if r['molecule'] == mol)
+            ax.text(0.03, 0.03, f"{num(r['overlap']):.0f}%", transform=ax.transAxes, fontsize=7, fontweight='bold', color='#111111', zorder=9,
+                    bbox=dict(facecolor='white', edgecolor='none', alpha=0.8, pad=0.8))
+            if row == 0:
+                ax.set_title({'random search, four groups': 'random, 4', 'random search, all groups': 'random, all'}.get(names[k], names[k]),
+                             fontsize=7.5, fontweight='bold', pad=3)
+            if j == 1:
+                ax.set_ylabel(stage, fontsize=7.5, labelpad=1.5)
                 if i == 0:
-                    ax.set_title({'random search, four groups': 'random, 4', 'random search, all groups': 'random, all',
-                                  'MolCrystalFlow': 'MolCrystFlow'}.get(names[k], names[k]),
-                                 fontsize=7.5 if len(keys) < 6 else 6.4, fontweight='bold')
-                if j == 0:
-                    ax.set_ylabel('raw' if stage == 'raw' else 'relaxed', fontsize=7.5, labelpad=1.5)
-                    marked += [(ax, 'B' if stage == 'raw' else 'C')] * (b == 0)
-    for ax, t in marked:
-        ax.annotate(t, xy=(0, 1), xycoords='axes fraction', textcoords='offset points', xytext=(-5, 2), fontsize=9, fontweight='bold', ha='right',
+                    marks.append((ax, 'BC'[row]))
+    for ax, t in marks:
+        ax.annotate(t, xy=(0, 1), xycoords='axes fraction', textcoords='offset points', xytext=(-3, 2), fontsize=9, fontweight='bold', ha='right',
                     va='bottom')
-    return save(fig, out, f'fig_mapdens_{mol}.svg', letters=False), int(member.sum())
+    return save(fig, out, f'fig_map_{mol}.svg', letters=False), int(member.sum())
 
 
 def svg(path):
@@ -722,6 +692,31 @@ TINT = {'rigid molecule': '#dbeafe', 'heavy atoms': '#fde9d0', 'all atoms': '#f6
         'P1 cell': '#ece6fa', 'cluster, no cell': '#e6e6e6'}
 
 
+#: the overlap's equation (MathML; Chrome typesets it)
+_AVG = '<mfrac><mn>1</mn><mi>K</mi></mfrac><munder><mo>&sum;</mo><mi>j</mi></munder>'
+_SUB = lambda a, b: f'<msub><mi>{a}</mi><mi>{b}</mi></msub>'  # noqa: E731
+_DENS = lambda f, n, i: (f'<msub><mi>{f}</mi><mi>j</mi></msub><mo>=</mo><mfrac><mn>1</mn><mi>{n}</mi></mfrac><munder><mo>&sum;</mo><mi>{i}</mi></munder>'  # noqa: E731
+                            f'<mi>k</mi><mo stretchy="false">(</mo>{_SUB("d", i + "j")}<mo stretchy="false">)</mo>')
+_CAP = f'<mi mathvariant="normal">min</mi><mrow><mo>(</mo><mn>1</mn><mo>,</mo><mfrac>{_SUB("q", "j")}{_SUB("p", "j")}</mfrac><mo>)</mo></mrow>'
+OVERLAP = ('<div class="eq"><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><mrow><mi mathvariant="normal">overlap</mi><mo>=</mo>'
+           f'<mfrac><mrow>{_AVG}{_CAP}</mrow><mrow><mtext>the same for 500 picks from the modes</mtext></mrow></mfrac><mo>,</mo><mspace width="1.6em"/>'
+           f'{_DENS("p", "K", "i")}<mo>,</mo><mspace width="1.6em"/>{_DENS("q", "N", "y")}</mrow></math></div>')
+
+
+def raw_energies(interim, mols, samplers):
+    """{sampler: (mean, median)} of its raw draws' energy above Day's lowest minimum (kJ/mol per molecule), each taken per molecule and
+    then averaged over molecules"""
+    out = {}
+    for m in mols:
+        lowest = np.load(os.path.join(interim, m, 'score_all.npz'))['ref_e'].min()
+        for k, s in KEYNAME.items():
+            p = os.path.join(interim, m, f'{k}_refined', 'refine_exp6_tuned.csv')
+            if s in samplers and os.path.exists(p):
+                e = np.array([num(r['e_0']) for r in read(p) if r['e_0']]) - lowest
+                out.setdefault(s, []).append((e.mean(), np.median(e)))
+    return {s: np.mean(v, 0) for s, v in out.items()}
+
+
 def groups_by_mode(interim, mols):
     """{molecule: {space group: % of its low-energy modes}}, a mode's group being Day's label of its lowest minimum in our FF"""
     from eval.day_bench.protocol_report import mode_table, modes
@@ -748,7 +743,7 @@ def main():
     D = lambda f: read(os.path.join(a.dash, f))  # noqa: E731
     rec, stats, size, mols_all = D('recall.csv'), D('stats.csv'), D('mode_size.csv'), D('molecules.csv')
     of = lambda s, k: [num(r[k]) for r in rec if r['sampler'] == s]  # noqa: E731
-    samplers = sorted({r['sampler'] for r in rec}, key=lambda s: (s.startswith('random'), -np.mean(of(s, 'low10'))))
+    samplers = sorted({r['sampler'] for r in rec}, key=lambda s: (s.startswith('random'), -np.mean(of(s, 'overlap'))))
     energy = [r for r in D('energy.csv') if r['sampler'] in samplers]
     mols = {r['molecule']: r for r in mols_all if r['status'] == 'in draft'}
     n_mol = len(mols)
@@ -767,26 +762,28 @@ def main():
     f_energy = fig_energy(a.out, energy, samplers)
     f_draws = fig_dots(a.out, 'fig_draws.svg', [
         ('Clash, raw', per('severe_raw'), 'draws (%)', 135), ('Relaxation', per('steps'), 'steps, median', 260),
-        ('Low in energy', per('low'), 'draws (%)', 135), ('On a Day minimum', matched, 'draws (%)', 85),
+        ('Low in energy', per('low'), 'draws (%)', 135), ('On Day minima', matched, 'draws (%)', 85),
         ('Different structures', per('distinct'), 'count in C', 190)], samplers, ncols=5)
     f_recall = fig_recall(a.out, curves, samplers)
-    f_outcome = fig_outcome(a.out, rec, D('recall_energy.csv'), samplers)
+    f_outcome = fig_outcome(a.out, rec, D('overlap_energy.csv'), samplers)
+    f_width = fig_width(a.out, D('overlap_width.csv'), samplers)
     f_steps = fig_steps(a.out, curves, samplers)
     f_sg = fig_sg(a.out, D('sg_all.csv'), day, csd, samplers)
-    ours = {r['molecule']: num(r['low10']) for r in rec if r['sampler'] == OURS}
-    gap = {s: [num(r['low10']) - ours[r['molecule']] for r in rec if r['sampler'] == s] for s in samplers if s != OURS}
+    ours = {r['molecule']: num(r['overlap']) for r in rec if r['sampler'] == OURS}
+    gap = {s: [num(r['overlap']) - ours[r['molecule']] for r in rec if r['sampler'] == s] for s in samplers if s != OURS}
     f_split = fig_dots(a.out, 'fig_split.svg', [
-        ('10 most stable modes', per('low10'), 'recall (%)', 85), ('A minus MXtalGFlow', gap, 'recall difference (points)', (-36, 24)),
-        ('All, inside four groups', per('inside'), 'recall (%)', 85), ('All, outside', per('outside'), 'recall (%)', 85)],
+        ('All modes', per('overlap'), 'overlap (%)', 26), ('A minus MXtalGFlow', gap, 'difference (points)', (-13, 8)),
+        ('Inside four groups', per('overlap_inside'), 'overlap (%)', 42), ('Outside', per('overlap_outside'), 'overlap (%)', 26)],
         samplers, ncols=4)
     f_mol = fig_molecules(a.out, rec, trained, samplers, mols, (
-        ('low10', 'recall, 10 most stable modes (%)', 100), ('all', 'recall, all low-energy modes (%)', 100)))
+        ('overlap', "overlap with Day's landscape (%)", 50), ('low10', 'recall, 10 most stable modes (%)', 100)))
     f_grid = fig_grid(a.out, curves, mols, samplers)
     land = os.path.join(interim, 'landscape')
     order = [k for s in samplers for k in KEYNAME if KEYNAME[k] == s]
-    maps = [(m, fig_map_density(a.out, land, interim, m, KEYNAME, order, curves, per_row=int(np.ceil(len(order) / 2))))
+    maps = [(m, fig_map(a.out, land, interim, m, KEYNAME, order, curves))
             for m in a.maps.split(',') if os.path.exists(os.path.join(land, f'{m}_map.npz'))]
 
+    raw_e = raw_energies(interim, mols, samplers)
     # samplers, grouped by how they draw the crystal
     cell = lambda t: f'<span class="tint" style="background:{TINT[t]}">{t}</span>'  # noqa: E731
     avg = lambda s, k: np.mean([num(r[k]) for r in stats if r['sampler'] == s])  # noqa: E731
@@ -797,10 +794,10 @@ def main():
             n = len(of(s, 'low10'))
             if not n:
                 continue
-            rows.append([esc(SHORT.get(s, s)), cell(crystal), cell(FACTS[s][0]), FACTS[s][2]] + (
-                [n, f"{avg(s, 'median_energy'):.1f}"]))
+            rows.append([esc(SHORT.get(s, s)) + (' (ours)' if s == OURS else ''), cell(crystal), cell(FACTS[s][0]), FACTS[s][2]] + (
+                [n, f'{raw_e[s][0]:,.0f}', f'{raw_e[s][1]:,.0f}']))
     t_smp = table(['<tr><th>Sampler</th><th>Crystal drawn as</th><th>Molecule drawn as</th><th>Learned from</th><th>Molecules '
-                   'scored</th><th>Relaxed energy, median draw (kJ/mol)</th></tr>'], rows, 'smp')
+                   'scored</th><th>Raw energy, mean (kJ/mol)</th><th>Raw energy, median (kJ/mol)</th></tr>'], rows, 'smp')
 
     YES = {'seen': 'both', 'unseen': 'not both'}
     # molecules not in this draft
@@ -840,7 +837,7 @@ table.smp th:nth-child(-n+4), table.smp td:nth-child(-n+4) { text-align: left; }
 table.smp td:nth-child(n+5) { text-align: right; }
 table.smp td:nth-child(4) { white-space: nowrap; } table.smp { font-size: 8pt; } table.smp th, table.smp td { padding: 2pt 4pt; }
 .tint { padding: 1pt 4pt; border-radius: 2pt; white-space: nowrap; }
-.blk { break-inside: avoid; } .pb { break-before: page; }
+.eq { margin: 4pt 0; font-size: 10pt; } .eq math { font-family: 'Cambria Math', math; } .blk { break-inside: avoid; } .pb { break-before: page; }
 """
     fig_n, tab_n = iter(range(1, 40)), iter(range(1, 40))
     cap = lambda title, text: f'<div class="cap"><b>Figure {next(fig_n)}. {title}</b> {text}</div>'  # noqa: E731
@@ -855,6 +852,8 @@ table.smp td:nth-child(4) { white-space: nowrap; } table.smp { font-size: 8pt; }
     allp = [(num(r['tolerances']), num(r['matched']) >= 15) for v in cal.values() for r in v]
     rate = lambda lo, hi: 100 * np.mean([y for d, y in allp if lo < d <= hi])  # noqa: E731
     tols = [num(v[0]['tolerance']) for v in cal.values()]
+    heavy = [int(r['heavy_atoms']) for r in mols.values()]
+    n_day = max(int(float(r['n_heavy'])) for r in read(os.path.join(os.path.dirname(__file__), 'panel', 'day_census.csv')) if r['n_heavy'])
     near = D('compack_near_misses.csv')
     sample = ('The tolerance is strict, so recall is a low estimate: of ' + f'{len(near)} sampled cases where a sampler came within three tolerances of one of the 10 most stable '
               f'modes without matching it, COMPACK matched {sum(num(r["matched"]) >= 15 for r in near)}.')
@@ -862,50 +861,48 @@ table.smp td:nth-child(4) { white-space: nowrap; } table.smp { font-size: 8pt; }
     parts = [
         '<h1>CSP Benchmark on Day Landscapes</h1>',
         f"""<dl class="top">
-<dt>Day landscape</dt><dd>The low-energy crystal structures (minima) that Day and co-workers&rsquo; computational search found for one small rigid molecule. {n_mol} molecules here.</dd>
-<dt>Sampler</dt><dd>A model that proposes crystals. Each makes 500 draws per molecule; every draw is relaxed in one force field (FF). MXtalGFlow is ours.</dd>
-<dt>Mode</dt><dd>One distinct low-energy structure: Day&rsquo;s minima merged when they are the same crystal (Figure 1).</dd>
-<dt>Recall</dt><dd>Share of Day&rsquo;s modes that at least one relaxed draw matches; of the 10 most stable modes, or of all of them.</dd>
-<dt>Low in energy</dt><dd>Within 8 kJ/mol of Day&rsquo;s lowest minimum: modes on Day&rsquo;s energies, draws in our FF.</dd>
+<dt>Day landscapes</dt><dd>Predicted low-energy crystal structures of 1,007 rigid organic molecules (C, H, N, O and F, no rotatable bonds, up to {n_day} heavy
+atoms), from quasi-random search in the 26 most common space groups with one molecule in the asymmetric unit (Taylor, Butler and Day, Faraday Discuss. 2025).</dd>
+<dt>Our subset</dt><dd>{len(mols_all)} molecules with at most 8 heavy atoms and 20 to 500 structures within 8 kJ/mol of the lowest; {n_mol} can be scored ({min(heavy)} to {max(heavy)}
+heavy atoms, Table A1).</dd>
 </dl>""",
         '<h2>What counts as a match</h2>',
         blk(f_method, 'Modes, and the tolerance fitted for each molecule.',
-            'A: a toy landscape. B: the fit for one molecule. Each point compares one structure with one Day minimum in two ways: across, '
+            'A: a toy landscape. A mode is one distinct low-energy structure: Day&rsquo;s minima merged when closer than the tolerance, the lowest of them within 8 kJ/mol '
+            'of the landscape&rsquo;s lowest. B: how the tolerance is set, for one molecule. Each point compares one structure with one Day minimum in two ways: across, '
             'the distance between their radial distribution functions (RDF); up, how many molecules of a 20-molecule cluster COMPACK can overlay '
-            '(30%, 30&deg;). COMPACK decides what is the same crystal; the RDF distance is fast enough for every draw and every minimum. C: '
-            'the fitted probability of a COMPACK match. A molecule&rsquo;s tolerance is the largest RDF distance where it is still 0.9: '
-            f'{min(tols):.3f} to {max(tols):.3f}, from {min(pairs)} to {max(pairs)} comparisons each (Figure A1). Of all these pairs COMPACK matches {rate(-1, 1):.0f}% within one '
-            f'tolerance, {rate(1, 2):.0f}% between one and two, {rate(3, 1e9):.0f}% beyond three.'),
+            '(30%, 30&deg;). COMPACK decides what is the same crystal; the RDF distance is fast enough for every draw and every minimum. C: the calibration '
+            'curve of the same molecule; points: share matched in bins of equal count. The tolerance is the largest RDF distance where the fitted probability of a COMPACK match is still 0.9. '
+            f'Fitted per molecule: {min(tols):.3f} to {max(tols):.3f}, {min(pairs)} to {max(pairs)} comparisons each (Figure A1).'),
         '<h2>Samplers and their draws</h2>',
-        tab(t_smp, 'Samplers.', f'{asked}; the P1-cell samplers were given 2, 4 or 8 molecules per cell. Molecules scored: of the {n_mol} that can be. Energy: per '
-            'molecule, above Day&rsquo;s lowest minimum, in our FF, which is also the energy MXtalGFlow learned from. Not scored: Clari-H (draws pending), OXtal (its clusters have no unit cell).'),
+        tab(t_smp, 'Samplers.', f'{asked}; the P1-cell samplers were given 2, 4 or 8 molecules per cell. Molecules scored: of the {n_mol} that can be. Raw energy: of the '
+            'draws before relaxation, per molecule, above Day&rsquo;s lowest minimum; taken for each molecule, then averaged over molecules. In our force field (FF), which is also the energy MXtalGFlow learned from. Not scored: Clari-H (draws pending), OXtal (its clusters have no unit cell).'),
         blk(f_energy, 'Energy of the draws, raw and relaxed.', f'All molecules pooled{" (" + fewer + ")" if fewer else ""}. Box: middle half of the draws; line: median; whiskers: '
             '5th to 95th percentile. Raw: after the drawn molecule is replaced by Day&rsquo;s rigid molecule, before relaxation. A is on a log scale.'),
         blk(f_draws, 'What the draws are, and what they relax to.', f'{mean}; bars: 95% t-interval over molecules. A: raw draws with heavy atoms of neighbouring molecules '
-            'closer than 75% of their van der Waals distance. B: limit 500 steps. C: converged, no clash, within 8 kJ/mol of Day&rsquo;s lowest minimum; repeats of one structure all count. '
-            'D: within the tolerance of any Day minimum. E: how many different structures there are among the draws in C.'),
+            'closer than 75% of their van der Waals distance. B: optimiser steps until the largest force on a molecule or the cell falls below 1.93 kJ/mol per &Aring; or radian, median draw; the energy may still be creeping down, and 500 steps is the limit. C: converged, no clash, within 8 kJ/mol of Day&rsquo;s lowest minimum; repeats of one structure all count. '
+            'D: within the tolerance of any Day minimum. E: the draws in C with repeats removed: draws within one tolerance of each other count once.'),
         '<h2>Coverage of the low-energy landscape</h2>',
-        blk(f_recall, 'Coverage against draws, relaxation and energy evaluations.', f'{mean}. A to C: recall of the 10 modes Day ranks most stable. D to F: different '
-            'low-energy structures among the draws, whether Day lists them or not. Energy evaluations: one per relaxation step, over all draws; the cost of '
-            'drawing and training is not included.'),
-        blk(f_outcome, 'Recall by energy, and where the draws end.', f'{mean}; 500 draws. A: recall of all modes up to a given energy; at 0, how often Day&rsquo;s most stable '
-            'structure is found. B: every draw, in one of five outcomes. Compared with Day&rsquo;s minima up to 10 kJ/mol. ' + sample),
+        blk(f_recall, 'Coverage against draws, relaxation and energy evaluations.', f'{mean}. A to C, overlap with Day&rsquo;s landscape: at each of Day&rsquo;s low-energy modes, the '
+            'density of draws divided by the density of modes, capped at 1; averaged over the modes, and given as a percentage of what 500 random picks from Day&rsquo;s own '
+            'list score on that molecule (Appendix A). A molecule with many modes is therefore not marked down for having them. D to F, recall: share of the 10 modes Day ranks most '
+            'stable that at least one draw matches. Energy evaluations: one per relaxation step, over all draws; the cost of drawing and training is not included.'),
+        blk(f_outcome, 'Overlap by energy, and where the draws end.', f'{mean}; 500 draws. A: the overlap of Figure 4 taken over the modes in each 1 kJ/mol bin of energy. B: every draw, in one of five outcomes, against Day&rsquo;s minima up to 10 kJ/mol. ' + sample),
         blk(f_steps, 'Recall against relaxation steps, by number of draws.', f'{mean}. Markers: the depths stored (0, 10, 30, 100, 300, 500 steps).'),
         '<h2>Space groups</h2>',
         blk(f_sg, 'Space groups of the samplers and of Day&rsquo;s low-energy modes.', f'{mean}. {asked}. As drawn: the group asked for (MXtalGFlow, random) or the '
-            'symmetry found in the draw (the others); after relaxation: the symmetry found (spglib, 0.5 &Aring;). Bold: overlap with Day&rsquo;s distribution for the same '
-            'molecule, 100 when identical.'),
-        blk(f_split, 'Recall by sampler, and inside and outside the four space groups.', f'{mean}; 500 draws; bars: 95% t-interval over molecules. B: difference to MXtalGFlow on the '
+            'symmetry found in the draw (the others); after relaxation: the symmetry found (spglib, 0.5 &Aring;). Bold, overlap with Day: for each space group take the smaller of the sampler&rsquo;s share and '
+            'Day&rsquo;s share, and add these up; 100% when the two distributions are identical. Per molecule, then averaged.'),
+        blk(f_split, 'Overlap with Day&rsquo;s landscape, and inside and outside four space groups.', f'{mean}; 500 draws; bars: 95% t-interval over molecules. B: difference to MXtalGFlow on the '
             f'same molecules. C and D: a molecule has {np.mean(n_modes):.0f} modes on average, '
             f'{np.mean([num(r["modes_inside"]) for r in rec if r["sampler"] == OURS]):.0f} of them in {SG4}, the only groups MXtalGFlow, SALA and random (four groups) were run in.'),
-                blk(f_mol, 'Recall per molecule and sampler.', '500 draws. Rows sorted by the mean of the left panel. Orange dot: trained on that molecule&rsquo;s crystal. SALA&rsquo;s '
+                blk(f_mol, 'Overlap and recall per molecule and sampler.', '500 draws. Rows sorted by the mean of the left panel. Orange dot: trained on that molecule&rsquo;s crystal. SALA&rsquo;s '
             f'training set is not public, so it has no dots; MXtalGFlow was trained on none of these molecules. Landscapes hold {min(n_modes)} to {max(n_modes)} modes.'),
         '<h2 class="pb">Structure maps</h2>']
     for m, (f, nw) in maps:
-        parts.append(blk(f, f'Structure map of {m}.', f'Similar structures lie close together (UMAP of RDFs). A: the {nw} Day minima that belong to low-energy modes, '
-                         'darker where denser; below, the same minima by energy. B and C: those minima as outlines, a sampler&rsquo;s raw and relaxed draws as colour. '
-                         'Circles in C: Day&rsquo;s 10 most stable modes, filled when a draw matches. D: relaxed draws by energy above Day&rsquo;s lowest minimum. '
-                         'Colours in our FF; the modes were chosen on Day&rsquo;s energies.'))
+        parts.append(blk(f, f'Structure map of {m}.', f'Each point is one structure; similar structures lie close together (UMAP of RDFs). A: the {nw} Day minima that '
+                         'belong to low-energy modes. B: raw draws. C: the same draws relaxed. Outline: where Day&rsquo;s minima lie. Colour: energy in our FF, lowest on top. '
+                         'Bold: overlap with Day&rsquo;s landscape (Figure 4).'))
     parts += ['<h2>Appendix A: definitions</h2>', f"""<dl>
 <dt>Our FF</dt><dd>Force field for all relaxation and scoring here (exp-6, parameter set tuned_v2). Buckingham pairs A&nbsp;e<sup>&minus;Br</sup>
 &minus; C/r<sup>6</sup> on FIT atom types (switched off over 9&ndash;10 &Aring;, with a long-range dispersion tail)
@@ -922,6 +919,8 @@ dispersion); the source of the energies our FF was fitted to.</dd>
 <dt>Mode</dt><dd>Day&rsquo;s minima relaxed in our FF and merged at the tolerance (complete linkage). A mode counts, and is low in energy, when its
 lowest FIT+DMA energy and its lowest &Delta;-ML energy, possibly of two different members, are both within 8 kJ/mol of the landscape&rsquo;s lowest (FIT+DMA alone where
 &Delta;-ML does not cover it). Modes are ranked by &Delta;-ML energy, or FIT+DMA where there is none. Only Day&rsquo;s minima up to 10 kJ/mol are used.</dd>
+<dt>Overlap</dt><dd>K modes (i, j), N draws (y), d the RDF distance between two of them in tolerances, and k(d) = e<sup>&minus;d&sup2;/2w&sup2;</sup>, w = 0.5:""" + OVERLAP + f"""p corrects
+for crowding; the denominator, the same average for 500 random picks from the modes, corrects for the number of modes. A clashing draw adds nothing but counts in N. Other widths: Figure A3.</dd>
 <dt>Recall</dt><dd>Share of a set of modes matched by at least one draw. A draw matches a mode when it is within the tolerance of one of the mode&rsquo;s minima and does not clash. For n draws: the expected value over which n of the 500 are taken.</dd>
 <dt>Clash</dt><dd>Two heavy atoms of neighbouring molecules closer than 75% of the sum of their van der Waals radii.</dd>
 <dt>Low in energy (draws)</dt><dd>Converged, no clash, and within 8 kJ/mol of Day&rsquo;s lowest minimum in our FF.</dd>
@@ -929,10 +928,11 @@ lowest FIT+DMA energy and its lowest &Delta;-ML energy, possibly of two differen
 by more than a tolerance, which guarantees an RDF distance above one tolerance; COMPACK may still call some of them the same crystal.</dd>
 <dt>Inside / outside</dt><dd>A mode is inside the four groups when Day lists one of its minima in {SG4}.</dd>
 </dl>"""]
-    fig_n, tab_n = iter(['A1', 'A2']), iter(['A1', 'A2'])
+    fig_n, tab_n = iter(['A1', 'A2', 'A3']), iter(['A1', 'A2'])
     parts += [tab(t_mol, 'Molecules left out.', 'Of the 38 in the set.'), '<h2 class="pb">Appendix B: per molecule</h2>',
               blk(f_fits, 'The tolerance fit of every molecule.', 'As Figure 1B; smallest tolerance first, the value beside the name. Blue: COMPACK match (15 or more of 20); orange: no match.'),
               blk(f_grid, 'Recall against draws, per molecule.', 'Title: molecule and its number of modes; fewest modes first. Fully relaxed draws.'),
+              blk(f_width, 'Overlap against the width of the kernel.', f'{mean}; 500 relaxed draws. Dashed: the width used in the report.'),
               tab(t_size, 'Modes and tolerance per molecule.', f'{len(size)} molecules, fewest modes first.')]
     hp = os.path.join(a.out, 'report.html')
     with open(hp, 'w', encoding='utf-8') as fh:
