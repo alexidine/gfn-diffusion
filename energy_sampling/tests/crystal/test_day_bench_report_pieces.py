@@ -41,7 +41,7 @@ def _scores(path, folder, labels, shift=0.0):
 
 
 def test_merge_back_adds_samplers_and_keeps_the_old_file(tmp_path):
-    from eval.day_bench.relax_score_cluster.merge_back import TAG, bring
+    from eval.day_bench.relax_score_cluster.merge_back import FIRST, TAG, bring
     run, job = tmp_path / 'run', tmp_path / 'job'
     (run / 'abc' / 'mcf_refined').mkdir(parents=True)
     (run / 'abc' / 'mcf_refined' / 'refine_exp6_tuned.csv').write_text('local')
@@ -54,13 +54,16 @@ def test_merge_back_adds_samplers_and_keeps_the_old_file(tmp_path):
         tar.add(job / 'abc', 'abc')
     r = run.as_posix()
     assert 'merged' in bring(str(tmp_path / 'abc.tar.gz'), r)
-    z = np.load(run / 'abc' / 'score_all.npz')
+    with np.load(run / 'abc' / 'score_all.npz') as f:
+        z = dict(f)
     assert z['label'].tolist() == ['long_ctl', 'random', 'mcf', 'sala']
     assert z['D'][2, 0] == 100 and z['path'][3] == f'{r}/abc/sala_refined/depth_0/1.extxyz'
     assert (run / 'abc' / 'mcf_refined' / 'refine_exp6_tuned.csv').read_text() == 'local'
     assert (run / 'abc' / 'sala_refined' / 'refine_exp6_tuned.csv').read_text() == 'cluster'
-    assert np.load(run / 'abc' / 'score_history' / TAG)['label'].tolist() == ['long_ctl', 'random']
+    assert np.load(run / 'abc' / 'score_history' / TAG.format(FIRST))['label'].tolist() == ['long_ctl', 'random']
     assert 'already merged' in bring(str(tmp_path / 'abc.tar.gz'), r)
+    assert 'merged' in bring(str(tmp_path / 'abc.tar.gz'), r, tag='again')  # another batch of results
+    assert np.load(run / 'abc' / 'score_all.npz')['label'].tolist() == ['long_ctl', 'random', 'mcf', 'sala']
 
 
 def test_space_group_move_classes():

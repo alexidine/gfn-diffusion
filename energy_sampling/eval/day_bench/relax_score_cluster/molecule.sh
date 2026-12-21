@@ -1,10 +1,12 @@
 #!/bin/bash
 # One molecule of run.sbatch, inside the container: molecule.sh MOL WORK DRAWS JOBDIR
 # SMOKE=1: first compare 24 relaxed draws with the local run's energies. Nothing is deleted: JOBDIR is new per job and a
-# failed attempt's folder is renamed.
+# failed attempt's folder is renamed. Environment: SAMPLERS, the samplers to relax (default the four of run.sbatch); SCORE, the
+# relaxed samplers to score (default Clari-M from inputs.tar and SAMPLERS); INPUTS, the inputs archive.
 MOL=${1:?}; WORK=${2:?}; DRAWS=${3:?}; RUN=${4:?}
+INPUTS=${INPUTS:-${WORK}/inputs.tar}; SAMPLERS=${SAMPLERS:-crystaf mcf packora sala}; SCORE=${SCORE:-clari-m ${SAMPLERS}}
 D=${RUN}/${MOL}; L=${D}/logs; OUT=${WORK}/results
-declare -A SRC=([crystaf]=crystaf [mcf]=molcrystalflow [packora]=packora [sala]=sala)
+declare -A SRC=([crystaf]=crystaf [mcf]=molcrystalflow [packora]=packora [sala]=sala [clari-h]=clari [clari-m]=clari)
 REFINE="--depths 0,10,30,100,300,500 --energy exp6_tuned --f_tol 1.93 --device cpu"
 CSV=refine_exp6_tuned.csv
 say() { echo "[$(date '+%H:%M:%S')] ${MOL} $*"; }
@@ -16,7 +18,7 @@ python -c "import ase, networkx, spglib, torch, rdkit; print('ase', ase.__versio
     || fail "a python package is missing"
 [ -e ${D} ] && fail "${D} already exists"
 mkdir -p ${RUN}
-tar -xf ${WORK}/inputs.tar -C ${RUN} ${MOL} || fail "inputs.tar has no ${MOL}"
+tar -xf ${INPUTS} -C ${RUN} ${MOL} || fail "${INPUTS} has no ${MOL}"
 mkdir -p ${L}
 CONF=saved:${D}/reference.json
 
@@ -44,7 +46,7 @@ relax() {  # $1 sampler; two attempts (the optimiser died twice with a segfault 
         sala) python -m eval.day_bench.conformer_fit $R ${D}/$s ${D}/conformer.xyz ;;
         mcf) python -m eval.day_bench.protocol_p1gen collect mcf $(mcf_raw) ${D}/$s ;;
         crystaf) python -m eval.day_bench.protocol_p1gen collect clari $R/z2,$R/z4,$R/z8 ${D}/$s ;;
-        packora) python -m eval.day_bench.protocol_p1gen collect clari $R/z2/cifs,$R/z4/cifs,$R/z8/cifs ${D}/$s ;;
+        packora|clari-h|clari-m) python -m eval.day_bench.protocol_p1gen collect clari $R/z2/cifs,$R/z4/cifs,$R/z8/cifs ${D}/$s ;;
     esac > ${L}/collect_$s.log 2>&1 || { say "$s: collecting the raw draws failed: $(tail -1 ${L}/collect_$s.log)"; return 1; }
     for try in 1 2; do
         python -m eval.day_bench.protocol_refine ${D}/$s ${D}/${s}_refined ${MOL^^} ${CONF} ${REFINE} > ${L}/refine_${s}_$try.log 2>&1
@@ -55,13 +57,15 @@ relax() {  # $1 sampler; two attempts (the optimiser died twice with a segfault 
     done
     return 1
 }
-for s in crystaf mcf packora sala; do relax $s & done; wait
+given=" $(cd ${D} && ls -d *_refined 2>/dev/null | tr '\n' ' ') "   # relaxed before, from the inputs: not sent back
+for s in ${SAMPLERS}; do relax $s & done; wait
 
 src=""; missing=""; pack=""
-for s in clari-m crystaf mcf packora sala; do
+for s in ${SCORE}; do
     if [ "$(nrows ${D}/${s}_refined/${CSV})" -ge 1 ]; then
-        src="$src $s=${D}/${s}_refined"; [ $s != clari-m ] && pack="$pack ${MOL}/${s}_refined"
-    elif [ $s != clari-m ]; then missing="$missing $s"; fi
+        src="$src $s=${D}/${s}_refined"
+        case "$given" in *" ${s}_refined "*) ;; *) pack="$pack ${MOL}/${s}_refined" ;; esac
+    else case " ${SAMPLERS} " in *" $s "*) missing="$missing $s" ;; esac; fi
 done
 [ -n "$src" ] || fail "nothing relaxed"
 export OMP_NUM_THREADS=8 MKL_NUM_THREADS=8
