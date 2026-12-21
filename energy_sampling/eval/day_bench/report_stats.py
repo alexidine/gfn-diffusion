@@ -9,6 +9,9 @@ Definitions, per molecule with K modes and per sampler
   correlation -0.14 for our sampler against -0.74 for the share of modes found).
 - W: exact 1-Wasserstein distance on RDF distances between the draws (equal weights) and Day's minima that belong to
   modes, in tolerances; ``w`` weighs the minima equally, ``w_boltzmann`` by exp(-E / kT) at 300 K on Day's energies.
+- overlap: overlap of the two smoothed densities in RDF space, sum of min(p, q) in %. p and q are Gaussian kernel densities (width
+  ``WIDTH`` = 1 tolerance) of Day's minima that belong to modes and of the relaxed draws; averaging min(1, q/p) over the minima
+  estimates it, so only draw-to-minimum and minimum-to-minimum distances are needed.
 - mean_energy: relaxed draws' mean energy above the molecule's lowest Day minimum, both in our FF (kJ/mol per molecule).
 - distinct: exp(entropy) of the relaxed draws over their nearest Day minimum, an effective number of different structures.
 - unmatched: relaxed, converged, clash-free draws farther than ``FAR`` tolerances from EVERY Day minimum; unmatched_low
@@ -36,6 +39,7 @@ from eval.day_bench.protocol_random import DAY_GROUPS, csd_frequencies
 GROUPS = (2, 14, 19, 61)
 DEPTHS = (0, 10, 30, 100, 300, 500)
 COUNTS = (1, 2, 5, 10, 15, 20, 30, 40, 50, 60, 70, 80, 90, 100)
+WIDTH = 1.0
 N_REF, N_WEIGHT, FAR, CLASH, WINDOW, KT_MODEL, F_TOL = 100, 60, 3.0, 0.75, 8.0, 2.5, 1.93
 
 
@@ -86,6 +90,13 @@ def wasserstein(D, b=None):
     return float(ot.emd2(a, b, D.astype(float), numItermax=1_000_000))
 
 
+def overlap(D, R, width=WIDTH):
+    """overlap (%) of the smoothed densities of draws and minima, from distances ``D`` [draws, minima] and ``R`` [minima,
+    minima] in tolerances"""
+    k = lambda x: np.exp(-x ** 2 / (2 * width ** 2)).mean(0)  # noqa: E731
+    return 100 * float(np.minimum(1.0, k(D) / k(R)).mean())
+
+
 def read(p):
     with open(p, encoding='utf-8') as fh:
         return list(csv.DictReader(fh))
@@ -110,6 +121,7 @@ def main():
         inside = pr.modes_inside(z, of, GROUPS)[win]
         member = win[of]
         e_day = np.where(np.isfinite(z['ref_corrected_rel']), z['ref_corrected_rel'], z['ref_fitdma_rel'])[member]
+        R = np.maximum(z['D_ref'], z['D_ref'].T)[np.ix_(member, member)] / tol
         lowest = z['ref_e'].min()
         for g, x in zip(z['ref_sg'], softmax(-(z['ref_e'] - lowest) / KT_MODEL)):
             mass.setdefault(int(g), {}).setdefault(m, []).append(float(x))
@@ -136,6 +148,7 @@ def main():
             stats.append(dict(
                 molecule=m, sampler=name, trained=trained.get((m, name), ''), draws=len(rows), modes=int(win.sum()),
                 score=score(F, N_REF), w=wasserstein(D[500][:, member]) / tol, w_raw=wasserstein(D[0][:, member]) / tol,
+                overlap=overlap(D[500][:, member] / tol, R),
                 w_boltzmann=wasserstein(D[500][:, member], np.exp(-(e_day - e_day.min()) / pr.KT)) / tol,
                 mean_energy=e.mean(), median_energy=np.median(e), lattice_energy=e.mean() + lowest,
                 raw_lattice_energy=np.median([float(r['e_0']) for r in rows if r['e_0']]), day_lowest=lowest, found=F.any(0).sum(), distinct=np.exp(-(p * np.log(p)).sum()),

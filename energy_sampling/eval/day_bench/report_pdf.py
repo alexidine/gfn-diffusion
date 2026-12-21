@@ -364,44 +364,43 @@ def fig_toy(out):
 
 
 def fig_size(out, size, stats, reach, samplers):
-    """per molecule, against its number of modes: modes found (count and share), coverage score, Wasserstein distance"""
+    """per molecule, against its number of modes: modes found (count and share), coverage score, density overlap,
+    Wasserstein distance"""
     plt = mpl()
-    fig, axes = plt.subplots(2, 2, figsize=(7.0, 4.9))
+    fig, axes = plt.subplots(2, 3, figsize=(7.0, 4.5))
+    axes[1, 2].set_visible(False)
     ax = axes[0, 0]
     k = np.geomspace(15, 600, 60)
-    ax.plot(k, k, color='#999999', lw=0.8, ls=':')
     ax.plot(k, ideal(500, k), color='#999999', lw=0.9, ls='--')
-    ax.text(19, 33, 'all modes', fontsize=7, color='#777777', rotation=36, ha='left', va='bottom')
-    ax.text(570, 250, '500 ideal\ndraws', fontsize=7, color='#777777', ha='right', va='top')
+    ax.text(72, 97, '500 ideal\ndraws', fontsize=7, color='#777777', ha='right', va='top')
     for s in samplers:
         pts = [(num(r['modes']), num(r['found'])) for r in stats if r['sampler'] == s]
-        ax.scatter(*zip(*pts), s=15, marker=STYLE[s][1], color=STYLE[s][0], lw=0, alpha=0.9)
-    ax.set_yscale('log')
-    ax.set_yticks([5, 10, 20, 50, 100, 200, 500])
-    ax.set_yticklabels(['5', '10', '20', '50', '100', '200', '500'])
-    ax.set_ylim(2, 600)
+        ax.scatter(*zip(*pts), s=13, marker=STYLE[s][1], color=STYLE[s][0], lw=0, alpha=0.9)
+    ax.set_ylim(0, 100)
     ax.set_xlabel('modes of the molecule')
     ax.set_ylabel('modes found, 500 draws (count)')
     K = {r['molecule']: num(r['modes']) for r in size}
     for ax, rows, col, lab, hi in ((axes[0, 1], reach, 'reach', 'modes found, 500 draws (%)', 100),
-                                   (axes[1, 0], stats, 'score', f'coverage score, {N_REF} draws (%)', 100),
-                                   (axes[1, 1], stats, 'w', 'distance to Day\'s minima, W (tolerances)', None)):
+                                   (axes[0, 2], stats, 'score', f'coverage score, {N_REF} draws (%)', 100),
+                                   (axes[1, 0], stats, 'overlap', 'density overlap (%)', 100),
+                                   (axes[1, 1], stats, 'w', 'distance W (tolerances)', None)):
         for s in samplers:
             pts = [(K[r['molecule']], num(r[col])) for r in rows if r['sampler'] == s and r['molecule'] in K]
-            ax.scatter(*zip(*pts), s=15, marker=STYLE[s][1], color=STYLE[s][0], lw=0, alpha=0.9)
+            ax.scatter(*zip(*pts), s=13, marker=STYLE[s][1], color=STYLE[s][0], lw=0, alpha=0.9)
         ax.set_xlabel('modes of the molecule')
         ax.set_ylabel(lab)
         ax.set_ylim(0, hi)
     for ax in axes.flat:
         ax.set_xscale('log')
         ax.set_xlim(15, 600)
-        ax.set_xticks([20, 50, 100, 200, 500])
-        ax.set_xticklabels(['20', '50', '100', '200', '500'])
+        ax.set_xticks([20, 100, 500])
+        ax.set_xticklabels(['20', '100', '500'])
         ax.minorticks_off()
         ax.grid(True)
         ax.set_axisbelow(True)
     fig.tight_layout()
-    legend_below(fig, plt, samplers)
+    hs = [plt.Line2D([], [], ls='', marker=STYLE[s][1], color=STYLE[s][0], ms=5, label=SHORT.get(s, s)) for s in samplers]
+    fig.legend(handles=hs, loc='center', bbox_to_anchor=(0.85, 0.27), fontsize=8, title='one point per molecule', title_fontsize=7.5)
     return save(fig, out, 'fig_size.svg')
 
 
@@ -754,6 +753,10 @@ def equations():
             msum(gp) + mi('b') + paren(gp) + sup(mi('e'), L(gp) + minus + Lbar(gp))))),
         day=math(mrow(p('Day'), eq, frac(msum(mi('i') + mo('&isin;') + mi('g')) + boltz, msum(mi('i')) + boltz), comma, gap,
                       mi('k', 'T'), eq, '<mn>2.5</mn><mtext>&nbsp;kJ/mol</mtext>')),
+        overlap=math(mrow(mi('overlap'), eq, mo('&int;'), mi('min'), paren(mi('p') + comma + mi('q')), '<mspace width="0.2em"/>', mi('d', 'x'),
+                          mo('&asymp;'), frac(one, mi('M')), msum(mi('j')), mi('min'),
+                          mrow('<mo>(</mo>', one, comma, frac(mi('q') + paren(msub(mi('x'), mi('j'))), mi('p') + paren(msub(mi('x'), mi('j')))),
+                               '<mo>)</mo>'))),
         w=math(mrow(mi('W'), eq, f'<munder><mi mathvariant="normal">min</mi>{mrow(mi("T"))}</munder>', msum(mi('i') + comma + mi('j')),
                     msub(mi('T'), mi('i', 'j')), msub(mi('d'), mi('i', 'j')), comma, gap, msum(mi('j')), msub(mi('T'), mi('i', 'j')), eq,
                     frac(one, mi('N')), comma, gap, msum(mi('i')), msub(mi('T'), mi('i', 'j')), eq, frac(one, mi('M')))))
@@ -1017,12 +1020,15 @@ table.smp { font-size: 8pt; } table.smp th, table.smp td { padding-left: 4pt; pa
             'effective number of different Day minima the relaxed draws are nearest to. Coverage score: Figure 2. Whatever a '
             'sampler draws, its draws are relaxed with Day&rsquo;s rigid conformer.'),
         '<h2>Coverage</h2>',
-        blk(f_size, 'Four measures of coverage against landscape size.', f'One point per sampler and molecule ({n_mol} molecules, '
-            f'{min(n_modes)} to {max(n_modes)} modes). A: number of modes found; dotted, all of them; dashed, what 500 draws of an '
+        blk(f_size, 'Five measures of coverage against landscape size.', f'One point per sampler and molecule ({n_mol} molecules, '
+            f'{min(n_modes)} to {max(n_modes)} modes). A: number of modes found; dashed, what 500 draws of an '
             'ideal sampler find. B: share of modes found, which falls with landscape size for every sampler. C: coverage score, the '
             f'modes found against the target of {N_REF} ideal draws, each landing on one of the K modes with equal chance (a draw '
             'counts for its nearest mode only):' + EQ['score']
-            + 'D: Wasserstein distance W in RDF space between all 500 relaxed draws of a molecule and all its Day minima that belong '
+            + 'D: overlap of two smoothed densities in RDF space, with no matching threshold and no count of modes: p of the Day minima '
+            'that belong to modes, q of the relaxed draws, both with a Gaussian kernel of one tolerance:' + EQ['overlap']
+            + f'averaged over the M minima j; 500 draws taken from Day&rsquo;s own minima score about 88%. '
+            'E: Wasserstein distance W in RDF space between all 500 relaxed draws of a molecule and all its Day minima that belong '
             'to modes; no matching threshold (equation under Figure {wfig}).'),
         blk(f_axes, 'Coverage against draws, relaxation steps and energy calls.', f'Mean over {n_mol} molecules. Top, share of '
             'modes found: A, against draws, each relaxed for up to 500 steps; B, against relaxation steps, all 500 draws; C, '
@@ -1122,6 +1128,8 @@ lowest minimum lies within 8 kJ/mol of the landscape minimum under FIT+DMA and u
 van der Waals overlap.</dd>
 <dt>Coverage score</dt><dd>Modes found by n draws (expected over which n of the draws are taken) divided by the number 100 draws of
 an ideal sampler find, each landing on one of the K modes with equal chance. n = 100 unless stated.</dd>
+<dt>Density overlap</dt><dd>Shared area of the smoothed RDF-space densities of the relaxed draws and of the Day minima that belong
+to modes (Gaussian kernel, one tolerance). 100% = identical densities.</dd>
 <dt>W</dt><dd>Wasserstein distance between the draws and the Day minima that belong to modes, on RDF distances, in
 tolerances.</dd>
 <dt>Inside / outside</dt><dd>A mode is inside the four groups when Day lists one of its minima in {SG4}.</dd>

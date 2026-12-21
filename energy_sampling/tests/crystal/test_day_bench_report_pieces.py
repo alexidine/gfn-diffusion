@@ -90,7 +90,7 @@ def test_toy_figure_shows_what_its_caption_says():
 
 
 def test_coverage_score_is_one_for_the_ideal_sampler_and_never_counts_a_draw_twice():
-    from eval.day_bench.report_stats import allocate, nearest_only, score, wasserstein
+    from eval.day_bench.report_stats import allocate, nearest_only, overlap, score, wasserstein
     rng = np.random.default_rng(0)
     K = 40
     ideal = np.eye(K, dtype=bool)[rng.integers(K, size=20000)]
@@ -106,6 +106,10 @@ def test_coverage_score_is_one_for_the_ideal_sampler_and_never_counts_a_draw_twi
     both = np.array([[True, True], [False, True]])  # minima 0 and 1 make mode 0, minimum 2 mode 1
     assert nearest_only(both, z, [{'file': 'x'}, {'file': 'y'}], 'a', 500, np.array([0, 0, 1])).tolist() == [
         [True, False], [False, True]]
+    R = np.array([[0.0, 30.0], [30.0, 0.0]])  # two well separated minima
+    assert overlap(R, R) == pytest.approx(100)
+    assert overlap(R[:1], R) == pytest.approx(50)  # all draws on one of the two
+    assert overlap(R + 50, R) == pytest.approx(0)
     assert allocate([0.5, 0.3, 0.2], 7).sum() == 7
     assert wasserstein(np.array([[0.0, 2.0], [2.0, 0.0]])) == pytest.approx(0.0)
     assert wasserstein(np.array([[0.0, 2.0], [0.0, 2.0]])) == pytest.approx(1.0)
