@@ -141,13 +141,15 @@ FD_OPEN_EPS = 1e-6
 PACKING_COEFF_WINDOW = (0.55, 0.95)
 
 
-def density_penalty(packing_coeff, turnover = 1):
+def density_penalty(packing_coeff, turnover = 1, lo=None):
     """
     draw crystals into the physically reasonable region
     :param packing_coeff:
+    :param lo: packing coefficient below which the loose side is penalised; None = PACKING_COEFF_WINDOW's lower end
     :return:
     """
-    lo, hi = PACKING_COEFF_WINDOW
+    lo = PACKING_COEFF_WINDOW[0] if lo is None else lo
+    hi = PACKING_COEFF_WINDOW[1]
     cp = packing_coeff.clamp_min(1e-6)          # numerical guard only, NOT a gradient cap
     u = F.relu(np.log(lo) - torch.log(cp))      # >0 when too loose; 0 in the physical region
     # quadratic onset, linear tail: C1 at u == turnover
@@ -320,6 +322,7 @@ class MolecularCrystal(BaseSet):
                  min_temperature: float = 0.01,
                  density_coeff: float = 0,
                  density_reference_temperature: Optional[float] = None,
+                 density_wall_start: Optional[float] = None,
                  temperature: float = 1.0,
                  temperature_conditioning: bool = False,
                  lj_coeff: float = 1.0,
@@ -485,6 +488,13 @@ class MolecularCrystal(BaseSet):
                              f'got {density_reference_temperature!r}')
         self.density_reference_temperature = (None if density_reference_temperature is None
                                               else float(density_reference_temperature))
+        # packing coefficient below which the density wall acts; None = PACKING_COEFF_WINDOW's lower end
+        if density_wall_start is not None and not (
+                isinstance(density_wall_start, (int, float)) and not isinstance(density_wall_start, bool)
+                and 0 < density_wall_start < PACKING_COEFF_WINDOW[1]):
+            raise ValueError(f'energy_config.density_wall_start must be a packing coefficient in '
+                             f'(0, {PACKING_COEFF_WINDOW[1]}) or null, got {density_wall_start!r}')
+        self.density_wall_start = None if density_wall_start is None else float(density_wall_start)
         self.internal_oom_recovery = internal_oom_recovery
         self.analyze_kwargs = effective_analyze_kwargs(energy_function, analyze_kwargs)   # yaml nests dicts as Namespaces
         # the exp6 route: the typed exp-6 field's options reach analyze as its exp6_* keywords, and so every identity
@@ -1496,7 +1506,7 @@ class MolecularCrystal(BaseSet):
         # physical mol_energy to read, so it must not enter this block. Without the
         # second clause it would walk straight into density_penalty(packing_coeff).
         if self.is_crystal and not self.latent_energy:
-            density_energy = density_penalty(crystal_batch.packing_coeff)
+            density_energy = density_penalty(crystal_batch.packing_coeff, lo=self.density_wall_start)
             self.assert_lj_coeff_stamped(crystal_batch)
             mol_energy = getattr(crystal_batch, self.energy_function)
             if self.energy_function not in PER_MOLECULE_ENERGY_FUNCTIONS:   # exp6: already per molecule, kJ/mol

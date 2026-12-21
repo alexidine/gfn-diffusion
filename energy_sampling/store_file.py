@@ -87,11 +87,11 @@ def pack(layout, s, sg):
 def row_terms(ef, E, packing, log_ref, mol_volume):
     """[n, 4] float32, the MolecularCrystal.STORE_TERM_KEYS columns of stored chart rows (density wall, PV term, the
     bounding plus reduction penalties in nats, the log reference), as generator_energy composes them for a crystal
-    built from the chart point: density_penalty(packing); pressure x V / (sym_mult Z') = pressure x mol_volume /
+    built from the chart point: density_penalty(packing) from ef.density_wall_start; pressure x V / (sym_mult Z') = pressure x mol_volume /
     packing at Z' = 1; penalties 0 (a chart point is a reduced cell and a stored row has no raw latent); log_ref."""
     from energies.molecular_crystal import density_penalty
     packing = torch.as_tensor(packing, dtype=torch.float32).reshape(-1)
-    dens = density_penalty(packing)
+    dens = density_penalty(packing, lo=ef.density_wall_start)
     pv = float(ef.pressure) * PV_EN_CONV * ATM * torch.as_tensor(mol_volume, dtype=torch.float32) / packing
     return torch.stack([dens, pv, torch.zeros_like(dens), torch.as_tensor(log_ref, dtype=torch.float32)], 1)
 
