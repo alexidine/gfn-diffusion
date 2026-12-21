@@ -231,9 +231,9 @@ def fitted(rows):
 MATCH, MISS = '#0b7285', '#d9480f'
 
 
-def fig_method(out, cal, example='imazol', top=0.35, bins=12):
-    """A: the toy landscape; B: one molecule's COMPACK comparisons against RDF distance, with its tolerance; C: the
-    same molecule's calibration curve, the share of matches in equal-count bins of distance and the fit"""
+def fig_method(out, cal, example='imazol', top=0.35):
+    """A: the toy landscape; B: one molecule's COMPACK comparisons against RDF distance, with its tolerance;
+    beside it, the definition of the tolerance"""
     plt = mpl()
     fig = plt.figure(figsize=(7.0, 4.55))
     g = fig.add_gridspec(2, 2, height_ratios=[1.12, 1], hspace=0.36, wspace=0.3)
@@ -252,25 +252,16 @@ def fig_method(out, cal, example='imazol', top=0.35, bins=12):
     ax.set_ylabel('molecules overlaid\nby COMPACK, of 20')
     ax.set_xlabel(f'RDF distance, {example}')
     ax.legend(fontsize=7, loc='lower left', bbox_to_anchor=(0.0, 0.02), handletextpad=0.1, title='same crystal?', title_fontsize=7)
-    ax = fig.add_subplot(g[1, 1])
-    edge = np.quantile(d, np.linspace(0, 1, bins + 1))
-    of = np.clip(np.searchsorted(edge, d, side='right') - 1, 0, bins - 1)
-    ax.axvspan(0, tol, color='#e3f1f3', lw=0)
-    ax.step(np.r_[0, u], np.r_[p[0], p], where='post', color='#222222', lw=1.6, label='fit')
-    ax.plot([d[of == k].mean() for k in range(bins)], [(n[of == k] >= 15).mean() for k in range(bins)], 'o', ms=4.6, color=MATCH, mec='white',
-            mew=0.6, label='share matched')
-    ax.plot([0, tol], [0.9, 0.9], color='#777777', lw=0.8, ls='--')
-    ax.axvline(tol, color='#222222', lw=1.1)
-    ax.text(tol + 0.006, 1.06, f'tolerance {tol:.3f}', fontsize=7.5, va='center')
-    ax.set_ylim(0, 1.12)
-    ax.set_yticks([0, 0.5, 0.9])
-    ax.set_ylabel('probability of a match')
-    ax.set_xlabel(f'RDF distance, {example}')
-    ax.legend(fontsize=7, loc='upper right', bbox_to_anchor=(1.03, 0.92))
-    for ax in fig.axes[1:]:
-        ax.set_xlim(0, top)
-        ax.grid(True)
-        ax.set_axisbelow(True)
+    ax.set_xlim(0, top)
+    ax.grid(True)
+    ax.set_axisbelow(True)
+    tols = [num(r[0]['tolerance']) for r in cal.values()]
+    for y, head, body in (
+            (1.0, 'Tolerance', 'the RDF distance up to which the fit gives at least\n90% probability of a COMPACK match'),
+            (0.62, 'COMPACK match', 'at least 15 of 20 molecules overlaid, within 30%\nin distance and 30\u00b0 in angle'),
+            (0.24, 'Fitted for each molecule', f'{example}: {tol:.3f}; all molecules: {min(tols):.3f} to {max(tols):.3f}')):
+        ax.text(1.3, y, head, fontsize=8.5, fontweight='bold', va='top', transform=ax.transAxes)
+        ax.text(1.3, y - 0.11, body, fontsize=8, va='top', linespacing=1.35, transform=ax.transAxes)
     return save(fig, out, 'fig_method.svg')
 
 
@@ -704,8 +695,8 @@ OVERLAP = ('<div class="eq"><math display="block" xmlns="http://www.w3.org/1998/
 
 
 def raw_energies(interim, mols, samplers):
-    """{sampler: (mean, median)} of its raw draws' energy above Day's lowest minimum (kJ/mol per molecule), each taken per molecule and
-    then averaged over molecules"""
+    """{sampler: (mean, median)} of its raw draws' energy above Day's lowest minimum (kJ/mol per molecule), all molecules pooled, as in
+    fig_energy, so the median is the line in its raw panel"""
     out = {}
     for m in mols:
         lowest = np.load(os.path.join(interim, m, 'score_all.npz'))['ref_e'].min()
@@ -713,8 +704,8 @@ def raw_energies(interim, mols, samplers):
             p = os.path.join(interim, m, f'{k}_refined', 'refine_exp6_tuned.csv')
             if s in samplers and os.path.exists(p):
                 e = np.array([num(r['e_0']) for r in read(p) if r['e_0']]) - lowest
-                out.setdefault(s, []).append((e.mean(), np.median(e)))
-    return {s: np.mean(v, 0) for s, v in out.items()}
+                out.setdefault(s, []).append(e)
+    return {s: (np.concatenate(v).mean(), np.median(np.concatenate(v))) for s, v in out.items()}
 
 
 def groups_by_mode(interim, mols):
@@ -796,8 +787,9 @@ def main():
                 continue
             rows.append([esc(SHORT.get(s, s)) + (' (ours)' if s == OURS else ''), cell(crystal), cell(FACTS[s][0]), FACTS[s][2]] + (
                 [n, f'{raw_e[s][0]:,.0f}', f'{raw_e[s][1]:,.0f}']))
-    t_smp = table(['<tr><th>Sampler</th><th>Crystal drawn as</th><th>Molecule drawn as</th><th>Learned from</th><th>Molecules '
-                   'scored</th><th>Raw energy, mean (kJ/mol)</th><th>Raw energy, median (kJ/mol)</th></tr>'], rows, 'smp')
+    t_smp = table(['<tr><th rowspan="2">Sampler</th><th rowspan="2">Crystal drawn as</th><th rowspan="2">Molecule drawn as</th><th rowspan="2">Learned from</th>'
+                   '<th rowspan="2">Molecules scored</th><th colspan="2">Raw energy above Day&rsquo;s lowest (kJ/mol)</th></tr>',
+                   '<tr><th>mean</th><th>median</th></tr>'], rows, 'smp')
 
     YES = {'seen': 'both', 'unseen': 'not both'}
     # molecules not in this draft
@@ -871,12 +863,11 @@ heavy atoms, Table A1).</dd>
             'A: a toy landscape. A mode is one distinct low-energy structure: Day&rsquo;s minima merged when closer than the tolerance, the lowest of them within 8 kJ/mol '
             'of the landscape&rsquo;s lowest. B: how the tolerance is set, for one molecule. Each point compares one structure with one Day minimum in two ways: across, '
             'the distance between their radial distribution functions (RDF); up, how many molecules of a 20-molecule cluster COMPACK can overlay '
-            '(30%, 30&deg;). COMPACK decides what is the same crystal; the RDF distance is fast enough for every draw and every minimum. C: the calibration '
-            'curve of the same molecule; points: share matched in bins of equal count. The tolerance is the largest RDF distance where the fitted probability of a COMPACK match is still 0.9. '
-            f'Fitted per molecule: {min(tols):.3f} to {max(tols):.3f}, {min(pairs)} to {max(pairs)} comparisons each (Figure A1).'),
+            '(30%, 30&deg;). COMPACK decides what is the same crystal; the RDF distance is fast enough for every draw and every minimum. '
+            f'Fits: {min(pairs)} to {max(pairs)} comparisons per molecule (Figure A1).'),
         '<h2>Samplers and their draws</h2>',
         tab(t_smp, 'Samplers.', f'{asked}; the P1-cell samplers were given 2, 4 or 8 molecules per cell. Molecules scored: of the {n_mol} that can be. Raw energy: of the '
-            'draws before relaxation, per molecule, above Day&rsquo;s lowest minimum; taken for each molecule, then averaged over molecules. In our force field (FF), which is also the energy MXtalGFlow learned from. Not scored: Clari-H (draws pending), OXtal (its clusters have no unit cell).'),
+            'draws before relaxation, per molecule in the crystal, above Day&rsquo;s lowest minimum for the same molecule; all draws pooled, so the median is the line in Figure 2A. After relaxation: Figure 2B. In our force field (FF), which is also the energy MXtalGFlow learned from. Not scored: Clari-H (draws pending), OXtal (its clusters have no unit cell).'),
         blk(f_energy, 'Energy of the draws, raw and relaxed.', f'All molecules pooled{" (" + fewer + ")" if fewer else ""}. Box: middle half of the draws; line: median; whiskers: '
             '5th to 95th percentile. Raw: after the drawn molecule is replaced by Day&rsquo;s rigid molecule, before relaxation. A is on a log scale.'),
         blk(f_draws, 'What the draws are, and what they relax to.', f'{mean}; bars: 95% t-interval over molecules. A: raw draws with heavy atoms of neighbouring molecules '
