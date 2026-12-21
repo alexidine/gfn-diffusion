@@ -82,10 +82,28 @@ def test_level_shares_follow_csd_when_levels_are_flat():
 
 
 def test_toy_figure_shows_what_its_caption_says():
-    from eval.day_bench.report_pdf import TOY_WINDOW, rdf_wasserstein, toy_landscape
+    from eval.day_bench.report_pdf import TOY_WINDOW, toy_landscape
     _, _, x, e, lab, ok = toy_landscape()
     assert ok.sum() == 3 and (~ok).sum() == 3
     assert sorted(np.bincount(lab)) == [1, 1, 1, 1, 1, 2]  # one merged pair
     assert all((e[lab == m].min() <= TOY_WINDOW) == ok[m] for m in range(len(ok)))
-    assert rdf_wasserstein(np.array([[0.0, 2.0], [2.0, 0.0]])) == pytest.approx(0.0)
-    assert rdf_wasserstein(np.array([[0.0, 2.0], [0.0, 2.0]])) == pytest.approx(1.0)
+
+
+def test_coverage_score_is_one_for_the_ideal_sampler_and_never_counts_a_draw_twice():
+    from eval.day_bench.report_stats import allocate, nearest_only, score, wasserstein
+    rng = np.random.default_rng(0)
+    K = 40
+    ideal = np.eye(K, dtype=bool)[rng.integers(K, size=20000)]
+    assert score(ideal, 1) == pytest.approx(100) and score(ideal, 100) == pytest.approx(100, abs=1)
+    half = ideal.copy()
+    half[::2] = False  # every other draw finds nothing
+    assert score(half, 1) == pytest.approx(50)
+    assert np.isnan(score(ideal[:50], 100))
+    z = dict(label=np.array(['a', 'a']), depth=np.array([500, 500]), fname=np.array(['x', 'y']),
+             D=np.array([[0.9, 0.2, 0.5], [9.0, 9.0, 0.1]]))
+    both = np.array([[True, True], [False, True]])  # minima 0 and 1 make mode 0, minimum 2 mode 1
+    assert nearest_only(both, z, [{'file': 'x'}, {'file': 'y'}], 'a', 500, np.array([0, 0, 1])).tolist() == [
+        [True, False], [False, True]]
+    assert allocate([0.5, 0.3, 0.2], 7).sum() == 7
+    assert wasserstein(np.array([[0.0, 2.0], [2.0, 0.0]])) == pytest.approx(0.0)
+    assert wasserstein(np.array([[0.0, 2.0], [0.0, 2.0]])) == pytest.approx(1.0)

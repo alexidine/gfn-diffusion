@@ -11,18 +11,19 @@
 #   6. mode_size: dash/mode_size.csv and dash/mode_reach.csv
 #   7. sg_moves: dash/sg_draws.csv, sg_hits.csv, sg_moves.csv (our draws; about 15 s per molecule)
 #   8. zsg_levels: dash/zsg.csv (our model's learned group preferences, checkpoint $CKPT)
-#   9. landscape_map features per MOLS_MAP molecule, the snapshot's samplers only: $I/landscape/<mol>_map.npz (the
+#   9. report_stats: dash/{stats, curves, scores, group_stats, group_weights}.csv (coverage score, W, energies)
+#  10. landscape_map features per MOLS_MAP molecule, the snapshot's samplers only: $I/landscape/<mol>_map.npz (the
 #      structure maps; the report reads nothing else under landscape/, so no landscape_map report step).
 # Then: python -m eval.day_bench.report_pdf $I/dash $I/report
 # Steps 3-7 read the snapshot's score copies (--run $I). CPU only, one python process at a time, at most 2 threads.
-# usage: [I=artifacts/...] [MOLS="a b"] [MOLS_MAP="dikpip jonsio xuldud"] [FROM=<step number>] bash clean_snapshot.sh
+# usage: [I=artifacts/...] [MOLS="a b"] [MOLS_MAP="dikpip jonsio ..."] [FROM=<step number>] bash clean_snapshot.sh
 # log: $I/clean_snapshot.log (stamps); each step's own output in $I/logs_snapshot/<step>.log
 export PATH=/usr/bin:/mingw64/bin:$PATH
 HERE="$(cd "$(dirname "$0")" && pwd)"
 source "$HERE/env.sh"
 export CUDA_VISIBLE_DEVICES=-1 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 PYTHONIOENCODING=utf-8
 export I=${I:-artifacts/generator_scouting_oct19/small_dec17_clean}
-MOLS_MAP=${MOLS_MAP-dikpip jonsio xuldud}   # MOLS_MAP="" makes no maps
+MOLS_MAP=${MOLS_MAP-dikpip jonsio xuldud tetraz facfaq benzen}   # MOLS_MAP="" makes no maps
 FROM=${FROM:-1}
 CKPT=${CKPT:-D:/crystal_datasets/cluster_pull_dec19/exp6_dec11_long_ctl_exp6-store_train_framefix-T2.5-a858dc_step385000.pt}
 case "$(cd "$(dirname "$I")" && pwd)/$(basename "$I")" in
@@ -49,6 +50,7 @@ step landing $PY -m eval.day_bench.landing $P $I --scores $I
 step mode_size $PY -m eval.day_bench.mode_size $I
 step sg_moves $PY -m eval.day_bench.sg_moves $P $I
 step zsg_levels $PY -m eval.day_bench.zsg_levels $P $I $CKPT configs/exp6_dec11/long_ctl.yaml
+step report_stats $PY -m eval.day_bench.report_stats $I
 maps() {
     local m srcs rc=0
     for m in $MOLS_MAP; do
