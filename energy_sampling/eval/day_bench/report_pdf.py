@@ -83,7 +83,7 @@ def save(fig, out, name, letters=True):
         order = sorted(range(len(axes)), key=lambda i: (-round(where[i].get_position(fig).y1, 2), where[i].get_position(fig).x0)
                        if where[i] is not None else (0, 0))
         for k, i in enumerate(order):
-            axes[i].annotate(chr(65 + k), xy=(0, 1), xycoords='axes fraction', textcoords='offset points',
+            axes[i].annotate(chr(65 + k) if k < 26 else 'A' + chr(65 + k - 26), xy=(0, 1), xycoords='axes fraction', textcoords='offset points',
                              xytext=(-24, 5) if any(t.get_visible() and t.get_text() for t in axes[i].get_yticklabels())
                              and not axes[i].get_title(loc='left') else (-7, 4),
                              fontsize=9, fontweight='bold', ha='right', va='bottom', color='#000000')
@@ -134,7 +134,7 @@ def fig_reach(out, panels, trained, samplers, mols, name='fig_reach.svg'):
           for s in samplers]
     hs.append(plt.Line2D([], [], ls='', marker='o', mfc='white', mec='#666666', ms=5,
                          label='hollow: sampler trained on this molecule'))
-    fig.legend(handles=hs, loc='lower center', ncol=3, bbox_to_anchor=(0.5, -0.06), fontsize=7.5, handletextpad=0.3)
+    fig.legend(handles=hs, loc='upper center', ncol=4, bbox_to_anchor=(0.5, 0.03), fontsize=7.5, handletextpad=0.3)
     return save(fig, out, name)
 
 
@@ -155,7 +155,10 @@ def fig_energy(out, energy, samplers):
         if log:
             ax.set_xscale('log')
         else:
-            ax.set_xlim(0, None)
+            ax.set_xlim(0, 62)
+            for i, s in enumerate(present):  # a whisker past the axis ends in an arrow
+                if num(next(r for r in energy if r['sampler'] == s and r['stage'] == stage)['p95']) > 62:
+                    ax.plot(61.2, i, marker='>', color=STYLE[s][0], ms=4, clip_on=False)
         ax.set_title(title, loc='left')
         ax.set_xlabel('energy above lowest reference minimum (kJ/mol)')
         ax.grid(axis='x')
@@ -559,10 +562,10 @@ def fig_EN(out, cube, samplers, Ns=(50, 100, 200, 500), ncols=5):
             shade = mc.to_hex(np.array(mc.to_rgb(c)) * f + np.ones(3) * (1 - f))
             ax.plot(Es, [cube_mean(cube, s, str(e), str(n), '1.0') for e in Es], color=shade, lw=1.6, marker='o', ms=2.6,
                     label=f'{n} draws')
-        ax.set_title(SHORT.get(s, s), loc='left', fontsize=8.5)
+        ax.set_title(SHORT.get(s, s).replace('four', '4'), loc='left', fontsize=8.5 if len(samplers) < 6 else 7.4)
         ax.set_xlim(0, 510)
         ax.set_xticks([0, 250, 500])
-        ax.set_xlabel('relaxation steps (at most)')
+        ax.set_xlabel('relaxation steps')
         ax.set_ylim(0, 100)
         ax.legend(fontsize=6.8, loc='upper left', handletextpad=0.4, reverse=True)
         ax.grid(True)
@@ -696,8 +699,9 @@ def fig_map_density(out, land_dir, interim, mol, names, order, stats, per_row=5)
                         bbox=dict(facecolor='white', edgecolor='none', alpha=0.8, pad=1.0))
                 box(ax)
                 if i == 0:
-                    ax.set_title({'random search, four groups': 'random, 4 groups', 'random search, all groups': 'random, all'}
-                                 .get(names[k], names[k]), fontsize=7.5, fontweight='bold')
+                    ax.set_title({'random search, four groups': 'random, 4', 'random search, all groups': 'random, all',
+                                  'MolCrystalFlow': 'MolCrystFlow'}.get(names[k], names[k]),
+                                 fontsize=7.5 if len(keys) < 6 else 6.4, fontweight='bold')
                 if j == 0:
                     ax.set_ylabel('raw' if stage == 'raw' else 'relaxed', fontsize=7.5, labelpad=1.5)
     return save(fig, out, f'fig_mapdens_{mol}.svg'), int(member.sum())
@@ -825,7 +829,10 @@ def main():
     reach, energy = D('reach.csv'), D('energy.csv')
     sc, ledger = D('scorecard.csv'), D('ledger.csv')
     mols_all, smp = D('molecules.csv'), D('samplers.csv')
-    samplers = [r['sampler'] for r in head]
+    by = {}
+    for r in D('stats.csv'):
+        by.setdefault(r['sampler'], []).append(num(r['score']))
+    samplers = sorted((r['sampler'] for r in head), key=lambda s: (s.startswith('random'), -np.mean(by[s])))
     mols = {r['molecule']: r for r in mols_all if r['status'] == 'in draft'}
     n_mol = len(mols)
     steps = steps_of(interim, mols)
@@ -1090,7 +1097,7 @@ table.smp { font-size: 8pt; } table.smp th, table.smp td { padding-left: 4pt; pa
             f'every molecule), {r_oth:.2f} for the model&rsquo;s preferences for a different molecule.'),
         '<h2>Draws and relaxation</h2>',
         blk(f_en, 'Energy of draws above the lowest reference minimum, raw and after relaxation.', 'All molecules pooled. Box: '
-            '25th&ndash;75th percentile; line: median; whiskers: 5th&ndash;95th percentile. A on a log scale. 95th percentile, '
+            '25th&ndash;75th percentile; line: median; whiskers: 5th&ndash;95th percentile. A on a log scale; arrow in B: whisker runs past the axis. 95th percentile, '
             'raw / relaxed (kJ/mol): ' + '; '.join(f'{SHORT.get(s, s)} {num(en[s, "raw"]["p95"]):,.0f} / '
                                                     f'{num(en[s, "500 steps"]["p95"]):.0f}' for s in samplers if (s, 'raw') in en) + '.'),
         tab(t_draws, 'What the draws are, and where they relax to.', f'Mean over {n_mol} molecules{fewer} (overlap: median). Severe '
