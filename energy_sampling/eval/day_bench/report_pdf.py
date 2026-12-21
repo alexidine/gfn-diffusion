@@ -1026,8 +1026,8 @@ table.smp { font-size: 8pt; } table.smp th, table.smp td { padding-left: 4pt; pa
             f'modes found against the target of {N_REF} ideal draws, each landing on one of the K modes with equal chance (a draw '
             'counts for its nearest mode only):' + EQ['score']
             + 'D: overlap of two smoothed densities in RDF space, with no matching threshold and no count of modes: p of the Day minima '
-            'that belong to modes, q of the relaxed draws, both with a Gaussian kernel of one tolerance:' + EQ['overlap']
-            + f'averaged over the M minima j; 500 draws taken from Day&rsquo;s own minima score about 88%. '
+            'that belong to modes, q of the relaxed draws, both with a Gaussian kernel of half a tolerance:' + EQ['overlap']
+            + f'averaged over the M minima j; 500 draws taken from Day&rsquo;s own minima score about 78%. '
             'E: Wasserstein distance W in RDF space between all 500 relaxed draws of a molecule and all its Day minima that belong '
             'to modes; no matching threshold (equation under Figure {wfig}).'),
         blk(f_axes, 'Coverage against draws, relaxation steps and energy calls.', f'Mean over {n_mol} molecules. Top, share of '
@@ -1129,7 +1129,7 @@ van der Waals overlap.</dd>
 <dt>Coverage score</dt><dd>Modes found by n draws (expected over which n of the draws are taken) divided by the number 100 draws of
 an ideal sampler find, each landing on one of the K modes with equal chance. n = 100 unless stated.</dd>
 <dt>Density overlap</dt><dd>Shared area of the smoothed RDF-space densities of the relaxed draws and of the Day minima that belong
-to modes (Gaussian kernel, one tolerance). 100% = identical densities.</dd>
+to modes (Gaussian kernel, half a tolerance). 100% = identical densities.</dd>
 <dt>W</dt><dd>Wasserstein distance between the draws and the Day minima that belong to modes, on RDF distances, in
 tolerances.</dd>
 <dt>Inside / outside</dt><dd>A mode is inside the four groups when Day lists one of its minima in {SG4}.</dd>

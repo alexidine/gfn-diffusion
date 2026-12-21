@@ -10,8 +10,9 @@ Definitions, per molecule with K modes and per sampler
 - W: exact 1-Wasserstein distance on RDF distances between the draws (equal weights) and Day's minima that belong to
   modes, in tolerances; ``w`` weighs the minima equally, ``w_boltzmann`` by exp(-E / kT) at 300 K on Day's energies.
 - overlap: overlap of the two smoothed densities in RDF space, sum of min(p, q) in %. p and q are Gaussian kernel densities (width
-  ``WIDTH`` = 1 tolerance) of Day's minima that belong to modes and of the relaxed draws; averaging min(1, q/p) over the minima
-  estimates it, so only draw-to-minimum and minimum-to-minimum distances are needed.
+  ``WIDTH`` = 0.5 tolerance) of Day's minima that belong to modes and of the relaxed draws; averaging min(1, q/p) over the minima
+  estimates it, so only draw-to-minimum and minimum-to-minimum distances are needed. Unweighted on purpose: Boltzmann
+  weights on the minima change little, and on the relaxed draws they reward relaxation (random search nearly ties).
 - mean_energy: relaxed draws' mean energy above the molecule's lowest Day minimum, both in our FF (kJ/mol per molecule).
 - distinct: exp(entropy) of the relaxed draws over their nearest Day minimum, an effective number of different structures.
 - unmatched: relaxed, converged, clash-free draws farther than ``FAR`` tolerances from EVERY Day minimum; unmatched_low
@@ -39,7 +40,7 @@ from eval.day_bench.protocol_random import DAY_GROUPS, csd_frequencies
 GROUPS = (2, 14, 19, 61)
 DEPTHS = (0, 10, 30, 100, 300, 500)
 COUNTS = (1, 2, 5, 10, 15, 20, 30, 40, 50, 60, 70, 80, 90, 100)
-WIDTH = 1.0
+WIDTH = 0.5  # Day's minima are 1.6 tolerances apart (median): at 1.0 the kernels of neighbours merge
 N_REF, N_WEIGHT, FAR, CLASH, WINDOW, KT_MODEL, F_TOL = 100, 60, 3.0, 0.75, 8.0, 2.5, 1.93
 
 
