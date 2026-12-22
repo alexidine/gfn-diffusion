@@ -67,7 +67,7 @@ All other YAMLs are non-authoritative by default. Future work does not need to p
 
 A value in `mk_dev.yaml` may be durable structure, current operational state, or a working assumption for a selected branch. Do not automatically promote every value into repository-wide policy. Preserve fused unconditional/conditional configuration; prevent drift through shared structure and validation rather than duplicated configs.
 
-From `energy_sampling/`, the proved crystal commands are:
+From `energy_sampling/`, in the environment of `README.md` "Setup" with the MXtalTools and `gfn_diffusion` roots both on `PYTHONPATH`, the proved crystal commands are:
 
 - Validate the fused operational config without runtime services: `python -m config_snapshot configs/mk_dev.yaml --check`.
 - Launch crystal training: `python -u train.py --config configs/mk_dev.yaml`.

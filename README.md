@@ -1,9 +1,61 @@
-# Diffusion models for amortized inference
+# Crystal GFN
+
+Trains a diffusion sampler to draw molecular crystal structures from their Boltzmann distribution.
+Working rules, priorities and the current workflows are in [`AGENTS.md`](AGENTS.md); the code map is
+[`codebase-map.md`](energy_sampling/docs/wiki/codebase-map.md). The original paper's README, for the code this
+repository was forked from, follows the setup section.
+
+## Setup
+
+Needs Python 3.11 and, for training, an NVIDIA GPU with CUDA 12.8. The work is on the `conditional` branch.
+
+1. Clone this repository and [MXtalTools](https://github.com/InfluenceFunctional/MXtalTools) side by side. The setup
+   was checked against MXtalTools commit `ccd33805`.
+
+   ```
+   git clone -b conditional https://github.com/alexidine/gfn-diffusion.git gfn_diffusion
+   git clone https://github.com/InfluenceFunctional/MXtalTools.git mxtaltools
+   git -C mxtaltools checkout ccd33805
+   ```
+
+2. In a fresh virtual environment, install the pinned packages, then fairchem without its requirements:
+
+   ```
+   pip install -r gfn_diffusion/requirements.txt
+   pip install --no-deps fairchem-core==2.16.0
+   ```
+
+   The second line is separate because MACE requires `e3nn==0.4.4` and fairchem asks for `e3nn>=0.5`, so pip refuses
+   the pair. Both are needed: MXtalTools imports them on every crystal route, eLJ included.
+
+3. Put both repositories on the Python path, in every shell. Neither is pip-installed.
+
+   ```powershell
+   $env:PYTHONPATH = "$PWD\mxtaltools;$PWD\gfn_diffusion"
+   ```
+   ```bash
+   export PYTHONPATH="$PWD/mxtaltools:$PWD/gfn_diffusion"
+   ```
+
+4. Check it, from `gfn_diffusion/energy_sampling`. Neither command needs a GPU or data files.
+
+   ```
+   python -m config_snapshot configs/mk_dev.yaml --check
+   python -m pytest -q tests/crystal/test_mxtaltools_crystal_boundary.py
+   ```
+
+   The first ends in `contract ok`, the second in `1 passed`.
+
+Training itself also needs a prior file: `prior_path`, `molecules_path` and `checkpoints_dir` in
+`energy_sampling/configs/mk_dev.yaml` are paths on the owner's machine and must be changed. The CSD Python API
+(licensed) is needed only by some evaluation and dataset scripts.
+
+---
+
+# Original README: Diffusion models for amortized inference
 
 > **Status: LEGACY UPSTREAM README.** The commands below describe the original
-> paper code and are not the current GFN crystal workflow. Current repository
-> priorities and the proved crystal launch/validation commands live in root
-> [`AGENTS.md`](AGENTS.md).
+> paper code and are not the current GFN crystal workflow.
 
 Official repository for the paper:
 

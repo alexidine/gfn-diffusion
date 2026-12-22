@@ -1,11 +1,60 @@
-pytorch
-numpy
-pandas 
-matplotlib==3.7.0
-seaborn
-einops
-scikit-learn
-pot
-opencv-python
-tqdm
-wandb
+# Python 3.11, CUDA 12.8. Install steps, including the separate fairchem-core line: README.md, "Setup".
+--extra-index-url https://download.pytorch.org/whl/cu128
+--find-links https://data.pyg.org/whl/torch-2.8.0+cu128.html
+
+# torch and its compiled graph extensions: one matched set, change together
+torch==2.8.0+cu128
+torchvision==0.23.0+cu128
+torch-geometric==2.6.1
+torch_scatter==2.1.2+pt28cu128
+torch_cluster==1.6.3+pt28cu128
+torch_sparse==0.6.18+pt28cu128
+
+# scientific stack
+numpy==2.2.6
+scipy==1.17.1
+pandas==2.2.3
+scikit-learn==1.7.1
+scikit-image==0.25.2
+networkx==3.3
+numba==0.64.0
+einops==0.8.1
+POT==0.9.5
+umap-learn==0.5.9.post2
+
+# molecules and crystals
+ase==3.26.0
+rdkit==2025.3.5
+spglib==2.7.0
+
+# MLIPs: imported by MXtalTools on every crystal route, eLJ included
+mace-torch==0.3.15
+e3nn==0.4.4
+
+# what fairchem-core needs, listed here because it is installed with --no-deps
+ase-db-backends
+hydra-core==1.3.2
+huggingface-hub
+lmdb==1.6.2
+monty
+orjson
+ray[serve]==2.54.0
+requests
+setuptools<81
+submitit
+torchtnt
+websockets
+clusterscope==0.0.18
+
+# plots, tracking, tests
+matplotlib==3.10.5
+plotly==6.3.0
+kaleido==1.0.0
+seaborn==0.13.2
+pillow==10.4.0
+tqdm==4.67.1
+PyYAML==6.0.2
+psutil==7.0.0
+typing_extensions==4.14.1
+wandb==0.21.1
+pytest==8.4.1
